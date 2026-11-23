@@ -22,10 +22,11 @@ class Connection {
   unstatus = null;
   anonymous = 0;
 
-  constructor(config, site, expiresAt, onExpire) {
+  constructor(config, site, expiresAt, onExpire, connection) {
     this.config = config;
     this.site = site;
     this.onExpire = onExpire;
+    this.connection = connection ?? randomUUID();
     this.extend(expiresAt);
   }
 
@@ -37,7 +38,10 @@ class Connection {
   }
 
   state() {
-    return { phase: this.phase, code: this.code ?? null, generation: this.generation, sequence: this.sequence };
+    return {
+      phase: this.phase, code: this.code ?? null,
+      connection: this.connection, generation: this.generation, sequence: this.sequence,
+    };
   }
 
   wake() {
@@ -167,7 +171,7 @@ class Connection {
       if (!this.targets.has(key)) {
         this.targets.set(key, {
           targetId: item.targetId, isGroup: item.isGroup, title: item.isGroup ? '旧群聊' : '旧联系人',
-          personKey: null, timestamp: null,
+          personKey: null, timestamp: null, unresolved: true,
         });
       }
       const sequence = ++this.sequence;
@@ -276,11 +280,19 @@ class Connection {
       this.requireReady();
       if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
       result = { items: this.remember(items) };
-    } else if (op === 'history' || op === 'send') {
+    } else if (op === 'history' || op === 'send' || op === 'resolve') {
       const { targetId, isGroup } = request;
-      if (!this.targets.has(this.targetKey(targetId, isGroup))) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+      const target = this.targets.get(this.targetKey(targetId, isGroup));
+      if (!target) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
       if (op === 'send') {
+        if (request.generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
         result = this.client.sendText({ targetId, isGroup, text: request.text });
+      } else if (op === 'resolve') {
+        const projected = target.unresolved
+          ? await this.site.target(this.client, { targetId, isGroup }, this.owner.tenantId) : target;
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
         const page = await this.client.historyPage({ targetId, isGroup, lastTime: request.cursor });
         const facts = request.cursor === undefined
@@ -306,7 +318,7 @@ function advancing(next, previous) {
 
 export function connector(config, site) {
   const connections = new Map();
-  const idle = { phase: 'idle', generation: null, sequence: 0, code: null };
+  const idle = { phase: 'idle', connection: null, generation: null, sequence: 0, code: null };
   return createServer(async (request, response) => {
     const cancellation = new AbortController();
     response.on('close', () => cancellation.abort());
@@ -315,6 +327,9 @@ export function connector(config, site) {
       for await (const chunk of request) chunks.push(chunk);
       const { scope, expiresAt, op, ...args } = JSON.parse(Buffer.concat(chunks));
       let session = connections.get(scope);
+      if (args.connection && args.connection !== session?.connection) {
+        throw new InteropError('EMOBILE_BINDING_CHANGED');
+      }
       if (session && expiresAt) session.extend(expiresAt);
       let result = idle;
       if (op === 'invalidate') {
@@ -326,7 +341,7 @@ export function connector(config, site) {
           const next = new Connection(config, site, expiresAt, () => {
             connections.delete(scope);
             next.expire();
-          });
+          }, session?.connection);
           session = next;
           connections.set(scope, session);
           result = await session.start();

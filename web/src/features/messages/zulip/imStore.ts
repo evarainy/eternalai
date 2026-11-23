@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { ApiError } from '../../../api/mutator';
+import { useEMobile } from '../emobile/store';
 import { applyEvents, profileFieldIds } from './events';
 import type { ImTransport } from './transport';
 import type {
@@ -455,6 +456,7 @@ function nextWindowRequest(key: ConversationKey): number {
  * 按锚点重读窗口。换到别的会话时，上一会话里「标为未读」的保护随之结束。
  */
 export function openConversation(key: ConversationKey, anchorMessageId?: number, fromSearch = false): void {
+  useEMobile.setState({ selected: null });
   let state = useImStore.getState();
   // 离开按话题读取的会话、或要定位的消息可能不在当前话题时，取消话题筛选并丢掉按话题读的窗口。
   if (state.topicFilter && (state.topicFilter.key !== key || anchorMessageId !== undefined)) {

@@ -946,6 +946,7 @@ def test_production_app_warns_when_session_cookie_secure_is_disabled(
         close_im_deliveries=None,
         im_context=None,
         im_client=None,
+        emobile=None,
         personal_agents=None,
     )
     application = object()

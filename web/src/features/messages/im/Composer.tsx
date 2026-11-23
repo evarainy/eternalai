@@ -166,6 +166,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const oldReady = useEMobile((channel) => channel.status.phase === 'ready');
   const memoryKey = interop ? targetKey(interop.target) : null;
   const localDraft = memoryKey !== null;
+  const [useZulipDraft, setUseZulipDraft] = useState(false);
+  const syncDraft = !localDraft || useZulipDraft;
+  const draftSyncAllowed = useRef(syncDraft);
+  draftSyncAllowed.current = syncDraft;
   const [pinned, setPinned] = useState(() => memoryKey ? interopDrafts.get(memoryKey)?.channel : undefined);
   const [quote, setQuote] = useState(() => memoryKey ? interopDrafts.get(memoryKey)?.quote ?? null : null);
   const channel = pinned === undefined ? interop?.suggested : pinned;
@@ -212,6 +216,12 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       setError('请先移除附件，再选择旧端。');
       return;
     }
+    if (source === 'old' && useZulipDraft) {
+      persistRef.current();
+      draftSyncAllowed.current = false;
+      setUseZulipDraft(false);
+      setDraftStatus(null);
+    }
     setError(null);
     setPinned(source);
     setQuote(reply);
@@ -236,7 +246,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const draftText = () => (beforeEdit.current ?? latestText.current);
 
   const refreshStatus = () => {
-    if (localDraft) return;
+    if (!draftSyncAllowed.current) return;
     const current = slot.current;
     if (draftBusy(current)) setDraftStatus('saving');
     else if (current.failed) setDraftStatus('unsaved');
@@ -258,7 +268,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
 
   const persistDraft = () => {
     window.clearTimeout(idleTimer.current);
-    if (interop) return;
+    if (!draftSyncAllowed.current) return;
     const content = draftText();
     const current = slot.current;
     if (content === current.saved && current.topic === current.savedTopic && current.pending === null) return;
@@ -306,7 +316,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   // 服务端草稿变化（另一端修改或删除当前草稿，见 drafts 事件）：本地没改动时采纳新内容；当前草稿被删时
   // 解除旧 id，没发出的文字作为新草稿待存，不再显示「已保存」、也不再改已删除的草稿。
   useEffect(() => {
-    if (localDraft) return;
+    if (!syncDraft) return;
     const current = slot.current;
     if (current.id === null || draftBusy(current) || editing) return;
     const server = state.drafts[current.id];
@@ -325,11 +335,11 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       setTopicState(server.topic);
       setText(server.content);
       latestText.current = server.content;
-      if (server.content) unsent.set(conversationKey, server.content);
+      if (!localDraft && server.content) unsent.set(conversationKey, server.content);
       else unsent.delete(conversationKey);
     }
     refreshRef.current();
-  }, [state.drafts, editing, conversationKey, localDraft]);
+  }, [state.drafts, editing, conversationKey, localDraft, syncDraft]);
 
   // 预览图的对象 URL 在移除、发出或离开会话时释放。
   const attachmentsRef = useRef(attachments);
@@ -353,10 +363,12 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       const source = pinned === undefined && value ? interop.suggested : pinned;
       setPinned(source);
       saveInMemory(value, source, quote);
-      return;
+      if (!draftSyncAllowed.current) return;
     }
-    if (value) unsent.set(conversationKey, value);
-    else unsent.delete(conversationKey);
+    if (!interop) {
+      if (value) unsent.set(conversationKey, value);
+      else unsent.delete(conversationKey);
+    }
     refreshStatus();
     window.clearTimeout(idleTimer.current);
     idleTimer.current = window.setTimeout(() => persistRef.current(), DRAFT_IDLE_MS);
@@ -511,7 +523,9 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
           setPinned(undefined);
           setQuote(null);
           saveInMemory('', undefined, null);
-          return;
+          if (!draftSyncAllowed.current) return;
+          draftSyncAllowed.current = false;
+          setUseZulipDraft(false);
         }
         unsent.delete(conversationKey);
         // 草稿里存的就是刚发出的内容（或首次保存还在途），排在已有保存之后删掉；失败时明确提示，不重发消息。
@@ -615,7 +629,8 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     </div>
   );
 
-  const otherDrafts = interop ? [] : drafts.filter((draft) => draft.id !== slot.current.id);
+  const otherDrafts = interop && channel !== 'new' ? []
+    : drafts.filter((draft) => !syncDraft || draft.id !== slot.current.id);
 
   const topicBar = topicSetting ? (
     <div className={styles.topicBar}>
@@ -726,7 +741,13 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
                 }
                 setText(draft.content);
                 latestText.current = draft.content;
-                unsent.set(conversationKey, draft.content);
+                if (interop) {
+                  setPinned('new');
+                  setQuote(null);
+                  setUseZulipDraft(true);
+                  draftSyncAllowed.current = true;
+                  saveInMemory(draft.content, 'new', null);
+                } else unsent.set(conversationKey, draft.content);
                 setDraftStatus('saved');
               },
             }}

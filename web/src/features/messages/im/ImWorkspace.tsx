@@ -3,7 +3,7 @@ import { App as AntApp } from 'antd';
 import { useSearchParams } from 'react-router-dom';
 import type { KeyboardEvent } from 'react';
 import { locateMessage, openConversation, useImStore } from '../zulip/imStore';
-import { loadOldConversations, useEMobile } from '../emobile/store';
+import { loadOldConversations, oldAction, useEMobile } from '../emobile/store';
 import { ChatPane } from './ChatPane';
 import { ContactDetail } from './ContactDetail';
 import { ContactList } from './ContactList';
@@ -25,6 +25,8 @@ export function ImWorkspace() {
   const oldSelected = useEMobile((state) => state.selected);
   const oldTargets = useEMobile((state) => state.targets);
   const tab = useImView((view) => view.tab);
+
+  useEffect(() => { void oldAction('status'); }, []);
 
   useEffect(() => {
     if (phase === 'ready' && useEMobile.getState().status.phase === 'ready') {

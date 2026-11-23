@@ -44,11 +44,13 @@ def _denied() -> IMClientError:
 class _EMobileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["start", "restart", "captcha", "reconnect"]
+    connection: str | None = Field(default=None, max_length=64)
 
 
 class _EMobileLogin(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["login"]
+    connection: str = Field(min_length=1, max_length=64)
     challenge: str = Field(min_length=1, max_length=64)
     answer: SecretStr = Field(min_length=1, max_length=128)
 
@@ -59,12 +61,14 @@ _Cursor = Annotated[int, Field(strict=True, ge=0)] | Annotated[str, Field(patter
 class _EMobileConversations(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["conversations"]
+    connection: str = Field(min_length=1, max_length=64)
     cursor: _Cursor | None = None
 
 
 class _EMobileTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
     targetId: str = Field(min_length=1, max_length=256)
+    connection: str = Field(min_length=1, max_length=64)
     isGroup: bool
 
 
@@ -73,14 +77,20 @@ class _EMobileHistory(_EMobileTarget):
     cursor: _Cursor | None = None
 
 
+class _EMobileResolve(_EMobileTarget):
+    op: Literal["resolve"]
+
+
 class _EMobileSend(_EMobileTarget):
     op: Literal["send"]
+    generation: str = Field(min_length=1, max_length=64)
     text: str = Field(min_length=1, max_length=10000, repr=False)
 
 
 class _EMobileEvents(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["events"]
+    connection: str = Field(min_length=1, max_length=64)
     generation: str = Field(min_length=1, max_length=64)
     sequence: int = Field(ge=0)
 
@@ -88,15 +98,16 @@ class _EMobileEvents(BaseModel):
 class _EMobileSearch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["search"]
+    connection: str = Field(min_length=1, max_length=64)
     query: str = Field(min_length=1, max_length=128)
 
 
 _EMOBILE_INPUT: TypeAdapter[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
-    | _EMobileSend | _EMobileEvents | _EMobileSearch
+    | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve
 ] = TypeAdapter(Annotated[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
-    | _EMobileSend | _EMobileEvents | _EMobileSearch, Field(discriminator="op"),
+    | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve, Field(discriminator="op"),
 ])
 
 

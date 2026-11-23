@@ -160,24 +160,27 @@ class EMobileService:
         lease = await self._lease(principal)
         if lease is None:
             if operation in {"status", "start", "restart"}:
-                return {"phase": "unbound", "code": None, "generation": None, "sequence": 0}
+                return {
+                    "phase": "unbound", "code": None, "connection": None,
+                    "generation": None, "sequence": 0,
+                }
             raise IMClientError("EMOBILE_BINDING_CHANGED", 409, "OA binding changed.")
         await self._revalidate(lease)
         if operation in {"start", "restart"}:
             if lease.scope not in self._watchers:
                 self._watchers[lease.scope] = asyncio.create_task(self._watch(lease))
             result = await self._connector.call(
-                lease.scope, operation, expiresAt=lease.expires_ms,
+                lease.scope, operation, expiresAt=lease.expires_ms, **args,
             )
             if result["phase"] == "password":
-                result = await self._login(lease)
+                result = await self._login(lease, connection=result["connection"])
         elif operation == "login":
             result = await self._login(lease, **args)
         else:
             result = await self._connector.call(
                 lease.scope, operation, expiresAt=lease.expires_ms, **args,
             )
-        if operation in {"conversations", "search"}:
+        if operation in {"conversations", "search", "resolve"}:
             items = result["items"]
             await self._map_peers(principal, items)
             for item in items:

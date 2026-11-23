@@ -23,7 +23,6 @@ export function pairedOld(key: ConversationKey | null, targets: Record<string, O
 }
 
 export function selectNew(key: ConversationKey) {
-  useEMobile.setState({ selected: null });
   openConversation(key);
 }
 
