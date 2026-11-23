@@ -367,12 +367,19 @@ export function connector(config, site) {
 
 async function main() {
   const config = JSON.parse(await readFile(process.env.EMOBILE_CONNECTOR_CONFIG, 'utf8'));
-  const site = await import(pathToFileURL(config.siteModule).href);
-  if (!config.socketPath || config.sdk?.allowInsecureHttp
-    || new URL(config.sdk.baseUrl).protocol !== 'https:'
+  const { sdk } = config;
+  const baseProtocol = new URL(sdk.baseUrl).protocol;
+  const messageProtocol = sdk.xmppUrl ? new URL(sdk.xmppUrl).protocol : null;
+  const secure = baseProtocol === 'https:' && !sdk.allowInsecureHttp && !sdk.allowInsecureWs
+    && (messageProtocol === null || messageProtocol === 'wss:');
+  const httpWsPilot = baseProtocol === 'http:' && messageProtocol === 'ws:'
+    && sdk.allowInsecureHttp === true && sdk.allowInsecureWs === true
+    && sdk.passwordLoginMode === 'native';
+  if (!config.socketPath || (!secure && !httpWsPilot)
     || !config.runtime?.appVersion || !config.runtime?.userAgent) {
     throw new InteropError('EMOBILE_CONFIGURATION_REQUIRED');
   }
+  const site = await import(pathToFileURL(config.siteModule).href);
   process.umask(0o077);
   const server = connector(config, site);
   server.on('error', () => {

@@ -1,6 +1,6 @@
 # E-Mobile 内网试点连接进程
 
-工作台使用 `emobile-interop@0.2.2` 的两个公开入口。将本目录的 `connector.mjs` 放在内网私有运行目录，从获准的制品源把候选包解压到同目录的 `node_modules/emobile-interop`。保留随包的依赖、锁、版本配套 profile 和许可证。交接 ZIP 的 SHA-256 为 `8a83d61a2c21f4441266de0f96b9c09cbb07fcc3f3f8a97849fb354f2df84d92`。
+工作台使用 `emobile-interop@0.2.3` 的两个公开入口。将本目录的 `connector.mjs` 放在内网私有运行目录，从获准的制品源把候选包解压到同目录的 `node_modules/emobile-interop`。保留随包的依赖、锁、版本配套 profile 和许可证。交接 ZIP 的 SHA-256 为 `c39d9e49f19de0df749b1f50cee76ebe6a308c346eae07137d22d0a318ecf786`。
 
 试点使用具备 WebSocket 和 Web Crypto 的 Node，候选导入检查使用 Node 24.15.0。连接进程与工作台 API 使用同一个服务账户，Unix socket 放在该账户独享的目录。由已有服务管理器启动一份进程。连接进程和 API worker 都能访问同一路径时，两个标签的请求会落到同一个 SDK 实例。
 
@@ -13,9 +13,11 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 | 配置 | 来源 |
 | --- | --- |
 | `socketPath` | 服务账户私有目录中的绝对 Unix socket 路径 |
-| `sdk` | 站点的 HTTPS 根地址 `baseUrl`，以及确有需要的 SDK 连接参数 |
+| `sdk` | 站点根地址 `baseUrl`，以及确有需要的 SDK 连接参数。默认要求 HTTPS/WSS |
 | `runtime` | 单位部署批准的 `appVersion`、`userAgent` |
 | `siteModule` | 经试点维护人员核实字段后提供的站点模块绝对路径 |
+
+仅在获准的 HTTP＋WS 内网试点中，设置固定的 HTTP `baseUrl`、完整的 WS `xmppUrl`、`allowInsecureHttp: true`、`allowInsecureWs: true` 和 `passwordLoginMode: "native"`。SDK 会比对下发消息入口和固定地址。该链路无 TLS，试点配置使用隔离环境和获准账号。
 
 站点模块仅在连接进程内加载，按当前租户的实际响应投影所需字段。OA 账号密码由服务端在用户连接时从本人绑定读取，配置与模块中无需填写账号密码。
 
