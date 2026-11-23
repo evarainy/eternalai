@@ -54,6 +54,7 @@ from app.credential_polling import (
 )
 from app.db.session import make_async_session_factory
 from app.dependency_checks import build_readonly_checks
+from app.emobile import EMobileService
 from app.evaluator import TerminalEvaluator
 from app.evaluator.overview import OverviewPostconditionEvaluator
 from app.execution_fabric.mock_adapters.oa.mock_oa_adapter import MockOAAdapter
@@ -99,6 +100,7 @@ from app.infra.auth.secret_provider import CredentialStoreSecretProvider
 from app.infra.auth.session_revocations import PostgreSQLSessionRevocationStore
 from app.infra.auth.u8 import U8Login
 from app.infra.communication.composition import build_im_delivery, build_personal_agents
+from app.infra.communication.emobile import EMobileConnector
 from app.infra.communication.zulip import ZulipCommunicationAdapter
 from app.infra.fixed_txt import build_document_qa_service
 from app.infra.gateway.capability_gateway import CapabilityGateway
@@ -281,6 +283,7 @@ class ProductionComponents:
     close_im_deliveries: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
     im_context: IMContextService | None = None
     im_client: IMClientService | None = None
+    emobile: EMobileService | None = None
     personal_agents: PersonalAgentService | None = None
     system_entry_service: SystemEntryService | None = None
     close_system_entry: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
@@ -1484,11 +1487,26 @@ def build_production_components(
             if zhyw_redis is not None:
                 await zhyw_redis.aclose()
 
+    oa_entry_verifier = OAEntryVerifier(resolved_binding_verifier)
     system_entry_service = SystemEntryService(
-        reader=credential_store, oa_verifier=OAEntryVerifier(resolved_binding_verifier),
+        reader=credential_store, oa_verifier=oa_entry_verifier,
         oa_tickets=oa_tickets, oa_bridge_base=settings.oa_bridge_public_base,
         u8_login=u8_login, u8_base=settings.u8_base_url, zhyw=zhyw_entry,
     )
+    emobile = None
+    if settings.emobile_socket_path is not None:
+        emobile = EMobileService(
+            connector=EMobileConnector(settings.emobile_socket_path),
+            bindings=credential_store, reader=credential_store, verifier=oa_entry_verifier,
+            revocations=session_revocations, tenant_id=settings.source_tenant_id, zulip=im_client,
+            peer_ids=(
+                binding_store.visible_peer_candidates(
+                    tenant_id=settings.source_tenant_id,
+                    im_instance_id=settings.zulip.im_instance_id,
+                    realm_id=settings.zulip.realm_id,
+                ) if settings.zulip is not None else None
+            ),
+        )
     credential_binding_service = CredentialBindingService(
         store=credential_store,
         verifier=resolved_binding_verifier,
@@ -1667,6 +1685,7 @@ def build_production_components(
         file_artifacts=file_artifacts,
         im_context=im_context,
         im_client=im_client,
+        emobile=emobile,
     )
 
 

@@ -1,14 +1,21 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from '../../../shared/ui/Icon';
-import { clearAnchor, markVisibleRead, openConversation, retryConversation, returnToLatest } from '../zulip/imStore';
+import { clearAnchor, loadOlderMessages, markVisibleRead, openConversation, retryConversation, returnToLatest } from '../zulip/imStore';
 import type { ImState, MessageWindow } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
-import { MessageItem } from './MessageItem';
+import { loadOldHistory, targetKey, useEMobile } from '../emobile/store';
+import type { OldMessage, OldTarget } from '../emobile/store';
+import { MessageItem, OldMessageItem } from './MessageItem';
 import { needsSeparator, separatorTime, streamTopicNames } from './viewModel';
 import styles from './ChatPane.module.css';
 
 /** 每个会话离开时的滚动位置，只放内存（FE_PLAN §5.2「本机持久化」）。 */
-const positions = new Map<ConversationKey, number>();
+const positions = new Map<string, number>();
+useEMobile.subscribe((state, previous) => {
+  if (state.clearEpoch !== previous.clearEpoch) {
+    for (const key of positions.keys()) if (key.startsWith('old:')) positions.delete(key);
+  }
+});
 
 const BOTTOM_SLACK = 80;
 
@@ -24,16 +31,23 @@ function foreground(): boolean {
  * 只有点「回到最新」或「N 条新消息」才主动滚到底，贴底时新消息跟随。翻看历史时显示「N 条新消息 ↓」，
  * 视口外（上方或下方）有未读 @ 时显示「有人@你」。消息进入可见区域且页面在前台时批量标为已读。
  */
-export function MessageList({ conversationKey, state, messageWindow }: {
-  conversationKey: ConversationKey;
+export function MessageList({ conversationKey, state, messageWindow, old, reply }: {
+  conversationKey: ConversationKey | null;
   state: ImState;
   messageWindow: MessageWindow | undefined;
+  old?: OldTarget;
+  reply?: (item: OldMessage) => void;
 }) {
+  const oldKey = old ? targetKey(old) : '';
+  const oldPage = useEMobile((legacy) => legacy.histories[oldKey]);
+  const oldReady = useEMobile((legacy) => legacy.status.phase === 'ready');
+  const viewKey = old ? `old:${oldKey}` : conversationKey ?? '';
   const scroller = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
-  const placedKey = useRef<ConversationKey | null>(null);
+  const placedKey = useRef<string | null>(null);
   const seenLastId = useRef<number | undefined>(undefined);
+  const lastOld = useRef<OldMessage | undefined>(undefined);
   // 程序贴底触发的 scroll 事件不能改写「是否在底部」：它可能在图片撑高之后才到达。
   const autoTop = useRef(-1);
   const [newCount, setNewCount] = useState(0);
@@ -44,14 +58,15 @@ export function MessageList({ conversationKey, state, messageWindow }: {
   const [dismissed, setDismissed] = useState<Record<number, true>>({});
   // 多话题群按话题看时，窗口里可能混进事件带来的其他话题消息，只显示这个话题的。
   const topicFilter = state.topicFilter?.key === conversationKey ? state.topicFilter.topic : null;
-  const conversation = state.conversations[conversationKey];
+  const conversation = conversationKey ? state.conversations[conversationKey] : undefined;
   const showTopic = topicFilter === null && conversation !== undefined && streamTopicNames(state, conversation).length > 0;
   const loaded = messageWindow?.messages ?? [];
   const messages = topicFilter === null
     ? loaded
     : loaded.filter((message) => message.type === 'stream' && message.subject.toLowerCase() === topicFilter.toLowerCase());
   const lastId = messages[messages.length - 1]?.id;
-  const hasMessages = lastId !== undefined;
+  const latestOld = oldPage?.messages[oldPage.messages.length - 1];
+  const hasMessages = lastId !== undefined || latestOld !== undefined;
   const anchorId = state.anchor?.key === conversationKey ? state.anchor.messageId : null;
 
   const stickToBottom = (element: HTMLDivElement) => {
@@ -71,22 +86,23 @@ export function MessageList({ conversationKey, state, messageWindow }: {
     });
     // 窗口停在较早位置时，未加载进来的未读 @ 也要提示（点按钮按锚点读取）。
     const loaded = new Set(messages.map((message) => message.id));
-    const outside = (state.unread[conversationKey] ?? [])
+    const outside = (conversationKey ? state.unread[conversationKey] ?? [] : [])
       .find((id) => state.mentions[id] && !loaded.has(id) && !dismissed[id]);
     setHiddenMention(hidden?.id ?? outside ?? null);
   };
 
   const reportVisible = () => {
-    if (visible.current.size > 0 && foreground()) markVisibleRead(conversationKey, [...visible.current]);
+    if (conversationKey && visible.current.size > 0 && foreground()) markVisibleRead(conversationKey, [...visible.current]);
   };
 
   // 打开会话或窗口换批时定位；同一会话里追加消息时只在贴底状态下跟随。
   useLayoutEffect(() => {
     const element = scroller.current;
-    if (!element || lastId === undefined) return;
-    if (placedKey.current !== conversationKey) {
-      placedKey.current = conversationKey;
+    if (!element || !hasMessages) return;
+    if (placedKey.current !== viewKey) {
+      placedKey.current = viewKey;
       seenLastId.current = lastId;
+      lastOld.current = latestOld;
       setNewCount(0);
       setUnreadLine(messages.find((message) => !message.flags.includes('read') && message.sender_id !== state.selfId)?.id ?? null);
       const anchored = anchorId !== null ? element.querySelector(`[data-message-id="${anchorId}"]`) : null;
@@ -94,8 +110,8 @@ export function MessageList({ conversationKey, state, messageWindow }: {
         anchored.scrollIntoView({ block: 'center' });
         autoTop.current = element.scrollTop;
         nearBottom.current = false;
-      } else if (positions.has(conversationKey)) {
-        element.scrollTop = positions.get(conversationKey)!;
+      } else if (positions.has(viewKey)) {
+        element.scrollTop = positions.get(viewKey)!;
         autoTop.current = element.scrollTop;
         nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < BOTTOM_SLACK;
       } else {
@@ -105,32 +121,35 @@ export function MessageList({ conversationKey, state, messageWindow }: {
       return;
     }
     const previous = seenLastId.current;
+    const arrivedOld = latestOld !== undefined && latestOld.key !== lastOld.current?.key;
+    lastOld.current = latestOld;
     seenLastId.current = lastId;
-    if (previous === undefined || lastId <= previous) return;
-    const arrived = messages.filter((message) => message.id > previous);
+    const arrived = lastId === undefined || lastId === previous ? 0
+      : previous === undefined ? 1 : messages.filter((message) => message.id > previous).length;
+    if (!arrivedOld && !arrived) return;
     if (nearBottom.current) stickToBottom(element);
-    else setNewCount((count) => count + arrived.length);
+    else setNewCount((count) => count + arrived + Number(arrivedOld));
     // messages/state 每次渲染都变；这里只在会话或最后一条变化时定位。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationKey, lastId, anchorId]);
+  }, [viewKey, lastId, latestOld?.key, anchorId]);
 
   // 锚点在已加载窗口里时直接定位（搜索命中、消息链接）。
   useLayoutEffect(() => {
     const element = scroller.current;
-    if (!element || anchorId === null || placedKey.current !== conversationKey) return;
+    if (!element || anchorId === null || placedKey.current !== viewKey) return;
     const anchored = element.querySelector(`[data-message-id="${anchorId}"]`);
     if (!anchored) return;
     anchored.scrollIntoView({ block: 'center' });
     autoTop.current = element.scrollTop;
     nearBottom.current = false;
-  }, [anchorId, conversationKey, lastId]);
+  }, [anchorId, viewKey, lastId]);
 
   // 新消息、标读、编辑后重算视口外的 @，并把仍在可见区的未读再报一次。
   useEffect(() => {
     if (scroller.current) findHiddenMention(scroller.current);
     reportVisible();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messageWindow, dismissed, state.unread[conversationKey]]);
+  }, [messageWindow, dismissed, conversationKey && state.unread[conversationKey]]);
 
   // 可见区跟踪：消息露出一半以上（或占满半屏）算看到。
   useEffect(() => {
@@ -150,7 +169,7 @@ export function MessageList({ conversationKey, state, messageWindow }: {
     for (const node of track.current.querySelectorAll('[data-message-id]')) observer.observe(node);
     return () => observer.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationKey, messageWindow?.messages]);
+  }, [conversationKey, messageWindow?.messages, oldPage?.messages]);
 
   // 页面回到前台时补报。
   useEffect(() => {
@@ -173,17 +192,30 @@ export function MessageList({ conversationKey, state, messageWindow }: {
     });
     observer.observe(track.current);
     return () => observer.disconnect();
-  }, [conversationKey, hasMessages]);
+  }, [viewKey, hasMessages]);
 
   // 离开会话时记住位置。
   useEffect(() => () => {
     placedKey.current = null;
-  }, [conversationKey]);
+  }, [viewKey]);
+
+  const loadEarlier = async () => {
+    const element = scroller.current;
+    const first = element?.querySelector('[data-timeline-key]');
+    const previousTop = first?.getBoundingClientRect().top;
+    await Promise.all([
+      old && oldReady ? loadOldHistory(oldKey, true) : undefined,
+      conversationKey ? loadOlderMessages(conversationKey) : undefined,
+    ]);
+    if (element && previousTop !== undefined && first?.isConnected) {
+      requestAnimationFrame(() => { element.scrollTop += first.getBoundingClientRect().top - previousTop; });
+    }
+  };
 
   const onScroll = () => {
     const element = scroller.current;
     if (!element) return;
-    positions.set(conversationKey, element.scrollTop);
+    positions.set(viewKey, element.scrollTop);
     findHiddenMention(element);
     if (Math.abs(element.scrollTop - autoTop.current) < 2) return;
     nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < BOTTOM_SLACK;
@@ -193,7 +225,8 @@ export function MessageList({ conversationKey, state, messageWindow }: {
   const jumpToLatest = () => {
     clearAnchor();
     if (messageWindow && !messageWindow.foundNewest) {
-      positions.delete(conversationKey);
+      if (!conversationKey) return;
+      positions.delete(viewKey);
       placedKey.current = null;
       returnToLatest(conversationKey);
       return;
@@ -205,20 +238,20 @@ export function MessageList({ conversationKey, state, messageWindow }: {
     if (hiddenMention === null) return;
     const node = scroller.current?.querySelector(`[data-message-id="${hiddenMention}"]`);
     if (node) node.scrollIntoView({ block: 'center' });
-    else openConversation(conversationKey, hiddenMention);
+    else if (conversationKey) openConversation(conversationKey, hiddenMention);
     setDismissed((current) => ({ ...current, [hiddenMention]: true }));
     setHiddenMention(null);
   };
 
   // 窗口不在最新处时，新消息不进窗口：按本会话比窗口更新的未读来提示。
-  const pendingNew = messageWindow && !messageWindow.foundNewest && lastId !== undefined
+  const pendingNew = conversationKey && messageWindow && !messageWindow.foundNewest && lastId !== undefined
     ? (state.unread[conversationKey] ?? []).filter((id) => id > lastId).length
     : newCount;
 
-  if (!messageWindow || (messageWindow.status === 'loading' && messages.length === 0)) {
+  if (!old && (!messageWindow || (messageWindow.status === 'loading' && messages.length === 0))) {
     return <div className={styles.messages}><p className={styles.state} role="status">正在读取消息…</p></div>;
   }
-  if (messageWindow.status === 'failed' && messages.length === 0) {
+  if (!old && conversationKey && messageWindow?.status === 'failed' && messages.length === 0) {
     return (
       <div className={styles.messages}>
         <p className={styles.state} role="alert">
@@ -228,13 +261,24 @@ export function MessageList({ conversationKey, state, messageWindow }: {
       </div>
     );
   }
-  if (messages.length === 0) {
+  if (!old && messages.length === 0) {
     return <div className={styles.messages}><p className={styles.state}>还没有消息，说点什么吧。</p></div>;
   }
 
+  const timeline = [
+    ...messages.map((message, index) => ({
+      source: 'new' as const, time: message.timestamp * 1000, message, index,
+    })),
+    ...(oldPage?.messages ?? []).map((item) => ({
+      source: 'old' as const, time: item.timestamp ?? item.receivedAt, item,
+    })),
+  ].sort((a, b) => a.time - b.time);
+  const moreNew = messageWindow && !messageWindow.foundOldest && messages.length > 0;
+  const moreOld = oldReady && oldPage?.cursor != null;
+
   return (
     <>
-      {!messageWindow.foundNewest || (state.anchor?.key === conversationKey && state.anchor.fromSearch) ? (
+      {(messageWindow && !messageWindow.foundNewest) || (state.anchor?.key === conversationKey && state.anchor.fromSearch) ? (
         <div className={styles.banner} role="status">
           <Icon name="search" size={14} />
           {state.anchor?.key === conversationKey && state.anchor.fromSearch ? '正在查看搜索结果所在位置' : '正在查看较早的位置'}
@@ -250,7 +294,21 @@ export function MessageList({ conversationKey, state, messageWindow }: {
         role="log"
       >
         <div className={styles.track} ref={track}>
-          {messages.map((message, index) => (
+          {old && (moreOld || moreNew) ? <button type="button" onClick={() => void loadEarlier()}
+            disabled={oldPage?.loading || messageWindow?.status === 'loading'}>加载更早的消息</button> : null}
+          {old && oldPage?.failed ? <p className={styles.state}>
+            旧端历史读取失败。<button type="button" onClick={() => void loadOldHistory(oldKey, false)}>重试</button>
+          </p> : null}
+          {old && !hasMessages ? <p className={styles.state}>
+            {!oldReady ? '旧端未连接。' : !oldPage?.loaded ? '正在读取旧端消息…' : '当前没有加载到消息。'}
+          </p> : null}
+          {timeline.map((entry) => {
+            if (entry.source === 'old') return old && reply ? (
+              <OldMessageItem key={'old:' + entry.item.key} item={entry.item} target={old} reply={reply} />
+            ) : null;
+            const { message, index } = entry;
+            if (!conversationKey) return null;
+            return (
             <Fragment key={message.id}>
               {needsSeparator(messages[index - 1], message) ? (
                 <div className={styles.separator}>{separatorTime(message.timestamp)}</div>
@@ -264,7 +322,8 @@ export function MessageList({ conversationKey, state, messageWindow }: {
                 topic={showTopic && message.type === 'stream' ? message.subject : null}
               />
             </Fragment>
-          ))}
+            );
+          })}
         </div>
       </div>
       {hiddenMention !== null ? (

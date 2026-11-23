@@ -3,19 +3,22 @@ import { Drawer, Select } from 'antd';
 import { PersonalAgentPanel } from '../PersonalAgentPanel';
 import { Icon } from '../../../shared/ui/Icon';
 import { loadStreamTopics, setTopicFilter, useImStore } from '../zulip/imStore';
+import { loadOldHistory, targetKey, useEMobile } from '../emobile/store';
+import type { OldMessage } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { ChatSearch } from './ChatSearch';
 import { useComposerBridge } from './composerStore';
-import { Composer } from './Composer';
+import { Composer, OldComposer } from './Composer';
 import type { TopicSetting } from './Composer';
 import { GroupDrawer } from './GroupDrawer';
 import { useOwnAgentBots } from './ownAgents';
 import { ProfileCard } from './ProfileCard';
 import { MessageList } from './MessageList';
+import { channelFor, pairedOld } from './interop';
 import { SelectionBar } from './SelectionBar';
 import { useSelection } from './selectionStore';
 import {
-  PRESENCE_LABEL, conversationAvatar, conversationMemberCount, conversationTitle, streamTopicNames, topicLabel, userDept,
+  PRESENCE_LABEL, conversationAvatar, conversationMemberCount, conversationTitle, oldAvatar, streamTopicNames, topicLabel, userDept,
   userPresence, userTitle,
 } from './viewModel';
 import styles from './ChatPane.module.css';
@@ -26,7 +29,22 @@ const ALL_TOPICS = '\u0000all';
 /** 聊天区：头部、消息记录、输入框。会话内搜索、加成员、群设置抽屉在 lane 2/4 接入。 */
 export function ChatPane() {
   const state = useImStore();
-  const key = state.selected;
+  const oldState = useEMobile();
+  const key = oldState.selected ? null : state.selected;
+  const old = oldState.selected ? oldState.targets[oldState.selected] : pairedOld(key, oldState.targets, state);
+  const oldKey = old ? targetKey(old) : null;
+  const [reply, setReply] = useState<{ key: string; text: string; nonce: number } | null>(null);
+  const activeReply = reply && reply.key === oldKey ? reply : null;
+  const replyOld = (item: OldMessage) => {
+    if (item.text === null) return;
+    setReply({ key: targetKey(item), text: item.text.split('\n').map((line) => '> ' + line).join('\n'), nonce: Date.now() });
+  };
+  useEffect(() => {
+    useEMobile.setState({ activeTarget: oldKey });
+    if (oldKey && !useEMobile.getState().histories[oldKey]?.loaded) void loadOldHistory(oldKey, false);
+    return () => useEMobile.setState({ activeTarget: null });
+  }, [oldKey, oldState.status.phase]);
+  useEffect(() => setReply(null), [oldKey, oldState.clearEpoch]);
   const [searching, setSearching] = useState(false);
   const [panel, setPanel] = useState<'group' | 'agent' | null>(null);
   const ownAgents = useOwnAgentBots();
@@ -89,6 +107,18 @@ export function ChatPane() {
   const topicSetting: TopicSetting | undefined = needTopic
     ? { names: topics.filter((topic) => topic !== ''), filter: filterTopic, latest: latestTopic, note: topicNote }
     : undefined;
+  if ((!key || !conversation) && old) {
+    return <>
+      <header className={styles.head}>
+        <Avatar avatar={oldAvatar(old.title)} />
+        <h2 className={styles.title}>{old.title}<span className={styles.tag}>旧端</span></h2>
+      </header>
+      <div className={styles.messageArea}>
+        <MessageList conversationKey={null} messageWindow={undefined} old={old} reply={replyOld} state={state} />
+      </div>
+      <OldComposer key={`${oldKey}/${oldState.clearEpoch}`} target={old} enterSends={state.enterSends} reply={activeReply} />
+    </>;
+  }
   if (!key || !conversation) {
     return <div className={styles.empty}>{state.phase === 'ready' ? '选择左侧的会话开始聊天' : ''}</div>;
   }
@@ -178,7 +208,7 @@ export function ChatPane() {
       </header>
       <div className={styles.messageArea}>
         {searching ? <ChatSearch conversationKey={key} onClose={() => setSearching(false)} /> : null}
-        <MessageList conversationKey={key} messageWindow={state.windows[key]} state={state} />
+        <MessageList conversationKey={key} messageWindow={state.windows[key]} old={old} reply={replyOld} state={state} />
       </div>
       {selecting
         ? <SelectionBar conversationKey={key} />
@@ -186,9 +216,14 @@ export function ChatPane() {
           <Composer
             conversationKey={key}
             enterSends={state.enterSends}
-            key={key}
+            key={oldKey ? `${key}/${oldKey}/${oldState.clearEpoch}` : key}
             placeholder={`发给 ${title}`}
             topic={topicSetting}
+            interop={old && oldKey ? {
+              target: old,
+              suggested: channelFor(oldKey, oldState, state, state.windows[key], true),
+              reply: activeReply,
+            } : undefined}
           />
         )}
       {panel === 'group' && streamId !== null

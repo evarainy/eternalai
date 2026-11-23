@@ -1,0 +1,27 @@
+# E-Mobile 内网试点连接进程
+
+工作台使用 `emobile-interop@0.2.2` 的两个公开入口。将本目录的 `connector.mjs` 放在内网私有运行目录，从获准的制品源把候选包解压到同目录的 `node_modules/emobile-interop`。保留随包的依赖、锁、版本配套 profile 和许可证。交接 ZIP 的 SHA-256 为 `8a83d61a2c21f4441266de0f96b9c09cbb07fcc3f3f8a97849fb354f2df84d92`。
+
+试点使用具备 WebSocket 和 Web Crypto 的 Node，候选导入检查使用 Node 24.15.0。连接进程与工作台 API 使用同一个服务账户，Unix socket 放在该账户独享的目录。由已有服务管理器启动一份进程。连接进程和 API worker 都能访问同一路径时，两个标签的请求会落到同一个 SDK 实例。
+
+```sh
+EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv/eternalai/private/connector.mjs
+```
+
+在工作台启动配置将 `EMOBILE_SOCKET_PATH` 指向连接进程的 `socketPath`。无此设置时工作台仅使用现有渠道。配置文件需提供四项。
+
+| 配置 | 来源 |
+| --- | --- |
+| `socketPath` | 服务账户私有目录中的绝对 Unix socket 路径 |
+| `sdk` | 站点的 HTTPS 根地址 `baseUrl`，以及确有需要的 SDK 连接参数 |
+| `runtime` | 单位部署批准的 `appVersion`、`userAgent` |
+| `siteModule` | 经试点维护人员核实字段后提供的站点模块绝对路径 |
+
+站点模块仅在连接进程内加载，按当前租户的实际响应投影四种窄数据。OA 账号密码由服务端在用户连接时从本人绑定读取，配置与模块中无需填写账号密码。
+
+- `matchesOwner(client, messageUserId, { username, tenantId, directoryUserId })` 返回布尔值。消息 ID 与查询键已证实一致的站点，用同一 SDK 实例的 `directory('user', { id: messageUserId })` 核对。编号体系不一致的站点用单位已有的权威对应。缺少唯一证明时返回 `false`。
+- `conversations(client, raw, tenantId)` 返回 `{ items, nextCursor }`，`contacts(client, raw, tenantId)` 返回 `items`。每项提供 `targetId`、`isGroup`、`title`、`timestamp`、`personKey`。时间为毫秒或 `null`。单聊的 `personKey` 是与工作台已验证绑定一致的目录人员键，缺少对应时为 `null`。群使用原 ID。会话游标按已经核实的服务端日期规则生成。
+- `messageTime(value)` 按站点证实的单位返回毫秒或 `null`。
+- `historyFacts(client, target, page)` 返回 `{ emptyConfirmed, coversFrom }`。有对应的服务端证据时，分别确认指定会话无可见消息，或确认最新历史覆盖到某个毫秒时间。可证覆盖全部可见历史时填 `coversFrom: 0`。未确认时用 `false` / `null`。
+
+当前待现场确认有效消息账号与目录查询键的关系、本人和联系人的唯一对应字段、会话日期字段和指定联系人历史覆盖语义。部署时另行确认真实服务基址、获准私有制品源和试点对象。通过工作台 `/messages` 由授权用户本人完成连接、验证码、双向单聊、原群、翻页、双标签和换号验证。

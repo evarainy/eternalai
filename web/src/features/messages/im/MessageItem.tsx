@@ -4,12 +4,13 @@ import { toggleReaction, useImStore } from '../zulip/imStore';
 import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import type { ZulipMessage } from '../zulip/types';
+import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageMenu } from './MessageMenu';
 import { Avatar } from './Avatar';
 import { MessageBody } from './MessageBody';
 import { ProfileCard } from './ProfileCard';
 import { useSelection } from './selectionStore';
-import { clockTime, groupReactions, personAvatar, separatorTime, topicLabel, userDept, userName } from './viewModel';
+import { clockTime, groupReactions, oldAvatar, personAvatar, separatorTime, topicLabel, userDept, userName } from './viewModel';
 import styles from './MessageItem.module.css';
 
 /** 单条消息：「自己」按真实 sender_id 判断（FE_PLAN §3）；发送人旁的部门没有值时不显示。 */
@@ -43,6 +44,7 @@ export function MessageItem({ conversationKey, highlighted, message, state, topi
       aria-selected={selecting ? selected : undefined}
       className={styles.message}
       data-message-id={message.id}
+      data-timeline-key={message.id}
       data-selecting={selecting ? 'true' : 'false'}
       onClickCapture={onPick}
       data-highlighted={highlighted ? 'true' : 'false'}
@@ -72,6 +74,7 @@ export function MessageItem({ conversationKey, highlighted, message, state, topi
             <MessageBody html={message.content} mine={mine} />
           </div>
         </MessageMenu>
+        <span className={styles.source}>新端</span>
         {message.last_edit_timestamp || message.flags.includes('starred') ? (
           <div className={styles.marks}>
             {message.last_edit_timestamp ? <span>已编辑</span> : null}
@@ -100,4 +103,26 @@ export function MessageItem({ conversationKey, highlighted, message, state, topi
       </div>
     </article>
   );
+}
+
+export function OldMessageItem({ item, target, reply }: {
+  item: OldMessage;
+  target: OldTarget;
+  reply: (item: OldMessage) => void;
+}) {
+  const sender = item.outgoing ? '我' : target.isGroup ? '群成员' : target.title;
+  return <article className={styles.message} data-self={item.outgoing ? 'true' : 'false'} data-timeline-key={item.key}>
+    <Avatar avatar={oldAvatar(sender)} size={36} />
+    <div className={styles.body}>
+      <div className={styles.name}><b>{sender}</b>{clockTime((item.timestamp ?? item.receivedAt) / 1000)}</div>
+      <div className={`${styles.bubble} ${styles.plainText}`}>
+        {item.text ?? (item.kind === 'private' ? '私密消息' : `[${item.kind}]`)}
+      </div>
+      <div className={styles.marks}>
+        <span className={styles.source}>旧端</span>
+        {item.pending ? <span>待确认</span> : null}
+        {item.text !== null && !item.pending ? <button type="button" onClick={() => reply(item)}>回复</button> : null}
+      </div>
+    </div>
+  </article>;
 }

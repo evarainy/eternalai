@@ -1,0 +1,324 @@
+import { create } from 'zustand';
+import { ApiError, requestWithResponse } from '../../../api/mutator';
+import { IM_CLIENT_PREFIX } from '../zulip/transport';
+
+type Cursor = number | string;
+export type Channel = 'new' | 'old';
+export interface OldTarget {
+  targetId: string;
+  isGroup: boolean;
+  title: string;
+  timestamp: number | null;
+  zulipUserId?: number;
+  listed?: boolean;
+}
+
+export interface OldMessage {
+  key: string;
+  originalId: string | null;
+  aliases: string[];
+  mergedKeys: string[];
+  targetId: string;
+  isGroup: boolean;
+  senderId: string | null;
+  outgoing: boolean;
+  timestamp: number | null;
+  receivedAt: number;
+  text: string | null;
+  kind: string;
+  pending?: boolean;
+}
+
+type Phase = 'disabled' | 'unavailable' | 'unbound' | 'idle' | 'starting' | 'password'
+  | 'captcha' | 'authenticating' | 'reconnecting' | 'identity_unverified' | 'ready' | 'failed' | 'closed';
+
+interface Status {
+  phase: Phase;
+  generation: string | null;
+  sequence: number;
+  code: string | null;
+}
+
+interface History {
+  messages: OldMessage[];
+  cursor: Cursor | null;
+  loaded: boolean;
+  loading: boolean;
+  failed: boolean;
+  emptyConfirmed: boolean;
+  coversFrom: number | null;
+}
+
+interface State {
+  status: Status;
+  targets: Record<string, OldTarget>;
+  histories: Record<string, History>;
+  cursor: Cursor | null;
+  selected: string | null;
+  activeTarget: string | null;
+  image: { image: string; challenge: string } | null;
+  clearEpoch: number;
+  listFailed: boolean;
+  listLoading: boolean;
+}
+
+const DISABLED: Status = { phase: 'disabled', generation: null, sequence: 0, code: null };
+const EMPTY = {
+  status: DISABLED, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
+  image: null, listFailed: false, listLoading: false,
+};
+const WINDOW: History = {
+  messages: [], cursor: null, loaded: false, loading: false, failed: false,
+  emptyConfirmed: false, coversFrom: null,
+};
+
+export const useEMobile = create<State>()(() => ({ ...EMPTY, clearEpoch: 0 }));
+export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
+let identity: AbortController | null = null;
+let receiver: AbortController | null = null;
+
+async function call<T>(data?: object, signal = identity?.signal): Promise<T> {
+  if (!signal || signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+  const { data: result } = await requestWithResponse<T>({
+    url: IM_CLIENT_PREFIX + '/emobile', method: data ? 'POST' : 'GET', data, signal,
+  });
+  if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+  return result;
+}
+
+function clear() {
+  receiver?.abort();
+  receiver = null;
+  useEMobile.setState((state) => ({ ...EMPTY, clearEpoch: state.clearEpoch + 1 }));
+}
+
+function report(error: unknown, current: AbortController) {
+  if (identity !== current || current.signal.aborted) return;
+  const code = error instanceof ApiError ? error.code : 'EMOBILE_UNAVAILABLE';
+  if (code === 'EMOBILE_BINDING_CHANGED' || code === 'authentication_required') clear();
+  const phase = code === 'im_endpoint_not_allowed' ? 'disabled' : 'unavailable';
+  useEMobile.setState((state) => ({ status: { ...state.status, phase, code } }));
+}
+
+export function startEMobileLifecycle(): () => void {
+  const current = new AbortController();
+  identity = current;
+  void updateStatus(current);
+  const timer = window.setInterval(() => {
+    const phase = useEMobile.getState().status.phase;
+    if (!receiver && ['idle', 'starting', 'authenticating', 'reconnecting'].includes(phase)) {
+      void updateStatus(current);
+    }
+  }, 5_000);
+  return () => {
+    window.clearInterval(timer);
+    current.abort();
+    if (identity === current) {
+      identity = null;
+      clear();
+    }
+  };
+}
+
+function applyStatus(status: Status) {
+  if (status.phase === 'unbound' || (status.phase === 'idle' && useEMobile.getState().status.generation)) clear();
+  useEMobile.setState({ status });
+}
+
+async function updateStatus(current: AbortController) {
+  try {
+    const status = await call<Status>(undefined, current.signal);
+    applyStatus(status);
+    if (status.phase === 'ready' && !receiver) {
+      const stream = new AbortController();
+      receiver = stream;
+      void listen(status, current, stream).finally(() => {
+        if (receiver === stream) receiver = null;
+      });
+    }
+  } catch (error) {
+    report(error, current);
+  }
+}
+
+export async function oldAction(op: string, payload?: object) {
+  const current = identity;
+  if (!current) return;
+  try {
+    if (op !== 'status') {
+      if (op === 'captcha' || op === 'login') useEMobile.setState({ image: null });
+      const status = await call<Status & { image?: string; challenge?: string }>({ op, ...payload }, current.signal);
+      applyStatus(status);
+      if (status.image && status.challenge) {
+        useEMobile.setState({ image: { image: status.image, challenge: status.challenge } });
+      }
+      if (status.phase !== 'ready') return;
+    }
+    await updateStatus(current);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409 && error.code !== 'EMOBILE_BINDING_CHANGED') {
+      useEMobile.setState((state) => ({ status: { ...state.status, code: error.code } }));
+    } else report(error, current);
+  }
+}
+
+function merge(messages: OldMessage[], items: OldMessage[]): OldMessage[] {
+  const result = new Map(messages.map((message) => [message.key, message]));
+  for (const item of items) {
+    const pending = result.get('pending:' + item.originalId)
+      ?? item.aliases.map((alias) => result.get('pending:' + alias)).find(Boolean);
+    if (pending && pending.key !== item.key) result.delete(pending.key);
+    for (const key of item.mergedKeys) result.delete(key);
+    const previous = result.get(item.key);
+    result.set(item.key, {
+      ...item, pending: item.pending && !previous,
+      timestamp: item.timestamp ?? previous?.timestamp ?? null,
+      receivedAt: previous?.receivedAt ?? pending?.receivedAt ?? item.receivedAt,
+    });
+  }
+  return [...result.values()].sort((a, b) =>
+    (a.timestamp ?? a.receivedAt) - (b.timestamp ?? b.receivedAt));
+}
+
+function applyEvents(events: OldMessage[]) {
+  const { targets, histories } = useEMobile.getState();
+  const nextTargets = { ...targets };
+  const nextHistories = { ...histories };
+  for (const item of events) {
+    const key = targetKey(item);
+    const old = nextTargets[key];
+    const timestamp = item.timestamp ?? item.receivedAt;
+    nextTargets[key] = {
+      targetId: item.targetId, isGroup: item.isGroup,
+      title: old?.title ?? (item.isGroup ? '旧群聊' : '旧联系人'),
+      zulipUserId: old?.zulipUserId,
+      listed: true,
+      timestamp: Math.max(old?.timestamp ?? 0, timestamp),
+    };
+    const page = nextHistories[key] ?? WINDOW;
+    nextHistories[key] = { ...page, messages: merge(page.messages, [item]), emptyConfirmed: false };
+  }
+  useEMobile.setState({ targets: nextTargets, histories: nextHistories });
+}
+
+function remember(items: OldTarget[], listed: boolean) {
+  useEMobile.setState((state) => {
+    const targets = { ...state.targets };
+    for (const target of items) {
+      const key = targetKey(target);
+      targets[key] = {
+        ...target, listed: listed || targets[key]?.listed,
+        timestamp: Math.max(targets[key]?.timestamp ?? 0, target.timestamp ?? 0) || null,
+      };
+    }
+    return { targets };
+  });
+}
+
+async function listen(start: Status, current: AbortController, stream: AbortController) {
+  let status = start;
+  try {
+    while (!stream.signal.aborted && status.phase === 'ready') {
+      const active = useEMobile.getState().activeTarget;
+      useEMobile.setState({ histories: {}, cursor: null, listLoading: false });
+      await loadOldConversations(false, stream.signal);
+      if (active) await loadOldHistory(active, false, stream.signal);
+      let gap = false;
+      while (!gap && status.phase === 'ready') {
+        const page: Status & { gap: boolean; events: OldMessage[] } = await call({
+          op: 'events', generation: status.generation, sequence: status.sequence,
+        }, stream.signal);
+        status = page;
+        applyStatus(status);
+        gap = page.gap;
+        if (!gap) applyEvents(page.events);
+      }
+    }
+  } catch (error) {
+    if (stream.signal.aborted || identity !== current) return;
+    if (error instanceof ApiError && error.code === 'EMOBILE_NOT_CONNECTED') {
+      try {
+        applyStatus(await call<Status>(undefined, current.signal));
+      } catch (failure) {
+        report(failure, current);
+      }
+    } else report(error, current);
+  }
+}
+
+export async function loadOldConversations(more: boolean, signal = identity?.signal) {
+  const state = useEMobile.getState();
+  if (state.status.phase !== 'ready' || state.listLoading || (more && state.cursor === null)) return;
+  useEMobile.setState({ listLoading: true, listFailed: false });
+  try {
+    const result = await call<{ items: OldTarget[]; nextCursor: Cursor | null; generation: string }>({
+      op: 'conversations', cursor: more ? state.cursor : undefined,
+    }, signal);
+    if (useEMobile.getState().status.generation !== result.generation) return;
+    remember(result.items, true);
+    useEMobile.setState({ cursor: result.nextCursor });
+  } catch {
+    if (signal && !signal.aborted) useEMobile.setState({ listFailed: true });
+  } finally {
+    if (signal && !signal.aborted) useEMobile.setState({ listLoading: false });
+  }
+}
+
+export async function loadOldHistory(key: string, more: boolean, signal = identity?.signal) {
+  const state = useEMobile.getState();
+  const target = state.targets[key];
+  const page = state.histories[key] ?? WINDOW;
+  if (!target || state.status.phase !== 'ready' || page.loading || (more && page.cursor === null)) return;
+  const setPage = (history: History) => useEMobile.setState((current) => ({
+    histories: { ...current.histories, [key]: history },
+  }));
+  setPage({ ...page, loading: true, failed: false });
+  const current = () => useEMobile.getState().histories[key] ?? WINDOW;
+  try {
+    const result = await call<{
+      items: OldMessage[]; nextCursor: Cursor | null; emptyConfirmed: boolean;
+      coversFrom: number | null; generation: string;
+    }>({
+      op: 'history', targetId: target.targetId, isGroup: target.isGroup, cursor: more ? page.cursor : undefined,
+    }, signal);
+    if (useEMobile.getState().status.generation !== result.generation) return;
+    const messages = merge(current().messages, result.items);
+    setPage({
+      messages, cursor: result.nextCursor, loaded: true, loading: false, failed: false,
+      emptyConfirmed: !more && messages.length === 0 && result.emptyConfirmed,
+      coversFrom: more ? page.coversFrom : result.coversFrom,
+    });
+  } catch {
+    if (signal && !signal.aborted && useEMobile.getState().status.generation === state.status.generation) {
+      setPage({ ...current(), loading: false, failed: true });
+    }
+  }
+}
+
+export async function searchOld(query: string, signal: AbortSignal) {
+  const result = await call<{ items: OldTarget[]; generation: string }>({ op: 'search', query }, signal);
+  if (useEMobile.getState().status.generation !== result.generation) return [];
+  remember(result.items, false);
+  return result.items;
+}
+
+export async function sendOld(target: OldTarget, text: string) {
+  const current = identity;
+  if (!current || useEMobile.getState().status.phase !== 'ready') {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
+  }
+  const result = await call<{ messageId: string; generation: string }>({
+    op: 'send', targetId: target.targetId, isGroup: target.isGroup, text,
+  }, current.signal);
+  if (useEMobile.getState().status.generation !== result.generation) {
+    throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');
+  }
+  const key = targetKey(target);
+  const messages = useEMobile.getState().histories[key]?.messages ?? [];
+  if (messages.some((message) => message.originalId === result.messageId || message.aliases.includes(result.messageId))) return;
+  applyEvents([{
+    key: 'pending:' + result.messageId, originalId: result.messageId, aliases: [], mergedKeys: [],
+    targetId: target.targetId, isGroup: target.isGroup, senderId: null, outgoing: true, timestamp: null,
+    receivedAt: Date.now(), kind: 'text', text, pending: true,
+  }]);
+}

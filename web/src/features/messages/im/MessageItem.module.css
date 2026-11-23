@@ -58,6 +58,15 @@
 }
 
 /* 净化后的服务端 HTML：只给 Zulip 实际产出的标签排版 */
+.plainText {
+  white-space: pre-wrap;
+}
+
+.source {
+  color: var(--ink3);
+  font-size: 11px;
+}
+
 .bubble :global(p) {
   margin: 0;
 }

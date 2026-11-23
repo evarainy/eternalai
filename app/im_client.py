@@ -31,6 +31,24 @@ _LOG = logging.getLogger("uvicorn.error.im_client")
 _HostUserKey = tuple[str, str, str | None, str, str, str]
 
 
+async def check_im_session(
+    revocations: SessionRevocationStorePort, context: AuthenticatedSessionContext,
+) -> None:
+    if context.expires_at <= datetime.now(UTC):
+        _LOG.info("im_client stage=lease result=denied reason=expired")
+        raise IMClientError("authentication_required", 401, "Authentication required.")
+    try:
+        revoked = await revocations.is_revoked(context.fingerprint)
+    except SessionRevocationStoreError:
+        _LOG.info("im_client stage=lease result=denied reason=store_unavailable")
+        raise IMClientError(
+            "authentication_unavailable", 503, "Authentication is unavailable.",
+        ) from None
+    if revoked or context.expires_at <= datetime.now(UTC):
+        _LOG.info("im_client stage=lease result=denied reason=session_revoked")
+        raise IMClientError("authentication_required", 401, "Authentication required.")
+
+
 @dataclass(slots=True)
 class _CredentialEntry:
     snapshot: IMClientBindingSnapshot = field(repr=False)
@@ -82,19 +100,7 @@ class IMClientService:
                 lease.slot.entry = None
 
     async def _session(self, context: AuthenticatedSessionContext) -> None:
-        if context.expires_at <= datetime.now(UTC):
-            _LOG.info("im_client stage=lease result=denied reason=expired")
-            raise IMClientError("authentication_required", 401, "Authentication required.")
-        try:
-            revoked = await self._revocations.is_revoked(context.fingerprint)
-        except SessionRevocationStoreError:
-            _LOG.info("im_client stage=lease result=denied reason=store_unavailable")
-            raise IMClientError(
-                "authentication_unavailable", 503, "Authentication is unavailable.",
-            ) from None
-        if revoked or context.expires_at <= datetime.now(UTC):
-            _LOG.info("im_client stage=lease result=denied reason=session_revoked")
-            raise IMClientError("authentication_required", 401, "Authentication required.")
+        await check_im_session(self._revocations, context)
 
     async def _current_binding(self, principal: Principal) -> IMClientBindingSnapshot:
         snapshot = await self._store.current_client(

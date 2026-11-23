@@ -74,6 +74,10 @@ export type ConversationAvatar =
   | { kind: 'person'; userId: number; text: string; tone: AvatarTone; url: string | null; bot: boolean }
   | { kind: 'group'; cells: { text: string; tone: AvatarTone }[] };
 
+export function oldAvatar(title: string): ConversationAvatar {
+  return { kind: 'person', userId: 0, bot: false, text: avatarText(title), tone: 'c2', url: null };
+}
+
 export function conversationTitle(state: ImState, conversation: Conversation): string {
   if (conversation.kind === 'stream') return state.subscriptions[conversation.streamId]?.name ?? '未知群聊';
   if (conversation.userIds.length === 1 && conversation.userIds[0] === state.selfId) {

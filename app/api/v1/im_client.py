@@ -5,17 +5,19 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.routing import Match
 from starlette.types import Receive, Scope, Send
 
 from app.api.v1.csrf import PrincipalDependency
+from app.emobile import EMobileService
 from app.im_client import IMClientService
 from app.ports.auth import Principal
 from app.ports.im_client import IMClientError, IMClientRequest, IMClientResponse
@@ -37,6 +39,65 @@ def _error_response(error: IMClientError) -> JSONResponse:
 
 def _denied() -> IMClientError:
     return IMClientError("im_endpoint_not_allowed", 404, "IM endpoint is not allowed.")
+
+
+class _EMobileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["start", "restart", "captcha", "reconnect"]
+
+
+class _EMobileLogin(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["login"]
+    challenge: str = Field(min_length=1, max_length=64)
+    answer: SecretStr = Field(min_length=1, max_length=128)
+
+
+_Cursor = Annotated[int, Field(strict=True, ge=0)] | Annotated[str, Field(pattern="^[0-9]+$")]
+
+
+class _EMobileConversations(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["conversations"]
+    cursor: _Cursor | None = None
+
+
+class _EMobileTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    targetId: str = Field(min_length=1, max_length=256)
+    isGroup: bool
+
+
+class _EMobileHistory(_EMobileTarget):
+    op: Literal["history"]
+    cursor: _Cursor | None = None
+
+
+class _EMobileSend(_EMobileTarget):
+    op: Literal["send"]
+    text: str = Field(min_length=1, max_length=10000, repr=False)
+
+
+class _EMobileEvents(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["events"]
+    generation: str = Field(min_length=1, max_length=64)
+    sequence: int = Field(ge=0)
+
+
+class _EMobileSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["search"]
+    query: str = Field(min_length=1, max_length=128)
+
+
+_EMOBILE_INPUT: TypeAdapter[
+    _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
+    | _EMobileSend | _EMobileEvents | _EMobileSearch
+] = TypeAdapter(Annotated[
+    _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
+    | _EMobileSend | _EMobileEvents | _EMobileSearch, Field(discriminator="op"),
+])
 
 
 class IMClientRoute(APIRoute):
@@ -119,6 +180,7 @@ class IMClientStreamingResponse(StreamingResponse):
 
 def make_router(
     service: IMClientService | None, require_principal: PrincipalDependency,
+    *, emobile: EMobileService | None = None,
 ) -> APIRouter:
     router = APIRouter(route_class=IMClientRoute)
 
@@ -230,6 +292,45 @@ def make_router(
         request: Request, path: str, principal: Principal = Depends(require_principal),
     ) -> Response:
         return await proxy(request, principal, "file")
+
+    if emobile is not None:
+        @router.api_route("/emobile", methods=_METHODS, response_model=None)
+        async def emobile_request(
+            request: Request, principal: Principal = Depends(require_principal),
+        ) -> Response:
+            if request.scope.get("raw_path") != b"/api/v1/im-client/emobile":
+                raise _denied()
+            if request.method == "GET":
+                return JSONResponse(await emobile.execute(principal, "status"))
+            if request.method != "POST":
+                raise _denied()
+            try:
+                payload = _EMOBILE_INPUT.validate_json(await request.body())
+            except ValidationError:
+                raise IMClientError(
+                    "EMOBILE_INPUT_INVALID", 422, "Invalid E-Mobile request.",
+                ) from None
+            values = payload.model_dump(exclude={"op"}, exclude_none=True)
+            if isinstance(payload, _EMobileLogin):
+                values["answer"] = payload.answer.get_secret_value()
+            if not isinstance(payload, _EMobileEvents):
+                return JSONResponse(await emobile.execute(principal, payload.op, **values))
+
+            response: Response = Response(status_code=499)
+            async with anyio.create_task_group() as tasks:
+                async def disconnect() -> None:
+                    while (await request.receive())["type"] != "http.disconnect":
+                        pass
+                    tasks.cancel_scope.cancel()
+
+                tasks.start_soon(disconnect)
+                try:
+                    response = JSONResponse(await emobile.execute(principal, payload.op, **values))
+                except IMClientError as error:
+                    response = _error_response(error)
+                finally:
+                    tasks.cancel_scope.cancel()
+            return response
 
     @router.api_route("", methods=_METHODS, response_model=None)
     @router.api_route("/{path:path}", methods=_METHODS, response_model=None)

@@ -1,0 +1,375 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { InteropError, MessageMergeIndex } from 'emobile-interop';
+import { createNodeClient } from 'emobile-interop/node-runtime';
+
+const BUFFER_SIZE = 512;
+
+class Connection {
+  phase = 'starting';
+  generation = randomUUID();
+  sequence = 0;
+  events = [];
+  waiters = new Set();
+  targets = new Map();
+  disposed = false;
+  challenge = null;
+  proof = null;
+  busy = null;
+  unlisten = null;
+  unstatus = null;
+  anonymous = 0;
+
+  constructor(config, site, expiresAt, onExpire) {
+    this.config = config;
+    this.site = site;
+    this.onExpire = onExpire;
+    this.extend(expiresAt);
+  }
+
+  extend(expiresAt) {
+    if (expiresAt <= (this.expiresAt ?? 0)) return;
+    this.expiresAt = expiresAt;
+    clearTimeout(this.expiry);
+    this.expiry = setTimeout(this.onExpire, Math.min(2_147_483_647, Math.max(0, expiresAt - Date.now())));
+  }
+
+  state() {
+    return { phase: this.phase, code: this.code ?? null, generation: this.generation, sequence: this.sequence };
+  }
+
+  wake() {
+    for (const resume of this.waiters) resume();
+  }
+
+  stopEvents() {
+    this.unlisten?.();
+    this.unstatus?.();
+    this.unlisten = this.unstatus = null;
+    this.proof = null;
+    this.events = [];
+    this.wake();
+  }
+
+  expire() {
+    this.disposed = true;
+    this.phase = 'idle';
+    this.challenge = null;
+    this.targets.clear();
+    this.stopEvents();
+    clearTimeout(this.expiry);
+    const release = () => {
+      if (!this.client) return;
+      if (['ready', 'connecting'].includes(this.client.status.messages.state)) this.client.disconnect();
+      this.client.forgetSession();
+      this.client = null;
+    };
+    if (this.busy) void this.busy.then(release);
+    else release();
+  }
+
+  job(stage, work) {
+    if (this.busy || this.disposed) return this.state();
+    this.phase = stage;
+    this.code = null;
+    const task = (async () => {
+      try {
+        const result = await work();
+        console.info('im stage=%s source=emobile result=%s code=%s', stage, 'ok', '-');
+        return result;
+      } catch (error) {
+        const code = error instanceof InteropError ? error.code : 'EMOBILE_CONNECTOR_FAILED';
+        if (!this.disposed) {
+          this.phase = code === 'EMOBILE_IDENTITY_UNVERIFIED' ? 'identity_unverified' : 'failed';
+          this.code = code;
+          this.stopEvents();
+          if (this.client?.status.messages.state === 'ready') this.client.disconnect();
+        }
+        console.info('im stage=%s source=emobile result=%s code=%s', stage, 'failed', code);
+        return this.state();
+      } finally {
+        this.busy = null;
+        this.wake();
+      }
+    })();
+    this.busy = task;
+    return task;
+  }
+
+  start() {
+    return this.job('starting', async () => {
+      this.client = await createNodeClient(this.config.sdk, this.config.runtime);
+      const policy = await this.client.bootstrap();
+      if (this.disposed) return this.state();
+      if (policy.customLoginRequired) throw new InteropError('CUSTOM_LOGIN_REQUIRED');
+      this.captchaRequired = policy.captchaRequired;
+      this.phase = policy.captchaRequired ? 'captcha' : 'password';
+      return this.state();
+    });
+  }
+
+  captcha() {
+    if (!this.captchaRequired || !['captcha', 'failed'].includes(this.phase) || this.client.status.http.sessionPresent) {
+      return this.state();
+    }
+    return this.job('captcha', async () => {
+      this.challenge = null;
+      const { bytes, mimeType } = await this.client.captcha({ refresh: true });
+      if (this.disposed) return this.state();
+      this.challenge = randomUUID();
+      return { ...this.state(), challenge: this.challenge, image: 'data:' + mimeType + ';base64,' + Buffer.from(bytes).toString('base64') };
+    });
+  }
+
+  login(parameters) {
+    if (!['password', 'captcha'].includes(this.phase) || this.busy) return this.state();
+    if (this.captchaRequired && (!this.challenge || parameters.challenge !== this.challenge)) {
+      throw new InteropError('EMOBILE_CAPTCHA_EXPIRED');
+    }
+    this.challenge = null;
+    return this.job('authenticating', async () => {
+      const { username, password, answer, tenantId, directoryUserId } = parameters;
+      await this.client.loginPassword({ username, password, captchaText: answer });
+      if (this.disposed) return this.state();
+      this.owner = { username, tenantId, directoryUserId };
+      await this.client.prepareMessages();
+      return this.bind();
+    });
+  }
+
+  reconnect() {
+    if (!this.client || !this.owner || !['closed', 'failed'].includes(this.phase)) return this.state();
+    return this.job('reconnecting', async () => {
+      this.stopEvents();
+      await this.client.refreshMessaging();
+      return this.bind();
+    });
+  }
+
+  async bind() {
+    if (this.disposed) return this.state();
+    const prepared = this.client.messageIdentity();
+    if (prepared.phase !== 'prepared' || !prepared.messageUserId
+      || !await this.site.matchesOwner(this.client, prepared.messageUserId, this.owner)) {
+      throw new InteropError('EMOBILE_IDENTITY_UNVERIFIED');
+    }
+    if (this.disposed) return this.state();
+    this.generation = randomUUID();
+    this.sequence = 0;
+    this.merge = new MessageMergeIndex({ sourceKey: 'emobile', accountKey: prepared.messageUserId });
+    this.unlisten = this.client.onMessage((message) => {
+      if (this.phase !== 'ready' || !this.bound() || message.accountId !== this.proof.messageUserId) return;
+      const item = this.project(message);
+      if (!item) return;
+      const key = this.targetKey(item.targetId, item.isGroup);
+      if (!this.targets.has(key)) {
+        this.targets.set(key, {
+          targetId: item.targetId, isGroup: item.isGroup, title: item.isGroup ? '旧群聊' : '旧联系人',
+          personKey: null, timestamp: null,
+        });
+      }
+      const sequence = ++this.sequence;
+      this.events.push({ sequence, item });
+      if (this.events.length > BUFFER_SIZE) this.events.shift();
+      this.wake();
+    });
+    this.unstatus = this.client.messages.onStatus(({ state, code }) => {
+      if (!['ready', 'verified'].includes(this.phase) || !['closed', 'failed'].includes(state)) return;
+      this.phase = state;
+      this.code = code;
+      this.stopEvents();
+    });
+    await this.client.connect();
+    if (this.disposed) return this.state();
+    this.proof = prepared;
+    if (!this.bound()) throw new InteropError('EMOBILE_IDENTITY_UNVERIFIED');
+    this.phase = 'verified';
+    return this.state();
+  }
+
+  bound() {
+    const identity = this.client.messageIdentity();
+    return this.proof && identity.phase === 'bound' && identity.bindingVerified
+      && identity.generation === this.proof.generation && identity.messageUserId === this.proof.messageUserId;
+  }
+
+  activate(generation) {
+    if (this.generation === generation && this.phase === 'verified') {
+      if (!this.bound()) throw new InteropError('EMOBILE_IDENTITY_UNVERIFIED');
+      this.phase = 'ready';
+    }
+    return this.state();
+  }
+
+  requireReady() {
+    if (this.disposed || this.phase !== 'ready' || !this.bound()) throw new InteropError('EMOBILE_NOT_CONNECTED');
+  }
+
+  targetKey(targetId, isGroup) {
+    return JSON.stringify([isGroup, targetId]);
+  }
+
+  remember(items) {
+    return items.map(({ targetId, isGroup, title, personKey, timestamp }) => {
+      const item = { targetId, isGroup, title, personKey, timestamp };
+      this.targets.set(this.targetKey(targetId, isGroup), item);
+      return item;
+    });
+  }
+
+  project(message) {
+    if (!message.conversationId || !['text', 'business', 'unsupported-private'].includes(message.kind)) return null;
+    const item = this.merge.observe(message);
+    const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
+    const time = message.sendTime == null ? null : this.site.messageTime(message.sendTime);
+    return {
+      key: item.key ? opaque(item.key) : 'unkeyed:' + ++this.anonymous,
+      originalId: message.logicalId ?? message.id ?? null,
+      aliases: message.idAliases ?? [],
+      mergedKeys: item.mergedKeys.map(opaque),
+      targetId: message.conversationId, isGroup: Boolean(message.isGroup),
+      senderId: message.senderId ?? null, outgoing: message.direction === 'outgoing',
+      timestamp: time ?? null, receivedAt: Date.now(),
+      text: message.kind === 'text' && typeof message.content === 'string' ? message.content : null,
+      kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
+    };
+  }
+
+  async read(op, request, signal) {
+    this.requireReady();
+    const generation = this.generation;
+    let result;
+    if (op === 'events') {
+      const gap = () => request.generation !== this.generation
+        || request.sequence > this.sequence
+        || request.sequence < this.sequence - this.events.length;
+      if (!gap() && request.sequence === this.sequence) {
+        await new Promise(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            this.waiters.delete(finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, 15_000);
+          this.waiters.add(finish);
+          signal.addEventListener('abort', finish, { once: true });
+        });
+      }
+      return { ...this.state(), gap: gap(), events: gap() || this.phase !== 'ready' ? [] : this.events
+        .filter(event => event.sequence > request.sequence).map(event => event.item) };
+    }
+    if (op === 'conversations') {
+      const raw = request.cursor === undefined ? await this.client.conversations()
+        : await this.client.conversationPage({ lasttime: request.cursor });
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      const page = await this.site.conversations(this.client, raw, this.owner.tenantId);
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      result = { items: this.remember(page.items), nextCursor: advancing(page.nextCursor, request.cursor) };
+    } else if (op === 'search') {
+      const raw = await this.client.directory('searchUsersAndGroups', { keyword: request.query });
+      const items = await this.site.contacts(this.client, raw, this.owner.tenantId);
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      result = { items: this.remember(items) };
+    } else if (op === 'history' || op === 'send') {
+      const { targetId, isGroup } = request;
+      if (!this.targets.has(this.targetKey(targetId, isGroup))) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+      if (op === 'send') {
+        result = this.client.sendText({ targetId, isGroup, text: request.text });
+      } else {
+        const page = await this.client.historyPage({ targetId, isGroup, lastTime: request.cursor });
+        const facts = request.cursor === undefined
+          ? await this.site.historyFacts(this.client, { targetId, isGroup }, page) : null;
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        result = {
+          items: page.items.map(item => this.project(item)).filter(Boolean),
+          nextCursor: advancing(page.nextCursor, request.cursor),
+          emptyConfirmed: page.items.length === 0 && facts?.emptyConfirmed === true,
+          coversFrom: facts?.coversFrom ?? null,
+        };
+      }
+    } else throw new InteropError('EMOBILE_INPUT_INVALID');
+    return { ...result, generation };
+  }
+}
+
+function advancing(next, previous) {
+  return (typeof next === 'number' && Number.isFinite(next) || typeof next === 'string' && /^\d+$/.test(next))
+    && (previous === undefined || Number(next) < Number(previous)) ? next : null;
+}
+
+export function connector(config, site) {
+  const connections = new Map();
+  const idle = { phase: 'idle', generation: null, sequence: 0, code: null };
+  return createServer(async (request, response) => {
+    const cancellation = new AbortController();
+    response.on('close', () => cancellation.abort());
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const { scope, expiresAt, op, ...args } = JSON.parse(Buffer.concat(chunks));
+      let session = connections.get(scope);
+      if (session && expiresAt) session.extend(expiresAt);
+      let result = idle;
+      if (op === 'invalidate') {
+        connections.delete(scope);
+        session?.expire();
+      } else if (op === 'start' || op === 'restart') {
+        if ((!session || session.disposed || op === 'restart' && !session.busy) && expiresAt > Date.now()) {
+          session?.expire();
+          const next = new Connection(config, site, expiresAt, () => {
+            connections.delete(scope);
+            next.expire();
+          });
+          session = next;
+          connections.set(scope, session);
+          result = await session.start();
+        } else if (session) result = session.state();
+      } else if (op === 'status') result = session?.state() ?? idle;
+      else if (!session) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      else if (op === 'captcha') result = await session.captcha();
+      else if (op === 'login') result = await session.login(args);
+      else if (op === 'reconnect') result = await session.reconnect();
+      else if (op === 'activate') result = session.activate(args.generation);
+      else result = await session.read(op, args, cancellation.signal);
+      if (!response.destroyed) response.end(JSON.stringify(result));
+    } catch (error) {
+      const code = error instanceof InteropError ? error.code : 'EMOBILE_CONNECTOR_FAILED';
+      console.info('im stage=request source=emobile result=failed code=%s', code);
+      if (!response.destroyed) {
+        response.statusCode = 409;
+        response.end(JSON.stringify({ code }));
+      }
+    }
+  });
+}
+
+async function main() {
+  const config = JSON.parse(await readFile(process.env.EMOBILE_CONNECTOR_CONFIG, 'utf8'));
+  const site = await import(pathToFileURL(config.siteModule).href);
+  if (!config.socketPath || config.sdk?.allowInsecureHttp
+    || new URL(config.sdk.baseUrl).protocol !== 'https:'
+    || !config.runtime?.appVersion || !config.runtime?.userAgent) {
+    throw new InteropError('EMOBILE_CONFIGURATION_REQUIRED');
+  }
+  process.umask(0o077);
+  const server = connector(config, site);
+  server.on('error', () => {
+    console.error('im stage=startup source=emobile result=failed code=EMOBILE_SOCKET_FAILED');
+    process.exitCode = 1;
+  });
+  server.listen(config.socketPath);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    console.error('im stage=startup source=emobile result=failed code=EMOBILE_CONFIGURATION_REQUIRED');
+    process.exitCode = 1;
+  });
+}

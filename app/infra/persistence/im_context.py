@@ -1,5 +1,7 @@
 """Read the verified mapping only; this adapter never provisions or rebinds accounts."""
 
+from collections.abc import Awaitable, Callable
+
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,6 +15,29 @@ from app.ports.im_context import IMContextError
 class PostgreSQLIMAccountBindingStore:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._sessions = session_factory
+
+    def visible_peer_candidates(
+        self, *, tenant_id: str, im_instance_id: str, realm_id: str,
+    ) -> Callable[[list[str]], Awaitable[dict[str, int]]]:
+        async def lookup(directory_ids: list[str]) -> dict[str, int]:
+            try:
+                async with self._sessions() as session:
+                    result = await session.execute(text(
+                        "SELECT directory_user_id, min(im_user_id) AS im_user_id "
+                        "FROM public.im_account_bindings "
+                        "WHERE tenant_id=:tenant AND provider='zulip' AND status='active' "
+                        "AND im_instance_id=:instance AND realm_id=:realm "
+                        "AND directory_user_id=ANY(:directory_ids) "
+                        "GROUP BY directory_user_id HAVING count(*)=1"
+                    ), {"tenant": tenant_id, "instance": im_instance_id, "realm": realm_id,
+                        "directory_ids": directory_ids})
+                    return {row.directory_user_id: int(row.im_user_id) for row in result}
+            except SQLAlchemyError:
+                raise IMClientError(
+                    "im_mapping_unavailable", 503, "IM mapping is unavailable.",
+                ) from None
+
+        return lookup
 
     async def current(
         self,

@@ -5,6 +5,7 @@ import { configurationApiV1ImContextConfigurationGet } from '../../../generated/
 import { useAIDockStore } from '../../../stores/aiDockStore';
 import { useAuthStore } from '../../../stores/authStore';
 import { configureIM, imBridgeBlocked, imLogoutInProgress, registerIMView } from '../hostBridge';
+import { startEMobileLifecycle } from '../emobile/store';
 import { disableIm, resetIm, setImRestart, startIm, useImStore } from './imStore';
 import { messagePagePath, setImUpstreamOrigin, zulipMessageTarget } from './links';
 import { createHttpTransport } from './transport';
@@ -36,8 +37,10 @@ export function useImLifecycle(): void {
     if (status !== 'authenticated' || imLogoutInProgress() || imBridgeBlocked()) return;
     let live = true;
     const isCurrent = () => live && useAuthStore.getState().generation === generation;
+    const stopEMobile = startEMobileLifecycle();
     const freeze = () => {
       live = false;
+      stopEMobile();
       resetIm();
     };
     // 返回原消息（FE_PLAN §5.3）：hostBridge 已按固定上游 origin 校验 deep_link，这里取消息 id 与所在频道，
@@ -74,6 +77,7 @@ export function useImLifecycle(): void {
     });
     return () => {
       live = false;
+      stopEMobile();
       setImRestart(null);
       unregister();
       setImUpstreamOrigin(null);
