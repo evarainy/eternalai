@@ -342,7 +342,7 @@ export async function sendOld(target: OldTarget, text: string) {
   }, current.signal).catch((error: unknown) => {
     if (error instanceof ApiError) {
       if (error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
-      throw error;
+      if (error.status < 500 || error.code === 'EMOBILE_SEND_UNCONFIRMED') throw error;
     }
     if (current.signal.aborted) throw error;
     throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');

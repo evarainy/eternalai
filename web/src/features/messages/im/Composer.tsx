@@ -20,9 +20,14 @@ import styles from './Composer.module.css';
 /** 未发出的文字在本页内存里按会话保留；跨刷新只恢复服务端已确认保存的草稿（FE_PLAN §5.2）。 */
 const unsent = new Map<ConversationKey, string>();
 onImReset(() => unsent.clear());
-const interopDrafts = new Map<string, { text: string; channel: Channel | null | undefined; quote: string | null }>();
+const interopDrafts = new Map<string, { text: string; quote: string | null }>();
+const interopChannels = new Map<string, Channel | null>();
+const draftKey = (key: string, channel: Channel | null | undefined) => JSON.stringify([key, channel ?? null]);
 useEMobile.subscribe((state, previous) => {
-  if (state.clearEpoch !== previous.clearEpoch) interopDrafts.clear();
+  if (state.clearEpoch !== previous.clearEpoch) {
+    interopDrafts.clear();
+    interopChannels.clear();
+  }
 });
 
 const DRAFT_IDLE_MS = 1500;
@@ -88,7 +93,7 @@ export function OldComposer({ target, enterSends, reply }: {
   enterSends: boolean;
   reply: InteropComposerSettings['reply'];
 }) {
-  const key = targetKey(target);
+  const key = draftKey(targetKey(target), 'old');
   const ready = useEMobile((state) => state.status.phase === 'ready');
   const [text, setText] = useState(() => interopDrafts.get(key)?.text ?? '');
   const [busy, setBusy] = useState(false);
@@ -98,7 +103,8 @@ export function OldComposer({ target, enterSends, reply }: {
   useEffect(() => {
     if (reply) {
       setQuote(reply.text);
-      interopDrafts.set(key, { text, quote: reply.text, channel: 'old' });
+      interopDrafts.set(key, { text, quote: reply.text });
+      interopChannels.set(targetKey(target), 'old');
     }
     input.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -124,7 +130,7 @@ export function OldComposer({ target, enterSends, reply }: {
       {quote.split('\n')[0]}
       <button type="button" onClick={() => {
         setQuote(null);
-        interopDrafts.set(key, { text, quote: null, channel: 'old' });
+        interopDrafts.set(key, { text, quote: null });
       }}>取消引用</button>
     </div> : null}
     <div className={styles.inputWrap}>
@@ -134,7 +140,8 @@ export function OldComposer({ target, enterSends, reply }: {
         onChange={(event) => {
           const value = event.target.value;
           setText(value);
-          interopDrafts.set(key, { text: value, quote, channel: 'old' });
+          interopDrafts.set(key, { text: value, quote });
+          interopChannels.set(targetKey(target), 'old');
         }}
         onKeyDown={(event) => {
           if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -166,18 +173,19 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const oldReady = useEMobile((channel) => channel.status.phase === 'ready');
   const memoryKey = interop ? targetKey(interop.target) : null;
   const localDraft = memoryKey !== null;
-  const [useZulipDraft, setUseZulipDraft] = useState(false);
-  const syncDraft = !localDraft || useZulipDraft;
+  const [pinned, setPinned] = useState(() => memoryKey ? interopChannels.get(memoryKey) : undefined);
+  const syncDraft = !localDraft || pinned === 'new';
   const draftSyncAllowed = useRef(syncDraft);
   draftSyncAllowed.current = syncDraft;
-  const [pinned, setPinned] = useState(() => memoryKey ? interopDrafts.get(memoryKey)?.channel : undefined);
-  const [quote, setQuote] = useState(() => memoryKey ? interopDrafts.get(memoryKey)?.quote ?? null : null);
+  const [quote, setQuote] = useState(() => memoryKey ? interopDrafts.get(draftKey(memoryKey, pinned))?.quote ?? null : null);
   const channel = pinned === undefined ? interop?.suggested : pinned;
   const drafts = useMemo(() => conversationDrafts(state, conversationKey), [state, conversationKey]);
   // 当前选中的草稿位（见 draftSync）：同一会话重新挂载时接着用，在途保存不丢。
   const slot = useRef<DraftSlot>(currentDraftSlot(conversationKey));
-  const [text, setText] = useState(() => memoryKey
-    ? interopDrafts.get(memoryKey)?.text ?? '' : unsent.get(conversationKey) ?? slot.current.saved);
+  const [text, setText] = useState(() => {
+    const native = unsent.get(conversationKey) ?? slot.current.saved;
+    return memoryKey ? interopDrafts.get(draftKey(memoryKey, pinned))?.text ?? (pinned === 'new' ? native : '') : native;
+  });
   const [height, setHeight] = useState(() => readImPrefs().composerHeight);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -207,25 +215,43 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
 
   const saveInMemory = (value: string, source: Channel | null | undefined, reply: string | null) => {
     if (!memoryKey) return;
-    if (value || source !== undefined || reply) interopDrafts.set(memoryKey, { text: value, channel: source, quote: reply });
-    else interopDrafts.delete(memoryKey);
+    const key = draftKey(memoryKey, source);
+    if (value || reply) interopDrafts.set(key, { text: value, quote: reply });
+    else interopDrafts.delete(key);
   };
 
   const pickChannel = (source: Channel, reply: string | null = null) => {
+    if (busy || editing) return;
     if (source === 'old' && attachments.length) {
       setError('请先移除附件，再选择旧端。');
       return;
     }
-    if (source === 'old' && useZulipDraft) {
-      persistRef.current();
-      draftSyncAllowed.current = false;
-      setUseZulipDraft(false);
-      setDraftStatus(null);
+    const current = beforeEdit.current ?? latestText.current;
+    let next = current;
+    let nextQuote = reply;
+    if (memoryKey && pinned !== source) {
+      if (pinned === 'new') persistRef.current();
+      const previous = interopDrafts.get(draftKey(memoryKey, source));
+      const undecided = pinned == null && current !== '';
+      if (undecided && source === 'new' && slot.current.id !== null) {
+        slot.current = switchDraftSlot(conversationKey);
+        attach(slot.current);
+      }
+      next = undecided ? current : previous?.text ?? (source === 'new'
+        ? unsent.get(conversationKey) ?? slot.current.saved : '');
+      nextQuote = reply ?? previous?.quote ?? null;
+      if (undecided) interopDrafts.delete(draftKey(memoryKey, null));
+      interopChannels.set(memoryKey, source);
+      setText(next);
+      latestText.current = next;
     }
+    draftSyncAllowed.current = source === 'new';
+    if (source === 'old') setDraftStatus(null);
+    else if (next !== slot.current.saved) persistRef.current();
     setError(null);
     setPinned(source);
-    setQuote(reply);
-    saveInMemory(beforeEdit.current ?? latestText.current, source, reply);
+    setQuote(nextQuote);
+    saveInMemory(next, source, nextQuote);
     input.current?.focus();
   };
 
@@ -335,11 +361,16 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       setTopicState(server.topic);
       setText(server.content);
       latestText.current = server.content;
+      if (memoryKey) {
+        const key = draftKey(memoryKey, 'new');
+        const entry = interopDrafts.get(key);
+        interopDrafts.set(key, { text: server.content, quote: entry?.quote ?? null });
+      }
       if (!localDraft && server.content) unsent.set(conversationKey, server.content);
       else unsent.delete(conversationKey);
     }
     refreshRef.current();
-  }, [state.drafts, editing, conversationKey, localDraft, syncDraft]);
+  }, [state.drafts, editing, conversationKey, localDraft, memoryKey, syncDraft]);
 
   // 预览图的对象 URL 在移除、发出或离开会话时释放。
   const attachmentsRef = useRef(attachments);
@@ -361,6 +392,14 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     if (editing) return;
     if (interop) {
       const source = pinned === undefined && value ? interop.suggested : pinned;
+      if (source === 'new' && pinned !== 'new') {
+        if (slot.current.id !== null) {
+          slot.current = switchDraftSlot(conversationKey);
+          attach(slot.current);
+        }
+        draftSyncAllowed.current = true;
+      }
+      if (source !== undefined && memoryKey) interopChannels.set(memoryKey, source);
       setPinned(source);
       saveInMemory(value, source, quote);
       if (!draftSyncAllowed.current) return;
@@ -499,7 +538,8 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
           latestText.current = '';
           setPinned(undefined);
           setQuote(null);
-          saveInMemory('', undefined, null);
+          if (memoryKey) interopChannels.delete(memoryKey);
+          saveInMemory('', 'old', null);
         }
         return;
       }
@@ -522,10 +562,9 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         if (interop) {
           setPinned(undefined);
           setQuote(null);
-          saveInMemory('', undefined, null);
-          if (!draftSyncAllowed.current) return;
+          if (memoryKey) interopChannels.delete(memoryKey);
+          saveInMemory('', 'new', null);
           draftSyncAllowed.current = false;
-          setUseZulipDraft(false);
         }
         unsent.delete(conversationKey);
         // 草稿里存的就是刚发出的内容（或首次保存还在途），排在已有保存之后删掉；失败时明确提示，不重发消息。
@@ -744,7 +783,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
                 if (interop) {
                   setPinned('new');
                   setQuote(null);
-                  setUseZulipDraft(true);
+                  if (memoryKey) interopChannels.set(memoryKey, 'new');
                   draftSyncAllowed.current = true;
                   saveInMemory(draft.content, 'new', null);
                 } else unsent.set(conversationKey, draft.content);

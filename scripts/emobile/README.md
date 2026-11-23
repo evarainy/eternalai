@@ -17,7 +17,7 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 | `runtime` | 单位部署批准的 `appVersion`、`userAgent` |
 | `siteModule` | 经试点维护人员核实字段后提供的站点模块绝对路径 |
 
-站点模块仅在连接进程内加载，按当前租户的实际响应投影四种窄数据。OA 账号密码由服务端在用户连接时从本人绑定读取，配置与模块中无需填写账号密码。
+站点模块仅在连接进程内加载，按当前租户的实际响应投影所需字段。OA 账号密码由服务端在用户连接时从本人绑定读取，配置与模块中无需填写账号密码。
 
 - `matchesOwner(client, messageUserId, { username, tenantId, directoryUserId })` 返回布尔值。消息 ID 与查询键已证实一致的站点，用同一 SDK 实例的 `directory('user', { id: messageUserId })` 核对。编号体系不一致的站点用单位已有的权威对应。缺少唯一证明时返回 `false`。
 - `conversations(client, raw, tenantId)` 返回 `{ items, nextCursor }`，`contacts(client, raw, tenantId)` 返回 `items`。每项提供 `targetId`、`isGroup`、`title`、`timestamp`、`personKey`。时间为毫秒或 `null`。单聊的 `personKey` 是与工作台已验证绑定一致的目录人员键，缺少对应时为 `null`。群使用原 ID。会话游标按已经核实的服务端日期规则生成。
