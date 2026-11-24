@@ -434,7 +434,7 @@ class Connection {
         result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
         const pageSize = 20;
-        const historyTargetId = isGroup ? targetId : this.directPeerId(targetId);
+        const historyTargetId = op === 'history' && !isGroup ? this.directPeerId(targetId) : targetId;
         if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
         const raw = await this.client.history({ targetId: historyTargetId, isGroup, lastTime: request.cursor, pageSize });
         this.requireReady();
