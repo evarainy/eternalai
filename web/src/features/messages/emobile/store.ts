@@ -99,9 +99,10 @@ export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['p
 }
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
 
-export function oldAvatarUrl(target: OldTarget): string | null {
-  if (target.isGroup || target.zulipUserId !== undefined || !target.avatarGeneration) return null;
-  const query = new URLSearchParams({ target_id: target.targetId, generation: target.avatarGeneration });
+export function oldAvatarUrl(target: OldTarget, generation: string | null): string | null {
+  if (target.isGroup || target.zulipUserId !== undefined
+    || generation === null || target.avatarGeneration !== generation) return null;
+  const query = new URLSearchParams({ target_id: target.targetId, generation });
   return `${IM_CLIENT_PREFIX}/emobile/avatar?${query}`;
 }
 let identity: AbortController | null = null;

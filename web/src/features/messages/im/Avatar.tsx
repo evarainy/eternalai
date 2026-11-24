@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Icon } from '../../../shared/ui/Icon';
-import { oldAvatarUrl } from '../emobile/store';
+import { oldAvatarUrl, useEMobile } from '../emobile/store';
 import type { OldTarget } from '../emobile/store';
 import { imFileUrl } from '../zulip/links';
 import type { ConversationAvatar, PresenceState } from './viewModel';
@@ -25,6 +25,7 @@ export function Avatar({ avatar, presence, size = 40, own = false, legacy }: {
   own?: boolean;
   legacy?: OldTarget;
 }) {
+  const oldGeneration = useEMobile((state) => state.status.generation);
   let face;
   if (avatar.kind === 'group') {
     face = (
@@ -36,7 +37,7 @@ export function Avatar({ avatar, presence, size = 40, own = false, legacy }: {
     face = <div className={`${styles.av} ${styles.bot} ${SIZE_CLASS[size]}`}><Icon name="spark" size={20} /></div>;
   } else {
     const mapped = own && avatar.url === '/api/v1/me/avatar' ? avatar.url : avatar.url ? imFileUrl(avatar.url) : null;
-    const url = mapped ?? (legacy ? oldAvatarUrl(legacy) : null);
+    const url = mapped ?? (legacy ? oldAvatarUrl(legacy, oldGeneration) : null);
     face = (
       <div className={`${styles.av} ${styles[avatar.tone]} ${SIZE_CLASS[size]}`}>
         {url ? <Photo key={`${avatar.userId}:${url}`} src={url} text={avatar.text} /> : avatar.text}
