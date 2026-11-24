@@ -286,15 +286,19 @@ class Connection {
     const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
     const time = message.sendTime == null ? null : this.site.messageTime(message.sendTime);
     const key = item.key ? opaque(item.key) : 'unkeyed:' + ++this.anonymous;
-    this.replyTargets.set(key, this.targetKey(message.conversationId, Boolean(message.isGroup)));
+    const targetId = message.conversationId;
+    const isGroup = Boolean(message.isGroup);
+    const senderId = message.senderId ?? null;
+    const outgoing = message.direction === 'outgoing';
+    this.replyTargets.set(key, this.targetKey(targetId, isGroup));
     if (this.replyTargets.size > 10_000) this.replyTargets.delete(this.replyTargets.keys().next().value);
     return {
       key,
       originalId: message.logicalId ?? message.id ?? null,
       aliases: message.idAliases ?? [],
       mergedKeys: item.mergedKeys.map(opaque),
-      targetId: message.conversationId, isGroup: Boolean(message.isGroup),
-      senderId: message.senderId ?? null, outgoing: message.direction === 'outgoing',
+      targetId, isGroup, senderId, outgoing,
+      senderIsPeer: !isGroup && !outgoing && senderId !== null && senderId === this.avatarContactId(targetId),
       timestamp: time ?? null, receivedAt: Date.now(),
       text: message.kind === 'text' && typeof message.content === 'string' ? message.content : null,
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,

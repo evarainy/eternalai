@@ -22,6 +22,7 @@ export interface OldMessage {
   targetId: string;
   isGroup: boolean;
   senderId: string | null;
+  senderIsPeer?: boolean;
   senderName?: string;
   senderZulipId?: number;
   outgoing: boolean;

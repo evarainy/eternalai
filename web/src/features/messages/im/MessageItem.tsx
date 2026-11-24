@@ -47,7 +47,7 @@ export function MessageItem(props: {
     : mine && item && avatarPath === '/api/v1/me/avatar'
       ? { kind: 'person' as const, userId: state.selfId, bot: false, text: '我', tone: 'c2' as const, url: avatarPath }
       : mapped ?? oldAvatar(mine ? '我' : sender);
-  const legacyContact = !mine && legacy && item?.senderId === legacy.target.targetId ? legacy.target : undefined;
+  const legacyContact = item?.senderIsPeer ? legacy?.target : undefined;
   const topic = native?.topic ?? null;
   const dept = message && !mine ? userDept(state, message.sender_id) : null;
   const reactions = message ? groupReactions(message, state.selfId) : [];
