@@ -580,7 +580,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
           setError(oldPhase === 'captcha' ? '旧端要求本人完成验证码，草稿已保留。' : '暂时无法确认旧端收件人或连接，草稿已保留。');
           return;
         }
-        const messageId = crypto.randomUUID().replaceAll('-', '');
+        const messageId = crypto.randomUUID().replace(/-/g, '');
         const { draftSends } = useEMobile.getState();
         if (draftSends[memoryKey]) return;
         useEMobile.setState({ draftSends: {
