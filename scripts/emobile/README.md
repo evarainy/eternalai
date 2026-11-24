@@ -16,9 +16,8 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 | `sdk` | 站点根地址 `baseUrl`，以及确有需要的 SDK 连接参数。默认要求 HTTPS/WSS |
 | `runtime` | 单位部署批准的 `appVersion`、`userAgent` |
 | `siteModule` | 经试点维护人员核实字段后提供的站点模块绝对路径 |
-| `avatarContacts` | 可选，字符串数组。只列本次获准读头像的旧人员目录 ID。未配置时继续使用已有头像来源。 |
 
-本站仅旧端联系人的头像使用 SDK 的 `getContactAvatar`。按随包 `CONTACT-AVATAR-0.2.6.md` 在 `sdk` 配置部署方核准的 `avatarRedirectOrigin` 和 `avatarRedirectUserAgent`。工作台只读取当前会话中可见且列入 `avatarContacts` 的个人头像。已映射人员沿用 Zulip 头像，群标题、群成员和文件下载按各自合同处理。
+本站仅旧端联系人的头像使用 SDK 的 `getContactAvatar`。按随包 `CONTACT-AVATAR-0.2.6.md` 在 `sdk` 配置部署方核准的 `avatarRedirectOrigin` 和 `avatarRedirectUserAgent`。工作台会自动读取本连接已核实可见的旧端单聊联系人头像。已映射人员沿用 Zulip 头像。群标题、群成员和文件下载按各自合同处理。
 
 仅在获准的 HTTP＋WS 内网试点中，设置固定的 HTTP `baseUrl`、完整的 WS `xmppUrl`、`allowInsecureHttp: true`、`allowInsecureWs: true` 和 `passwordLoginMode: "native"`。SDK 会比对下发消息入口和固定地址。该链路无 TLS，试点配置使用隔离环境和获准账号。
 

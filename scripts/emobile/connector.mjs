@@ -263,7 +263,7 @@ class Connection {
   remember(items) {
     return items.map(({ targetId, isGroup, title, personKey, timestamp }) => {
       const item = { targetId, isGroup, title, personKey, timestamp };
-      if (!isGroup && this.config.avatarContacts.has(targetId)) item.avatarGeneration = this.generation;
+      if (!isGroup) item.avatarGeneration = this.generation;
       this.targets.set(this.targetKey(targetId, isGroup), item);
       return item;
     });
@@ -458,11 +458,6 @@ function advancing(next, previous) {
 }
 
 export function connector(config, site) {
-  const contacts = config.avatarContacts ?? [];
-  if (!Array.isArray(contacts) || contacts.some(id => typeof id !== 'string' || !id)) {
-    throw new InteropError('EMOBILE_CONFIGURATION_REQUIRED');
-  }
-  const connectionConfig = { ...config, avatarContacts: new Set(contacts) };
   const connections = new Map();
   const idle = { phase: 'idle', connection: null, generation: null, sequence: 0, code: null };
   return createServer(async (request, response) => {
@@ -484,7 +479,7 @@ export function connector(config, site) {
       } else if (op === 'start' || op === 'restart') {
         if ((!session || session.disposed || op === 'restart' && !session.busy) && expiresAt > Date.now()) {
           session?.expire();
-          const next = new Connection(connectionConfig, site, expiresAt, () => {
+          const next = new Connection(config, site, expiresAt, () => {
             connections.delete(scope);
             next.expire();
           }, session?.connection);
