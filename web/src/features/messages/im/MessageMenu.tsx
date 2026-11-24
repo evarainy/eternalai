@@ -1,5 +1,5 @@
 import { cloneElement, isValidElement, useState } from 'react';
-import type { MouseEventHandler, ReactNode } from 'react';
+import type { MouseEvent, MouseEventHandler, ReactNode } from 'react';
 import { App as AntApp, Dropdown } from 'antd';
 import type { MenuProps } from 'antd';
 import { Icon } from '../../../shared/ui/Icon';
@@ -38,7 +38,7 @@ export function MessageMenu(props: {
   const native = 'message' in props ? props : null;
   const [oldPoint, setOldPoint] = useState<{ x: number; y: number } | null>(null);
   const children = !native && isValidElement<{ onContextMenu: MouseEventHandler }>(props.children)
-    ? cloneElement(props.children, { onContextMenu: ({ clientX, clientY }) => {
+    ? cloneElement(props.children, { onContextMenu: ({ clientX, clientY }: MouseEvent) => {
       setOldPoint({
         x: Math.max(0, Math.min(clientX, window.innerWidth - 216)),
         y: Math.max(0, Math.min(clientY, window.innerHeight - 128)),
