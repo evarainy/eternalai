@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { cloneElement, isValidElement, useState } from 'react';
+import type { MouseEventHandler, ReactNode } from 'react';
 import { App as AntApp, Dropdown } from 'antd';
 import type { MenuProps } from 'antd';
 import { Icon } from '../../../shared/ui/Icon';
@@ -35,6 +36,14 @@ export function MessageMenu(props: {
   const { message: toast, modal } = AntApp.useApp();
   const selfId = useImStore((state) => state.selfId);
   const native = 'message' in props ? props : null;
+  const [oldPoint, setOldPoint] = useState<{ x: number; y: number } | null>(null);
+  const children = !native && isValidElement<{ onContextMenu: MouseEventHandler }>(props.children)
+    ? cloneElement(props.children, { onContextMenu: ({ clientX, clientY }) => {
+      setOldPoint({
+        x: Math.max(0, Math.min(clientX, window.innerWidth - 216)),
+        y: Math.max(0, Math.min(clientY, window.innerHeight - 128)),
+      });
+    } }) : props.children;
   const message = native?.message;
   const mine = message?.sender_id === selfId;
   const starred = message?.flags.includes('starred');
@@ -136,9 +145,10 @@ export function MessageMenu(props: {
           {menu}
         </div>
       )}
+      styles={oldPoint ? { root: { position: 'fixed', left: oldPoint.x, top: oldPoint.y, right: 'auto', bottom: 'auto' } } : undefined}
       trigger={['contextMenu']}
     >
-      {props.children}
+      {children}
     </Dropdown>
   );
 }
