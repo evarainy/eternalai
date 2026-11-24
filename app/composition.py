@@ -1506,6 +1506,13 @@ def build_production_components(
                     realm_id=settings.zulip.realm_id,
                 ) if settings.zulip is not None else None
             ),
+            directory_key=(
+                binding_store.directory_key_for_peer(
+                    tenant_id=settings.source_tenant_id,
+                    im_instance_id=settings.zulip.im_instance_id,
+                    realm_id=settings.zulip.realm_id,
+                ) if settings.zulip is not None else None
+            ),
         )
     credential_binding_service = CredentialBindingService(
         store=credential_store,

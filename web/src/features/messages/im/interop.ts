@@ -1,8 +1,9 @@
-import { openConversation, ensureDirect } from '../zulip/imStore';
-import type { ImState, MessageWindow } from '../zulip/imStore';
+import { openConversation, ensureDirect, useImStore } from '../zulip/imStore';
+import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
-import type { Channel, OldTarget } from '../emobile/store';
+import type { OldTarget } from '../emobile/store';
 import { targetKey, useEMobile } from '../emobile/store';
+import { conversationRows, listTime } from './viewModel';
 
 export interface Channels {
   old: OldTarget;
@@ -36,33 +37,44 @@ export function selectOld(target: OldTarget, userId: number | null) {
   }
 }
 
-export function channelFor(
-  oldKey: string, old: ReturnType<typeof useEMobile.getState>, state: ImState, window: MessageWindow | undefined,
-): Channel | null {
-  const page = old.histories[oldKey];
-  if (old.status.phase !== 'ready' || state.phase !== 'ready' || state.offline
-    || !page?.loaded || page.failed || page.loading || !window?.foundNewest || window.status !== 'ready') return null;
-  const newMessages = window.messages;
-  const oldMessages = page.messages.filter((message) => !message.pending);
-  const newIncoming = [...newMessages].reverse().find((message) => message.sender_id !== state.selfId);
-  const oldIncoming = [...oldMessages].reverse().find((message) => !message.outgoing);
-  const newTime = newIncoming ? newIncoming.timestamp * 1000 : null;
-  const oldTime = oldIncoming?.timestamp ?? null;
-  if (oldIncoming && oldTime === null) return null;
-  if (newTime !== null && oldTime !== null) {
-    if (newTime === oldTime) return null;
-    return newTime > oldTime ? 'new' : 'old';
+export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.getState>) {
+  const rows = conversationRows(state);
+  const newRows = rows.map((row) => {
+    const legacy = pairedOld(row.key, old.targets, state);
+    const legacyKey = legacy && targetKey(legacy);
+    const messages = legacyKey ? old.histories[legacyKey]?.messages : undefined;
+    const recent = messages?.[messages.length - 1];
+    const timestamp = (state.latest[row.key]?.timestamp ?? 0) * 1000;
+    const legacyTime = legacy?.timestamp ?? 0;
+    const conversation = state.conversations[row.key];
+    return {
+      ...row, origin: 'new' as const, legacy, timestamp: Math.max(timestamp, legacyTime),
+      pinned: conversation?.kind === 'stream' && state.subscriptions[conversation.streamId]?.pin_to_top === true,
+      time: legacyTime > timestamp ? listTime(legacyTime / 1000) : row.time,
+      summary: legacyTime > timestamp && !row.draft && recent ? recent.text ?? '[消息]' : row.summary,
+    };
+  });
+  const newPairs = new Set(newRows.flatMap(({ legacy }) => legacy ? [targetKey(legacy)] : []));
+  const legacyRows = Object.values(old.targets).filter((target) => target.listed && !newPairs.has(targetKey(target))).map((target) => {
+    const key = targetKey(target);
+    const messages = old.histories[key]?.messages;
+    const latest = messages?.[messages.length - 1];
+    return {
+      key, origin: 'old' as const, target, title: target.title, timestamp: target.timestamp ?? 0, pinned: false,
+      time: target.timestamp ? listTime(target.timestamp / 1000) : '',
+      summary: latest ? latest.text ?? '[消息]' : '',
+      unread: 0, mentioned: false, draft: false, muted: false, isGroup: target.isGroup,
+    };
+  });
+  const visible = [...newRows, ...legacyRows];
+  if (legacyRows.length || newPairs.size) visible.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.timestamp - a.timestamp);
+  return visible;
+}
+
+export function selectWorkspaceRow(row: ReturnType<typeof workspaceRows>[number]) {
+  if (row.origin === 'new') selectNew(row.key);
+  else {
+    const state = useImStore.getState();
+    selectOld(row.target, state.offline ? null : pairedUser(row.target, useEMobile.getState().targets, state));
   }
-  const newStart = window.foundOldest ? 0 : (newMessages[0]?.timestamp ?? Infinity) * 1000;
-  const oldStart = page.emptyConfirmed ? 0 : page.coversFrom;
-  if (newTime !== null) return oldStart !== null && oldStart <= newTime ? 'new' : null;
-  if (oldTime !== null) return newStart <= oldTime ? 'old' : null;
-  if (newStart !== 0 || oldStart !== 0) return null;
-  const lastNew = newMessages.at(-1);
-  const lastOld = oldMessages.at(-1);
-  if (!lastOld) return lastNew ? 'new' : 'old';
-  const lastOldTime = lastOld.timestamp;
-  if (!lastNew) return 'old';
-  if (lastOldTime === null || lastNew.timestamp * 1000 === lastOldTime) return null;
-  return lastNew.timestamp * 1000 > lastOldTime ? 'new' : 'old';
 }

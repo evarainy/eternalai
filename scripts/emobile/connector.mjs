@@ -15,6 +15,7 @@ class Connection {
   waiters = new Set();
   targets = new Map();
   senderNames = new Map();
+  replyTargets = new Map();
   disposed = false;
   challenge = null;
   proof = null;
@@ -56,6 +57,7 @@ class Connection {
     this.proof = null;
     this.events = [];
     this.senderNames.clear();
+    this.replyTargets.clear();
     this.wake();
   }
 
@@ -230,8 +232,11 @@ class Connection {
     const item = this.merge.observe(message);
     const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
     const time = message.sendTime == null ? null : this.site.messageTime(message.sendTime);
+    const key = item.key ? opaque(item.key) : 'unkeyed:' + ++this.anonymous;
+    this.replyTargets.set(key, this.targetKey(message.conversationId, Boolean(message.isGroup)));
+    if (this.replyTargets.size > 10_000) this.replyTargets.delete(this.replyTargets.keys().next().value);
     return {
-      key: item.key ? opaque(item.key) : 'unkeyed:' + ++this.anonymous,
+      key,
       originalId: message.logicalId ?? message.id ?? null,
       aliases: message.idAliases ?? [],
       mergedKeys: item.mergedKeys.map(opaque),
@@ -249,7 +254,7 @@ class Connection {
       let name = this.senderNames.get(item.senderId);
       if (!name) {
         name = this.site.target(this.client, { targetId: item.senderId, isGroup: false }, this.owner.tenantId)
-          .then((person) => person?.title || null)
+          .then((person) => person?.title ? { senderName: person.title, senderKey: person.personKey } : null)
           .catch((error) => {
             if (!(error instanceof InteropError)) throw error;
             console.info('im stage=%s source=emobile result=failed code=%s', 'group_sender_name', error.code);
@@ -257,8 +262,8 @@ class Connection {
           });
         this.senderNames.set(item.senderId, name);
       }
-      const senderName = await name;
-      return senderName ? { ...item, senderName } : item;
+      const person = await name;
+      return person ? { ...item, ...person } : item;
     }));
   }
 
@@ -305,13 +310,45 @@ class Connection {
       this.requireReady();
       if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
       result = { items: this.remember(items) };
-    } else if (op === 'history' || op === 'send' || op === 'resolve') {
+    } else if (op === 'peer') {
+      const { personKey } = request;
+      const known = [...this.targets.values()].filter(target => !target.isGroup && target.personKey === personKey);
+      const peer = known.length === 1 ? known[0] : null;
+      const lookup = !known.length && this.site.resolvePerson
+        ? await this.site.resolvePerson(this.client, personKey, this.owner.tenantId) : null;
+      const resolved = peer ?? lookup?.target ?? (!known.length && !lookup
+        ? await this.site.target(this.client, { targetId: personKey, isGroup: false }, this.owner.tenantId) : null);
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+      result = resolved && !resolved.isGroup && resolved.personKey === personKey
+        ? { items: this.remember([resolved]) } : { items: [], newOnly: lookup?.newOnly === true };
+    } else if (op === 'history' || op === 'routeHistory' || op === 'send' || op === 'authorizeSend' || op === 'resolve') {
       const { targetId, isGroup } = request;
       const target = this.targets.get(this.targetKey(targetId, isGroup));
       if (!target) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
-      if (op === 'send') {
+      if (op === 'send' || op === 'authorizeSend') {
         if (request.generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
-        result = this.client.sendText({ targetId, isGroup, text: request.text });
+        if (request.replyKey && this.replyTargets.get(request.replyKey) !== this.targetKey(targetId, isGroup)) {
+          throw new InteropError('EMOBILE_REPLY_UNVERIFIED');
+        }
+        if (op === 'send') {
+          result = { ...this.client.sendText({ targetId, isGroup, text: request.text }), text: request.text };
+          console.info('im stage=send source=emobile result=queued code=-');
+        } else {
+          if (isGroup) {
+            if (await this.site.canSendGroup?.(this.client, targetId, this.owner.tenantId) !== true) {
+              throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+            }
+          } else {
+            const peer = await this.site.target(this.client, { targetId, isGroup }, this.owner.tenantId);
+            if (peer?.targetId !== targetId || peer.isGroup) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+            const nativeTextAllowed = this.site.nativeDirectTextAllowed?.(this.owner, targetId) === true;
+            if (!nativeTextAllowed) await this.client.directory('chatRight', { id: targetId });
+          }
+          this.requireReady();
+          if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+          result = {};
+        }
       } else if (op === 'resolve') {
         const projected = target.unresolved
           ? await this.site.target(this.client, { targetId, isGroup }, this.owner.tenantId) : target;
@@ -324,7 +361,10 @@ class Connection {
           ? await this.site.historyFacts(this.client, { targetId, isGroup }, page) : null;
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
-        const items = await this.nameGroupSenders(page.items.map(item => this.project(item)).filter(Boolean));
+        const projected = page.items.map(item => this.project(item)).filter(Boolean);
+        const items = op === 'routeHistory'
+          ? projected.concat(this.events.map(event => event.item).filter(item => !item.isGroup && item.targetId === targetId))
+          : await this.nameGroupSenders(projected);
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
         result = {
@@ -358,7 +398,7 @@ export function connector(config, site) {
       if (args.connection && args.connection !== session?.connection) {
         throw new InteropError('EMOBILE_BINDING_CHANGED');
       }
-      if (session && expiresAt) session.extend(expiresAt);
+      if (session && expiresAt && op !== 'status') session.extend(expiresAt);
       let result = idle;
       if (op === 'invalidate') {
         connections.delete(scope);
@@ -373,6 +413,7 @@ export function connector(config, site) {
           session = next;
           connections.set(scope, session);
           result = await session.start();
+          if (result.phase === 'password') result = { ...result, loginRequested: true };
         } else if (session) result = session.state();
       } else if (op === 'status') result = session?.state() ?? idle;
       else if (!session) throw new InteropError('EMOBILE_NOT_CONNECTED');

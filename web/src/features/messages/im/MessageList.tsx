@@ -31,16 +31,17 @@ function foreground(): boolean {
  * 只有点「回到最新」或「N 条新消息」才主动滚到底，贴底时新消息跟随。翻看历史时显示「N 条新消息 ↓」，
  * 视口外（上方或下方）有未读 @ 时显示「有人@你」。消息进入可见区域且页面在前台时批量标为已读。
  */
-export function MessageList({ conversationKey, state, messageWindow, old }: {
+export function MessageList({ conversationKey, state, messageWindow, old, ownAvatarPath }: {
   conversationKey: ConversationKey | null;
   state: ImState;
   messageWindow: MessageWindow | undefined;
   old?: OldTarget;
+  ownAvatarPath?: string | null;
 }) {
   const oldKey = old ? targetKey(old) : '';
   const oldPage = useEMobile((legacy) => legacy.histories[oldKey]);
   const oldReady = useEMobile((legacy) => legacy.status.phase === 'ready');
-  const viewKey = old ? `old:${oldKey}` : conversationKey ?? '';
+  const viewKey = conversationKey ?? (old ? `old:${oldKey}` : '');
   const scroller = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
@@ -219,6 +220,9 @@ export function MessageList({ conversationKey, state, messageWindow, old }: {
     if (Math.abs(element.scrollTop - autoTop.current) < 2) return;
     nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < BOTTOM_SLACK;
     if (nearBottom.current) setNewCount(0);
+    const moreOld = oldReady && oldPage?.cursor != null && !oldPage.loading && !oldPage.failed;
+    const moreNew = old && messageWindow?.status === 'ready' && !messageWindow.foundOldest;
+    if (element.scrollTop < 150 && (moreOld || moreNew)) void loadEarlier();
   };
 
   const jumpToLatest = () => {
@@ -272,8 +276,6 @@ export function MessageList({ conversationKey, state, messageWindow, old }: {
       source: 'old' as const, time: item.timestamp ?? item.receivedAt, item,
     })),
   ].sort((a, b) => a.time - b.time);
-  const moreNew = messageWindow && !messageWindow.foundOldest && messages.length > 0;
-  const moreOld = oldReady && oldPage?.cursor != null;
 
   return (
     <>
@@ -293,8 +295,6 @@ export function MessageList({ conversationKey, state, messageWindow, old }: {
         role="log"
       >
         <div className={styles.track} ref={track}>
-          {old && (moreOld || moreNew) ? <button type="button" onClick={() => void loadEarlier()}
-            disabled={oldPage?.loading || messageWindow?.status === 'loading'}>加载更早的消息</button> : null}
           {old && oldPage?.failed ? <p className={styles.state}>
             旧端历史读取失败。<button type="button" onClick={() => void loadOldHistory(oldKey, false)}>重试</button>
           </p> : null}
@@ -303,7 +303,7 @@ export function MessageList({ conversationKey, state, messageWindow, old }: {
           </p> : null}
           {timeline.map((entry) => {
             if (entry.source === 'old') return old ? (
-              <MessageItem key={'old:' + entry.item.key} item={entry.item} target={old} state={state} />
+              <MessageItem key={'old:' + entry.item.key} item={entry.item} target={old} ownAvatarPath={ownAvatarPath} state={state} />
             ) : null;
             const { message, index } = entry;
             if (!conversationKey) return null;

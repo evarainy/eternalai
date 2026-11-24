@@ -2,16 +2,15 @@ import { useEffect } from 'react';
 import { App as AntApp } from 'antd';
 import { useSearchParams } from 'react-router-dom';
 import type { KeyboardEvent } from 'react';
-import { locateMessage, openConversation, useImStore } from '../zulip/imStore';
-import { loadOldConversations, oldAction, useEMobile } from '../emobile/store';
+import { locateMessage, useImStore } from '../zulip/imStore';
+import { loadOldConversations, refreshOldOnEntry, startOldOnce, useEMobile } from '../emobile/store';
 import { ChatPane } from './ChatPane';
 import { ContactDetail } from './ContactDetail';
 import { ContactList } from './ContactList';
 import { ConversationList } from './ConversationList';
 import { ImLayout } from './ImLayout';
-import { pairedUser, selectOld } from './interop';
+import { pairedUser, selectOld, selectWorkspaceRow, workspaceRows } from './interop';
 import { ListTabs } from './ListTabs';
-import { conversationRows } from './viewModel';
 import { useImView } from './viewStore';
 import styles from './ImLayout.module.css';
 
@@ -26,7 +25,10 @@ export function ImWorkspace() {
   const oldTargets = useEMobile((state) => state.targets);
   const tab = useImView((view) => view.tab);
 
-  useEffect(() => { void oldAction('status'); }, []);
+  const oldPhase = useEMobile((state) => state.status.phase);
+  const bindingEpoch = useEMobile((state) => state.status.bindingEpoch);
+  useEffect(() => { refreshOldOnEntry(); }, []);
+  useEffect(() => { startOldOnce(); }, [oldPhase, bindingEpoch]);
 
   useEffect(() => {
     if (phase === 'ready' && useEMobile.getState().status.phase === 'ready') {
@@ -42,11 +44,10 @@ export function ImWorkspace() {
 
   // 首次就绪时打开最上面的会话，之后保持用户的选择。
   useEffect(() => {
-    if (phase !== 'ready' || selected || oldSelected) return;
-    const state = useImStore.getState();
-    const first = conversationRows(state)[0];
-    if (first) openConversation(first.key);
-  }, [phase, selected, oldSelected]);
+    if ((phase !== 'ready' && oldPhase !== 'ready') || selected || oldSelected) return;
+    const first = workspaceRows(useImStore.getState(), useEMobile.getState())[0];
+    if (first) selectWorkspaceRow(first);
+  }, [phase, selected, oldSelected, oldPhase, oldTargets]);
 
   // 消息链接与返回原消息（`?im_message=<id>&im_stream=<id>`）：IM 就绪后定位一次，并去掉参数。
   const { message: toast } = AntApp.useApp();
@@ -93,10 +94,11 @@ export function ImWorkspace() {
     if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
       event.preventDefault();
       const state = useImStore.getState();
-      const rows = conversationRows(state);
-      const index = rows.findIndex((row) => row.key === state.selected);
+      const old = useEMobile.getState();
+      const rows = workspaceRows(state, old);
+      const index = rows.findIndex((row) => row.key === (old.selected ?? state.selected));
       const next = rows[index + (event.key === 'ArrowDown' ? 1 : -1)];
-      if (next) openConversation(next.key);
+      if (next) selectWorkspaceRow(next);
     }
   };
 

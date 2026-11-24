@@ -74,7 +74,8 @@ export type ConversationAvatar =
   | { kind: 'person'; userId: number; text: string; tone: AvatarTone; url: string | null; bot: boolean }
   | { kind: 'group'; cells: { text: string; tone: AvatarTone }[] };
 
-export function oldAvatar(title: string): ConversationAvatar {
+export function oldAvatar(title: string, group = false): ConversationAvatar {
+  if (group) return { kind: 'group', cells: [{ text: [...title][0] ?? '群', tone: avatarTone(title.length) }] };
   return { kind: 'person', userId: 0, bot: false, text: avatarText(title), tone: 'c2', url: null };
 }
 

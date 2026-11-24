@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
+import { useCurrentIdentity } from '../../../app/identity';
 import { Drawer, Select } from 'antd';
 import { PersonalAgentPanel } from '../PersonalAgentPanel';
 import { Icon } from '../../../shared/ui/Icon';
 import { loadStreamTopics, setTopicFilter, useImStore } from '../zulip/imStore';
-import { loadOldHistory, targetKey, useEMobile } from '../emobile/store';
+import { loadOldHistory, resolveOldPeer, targetKey, useEMobile } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { ChatSearch } from './ChatSearch';
 import { useComposerBridge } from './composerStore';
@@ -13,7 +14,7 @@ import { GroupDrawer } from './GroupDrawer';
 import { useOwnAgentBots } from './ownAgents';
 import { ProfileCard } from './ProfileCard';
 import { MessageList } from './MessageList';
-import { channelFor, pairedOld } from './interop';
+import { pairedOld } from './interop';
 import { SelectionBar } from './SelectionBar';
 import { useSelection } from './selectionStore';
 import {
@@ -28,6 +29,7 @@ const ALL_TOPICS = '\u0000all';
 /** 聊天区：头部、消息记录、输入框。会话内搜索、加成员、群设置抽屉在 lane 2/4 接入。 */
 export function ChatPane() {
   const state = useImStore();
+  const ownAvatarPath = useCurrentIdentity().avatarPath;
   const oldState = useEMobile();
   const key = oldState.selected ? null : state.selected;
   const old = oldState.selected ? oldState.targets[oldState.selected] : pairedOld(key, oldState.targets, state);
@@ -44,13 +46,14 @@ export function ChatPane() {
   const [topicStatus, setTopicStatus] = useState<Record<number, 'loading' | 'failed' | 'ready'>>({});
   const [topicRetry, setTopicRetry] = useState(0);
 
+  const activeKey = key ?? oldKey;
   // 换会话时关掉搜索、清掉输入框的回复/编辑请求。
   useEffect(() => {
     setSearching(false);
     setPanel(null);
     useComposerBridge.getState().reset();
     if (useSelection.getState().key !== key) useSelection.getState().clear();
-  }, [key, oldKey, oldState.clearEpoch]);
+  }, [key, activeKey, oldState.clearEpoch]);
 
   // Ctrl+F（ImWorkspace 只在焦点处于 IM 区时转发）与输入框工具栏的「聊天记录」。
   useEffect(() => {
@@ -61,6 +64,14 @@ export function ChatPane() {
 
   const selecting = useSelection((selection) => selection.key !== null && selection.key === key);
   const conversation = key ? state.conversations[key] : undefined;
+  const oldPossible = !oldState.probed || oldState.status.phase !== 'disabled';
+  const peerId = conversation?.kind === 'dm' && conversation.userIds.length === 1 ? conversation.userIds[0] ?? null : null;
+  const interop = Boolean(old || (oldPossible && peerId !== null && peerId !== state.selfId && !state.users[peerId]?.is_bot));
+  useEffect(() => {
+    if (interop && !oldKey && peerId !== null && oldState.status.phase === 'ready') {
+      void resolveOldPeer(peerId);
+    }
+  }, [interop, oldKey, peerId, oldState.status.phase, oldState.status.generation]);
   const streamId = conversation?.kind === 'stream' ? conversation.streamId : null;
   const topicsPolicy = streamId === null ? undefined : state.subscriptions[streamId]?.topics_policy;
   const topics = conversation ? streamTopicNames(state, conversation) : [];
@@ -104,7 +115,7 @@ export function ChatPane() {
   }
 
   const title = conversation ? conversationTitle(state, conversation) : old?.title ?? '';
-  const avatar = conversation ? conversationAvatar(state, conversation) : oldAvatar(title);
+  const avatar = conversation ? conversationAvatar(state, conversation) : oldAvatar(title, old?.isGroup);
   const single = avatar.kind === 'person' ? avatar : null;
   let sub;
   if (single && !single.bot) {
@@ -130,7 +141,7 @@ export function ChatPane() {
     <>
       <Avatar avatar={avatar} />
       <div className={styles.titleBlock}>
-        <h2 className={styles.title}>{title}{!conversation && old ? <span className={styles.tag}>旧端</span> : null}{multiTopic ? <span className={styles.tag}>多话题</span> : null}</h2>
+        <h2 className={styles.title}>{title}{multiTopic ? <span className={styles.tag}>多话题</span> : null}</h2>
         {sub}
       </div>
     </>
@@ -158,7 +169,7 @@ export function ChatPane() {
               variant="filled"
             />
           ) : null}
-          <button aria-label="在会话内搜索" className={styles.iconButton} disabled={!key} onClick={() => setSearching(true)} title="在会话内搜索（Ctrl+F）" type="button">
+          <button aria-label="在会话内搜索" className={styles.iconButton} onClick={() => setSearching(true)} title="在会话内搜索（Ctrl+F）" type="button">
             <Icon name="search" size={19} />
           </button>
           <button
@@ -187,8 +198,8 @@ export function ChatPane() {
         </div>
       </header>
       <div className={styles.messageArea}>
-        {searching && key ? <ChatSearch conversationKey={key} onClose={() => setSearching(false)} /> : null}
-        <MessageList conversationKey={key} messageWindow={key ? state.windows[key] : undefined} old={old} state={state} />
+        {searching ? <ChatSearch conversationKey={key} oldKey={oldKey} onClose={() => setSearching(false)} /> : null}
+        <MessageList conversationKey={key} messageWindow={key ? state.windows[key] : undefined} old={old} ownAvatarPath={ownAvatarPath} state={state} />
       </div>
       {selecting && key
         ? <SelectionBar conversationKey={key} />
@@ -196,12 +207,13 @@ export function ChatPane() {
           <Composer
             conversationKey={key}
             enterSends={state.enterSends}
-            key={oldKey ? `${key}/${oldKey}/${oldState.clearEpoch}` : key}
+            key={key ?? `${oldKey}/${oldState.clearEpoch}`}
             placeholder={`发给 ${title}`}
             topic={topicSetting}
-            interop={old && oldKey ? {
+            interop={interop ? {
               target: old,
-              suggested: key ? channelFor(oldKey, oldState, state, state.windows[key]) : 'old',
+              checking: !oldState.probed,
+              resolveRoute: peerId !== null ? () => resolveOldPeer(peerId) : undefined,
             } : undefined}
           />
         )}

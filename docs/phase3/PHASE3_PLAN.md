@@ -40,6 +40,8 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | `P3-IDENTITY-SWITCH-001` | 机会 | A（高风险） | 已完成：2026-11-21 合并（PR #310） |
 | `P3-CHAT-HISTORY-FIX-001` | 机会 | B（高风险） | 已完成：2026-11-22 合并（PR #311） |
 | `P3-EMOBILE-BROWSER-INTEROP-001` | 机会 | A（高风险） | 单条串行施工。内网试点已确认 HTTP＋WS，经授权切到 SDK 0.2.3。站点字段和工作台真实验收待确认。 |
+| `P3-EMOBILE-UNIFIED-CHAT-001` | 机会 | A（高风险） | 沿原消息入口接入文字、历史和头像，待独立试点复测。 |
+| `P3-EMOBILE-BROWSER-MEDIA-001` | 机会 | A（高风险） | 从文字互通验收候选接续。先核实原厂媒体收发和认证取件。 |
 | `P3-KNOWLEDGE-SPACE-001` | 机会 | A（预判） | 待开棒：先出方案（个人/部门两级、权限、文档入库），开棒前与雨爷确认范围 |
 | `P2-WORK-DISPATCH-LEADER-ROSTER-001` | 机会 | B（高风险） | 名单管理功能已完成：2026-10-26 合并（只在专用测试库建表）；现场名单与唯一负责人资料、真实目录联动验收（P2 PLAN X01 行）、负责人岗位代码集合迁表（P2 PLAN 同名行）、真实库升级（另行确认）仍未完成 |
 | `P2-ORGDIR-OA-SOURCE-001` | 机会 | B | 可开工；首步真实 OA 只读取数，执行前说明数据流向 |
@@ -57,6 +59,12 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
 |---|---|---|---|---|---|
 | 内网身份映射、历史语义与实收验收 | 交接包给出接口，现场目录查询键、唯一人员字段、会话日期和历史语义待维护人员确认 | 无 | 获准试点输入后续接本棒 | 工作台与原客户端在授权会话双向实收，通过原群、双标签、历史和换号验证 | [内网试点连接进程](../../scripts/emobile/README.md) |
+
+### 工作台统一会话 `P3-EMOBILE-UNIFIED-CHAT-001`
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 仅旧端人员的真人头像 | SDK 补充合同已定位 `avatar.media_id`，本站响应和认证取件待核实 | 无 | `P3-EMOBILE-BROWSER-MEDIA-001` 的认证取件合同到位后 | 已知有照片且当前人有权的仅旧端联系人，其照片在原头像位实际解码 | 2026-11-24 SDK 0.2.3 补充交接 |
 
 ### 聊天总览绑定提示 `P2-OA-OVERVIEW-BINDING-HINT-001`（2026-11-20，PR #303）
 

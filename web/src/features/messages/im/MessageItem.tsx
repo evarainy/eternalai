@@ -4,7 +4,7 @@ import { toggleReaction, useImStore } from '../zulip/imStore';
 import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import type { ZulipMessage } from '../zulip/types';
-import { targetKey } from '../emobile/store';
+import { targetKey, useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageMenu } from './MessageMenu';
 import { Avatar } from './Avatar';
@@ -26,18 +26,27 @@ export function MessageItem(props: {
   item: OldMessage;
   target: OldTarget;
   state: ImState;
+  ownAvatarPath?: string | null;
 }) {
   const { message: toast } = AntApp.useApp();
   const native = 'message' in props ? props : null;
   const legacy = 'item' in props ? props : null;
   const { state } = props;
+  const avatarPath = legacy?.ownAvatarPath;
+  const slotEnabled = useEMobile((value) => value.probed && value.status.phase !== 'disabled');
   const message = native?.message;
   const item = legacy?.item;
   const mine = item ? item.outgoing : message?.sender_id === state.selfId;
   const sender = message ? userName(state, message.sender_id)
     : item?.senderName ?? (legacy?.target.isGroup ? '群成员' : legacy?.target.title ?? '');
   const timestamp = message?.timestamp ?? (item ? (item.timestamp ?? item.receivedAt) / 1000 : 0);
-  const avatar = message ? personAvatar(state, message.sender_id) : oldAvatar(mine ? '我' : sender);
+  const senderId = message?.sender_id ?? (mine ? state.selfId : item?.senderZulipId
+    ?? (!legacy?.target.isGroup ? legacy?.target.zulipUserId : undefined));
+  const mapped = senderId != null && state.users[senderId] ? personAvatar(state, senderId) : undefined;
+  const avatar = mapped?.kind === 'person' && mapped.url ? mapped
+    : mine && item && avatarPath === '/api/v1/me/avatar'
+      ? { kind: 'person' as const, userId: state.selfId, bot: false, text: '我', tone: 'c2' as const, url: avatarPath }
+      : mapped ?? oldAvatar(mine ? '我' : sender);
   const topic = native?.topic ?? null;
   const dept = message && !mine ? userDept(state, message.sender_id) : null;
   const reactions = message ? groupReactions(message, state.selfId) : [];
@@ -53,11 +62,10 @@ export function MessageItem(props: {
     useSelection.getState().toggle(message.id, event.shiftKey, ordered);
   };
 
-  const oldBody = item ? <div className={styles.target}>
-    <div className={`${styles.bubble} ${styles.plainText}`}>
-      {item.text ?? (item.kind === 'private' ? '私密消息' : `[${item.kind}]`)}
-    </div>
-  </div> : null;
+  const oldText = item ? item.text ?? (item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
+  const oldBody = oldText === null ? null : <div className={styles.target}>
+    <MessageBody mine={mine} plain={oldText} />
+  </div>;
 
   return (
     <article
@@ -74,7 +82,7 @@ export function MessageItem(props: {
       {selecting ? (
         <span aria-hidden="true" className={styles.check} data-checked={selected ? 'true' : 'false'} />
       ) : null}
-      {mine || selecting || !message ? <Avatar avatar={avatar} size={36} /> : (
+      {mine || selecting || !message ? <Avatar avatar={avatar} size={36} own={item !== undefined && mine} /> : (
         <ProfileCard userId={message.sender_id}>
           <button aria-label={`${sender}的资料`} className={styles.avatarButton} type="button">
             <Avatar avatar={avatar} size={36} />
@@ -94,10 +102,10 @@ export function MessageItem(props: {
           <div className={styles.target}>
             <MessageBody html={message.content} mine={mine} />
           </div>
-        </MessageMenu> : item && item.text !== null && !item.pending ? (
-          <MessageMenu oldText={item.text} oldKey={targetKey(item)}>{oldBody}</MessageMenu>
+        </MessageMenu> : item && oldText !== null && item.kind !== 'private' && !item.pending ? (
+          <MessageMenu oldText={oldText} oldKey={targetKey(item)} oldMessageKey={item.key}>{oldBody}</MessageMenu>
         ) : oldBody}
-        <span className={styles.source}>{item ? '旧端' : '新端'}</span>
+        {slotEnabled ? <span className={styles.source}>{item ? '旧端' : '新端'}</span> : null}
         {item?.pending ? <div className={styles.marks}>待确认</div> : null}
         {message && (message.last_edit_timestamp || message.flags.includes('starred')) ? (
           <div className={styles.marks}>

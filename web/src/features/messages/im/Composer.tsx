@@ -22,11 +22,15 @@ const unsent = new Map<ConversationKey, string>();
 onImReset(() => unsent.clear());
 const interopDrafts = new Map<string, string>();
 const interopChannels = new Map<string, Channel | null>();
+const interopReplies = new Map<string, string>();
+const interopRoutes = new Map<string, Promise<InteropRoute>>();
 const draftKey = (key: string, channel: Channel | null | undefined) => JSON.stringify([key, channel ?? null]);
 useEMobile.subscribe((state, previous) => {
   if (state.clearEpoch !== previous.clearEpoch) {
     interopDrafts.clear();
     interopChannels.clear();
+    interopReplies.clear();
+    interopRoutes.clear();
   }
 });
 
@@ -82,9 +86,15 @@ export interface TopicSetting {
   note: ReactNode;
 }
 
+interface InteropRoute {
+  target?: OldTarget;
+  channel: Channel | null;
+}
+
 export interface InteropComposerSettings {
-  target: OldTarget;
-  suggested: Channel | null;
+  target?: OldTarget;
+  checking: boolean;
+  resolveRoute?: () => Promise<InteropRoute>;
 }
 
 export function Composer({ conversationKey, enterSends, placeholder, topic: topicSetting, interop }: {
@@ -96,10 +106,20 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   interop?: InteropComposerSettings;
 }) {
   const state = useImStore();
-  const oldReady = useEMobile((channel) => channel.status.phase === 'ready');
-  const memoryKey = interop ? targetKey(interop.target) : null;
+  const oldPhase = useEMobile((state) => state.status.phase);
+  const oldEpoch = useEMobile((state) => state.clearEpoch);
+  const draftEpoch = useRef(oldEpoch);
+  const oldKey = interop?.target ? targetKey(interop.target) : null;
+  const memoryKey = interop ? conversationKey ?? oldKey : null;
   const localDraft = memoryKey !== null;
   const slot = useRef<DraftSlot | null>(conversationKey ? currentDraftSlot(conversationKey) : null);
+  const replyKey = useRef(memoryKey ? interopReplies.get(memoryKey) : undefined);
+  const rememberReply = (key: string | undefined) => {
+    replyKey.current = key;
+    if (!memoryKey) return;
+    if (key) interopReplies.set(memoryKey, key);
+    else interopReplies.delete(memoryKey);
+  };
   const [pinned, setPinned] = useState<Channel | null | undefined>(() => {
     if (!memoryKey) return undefined;
     const source = interopChannels.get(memoryKey);
@@ -109,7 +129,8 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const syncDraft = !localDraft || pinned === 'new';
   const draftSyncAllowed = useRef(syncDraft);
   draftSyncAllowed.current = syncDraft;
-  const channel = pinned === undefined ? interop?.suggested : pinned;
+  const checkingSlotDraft = useRef(false);
+  const channel = !interop && checkingSlotDraft.current ? undefined : pinned;
   const drafts = useMemo(() => conversationKey ? conversationDrafts(state, conversationKey) : [], [state, conversationKey]);
   const [text, setText] = useState(() => {
     const native = conversationKey ? unsent.get(conversationKey) ?? slot.current?.saved ?? '' : '';
@@ -137,10 +158,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const editing = bridgeEditing?.key === conversationKey ? bridgeEditing : null;
   const insert = useComposerBridge((bridge) => bridge.insert);
   const beforeEdit = useRef<string | null>(null);
-  const legacyOnly = Boolean(interop && channel !== 'new' && !editing);
-  const unavailable = Boolean(interop && !editing && (
-    !channel || (channel === 'old' ? !oldReady : state.offline || state.phase !== 'ready')
-  ));
+  const unavailable = Boolean(interop && !editing && channel === 'new' && (state.offline || state.phase !== 'ready'));
 
   const saveInMemory = (value: string, source: Channel | null | undefined) => {
     if (!memoryKey) return;
@@ -149,24 +167,50 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     else interopDrafts.delete(key);
   };
 
-  const insertReply = (source: Channel, snippet: string) => {
+  const startRoute = (): Channel | null => {
+    if (!interop || !memoryKey) return null;
+    checkingSlotDraft.current = interop.checking;
+    if (!interop.resolveRoute) return 'old';
+    interopRoutes.set(memoryKey, interop.resolveRoute());
+    return null;
+  };
+
+  useEffect(() => {
+    if (pinned !== null || !memoryKey) return;
+    const route = interopRoutes.get(memoryKey);
+    if (!route) return;
+    let live = true;
+    void route.then(({ channel: source }) => {
+      if (!source || interopRoutes.get(memoryKey) !== route) return;
+      const textKey = draftKey(memoryKey, null);
+      const value = interopDrafts.get(textKey);
+      if (value !== undefined) {
+        interopDrafts.delete(textKey);
+        interopDrafts.set(draftKey(memoryKey, source), value);
+      }
+      interopChannels.set(memoryKey, source);
+      if (!live) return;
+      setPinned(source);
+      draftSyncAllowed.current = source === 'new';
+      if (source === 'new') idleTimer.current = window.setTimeout(() => persistRef.current(), DRAFT_IDLE_MS);
+    }, () => {
+      if (live) setError('暂时无法确认消息去向，草稿已保留。');
+    });
+    return () => { live = false; };
+  }, [pinned, memoryKey]);
+
+  const insertReply = (source: Channel, snippet: string, messageKey: string) => {
     if (busy || editing) return;
-    if (source === 'old' && attachments.length) {
-      setError('请先移除待发送的附件。');
-      return;
-    }
     const current = latestText.current;
-    const sameChannel = (pinned ?? channel) === source;
-    if (!sameChannel && pinned === 'new') persistRef.current();
-    const saved = memoryKey ? interopDrafts.get(draftKey(memoryKey, source)) : undefined;
-    const base = sameChannel || pinned == null ? current : saved ?? (source === 'new' ? slot.current?.saved ?? '' : '');
-    const from = sameChannel ? input.current?.selectionStart ?? base.length : 0;
-    const to = sameChannel ? input.current?.selectionEnd ?? from : from;
-    const next = base.slice(0, from) + snippet + base.slice(to);
+    const from = input.current?.selectionStart ?? current.length;
+    const next = current.slice(0, from) + snippet + current.slice(from);
     if (memoryKey) {
-      if (pinned == null) interopDrafts.delete(draftKey(memoryKey, null));
+      interopRoutes.delete(memoryKey);
       interopChannels.set(memoryKey, source);
     }
+    saveInMemory('', pinned);
+    checkingSlotDraft.current = false;
+    rememberReply(source === 'old' ? messageKey : undefined);
     draftSyncAllowed.current = source === 'new';
     setDraftStatus(null);
     setError(null);
@@ -310,16 +354,35 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     setAttachments([]);
   };
 
+  useEffect(() => {
+    if (draftEpoch.current === oldEpoch) return;
+    draftEpoch.current = oldEpoch;
+    if (pinned !== 'old' && pinned !== null) return;
+    const restored = slot.current?.saved ?? '';
+    setPinned(restored ? 'new' : undefined);
+    setText(restored);
+    latestText.current = restored;
+    rememberReply(undefined);
+    releaseAll();
+    setError(null);
+    // 旧连接换代时只丢弃旧来源的草稿。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [oldEpoch]);
+
   const update = (value: string, caret?: number) => {
     const starting = latestText.current === '' && attachments.length === 0;
     setText(value);
     latestText.current = value;
-    const query = legacyOnly ? null : mentionQuery(value, caret ?? value.length);
+    const query = mentionQuery(value, caret ?? value.length);
     setMention(query && members.length > 0 ? { ...query, index: 0 } : null);
     // 编辑模式下文字只是编辑缓冲，不写进未发送缓存和草稿。
     if (editing) return;
     if (interop) {
-      const source = starting && value ? interop.suggested : pinned;
+      const source = starting && value ? startRoute() : pinned;
+      if (!value && attachments.length === 0) {
+        rememberReply(undefined);
+        if (memoryKey) interopRoutes.delete(memoryKey);
+      }
       draftSyncAllowed.current = source === 'new';
       if (source !== undefined && memoryKey) {
         if (pinned == null && source !== null) interopDrafts.delete(draftKey(memoryKey, null));
@@ -357,11 +420,11 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   useEffect(() => {
     const bridge = useComposerBridge.getState();
     if (!insert || bridge.insert?.nonce !== insert.nonce) return;
-    const target = insert.source === 'old' ? memoryKey : conversationKey;
+    const target = insert.source === 'old' ? oldKey : conversationKey;
     if (insert.key !== target || insert.session !== state.session
       || (insert.source === 'old' && insert.oldEpoch !== useEMobile.getState().clearEpoch)) return;
     bridge.consumeInsert(insert.nonce);
-    if (interop) insertReply(insert.source, insert.text);
+    if (interop && insert.reply) insertReply(insert.source, insert.text, insert.reply);
     else insertAtCaret(insert.text);
     // 只响应新的插入请求。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -399,7 +462,6 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
 
   /* ---------- 附件 ---------- */
   const addFiles = (files: FileList | File[]) => {
-    if (legacyOnly) return;
     const limit = state.maxUploadMib * 1024 * 1024;
     const accepted: Attachment[] = [];
     for (const file of Array.from(files)) {
@@ -413,9 +475,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       });
     }
     if (accepted.length > 0) {
-      if (interop && pinned === undefined && memoryKey) {
-        interopChannels.set(memoryKey, 'new');
-        setPinned('new');
+      if (interop && latestText.current === '' && attachments.length === 0 && memoryKey) {
+        const source = startRoute();
+        interopChannels.set(memoryKey, source);
+        setPinned(source);
       }
       setAttachments((current) => [...current, ...accepted]);
     }
@@ -428,14 +491,14 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   };
 
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    if (legacyOnly || editing || event.clipboardData.files.length === 0) return;
+    if (editing || event.clipboardData.files.length === 0) return;
     event.preventDefault();
     addFiles(event.clipboardData.files);
   };
 
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     setDropping(false);
-    if (legacyOnly || editing || event.dataTransfer.files.length === 0) return;
+    if (editing || event.dataTransfer.files.length === 0) return;
     event.preventDefault();
     addFiles(event.dataTransfer.files);
   };
@@ -460,13 +523,34 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       const sending = attachments;
       const sentText = text;
       const body = content;
-      if (interop && channel === 'old') {
-        await sendOld(interop.target, body);
+      const route = memoryKey ? await interopRoutes.get(memoryKey) : undefined;
+      if (abort.current?.signal.aborted || draftEpoch.current !== oldEpoch) return;
+      const source = channel ?? route?.channel;
+      if (interop && !source) {
+        setError('暂时无法确认消息去向，草稿已保留。');
+        return;
+      }
+      if (source === 'old') {
+        if (sending.length) {
+          setError('旧端暂不支持发送附件，正文和附件仍保留在草稿中。');
+          return;
+        }
+        const target = route?.target ?? interop?.target;
+        if (!target || oldPhase !== 'ready' || draftEpoch.current !== oldEpoch
+          || useEMobile.getState().clearEpoch !== oldEpoch) {
+          setError(oldPhase === 'captcha' ? '旧端要求本人完成验证码，草稿已保留。' : '暂时无法确认旧端收件人或连接，草稿已保留。');
+          return;
+        }
+        await sendOld(target, body, replyKey.current);
+        rememberReply(undefined);
         if (latestText.current === sentText) {
           setText('');
           latestText.current = '';
           setPinned(undefined);
-          if (memoryKey) interopChannels.delete(memoryKey);
+          if (memoryKey) {
+            interopChannels.delete(memoryKey);
+            interopRoutes.delete(memoryKey);
+          }
           saveInMemory('', 'old');
           saveInMemory('', null);
         }
@@ -491,7 +575,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         latestText.current = '';
         if (interop) {
           setPinned(undefined);
-          if (memoryKey) interopChannels.delete(memoryKey);
+          if (memoryKey) {
+            interopChannels.delete(memoryKey);
+            interopRoutes.delete(memoryKey);
+          }
           saveInMemory('', 'new');
           saveInMemory('', null);
           draftSyncAllowed.current = false;
@@ -549,7 +636,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       cancelEditing();
       return;
     }
-    if (event.key === 'ArrowUp' && !legacyOnly && !composing && text === '' && attachments.length === 0 && !editing) {
+    if (event.key === 'ArrowUp' && conversationKey && !composing && text === '' && attachments.length === 0 && !editing) {
       event.preventDefault();
       editLastOwn();
       return;
@@ -626,7 +713,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       data-testid="im-composer"
       onDragLeave={() => setDropping(false)}
       onDragOver={(event) => {
-        if (legacyOnly || editing || !event.dataTransfer.types.includes('Files')) return;
+        if (editing || !event.dataTransfer.types.includes('Files')) return;
         event.preventDefault();
         setDropping(true);
       }}
@@ -660,13 +747,13 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         <Popover content={emojiPanel} placement="topLeft" trigger="click">
           <button aria-label="表情" className={styles.tool} title="表情" type="button"><Icon name="smile" size={19} /></button>
         </Popover>
-        <button aria-label="提及成员" className={styles.tool} disabled={legacyOnly} onClick={() => insertAtCaret('@')} title="提及成员" type="button">
+        <button aria-label="提及成员" className={styles.tool} onClick={() => insertAtCaret('@')} title="提及成员" type="button">
           <Icon name="atsign" size={19} />
         </button>
-        <button aria-label="图片" className={styles.tool} disabled={legacyOnly || Boolean(editing)} onClick={() => imagePicker.current?.click()} title="图片" type="button">
+        <button aria-label="图片" className={styles.tool} disabled={Boolean(editing)} onClick={() => imagePicker.current?.click()} title="图片" type="button">
           <Icon name="image" size={19} />
         </button>
-        <button aria-label="文件" className={styles.tool} disabled={legacyOnly || Boolean(editing)} onClick={() => filePicker.current?.click()} title="文件" type="button">
+        <button aria-label="文件" className={styles.tool} disabled={Boolean(editing)} onClick={() => filePicker.current?.click()} title="文件" type="button">
           <Icon name="folder" size={19} />
         </button>
         <Dropdown
@@ -706,7 +793,11 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
                 latestText.current = draft.content;
                 if (interop) {
                   setPinned('new');
-                  if (memoryKey) interopChannels.set(memoryKey, 'new');
+                  rememberReply(undefined);
+                  if (memoryKey) {
+                    interopRoutes.delete(memoryKey);
+                    interopChannels.set(memoryKey, 'new');
+                  }
                   draftSyncAllowed.current = true;
                   saveInMemory(draft.content, 'new');
                 } else unsent.set(conversationKey, draft.content);
@@ -720,7 +811,6 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         ) : null}
         <button
           aria-label="聊天记录"
-          disabled={!conversationKey}
           className={`${styles.tool} ${styles.toolEnd}`}
           onClick={() => window.dispatchEvent(new CustomEvent('eternalai:im-search'))}
           title="聊天记录（Ctrl+F）"
@@ -776,7 +866,6 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       </div>
       <div className={styles.foot}>
         {error ? <span className={styles.error} role="alert">{error}</span> : null}
-        {!error && interop && !channel && text.trim() ? <span className={styles.error}>可在原消息上点回复来指定发送来源。</span> : null}
         {!error && draftStatus ? <span className={styles.draftStatus}>草稿{DRAFT_LABEL[draftStatus]}</span> : null}
         <span className={styles.hint}>{enterSends ? 'Enter 发送 · Shift + Enter 换行' : 'Ctrl + Enter 发送 · Enter 换行'}</span>
         <button className={styles.send} disabled={busy || unavailable || (text.trim() === '' && attachments.length === 0)} onClick={() => void submit()} type="button">

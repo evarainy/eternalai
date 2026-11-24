@@ -39,6 +39,28 @@ class PostgreSQLIMAccountBindingStore:
 
         return lookup
 
+    def directory_key_for_peer(
+        self, *, tenant_id: str, im_instance_id: str, realm_id: str,
+    ) -> Callable[[int], Awaitable[str | None]]:
+        async def lookup(im_user_id: int) -> str | None:
+            try:
+                async with self._sessions() as session:
+                    value = (await session.execute(text(
+                        "SELECT min(directory_user_id) FROM public.im_account_bindings "
+                        "WHERE tenant_id=:tenant AND provider='zulip' AND status='active' "
+                        "AND im_instance_id=:instance AND realm_id=:realm "
+                        "AND im_user_id=:im_user_id "
+                        "HAVING count(*)=1"
+                    ), {"tenant": tenant_id, "instance": im_instance_id, "realm": realm_id,
+                        "im_user_id": im_user_id})).scalar_one_or_none()
+                    return str(value) if value is not None else None
+            except SQLAlchemyError:
+                raise IMClientError(
+                    "im_mapping_unavailable", 503, "IM mapping is unavailable.",
+                ) from None
+
+        return lookup
+
     async def current(
         self,
         principal: Principal,

@@ -22,6 +22,7 @@ export interface OldMessage {
   isGroup: boolean;
   senderId: string | null;
   senderName?: string;
+  senderZulipId?: number;
   outgoing: boolean;
   timestamp: number | null;
   receivedAt: number;
@@ -38,6 +39,7 @@ interface Status {
   connection: string | null;
   generation: string | null;
   sequence: number;
+  bindingEpoch?: string;
   code: string | null;
 }
 
@@ -53,6 +55,7 @@ interface History {
 
 interface State {
   status: Status;
+  probed: boolean;
   targets: Record<string, OldTarget>;
   histories: Record<string, History>;
   cursor: Cursor | null;
@@ -66,7 +69,7 @@ interface State {
 
 const DISABLED: Status = { phase: 'disabled', connection: null, generation: null, sequence: 0, code: null };
 const EMPTY = {
-  status: DISABLED, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
+  status: DISABLED, probed: false, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
   image: null, listFailed: false, listLoading: false,
 };
 const WINDOW: History = {
@@ -78,6 +81,7 @@ export const useEMobile = create<State>()(() => ({ ...EMPTY, clearEpoch: 0 }));
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
 let identity: AbortController | null = null;
 let receiver: AbortController | null = null;
+let automaticStart: string | undefined;
 
 async function call<T>(data?: object, signal = identity?.signal): Promise<T> {
   if (!signal || signal.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -96,12 +100,15 @@ function clear() {
   useEMobile.setState((state) => ({ ...EMPTY, clearEpoch: state.clearEpoch + 1 }));
 }
 
-function report(error: unknown, current: AbortController) {
+function report(error: unknown, current: AbortController, refreshBinding = true) {
   if (identity !== current || current.signal.aborted) return;
   const code = error instanceof ApiError ? error.code : 'EMOBILE_UNAVAILABLE';
-  if (code === 'EMOBILE_BINDING_CHANGED' || code === 'authentication_required') clear();
-  const phase = code === 'im_endpoint_not_allowed' ? 'disabled' : 'unavailable';
-  useEMobile.setState((state) => ({ status: { ...state.status, phase, code } }));
+  const changed = code === 'EMOBILE_BINDING_CHANGED';
+  const recheck = changed && refreshBinding && Boolean(useEMobile.getState().status.bindingEpoch);
+  if (changed || code === 'authentication_required') clear();
+  const phase = ['im_endpoint_not_allowed', 'EMOBILE_DISABLED'].includes(code) ? 'disabled' : 'unavailable';
+  useEMobile.setState((state) => ({ probed: phase === 'disabled' || state.probed, status: { ...state.status, phase, code } }));
+  if (recheck) void updateStatus(current);
 }
 
 export function startEMobileLifecycle(): () => void {
@@ -110,7 +117,7 @@ export function startEMobileLifecycle(): () => void {
   void updateStatus(current);
   const timer = window.setInterval(() => {
     const { phase, connection } = useEMobile.getState().status;
-    if (!receiver && (phase === 'idle' || connection !== null)) {
+    if (!receiver && connection !== null && phase !== 'disabled' && phase !== 'unbound') {
       void updateStatus(current);
     }
   }, 5_000);
@@ -126,8 +133,9 @@ export function startEMobileLifecycle(): () => void {
 
 function applyStatus(status: Status) {
   const previous = useEMobile.getState().status;
-  if (status.phase === 'unbound' || (previous.connection && status.connection !== previous.connection)) clear();
-  useEMobile.setState({ status });
+  if (status.phase === 'unbound' || (previous.connection && status.connection !== previous.connection)
+    || (previous.bindingEpoch && status.bindingEpoch !== previous.bindingEpoch)) clear();
+  useEMobile.setState({ status, probed: true });
 }
 
 async function updateStatus(current: AbortController) {
@@ -142,8 +150,19 @@ async function updateStatus(current: AbortController) {
       });
     }
   } catch (error) {
-    report(error, current);
+    report(error, current, false);
   }
+}
+
+export function refreshOldOnEntry() {
+  if (identity && useEMobile.getState().status.phase === 'unbound') void updateStatus(identity);
+}
+
+export function startOldOnce() {
+  const { phase, bindingEpoch } = useEMobile.getState().status;
+  if (!identity || phase !== 'idle' || !bindingEpoch || automaticStart === bindingEpoch) return;
+  automaticStart = bindingEpoch;
+  void oldAction('start');
 }
 
 export async function oldAction(op: string, payload?: object) {
@@ -324,6 +343,21 @@ export async function loadOldHistory(key: string, more: boolean, signal = identi
   }
 }
 
+export async function resolveOldPeer(zulipUserId: number): Promise<{ target?: OldTarget; channel: Channel | null }> {
+  const status = useEMobile.getState().status;
+  if (status.phase !== 'ready') return { channel: null };
+  try {
+    const result = await call<{ items: OldTarget[]; generation: string; channel: Channel | null }>({ op: 'peer', zulipUserId });
+    if (useEMobile.getState().status.generation !== result.generation) return { channel: null };
+    const target = result.items.find((item) => !item.isGroup && item.zulipUserId === zulipUserId);
+    if (target) remember([target], false);
+    return { target, channel: result.channel };
+  } catch (error) {
+    if (error instanceof ApiError || (error instanceof DOMException && error.name === 'AbortError')) return { channel: null };
+    throw error;
+  }
+}
+
 export async function searchOld(query: string, signal: AbortSignal) {
   const result = await call<{ items: OldTarget[]; generation: string }>({ op: 'search', query }, signal);
   if (useEMobile.getState().status.generation !== result.generation) return [];
@@ -331,15 +365,15 @@ export async function searchOld(query: string, signal: AbortSignal) {
   return result.items;
 }
 
-export async function sendOld(target: OldTarget, text: string) {
+export async function sendOld(target: OldTarget, text: string, replyKey?: string) {
   const current = identity;
   const status = useEMobile.getState().status;
   if (!current || status.phase !== 'ready') {
     throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
   }
-  const result = await call<{ messageId: string; generation: string }>({
+  const result = await call<{ messageId: string; generation: string; text: string }>({
     op: 'send', connection: status.connection, generation: status.generation,
-    targetId: target.targetId, isGroup: target.isGroup, text,
+    targetId: target.targetId, isGroup: target.isGroup, text, replyKey,
   }, current.signal).catch((error: unknown) => {
     if (error instanceof ApiError) {
       if (error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
@@ -357,6 +391,6 @@ export async function sendOld(target: OldTarget, text: string) {
   applyEvents([{
     key: 'pending:' + result.messageId, originalId: result.messageId, aliases: [], mergedKeys: [],
     targetId: target.targetId, isGroup: target.isGroup, senderId: null, outgoing: true, timestamp: null,
-    receivedAt: Date.now(), kind: 'text', text, pending: true,
+    receivedAt: Date.now(), kind: 'text', text: result.text, pending: true,
   }]);
 }

@@ -26,5 +26,9 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 - `messageTime(value)` 按站点证实的单位返回毫秒或 `null`。
 - `target(client, { targetId, isGroup }, tenantId)` 为首次来信中的原生路由读取当前人有权访问的联系人或群，返回同样的窄字段。收到可见旧群的消息时，同一入口也按消息的发件人 ID 查询姓名，使用返回的 `title`。试点人员详情的 `base_user_id` 和 `userlist[].userid` 均匹配原 ID 时，使用 `userlist[].name`。资料不足时返回 `null`。
 - `historyFacts(client, target, page)` 返回 `{ emptyConfirmed, coversFrom }`。有对应的服务端证据时，分别确认指定会话无可见消息，或确认最新历史覆盖到某个毫秒时间。可证覆盖全部可见历史时填 `coversFrom: 0`。未确认时用 `false` / `null`。
+- `resolvePerson(client, personKey, tenantId)` 可接站点权威人员目录。明确有旧账号时返回 `{ target }`，明确只有新版时返回 `{ newOnly: true }`。查询失败或无结论时保留未知状态。
+- `nativeDirectTextAllowed(owner, targetId)` 只在站点已确认该本人和原生目标可由原生文字提交裁决时返回 `true`。需要单人预查时调用 `directory('chatRight', { id: targetId })`，SDK `0.2.3` 成功返回即满足数字 `errcode === 0`。群写入须由站点的 `canSendGroup(client, targetId, tenantId)` 确定试点写入许可和当前本人发权均成立。
+
+工作台在原消息入口启动已装配的插槽。后端根据同一人在两端的来信和历史覆盖范围确定普通草稿去向。用户从旧消息点回复时，连接进程核对该代可见的原消息和原目标。SDK 入队后，仍需通过真实收件证据确认送达。
 
 当前待现场确认有效消息账号与目录查询键的关系、本人和联系人的唯一对应字段、会话日期字段和指定联系人历史覆盖语义。部署时另行确认真实服务基址、获准私有制品源和试点对象。通过工作台 `/messages` 由授权用户本人完成连接、验证码、双向单聊、原群、翻页、双标签和换号验证。

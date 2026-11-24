@@ -465,6 +465,7 @@ services/decision/*
 !app/im_client.py
 !app/ports/im_client.py
 !app/emobile.py
+!app/emobile_text.py
 !app/infra/communication/emobile.py
 
 # Per-user appearance and home layout: exact source files only.

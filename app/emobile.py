@@ -9,8 +9,10 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
+from urllib.parse import urlencode
 
-from app.im_client import IMClientService, check_im_session
+from app.emobile_text import legacy_text
+from app.im_client import IMClientService, _RequestLease, check_im_session
 from app.ports.auth import (
     AuthenticatedSessionContext,
     Principal,
@@ -49,10 +51,12 @@ class EMobileService:
         revocations: SessionRevocationStorePort, tenant_id: str,
         zulip: IMClientService | None,
         peer_ids: Callable[[list[str]], Awaitable[dict[str, int]]] | None,
+        directory_key: Callable[[int], Awaitable[str | None]] | None = None,
     ) -> None:
         self._connector, self._bindings, self._reader = connector, bindings, reader
         self._verifier, self._revocations, self._tenant_id = verifier, revocations, tenant_id
         self._zulip, self._peer_ids = zulip, peer_ids
+        self._directory_key = directory_key
         self._watchers: dict[str, asyncio.Task[None]] = {}
 
     async def _lease(self, principal: Principal) -> Lease | None:
@@ -128,7 +132,7 @@ class EMobileService:
         if zulip is None or self._peer_ids is None:
             return
         keys = list({
-            item["personKey"] for item in items if item.get("personKey") and not item["isGroup"]
+            key for item in items for key in (item.get("personKey"), item.get("senderKey")) if key
         })
         if not keys:
             return
@@ -136,23 +140,91 @@ class EMobileService:
             lease = await zulip.acquire(principal)
             candidates = await self._peer_ids(keys)
 
-            async def visible(im_id: int) -> bool:
-                async def empty() -> AsyncIterator[bytes]:
-                    yield b""
-
-                async with zulip.request(lease, IMClientRequest(
-                    kind="api", method="GET", path=f"/users/{im_id}", query=b"",
-                    headers={}, body=empty(), session_scope=lease.scope,
-                )) as response:
-                    return response.status == 200
-
-            allowed = await asyncio.gather(*(visible(im_id) for im_id in candidates.values()))
+            allowed = await asyncio.gather(*(
+                self._peer_visible(zulip, lease, im_id) for im_id in candidates.values()
+            ))
             ids = {key: candidates[key] for key, ok in zip(candidates, allowed, strict=True) if ok}
         except IMClientError:
             return  # The independent legacy list remains usable during a new-channel outage.
         for item in items:
             if not item["isGroup"] and item.get("personKey") in ids:
                 item["zulipUserId"] = ids[item["personKey"]]
+            if item.get("senderKey") in ids:
+                item["senderZulipId"] = ids[item["senderKey"]]
+
+    @staticmethod
+    async def _empty_body() -> AsyncIterator[bytes]:
+        yield b""
+
+    async def _peer_visible(self, zulip: IMClientService, lease: _RequestLease, im_id: int) -> bool:
+        async with zulip.request(lease, IMClientRequest(
+            kind="api", method="GET", path=f"/users/{im_id}", query=b"", headers={},
+            body=self._empty_body(), session_scope=lease.scope,
+        )) as response:
+            return response.status == 200
+
+    async def _peer_route(
+        self, principal: Principal, lease: Lease, *, connection: str, zulipUserId: int,
+    ) -> dict[str, Any]:
+        zulip = self._zulip
+        key = await self._directory_key(zulipUserId) if self._directory_key else None
+        if key is None or zulip is None:
+            raise IMClientError("EMOBILE_TARGET_UNVERIFIED", 409, "Legacy recipient is unverified.")
+        new_lease = await zulip.acquire(principal)
+        if not await self._peer_visible(zulip, new_lease, zulipUserId):
+            raise IMClientError("EMOBILE_TARGET_UNVERIFIED", 409, "Legacy recipient is unverified.")
+        result = await self._connector.call(
+            lease.scope, "peer", connection=connection, personKey=key, expiresAt=lease.expires_ms,
+        )
+        if not result["items"]:
+            result["channel"] = "new" if result.pop("newOnly", False) else None
+            return result
+        target = result["items"][0]
+        target.pop("personKey")
+        target["zulipUserId"] = zulipUserId
+        result["channel"] = "old"
+        try:
+            old = await self._connector.call(
+                lease.scope, "routeHistory", connection=connection, targetId=target["targetId"],
+                isGroup=False, expiresAt=lease.expires_ms,
+            )
+            if old["generation"] != result["generation"]:
+                raise IMClientError("EMOBILE_CONNECTION_CHANGED", 409, "Legacy connection changed.")
+            if await self._newer_zulip_incoming(zulip, new_lease, zulipUserId, old):
+                result["channel"] = "new"
+        except IMClientError as error:
+            if error.code == "EMOBILE_CONNECTION_CHANGED":
+                raise
+            _log.info(
+                "im stage=peer_route source=emobile result=history_unavailable code=%s", error.code,
+            )
+        return result
+
+    async def _newer_zulip_incoming(
+        self, zulip: IMClientService, lease: _RequestLease, peer_id: int, old: dict[str, Any],
+    ) -> bool:
+        covered_from = 0 if old["emptyConfirmed"] else old["coversFrom"]
+        if covered_from is None:
+            return False
+        old_times = [item["timestamp"] for item in old["items"] if not item["outgoing"]]
+        if any(value is None for value in old_times):
+            return False
+        query = urlencode({
+            "anchor": "newest", "num_before": 50, "num_after": 0, "apply_markdown": "false",
+            "narrow": json.dumps([{"operator": "dm", "operand": [peer_id]}]),
+        }).encode()
+        async with zulip.request(lease, IMClientRequest(
+            kind="api", method="GET", path="/messages", query=query, headers={},
+            body=self._empty_body(), session_scope=lease.scope,
+        )) as response:
+            if response.status != 200:
+                return False
+            page = json.loads(b"".join([chunk async for chunk in response.body]))
+        if not page["found_newest"]:
+            return False
+        newest = max((item["timestamp"] * 1000 for item in page["messages"]
+                      if item["sender_id"] == peer_id), default=-1)
+        return newest >= covered_from and newest > max(old_times, default=-1)
 
     async def execute(
         self, principal: Principal, operation: str, **args: Any,
@@ -172,19 +244,31 @@ class EMobileService:
             result = await self._connector.call(
                 lease.scope, operation, expiresAt=lease.expires_ms, **args,
             )
-            if result["phase"] == "password":
+            if result.pop("loginRequested", False):
                 result = await self._login(lease, connection=result["connection"])
         elif operation == "login":
             result = await self._login(lease, **args)
+        elif operation == "peer":
+            result = await self._peer_route(principal, lease, **args)
         else:
+            if operation == "send":
+                args["text"] = legacy_text(args["text"])
+                if not args["text"].strip():
+                    raise IMClientError("EMOBILE_TEXT_EMPTY", 400, "No text to send.")
+                await self._connector.call(
+                    lease.scope, "authorizeSend", expiresAt=lease.expires_ms,
+                    **{key: value for key, value in args.items() if key != "text"},
+                )
+                await self._revalidate(lease)
             result = await self._connector.call(
                 lease.scope, operation, expiresAt=lease.expires_ms, **args,
             )
-        if operation in {"conversations", "search", "resolve"}:
-            items = result["items"]
+        if operation in {"conversations", "search", "resolve", "history", "events"}:
+            items = result["events" if operation == "events" else "items"]
             await self._map_peers(principal, items)
             for item in items:
                 item.pop("personKey", None)
+                item.pop("senderKey", None)
         await self._revalidate(lease)
         if result.get("phase") == "verified":
             result = await self._connector.call(
@@ -192,6 +276,10 @@ class EMobileService:
                 expiresAt=lease.expires_ms,
             )
             await self._revalidate(lease)
+        if "phase" in result:
+            result["bindingEpoch"] = hashlib.sha256(
+                b"emobile/startup\0" + lease.scope.encode(),
+            ).hexdigest()
         return result
 
     async def aclose(self) -> None:

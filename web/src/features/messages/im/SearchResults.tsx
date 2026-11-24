@@ -1,4 +1,7 @@
 import { useEffect, useState } from 'react';
+import { searchOld, targetKey, useEMobile } from '../emobile/store';
+import type { OldTarget } from '../emobile/store';
+import { pairedUser, selectOld } from './interop';
 import type { ReactNode } from 'react';
 import { SEARCH_LIMIT, openConversation, openMessage, searchMessages, useImStore } from '../zulip/imStore';
 import { messageConversation, streamConversation } from '../zulip/narrow';
@@ -8,9 +11,10 @@ import type { ZulipMessage } from '../zulip/types';
 import { Avatar } from './Avatar';
 import { FileIcon } from './MessageBody';
 import {
-  conversationAvatar, conversationTitle, listTime, messageShape, messageText, personAvatar, userDept, userName,
+  conversationAvatar, conversationTitle, listTime, messageShape, messageText, oldAvatar, personAvatar, userDept, userName,
   userPresence, userTitle,
 } from './viewModel';
+import type { ConversationAvatar, PresenceState } from './viewModel';
 import { chatWith } from './viewStore';
 import list from './ConversationList.module.css';
 import styles from './SearchResults.module.css';
@@ -60,6 +64,21 @@ function Section({ title, children, onMore }: { title: string; children: ReactNo
       {onMore ? <button className={styles.more} onClick={onMore} type="button">查看全部</button> : null}
     </section>
   );
+}
+
+function DirectoryHit({ avatar, name, meta, presence, onClick }: {
+  avatar: ConversationAvatar; name: ReactNode; meta?: ReactNode;
+  presence?: PresenceState | null; onClick: () => void;
+}) {
+  return <li>
+    <button className={styles.hit} onClick={onClick} type="button">
+      <Avatar avatar={avatar} presence={presence} size={36} />
+      <span className={styles.main}>
+        <span className={styles.name}>{name}</span>
+        {meta ? <span className={styles.meta}>{meta}</span> : null}
+      </span>
+    </button>
+  </li>;
 }
 
 function MessageHit({ message, words }: { message: ZulipMessage; words: string[] }) {
@@ -126,9 +145,10 @@ function matchContacts(state: ImState, words: string[]): number[] {
     .map((user) => user.user_id);
 }
 
-function useRemote(query: string, files: boolean): Remote {
+function useRemote(query: string, files: boolean, enabled: boolean): Remote {
   const [remote, setRemote] = useState<Remote>({ status: 'loading' });
   useEffect(() => {
+    if (!enabled) return;
     let live = true;
     setRemote({ status: 'loading' });
     const timer = window.setTimeout(() => {
@@ -141,8 +161,8 @@ function useRemote(query: string, files: boolean): Remote {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [query, files]);
-  return remote;
+  }, [query, files, enabled]);
+  return enabled ? remote : { status: 'ready', messages: [], more: false };
 }
 
 function RemoteState({ status, what }: { status: 'loading' | 'failed'; what: string }) {
@@ -159,10 +179,39 @@ export function SearchResults({ query }: { query: string }) {
   const state = useImStore();
   const [tab, setTab] = useState<Tab>('all');
   const words = terms(query);
-  const messages = useRemote(query, false);
-  const files = useRemote(query, true);
+  const old = useEMobile();
+  const [remoteOld, setRemoteOld] = useState<{ generation: string; items: OldTarget[] }>();
+  useEffect(() => {
+    const generation = old.status.generation;
+    if (old.status.phase !== 'ready' || !generation) return;
+    const abort = new AbortController();
+    const timer = window.setTimeout(() => {
+      void searchOld(query, abort.signal).then((items) => {
+        if (!abort.signal.aborted) setRemoteOld({ generation, items });
+      }, () => undefined);
+    }, DEBOUNCE_MS);
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [query, old.status.phase, old.status.generation]);
+  const messages = useRemote(query, false, state.phase === 'ready');
+  const files = useRemote(query, true, state.phase === 'ready');
   const groups = matchGroups(state, words);
   const contacts = matchContacts(state, words);
+  const visibleOld = old.status.phase === 'ready' ? Object.values(old.targets).filter((item) => item.listed
+    && words.every((word) => item.title.toLowerCase().includes(word))) : [];
+  const searchedOld = old.status.phase === 'ready' && remoteOld?.generation === old.status.generation
+    ? remoteOld.items : [];
+  const legacyHits = new Map([...visibleOld, ...searchedOld].map((item) => [targetKey(item), item]));
+  const legacyGroups = [...legacyHits.values()].filter((item) => item.isGroup);
+  const legacyContacts = [...legacyHits.values()].filter((item) => !item.isGroup
+    && !contacts.includes(pairedUser(item, old.targets, state) ?? -1));
+  const groupHits = [...groups, ...legacyGroups];
+  const contactHits = [...contacts, ...legacyContacts];
+  const legacyHit = (target: OldTarget) => {
+    const id = pairedUser(target, old.targets, state);
+    return <DirectoryHit key={targetKey(target)}
+      avatar={id === null ? oldAvatar(target.title, target.isGroup) : personAvatar(state, id)}
+      name={<Highlight text={target.title} words={words} />} onClick={() => selectOld(target, id)} />;
+  };
   const all = tab === 'all';
   const limit = <T,>(items: T[]) => (all ? items.slice(0, PREVIEW) : items);
   const more = (items: unknown[], next: Tab) => (all && items.length > PREVIEW ? () => setTab(next) : null);
@@ -184,43 +233,32 @@ export function SearchResults({ query }: { query: string }) {
       </Section>
     ) : null);
   }
-  if ((all || tab === 'groups') && groups.length > 0) {
+  if ((all || tab === 'groups') && groupHits.length > 0) {
     sections.push(
-      <Section key="g" onMore={more(groups, 'groups')} title={`群聊 · ${groups.length} 个`}>
-        {limit(groups).map(({ streamId, byMember }) => {
+      <Section key="g" onMore={more(groupHits, 'groups')} title={`群聊 · ${groupHits.length} 个`}>
+        {limit(groupHits).map((group) => {
+          if ('targetId' in group) return legacyHit(group);
+          const { streamId, byMember } = group;
           const conversation = streamConversation(streamId);
-          return (
-            <li key={streamId}>
-              <button className={styles.hit} onClick={() => openConversation(conversation.key)} type="button">
-                <Avatar avatar={conversationAvatar(state, conversation)} size={36} />
-                <span className={styles.main}>
-                  <span className={styles.name}><Highlight text={conversationTitle(state, conversation)} words={words} /></span>
-                  <span className={styles.meta}>{byMember ? '成员姓名匹配' : '群名称匹配'}</span>
-                </span>
-              </button>
-            </li>
-          );
+          return <DirectoryHit key={streamId} avatar={conversationAvatar(state, conversation)}
+            onClick={() => openConversation(conversation.key)}
+            name={<Highlight text={conversationTitle(state, conversation)} words={words} />}
+            meta={byMember ? '成员姓名匹配' : '群名称匹配'} />;
         })}
       </Section>,
     );
   }
-  if ((all || tab === 'contacts') && contacts.length > 0) {
+  if ((all || tab === 'contacts') && contactHits.length > 0) {
     sections.push(
-      <Section key="c" onMore={more(contacts, 'contacts')} title={`联系人 · ${contacts.length} 人`}>
-        {limit(contacts).map((userId) => {
+      <Section key="c" onMore={more(contactHits, 'contacts')} title={`联系人 · ${contactHits.length} 人`}>
+        {limit(contactHits).map((userId) => {
+          if (typeof userId !== 'number') return legacyHit(userId);
           const org = [userDept(state, userId), userTitle(state, userId)].filter(Boolean).join(' · ');
           const bot = state.users[userId]!.is_bot;
-          return (
-            <li key={userId}>
-              <button className={styles.hit} onClick={() => chatWith([userId])} type="button">
-                <Avatar avatar={personAvatar(state, userId)} presence={bot ? null : userPresence(state, userId)} size={36} />
-                <span className={styles.main}>
-                  <span className={styles.name}><Highlight text={userName(state, userId)} words={words} /></span>
-                  {org ? <span className={styles.meta}><Highlight text={org} words={words} /></span> : null}
-                </span>
-              </button>
-            </li>
-          );
+          return <DirectoryHit key={userId} avatar={personAvatar(state, userId)}
+            presence={bot ? null : userPresence(state, userId)} onClick={() => chatWith([userId])}
+            name={<Highlight text={userName(state, userId)} words={words} />}
+            meta={org ? <Highlight text={org} words={words} /> : null} />;
         })}
       </Section>,
     );

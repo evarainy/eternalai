@@ -106,10 +106,12 @@ function useInternalLinks() {
   };
 }
 
-export function MessageBody({ html, mine }: { html: string; mine: boolean }) {
+export function MessageBody({ html = '', plain, mine }: { html?: string; plain?: string; mine: boolean }) {
   const shape = useMemo(() => messageShape(html), [html]);
   const onClick = useInternalLinks();
   const clean = useMemo(() => (shape.kind === 'html' ? purifier.sanitize(html, SANITIZE_OPTIONS) : ''), [html, shape]);
+
+  if (plain !== undefined) return <div className={`${styles.bubble} ${styles.plainText}`}>{plain}</div>;
 
   if (shape.kind === 'file') {
     const url = imFileUrl(shape.href);

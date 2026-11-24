@@ -85,6 +85,7 @@ class _EMobileSend(_EMobileTarget):
     op: Literal["send"]
     generation: str = Field(min_length=1, max_length=64)
     text: str = Field(min_length=1, max_length=10000, repr=False)
+    replyKey: str | None = Field(default=None, max_length=128)
 
 
 class _EMobileEvents(BaseModel):
@@ -102,12 +103,20 @@ class _EMobileSearch(BaseModel):
     query: str = Field(min_length=1, max_length=128)
 
 
+class _EMobilePeer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["peer"]
+    connection: str = Field(min_length=1, max_length=64)
+    zulipUserId: int = Field(strict=True, gt=0)
+
+
 _EMOBILE_INPUT: TypeAdapter[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
-    | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve
+    | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
 ] = TypeAdapter(Annotated[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
-    | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve, Field(discriminator="op"),
+    | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer,
+    Field(discriminator="op"),
 ])
 
 
