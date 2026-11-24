@@ -52,7 +52,7 @@ class PostgreSQLIMAccountBindingStore:
                         "AND im_user_id=:im_user_id "
                         "HAVING count(*)=1"
                     ), {"tenant": tenant_id, "instance": im_instance_id, "realm": realm_id,
-                        "im_user_id": im_user_id})).scalar_one_or_none()
+                        "im_user_id": str(im_user_id)})).scalar_one_or_none()
                     return str(value) if value is not None else None
             except SQLAlchemyError:
                 raise IMClientError(

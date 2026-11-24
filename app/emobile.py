@@ -270,7 +270,8 @@ class EMobileService:
                 item.pop("personKey", None)
                 item.pop("senderKey", None)
         await self._revalidate(lease)
-        if result.get("phase") == "verified":
+        if (operation in {"start", "restart", "login", "reconnect"}
+                and result.get("phase") == "verified"):
             result = await self._connector.call(
                 lease.scope, "activate", generation=result["generation"],
                 expiresAt=lease.expires_ms,

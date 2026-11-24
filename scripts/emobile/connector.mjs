@@ -332,7 +332,8 @@ class Connection {
           throw new InteropError('EMOBILE_REPLY_UNVERIFIED');
         }
         if (op === 'send') {
-          result = { ...this.client.sendText({ targetId, isGroup, text: request.text }), text: request.text };
+          const { text, messageId } = request;
+          result = { ...this.client.sendText({ targetId, isGroup, text, messageId }), text };
           console.info('im stage=send source=emobile result=queued code=-');
         } else {
           if (isGroup) {

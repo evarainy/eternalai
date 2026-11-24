@@ -86,6 +86,7 @@ class _EMobileSend(_EMobileTarget):
     generation: str = Field(min_length=1, max_length=64)
     text: str = Field(min_length=1, max_length=10000, repr=False)
     replyKey: str | None = Field(default=None, max_length=128)
+    messageId: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class _EMobileEvents(BaseModel):

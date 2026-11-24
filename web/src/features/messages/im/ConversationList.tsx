@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../../../shared/ui/Icon';
 import { retryIm, useImStore } from '../zulip/imStore';
 import { loadOldConversations, useEMobile } from '../emobile/store';
@@ -29,10 +29,17 @@ export function ConversationList() {
   const old = useEMobile();
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
+  const listRef = useRef<HTMLUListElement>(null);
   const rows = workspaceRows(state, old);
   const visible = rows.filter((row) => matches(row, filter));
   // 输入框有字时整列换成搜索页（v3-5）；Esc 清空回到会话列表。
   const words = query.trim();
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!words && filter === 'all' && old.cursor !== null && !old.listLoading && !old.listFailed
+      && (!list || list.scrollHeight <= list.clientHeight)) void loadOldConversations(true);
+  }, [filter, old.cursor, old.listFailed, old.listLoading, words]);
 
   let body;
   if (visible.length === 0 && (state.phase === 'loading' || state.phase === 'idle')) {
@@ -51,7 +58,7 @@ export function ConversationList() {
     body = <p className={styles.state}>{rows.length === 0 ? '还没有会话。' : '没有符合条件的会话。'}</p>;
   } else {
     body = (
-      <ul className={styles.rows} onScroll={(event) => {
+      <ul className={styles.rows} ref={listRef} onScroll={(event) => {
         const list = event.currentTarget;
         if (old.cursor !== null && !old.listLoading && !old.listFailed
           && list.scrollHeight - list.clientHeight - list.scrollTop < 64) void loadOldConversations(true);

@@ -199,6 +199,12 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     placedKey.current = null;
   }, [viewKey]);
 
+  useEffect(() => {
+    const element = scroller.current;
+    if (oldReady && oldPage?.cursor != null && !oldPage.loading && !oldPage.failed
+      && element && element.scrollHeight <= element.clientHeight) void loadOldHistory(oldKey, true);
+  }, [oldKey, oldReady, oldPage?.cursor, oldPage?.loading, oldPage?.failed]);
+
   const loadEarlier = async () => {
     const element = scroller.current;
     const first = element?.querySelector('[data-timeline-key]');

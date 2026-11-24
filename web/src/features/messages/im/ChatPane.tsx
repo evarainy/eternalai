@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useCurrentIdentity } from '../../../app/identity';
 import { Drawer, Select } from 'antd';
 import { PersonalAgentPanel } from '../PersonalAgentPanel';
@@ -64,8 +64,9 @@ export function ChatPane() {
 
   const selecting = useSelection((selection) => selection.key !== null && selection.key === key);
   const conversation = key ? state.conversations[key] : undefined;
-  const oldPossible = !oldState.probed || oldState.status.phase !== 'disabled';
+  const oldPossible = !oldState.probed || !['disabled', 'unbound'].includes(oldState.status.phase);
   const peerId = conversation?.kind === 'dm' && conversation.userIds.length === 1 ? conversation.userIds[0] ?? null : null;
+  const resolveRoute = useMemo(() => peerId === null ? undefined : () => resolveOldPeer(peerId), [peerId]);
   const interop = Boolean(old || (oldPossible && peerId !== null && peerId !== state.selfId && !state.users[peerId]?.is_bot));
   useEffect(() => {
     if (interop && !oldKey && peerId !== null && oldState.status.phase === 'ready') {
@@ -213,7 +214,7 @@ export function ChatPane() {
             interop={interop ? {
               target: old,
               checking: !oldState.probed,
-              resolveRoute: peerId !== null ? () => resolveOldPeer(peerId) : undefined,
+              resolveRoute,
             } : undefined}
           />
         )}

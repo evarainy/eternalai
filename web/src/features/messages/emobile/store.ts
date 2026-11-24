@@ -365,7 +365,7 @@ export async function searchOld(query: string, signal: AbortSignal) {
   return result.items;
 }
 
-export async function sendOld(target: OldTarget, text: string, replyKey?: string) {
+export async function sendOld(target: OldTarget, text: string, messageId: string, replyKey?: string) {
   const current = identity;
   const status = useEMobile.getState().status;
   if (!current || status.phase !== 'ready') {
@@ -373,11 +373,11 @@ export async function sendOld(target: OldTarget, text: string, replyKey?: string
   }
   const result = await call<{ messageId: string; generation: string; text: string }>({
     op: 'send', connection: status.connection, generation: status.generation,
-    targetId: target.targetId, isGroup: target.isGroup, text, replyKey,
+    targetId: target.targetId, isGroup: target.isGroup, text, messageId, replyKey,
   }, current.signal).catch((error: unknown) => {
     if (error instanceof ApiError) {
       if (error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
-      if (error.status < 500 || error.code === 'EMOBILE_SEND_UNCONFIRMED') throw error;
+      if (error.status < 500 || error.code === 'EMOBILE_UNAVAILABLE' || error.code === 'EMOBILE_SEND_UNCONFIRMED') throw error;
     }
     if (current.signal.aborted) throw error;
     throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');

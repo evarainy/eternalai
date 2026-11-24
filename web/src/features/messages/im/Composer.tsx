@@ -24,6 +24,7 @@ const interopDrafts = new Map<string, string>();
 const interopChannels = new Map<string, Channel | null>();
 const interopReplies = new Map<string, string>();
 const interopRoutes = new Map<string, Promise<InteropRoute>>();
+const unconfirmedOld = new Map<string, string>();
 const draftKey = (key: string, channel: Channel | null | undefined) => JSON.stringify([key, channel ?? null]);
 useEMobile.subscribe((state, previous) => {
   if (state.clearEpoch !== previous.clearEpoch) {
@@ -31,6 +32,7 @@ useEMobile.subscribe((state, previous) => {
     interopChannels.clear();
     interopReplies.clear();
     interopRoutes.clear();
+    unconfirmedOld.clear();
   }
 });
 
@@ -171,13 +173,18 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     if (!interop || !memoryKey) return null;
     checkingSlotDraft.current = interop.checking;
     if (!interop.resolveRoute) return 'old';
-    interopRoutes.set(memoryKey, interop.resolveRoute());
+    if (oldPhase === 'ready') interopRoutes.set(memoryKey, interop.resolveRoute());
     return null;
   };
 
+  const resolveRoute = interop?.resolveRoute;
   useEffect(() => {
     if (pinned !== null || !memoryKey) return;
-    const route = interopRoutes.get(memoryKey);
+    let route = interopRoutes.get(memoryKey);
+    if (!route && resolveRoute && oldPhase === 'ready') {
+      route = resolveRoute();
+      interopRoutes.set(memoryKey, route);
+    }
     if (!route) return;
     let live = true;
     void route.then(({ channel: source }) => {
@@ -197,7 +204,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       if (live) setError('暂时无法确认消息去向，草稿已保留。');
     });
     return () => { live = false; };
-  }, [pinned, memoryKey]);
+  }, [pinned, memoryKey, oldPhase, resolveRoute]);
 
   const insertReply = (source: Channel, snippet: string, messageKey: string) => {
     if (busy || editing) return;
@@ -381,7 +388,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       const source = starting && value ? startRoute() : pinned;
       if (!value && attachments.length === 0) {
         rememberReply(undefined);
-        if (memoryKey) interopRoutes.delete(memoryKey);
+        if (memoryKey) {
+          interopRoutes.delete(memoryKey);
+          unconfirmedOld.delete(memoryKey);
+        }
       }
       draftSyncAllowed.current = source === 'new';
       if (source !== undefined && memoryKey) {
@@ -507,6 +517,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const submit = async () => {
     const content = text.trim();
     if (busy || unavailable || (!content && attachments.length === 0)) return;
+    if (!editing && memoryKey && unconfirmedOld.has(memoryKey)) {
+      setError('发送结果待确认，请先查看旧端消息记录。');
+      return;
+    }
     if (!editing && topicSetting && !topic.trim()) {
       setError('请先在上方选择或填写发送到的话题。');
       return;
@@ -527,7 +541,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       if (abort.current?.signal.aborted || draftEpoch.current !== oldEpoch) return;
       const source = channel ?? route?.channel;
       if (interop && !source) {
-        setError('暂时无法确认消息去向，草稿已保留。');
+        setError(oldPhase === 'captcha' ? '旧端需要完成验证码，草稿已保留。' : '暂时无法确认消息去向，草稿已保留。');
         return;
       }
       if (source === 'old') {
@@ -541,7 +555,14 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
           setError(oldPhase === 'captcha' ? '旧端要求本人完成验证码，草稿已保留。' : '暂时无法确认旧端收件人或连接，草稿已保留。');
           return;
         }
-        await sendOld(target, body, replyKey.current);
+        const messageId = crypto.randomUUID().replaceAll('-', '');
+        try {
+          await sendOld(target, body, messageId, replyKey.current);
+        } catch (failure) {
+          if (failure instanceof ApiError && failure.code === 'EMOBILE_SEND_UNCONFIRMED'
+            && memoryKey && useEMobile.getState().clearEpoch === oldEpoch) unconfirmedOld.set(memoryKey, messageId);
+          throw failure;
+        }
         rememberReply(undefined);
         if (latestText.current === sentText) {
           setText('');
