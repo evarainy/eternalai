@@ -261,11 +261,21 @@ class Connection {
     return JSON.stringify([isGroup, targetId]);
   }
 
+  avatarContactId(targetId) {
+    if (!targetId.includes(',')) return targetId;
+    const pair = /^(\d+),(\d+)$/u.exec(targetId);
+    if (!pair) return null;
+    const self = String(this.proof.messageUserId);
+    if (pair[1] === self) return pair[2];
+    return pair[2] === self ? pair[1] : null;
+  }
+
   remember(items) {
     return items.map(({ targetId, isGroup, title, personKey, timestamp }) => {
       const item = { targetId, isGroup, title, personKey, timestamp };
-      if (!isGroup) item.avatarGeneration = this.generation;
-      this.targets.set(this.targetKey(targetId, isGroup), item);
+      const avatarContactId = isGroup ? null : this.avatarContactId(targetId);
+      if (avatarContactId) item.avatarGeneration = this.generation;
+      this.targets.set(this.targetKey(targetId, isGroup), { ...item, avatarContactId });
       return item;
     });
   }
@@ -344,12 +354,13 @@ class Connection {
       if (request.generation !== generation || target?.avatarGeneration !== generation) {
         throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
       }
-      let pending = this.avatarRequests.get(targetId);
+      const { avatarContactId } = target;
+      let pending = this.avatarRequests.get(avatarContactId);
       if (!pending) {
-        pending = this.client.getContactAvatar({ id: targetId }).finally(() => {
-          if (this.avatarRequests.get(targetId) === pending) this.avatarRequests.delete(targetId);
+        pending = this.client.getContactAvatar({ id: avatarContactId }).finally(() => {
+          if (this.avatarRequests.get(avatarContactId) === pending) this.avatarRequests.delete(avatarContactId);
         });
-        this.avatarRequests.set(targetId, pending);
+        this.avatarRequests.set(avatarContactId, pending);
       }
       const image = await pending;
       this.requireReady();

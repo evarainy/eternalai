@@ -19,6 +19,8 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 
 本站仅旧端联系人的头像使用 SDK 的 `getContactAvatar`。按随包 `CONTACT-AVATAR-0.2.6.md` 在 `sdk` 配置部署方核准的 `avatarRedirectOrigin` 和 `avatarRedirectUserAgent`。工作台会自动读取本连接已核实可见的旧端单聊联系人头像。已映射人员沿用 Zulip 头像。群标题、群成员和文件下载按各自合同处理。
 
+本站单聊列表可能返回以逗号连接两个人员编号的会话 ID。连接器保留原会话 ID，用已核验的当前账号识别另一端，将对端人员编号传给 SDK 的目录取图入口。
+
 仅在获准的 HTTP＋WS 内网试点中，设置固定的 HTTP `baseUrl`、完整的 WS `xmppUrl`、`allowInsecureHttp: true`、`allowInsecureWs: true` 和 `passwordLoginMode: "native"`。SDK 会比对下发消息入口和固定地址。该链路无 TLS，试点配置使用隔离环境和获准账号。
 
 站点模块仅在连接进程内加载，按当前租户的实际响应投影所需字段。OA 账号密码由服务端在用户连接时从本人绑定读取，配置与模块中无需填写账号密码。
