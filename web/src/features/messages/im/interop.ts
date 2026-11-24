@@ -47,7 +47,7 @@ export function channelFor(
   const newIncoming = [...newMessages].reverse().find((message) => message.sender_id !== state.selfId);
   const oldIncoming = [...oldMessages].reverse().find((message) => !message.outgoing);
   const newTime = newIncoming ? newIncoming.timestamp * 1000 : null;
-  const oldTime = oldIncoming ? oldIncoming.timestamp ?? (oldIncoming.live ? oldIncoming.receivedAt : null) : null;
+  const oldTime = oldIncoming?.timestamp ?? null;
   if (oldIncoming && oldTime === null) return null;
   if (newTime !== null && oldTime !== null) {
     if (newTime === oldTime) return null;
@@ -61,7 +61,7 @@ export function channelFor(
   const lastNew = newMessages.at(-1);
   const lastOld = oldMessages.at(-1);
   if (!lastOld) return lastNew ? 'new' : 'old';
-  const lastOldTime = lastOld.timestamp ?? (lastOld.live ? lastOld.receivedAt : null);
+  const lastOldTime = lastOld.timestamp;
   if (!lastNew) return 'old';
   if (lastOldTime === null || lastNew.timestamp * 1000 === lastOldTime) return null;
   return lastNew.timestamp * 1000 > lastOldTime ? 'new' : 'old';

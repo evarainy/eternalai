@@ -167,7 +167,7 @@ class Connection {
     this.merge = new MessageMergeIndex({ sourceKey: 'emobile', accountKey: prepared.messageUserId });
     this.unlisten = this.client.onMessage((message) => {
       if (this.phase !== 'ready' || !this.bound() || message.accountId !== this.proof.messageUserId) return;
-      const item = this.project(message, true);
+      const item = this.project(message);
       if (!item) return;
       const key = this.targetKey(item.targetId, item.isGroup);
       if (!this.targets.has(key)) {
@@ -225,7 +225,7 @@ class Connection {
     });
   }
 
-  project(message, live = false) {
+  project(message) {
     if (!message.conversationId || !['text', 'business', 'unsupported-private'].includes(message.kind)) return null;
     const item = this.merge.observe(message);
     const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
@@ -236,7 +236,7 @@ class Connection {
       aliases: message.idAliases ?? [],
       mergedKeys: item.mergedKeys.map(opaque),
       targetId: message.conversationId, isGroup: Boolean(message.isGroup),
-      senderId: message.senderId ?? null, outgoing: message.direction === 'outgoing', live,
+      senderId: message.senderId ?? null, outgoing: message.direction === 'outgoing',
       timestamp: time ?? null, receivedAt: Date.now(),
       text: message.kind === 'text' && typeof message.content === 'string' ? message.content : null,
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
