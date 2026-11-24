@@ -47,6 +47,7 @@ export function MessageItem(props: {
     : mine && item && avatarPath === '/api/v1/me/avatar'
       ? { kind: 'person' as const, userId: state.selfId, bot: false, text: '我', tone: 'c2' as const, url: avatarPath }
       : mapped ?? oldAvatar(mine ? '我' : sender);
+  const legacyContact = !mine && legacy && item?.senderId === legacy.target.targetId ? legacy.target : undefined;
   const topic = native?.topic ?? null;
   const dept = message && !mine ? userDept(state, message.sender_id) : null;
   const reactions = message ? groupReactions(message, state.selfId) : [];
@@ -82,7 +83,7 @@ export function MessageItem(props: {
       {selecting ? (
         <span aria-hidden="true" className={styles.check} data-checked={selected ? 'true' : 'false'} />
       ) : null}
-      {mine || selecting || !message ? <Avatar avatar={avatar} size={36} own={item !== undefined && mine} /> : (
+      {mine || selecting || !message ? <Avatar avatar={avatar} legacy={legacyContact} size={36} own={item !== undefined && mine} /> : (
         <ProfileCard userId={message.sender_id}>
           <button aria-label={`${sender}的资料`} className={styles.avatarButton} type="button">
             <Avatar avatar={avatar} size={36} />

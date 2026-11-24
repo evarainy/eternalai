@@ -140,7 +140,7 @@ export function ChatPane() {
   const agentRetry = single?.bot === true && ownAgents.failed;
   const identity = (
     <>
-      <Avatar avatar={avatar} />
+      <Avatar avatar={avatar} legacy={old} />
       <div className={styles.titleBlock}>
         <h2 className={styles.title}>{title}{multiTopic ? <span className={styles.tag}>多话题</span> : null}</h2>
         {sub}

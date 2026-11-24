@@ -81,7 +81,7 @@ export function ConversationList() {
                 onClick={() => selectWorkspaceRow(row)}
                 type="button"
               >
-                <Avatar avatar={avatar} presence={presence} />
+                <Avatar avatar={avatar} legacy={target} presence={presence} />
                 <span className={styles.main}>
                   <span className={styles.line1}>
                     <span className={styles.name}>{row.title}</span>

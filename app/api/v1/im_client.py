@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+from base64 import b64decode
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack
 from typing import Annotated, Any, Literal
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
@@ -315,6 +316,27 @@ def make_router(
         return await proxy(request, principal, "file")
 
     if emobile is not None:
+        @router.get("/emobile/avatar", response_model=None, include_in_schema=False)
+        async def emobile_avatar(
+            request: Request,
+            target_id: Annotated[str, Query(min_length=1, max_length=256)],
+            generation: Annotated[str, Query(min_length=1, max_length=64)],
+            principal: Principal = Depends(require_principal),
+        ) -> Response:
+            raw_path = request.scope.get("raw_path")
+            if request.method != "GET" or raw_path != b"/api/v1/im-client/emobile/avatar":
+                raise _denied()
+            result = await emobile.execute(
+                principal, "avatar", targetId=target_id, generation=generation,
+            )
+            avatar = result["avatar"]
+            if avatar is None:
+                raise IMClientError("EMOBILE_AVATAR_NOT_FOUND", 404, "No contact avatar.")
+            return Response(
+                content=b64decode(avatar["data"], validate=True), media_type=avatar["mimeType"],
+                headers={"X-Content-Type-Options": "nosniff"},
+            )
+
         @router.api_route("/emobile", methods=_METHODS, response_model=None)
         async def emobile_request(
             request: Request, principal: Principal = Depends(require_principal),

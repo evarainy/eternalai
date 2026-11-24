@@ -64,7 +64,7 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 
 | 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
 |---|---|---|---|---|---|
-| 仅旧端人员的真人头像 | SDK 补充合同已定位 `avatar.media_id`，本站响应和认证取件待核实 | 无 | `P3-EMOBILE-BROWSER-MEDIA-001` 的认证取件合同到位后 | 已知有照片且当前人有权的仅旧端联系人，其照片在原头像位实际解码 | 2026-11-24 SDK 0.2.3 补充交接 |
+| 仅旧端人员的真人头像 | SDK 0.2.6 已实测指定联系人认证取图与本机解码，工作台头像位待现场验收 | 无 | `P3-EMOBILE-UNIFIED-CHAT-001` 的试点联系人配置到位后 | 已知有照片且当前人有权的仅旧端联系人，其照片在原头像位实际解码 | SDK 0.2.6 外层验收记录，工作台接线见[内网试点连接进程](../../scripts/emobile/README.md) |
 | E-Mobile 验证码入口 | 后端保留挑战，现有本人认证入口未接同一次挑战的提交 | 无 | 出现要求验证码的已授权试点时 | 本人在已有认证入口完成同一次挑战并回到工作台收发 | [内网试点连接进程](../../scripts/emobile/README.md) |
 
 ### 聊天总览绑定提示 `P2-OA-OVERVIEW-BINDING-HINT-001`（2026-11-20，PR #303）

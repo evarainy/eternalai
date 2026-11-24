@@ -54,6 +54,7 @@ class Connection {
   waiters = new Set();
   targets = new Map();
   senderNames = new Map();
+  avatarRequests = new Map();
   replyTargets = new Map();
   disposed = false;
   challenge = null;
@@ -96,6 +97,7 @@ class Connection {
     this.proof = null;
     this.events = [];
     this.senderNames.clear();
+    this.avatarRequests.clear();
     this.replyTargets.clear();
     this.wake();
   }
@@ -261,6 +263,7 @@ class Connection {
   remember(items) {
     return items.map(({ targetId, isGroup, title, personKey, timestamp }) => {
       const item = { targetId, isGroup, title, personKey, timestamp };
+      if (!isGroup && this.config.avatarContacts.has(targetId)) item.avatarGeneration = this.generation;
       this.targets.set(this.targetKey(targetId, isGroup), item);
       return item;
     });
@@ -334,7 +337,25 @@ class Connection {
       if (generation !== this.generation || this.phase !== 'ready') return { ...this.state(), gap: true, events: [] };
       return { ...this.state(), sequence, gap: gap(), events: gap() ? [] : events };
     }
-    if (op === 'conversations') {
+    if (op === 'avatar') {
+      const { targetId } = request;
+      const target = this.targets.get(this.targetKey(targetId, false));
+      if (request.generation !== generation || target?.avatarGeneration !== generation) {
+        throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+      }
+      let pending = this.avatarRequests.get(targetId);
+      if (!pending) {
+        pending = this.client.getContactAvatar({ id: targetId }).finally(() => {
+          if (this.avatarRequests.get(targetId) === pending) this.avatarRequests.delete(targetId);
+        });
+        this.avatarRequests.set(targetId, pending);
+      }
+      const image = await pending;
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+      console.info('im stage=avatar source=emobile result=%s', image ? 'read' : 'absent');
+      result = { avatar: image && { mimeType: image.mimeType, data: Buffer.from(image.bytes).toString('base64') } };
+    } else if (op === 'conversations') {
       const raw = request.cursor === undefined ? await this.client.conversations()
         : await this.client.conversationPage({ lasttime: request.cursor });
       this.requireReady();
@@ -437,6 +458,11 @@ function advancing(next, previous) {
 }
 
 export function connector(config, site) {
+  const contacts = config.avatarContacts ?? [];
+  if (!Array.isArray(contacts) || contacts.some(id => typeof id !== 'string' || !id)) {
+    throw new InteropError('EMOBILE_CONFIGURATION_REQUIRED');
+  }
+  const connectionConfig = { ...config, avatarContacts: new Set(contacts) };
   const connections = new Map();
   const idle = { phase: 'idle', connection: null, generation: null, sequence: 0, code: null };
   return createServer(async (request, response) => {
@@ -458,7 +484,7 @@ export function connector(config, site) {
       } else if (op === 'start' || op === 'restart') {
         if ((!session || session.disposed || op === 'restart' && !session.busy) && expiresAt > Date.now()) {
           session?.expire();
-          const next = new Connection(config, site, expiresAt, () => {
+          const next = new Connection(connectionConfig, site, expiresAt, () => {
             connections.delete(scope);
             next.expire();
           }, session?.connection);
