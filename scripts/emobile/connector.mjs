@@ -261,7 +261,7 @@ class Connection {
     return JSON.stringify([isGroup, targetId]);
   }
 
-  avatarContactId(targetId) {
+  directPeerId(targetId) {
     if (!targetId.includes(',')) return targetId;
     const pair = /^(\d+),(\d+)$/u.exec(targetId);
     if (!pair) return null;
@@ -273,7 +273,7 @@ class Connection {
   remember(items) {
     return items.map(({ targetId, isGroup, title, personKey, timestamp }) => {
       const item = { targetId, isGroup, title, personKey, timestamp };
-      const avatarContactId = isGroup ? null : this.avatarContactId(targetId);
+      const avatarContactId = isGroup ? null : this.directPeerId(targetId);
       if (avatarContactId) item.avatarGeneration = this.generation;
       this.targets.set(this.targetKey(targetId, isGroup), { ...item, avatarContactId });
       return item;
@@ -298,7 +298,7 @@ class Connection {
       aliases: message.idAliases ?? [],
       mergedKeys: item.mergedKeys.map(opaque),
       targetId, isGroup, senderId, outgoing,
-      senderIsPeer: !isGroup && !outgoing && senderId !== null && senderId === this.avatarContactId(targetId),
+      senderIsPeer: !isGroup && !outgoing && senderId !== null && senderId === this.directPeerId(targetId),
       timestamp: time ?? null, receivedAt: Date.now(),
       text: message.kind === 'text' && typeof message.content === 'string' ? message.content : null,
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
@@ -434,7 +434,9 @@ class Connection {
         result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
         const pageSize = 20;
-        const raw = await this.client.history({ targetId, isGroup, lastTime: request.cursor, pageSize });
+        const historyTargetId = isGroup ? targetId : this.directPeerId(targetId);
+        if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+        const raw = await this.client.history({ targetId: historyTargetId, isGroup, lastTime: request.cursor, pageSize });
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
         const identity = this.client.messageIdentity();
@@ -453,8 +455,8 @@ class Connection {
           : await this.nameGroupSenders(projected);
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
-        console.info('im stage=%s source=emobile result=read items=%d empty_extra=%d omitted=%d',
-          op, items.length, page.emptyExtras, page.omitted);
+        console.info('im stage=%s source=emobile result=read items=%d empty_extra=%d omitted=%d target=%s',
+          op, items.length, page.emptyExtras, page.omitted, isGroup ? 'group' : historyTargetId === targetId ? 'direct' : 'pair');
         result = {
           items,
           omitted: page.omitted,
