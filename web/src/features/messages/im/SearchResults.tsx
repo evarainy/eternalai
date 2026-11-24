@@ -66,13 +66,14 @@ function Section({ title, children, onMore }: { title: string; children: ReactNo
   );
 }
 
-function DirectoryHit({ avatar, name, meta, presence, onClick }: {
+function DirectoryHit({ avatar, legacy, name, meta, presence, onClick }: {
   avatar: ConversationAvatar; name: ReactNode; meta?: ReactNode;
+  legacy?: OldTarget;
   presence?: PresenceState | null; onClick: () => void;
 }) {
   return <li>
     <button className={styles.hit} onClick={onClick} type="button">
-      <Avatar avatar={avatar} presence={presence} size={36} />
+      <Avatar avatar={avatar} legacy={legacy} presence={presence} size={36} />
       <span className={styles.main}>
         <span className={styles.name}>{name}</span>
         {meta ? <span className={styles.meta}>{meta}</span> : null}
@@ -210,6 +211,7 @@ export function SearchResults({ query }: { query: string }) {
     const id = pairedUser(target, old.targets, state);
     return <DirectoryHit key={targetKey(target)}
       avatar={id === null ? oldAvatar(target.title, target.isGroup) : personAvatar(state, id)}
+      legacy={target}
       name={<Highlight text={target.title} words={words} />} onClick={() => selectOld(target, id)} />;
   };
   const all = tab === 'all';

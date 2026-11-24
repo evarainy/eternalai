@@ -206,6 +206,7 @@ class Connection {
     }
     if (this.disposed) return this.state();
     this.generation = randomUUID();
+    this.targets.clear();
     this.sequence = 0;
     this.merge = new MessageMergeIndex({ sourceKey: 'emobile', accountKey: prepared.messageUserId });
     this.unlisten = this.client.onMessage((message) => {
