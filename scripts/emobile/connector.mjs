@@ -14,6 +14,7 @@ class Connection {
   events = [];
   waiters = new Set();
   targets = new Map();
+  senderNames = new Map();
   disposed = false;
   challenge = null;
   proof = null;
@@ -54,6 +55,7 @@ class Connection {
     this.unlisten = this.unstatus = null;
     this.proof = null;
     this.events = [];
+    this.senderNames.clear();
     this.wake();
   }
 
@@ -165,7 +167,7 @@ class Connection {
     this.merge = new MessageMergeIndex({ sourceKey: 'emobile', accountKey: prepared.messageUserId });
     this.unlisten = this.client.onMessage((message) => {
       if (this.phase !== 'ready' || !this.bound() || message.accountId !== this.proof.messageUserId) return;
-      const item = this.project(message);
+      const item = this.project(message, true);
       if (!item) return;
       const key = this.targetKey(item.targetId, item.isGroup);
       if (!this.targets.has(key)) {
@@ -223,7 +225,7 @@ class Connection {
     });
   }
 
-  project(message) {
+  project(message, live = false) {
     if (!message.conversationId || !['text', 'business', 'unsupported-private'].includes(message.kind)) return null;
     const item = this.merge.observe(message);
     const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
@@ -234,11 +236,30 @@ class Connection {
       aliases: message.idAliases ?? [],
       mergedKeys: item.mergedKeys.map(opaque),
       targetId: message.conversationId, isGroup: Boolean(message.isGroup),
-      senderId: message.senderId ?? null, outgoing: message.direction === 'outgoing',
+      senderId: message.senderId ?? null, outgoing: message.direction === 'outgoing', live,
       timestamp: time ?? null, receivedAt: Date.now(),
       text: message.kind === 'text' && typeof message.content === 'string' ? message.content : null,
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
     };
+  }
+
+  async nameGroupSenders(items) {
+    return Promise.all(items.map(async (item) => {
+      if (!item.isGroup || item.outgoing || !item.senderId) return item;
+      let name = this.senderNames.get(item.senderId);
+      if (!name) {
+        name = this.site.target(this.client, { targetId: item.senderId, isGroup: false }, this.owner.tenantId)
+          .then((person) => person?.title || null)
+          .catch((error) => {
+            if (!(error instanceof InteropError)) throw error;
+            console.info('im stage=%s source=emobile result=failed code=%s', 'group_sender_name', error.code);
+            return null;
+          });
+        this.senderNames.set(item.senderId, name);
+      }
+      const senderName = await name;
+      return senderName ? { ...item, senderName } : item;
+    }));
   }
 
   async read(op, request, signal) {
@@ -262,8 +283,12 @@ class Connection {
           signal.addEventListener('abort', finish, { once: true });
         });
       }
-      return { ...this.state(), gap: gap(), events: gap() || this.phase !== 'ready' ? [] : this.events
-        .filter(event => event.sequence > request.sequence).map(event => event.item) };
+      const sequence = this.sequence;
+      const items = gap() || this.phase !== 'ready' ? [] : this.events
+        .filter(event => event.sequence > request.sequence).map(event => event.item);
+      const events = await this.nameGroupSenders(items);
+      if (generation !== this.generation || this.phase !== 'ready') return { ...this.state(), gap: true, events: [] };
+      return { ...this.state(), sequence, gap: gap(), events: gap() ? [] : events };
     }
     if (op === 'conversations') {
       const raw = request.cursor === undefined ? await this.client.conversations()
@@ -299,8 +324,11 @@ class Connection {
           ? await this.site.historyFacts(this.client, { targetId, isGroup }, page) : null;
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        const items = await this.nameGroupSenders(page.items.map(item => this.project(item)).filter(Boolean));
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
         result = {
-          items: page.items.map(item => this.project(item)).filter(Boolean),
+          items,
           nextCursor: advancing(page.nextCursor, request.cursor),
           emptyConfirmed: page.items.length === 0 && facts?.emptyConfirmed === true,
           coversFrom: facts?.coversFrom ?? null,

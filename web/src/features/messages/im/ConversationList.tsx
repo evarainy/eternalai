@@ -83,39 +83,24 @@ export function ConversationList() {
     body = (
       <ul className={styles.rows}>
         {visible.map((row) => {
-          if (row.origin === 'old') {
-            const peer = pairedUser(row.target, old.targets, state);
-            return <li key={row.key}>
-              <button aria-current={old.selected === row.key ? 'true' : undefined} className={styles.row}
-                onClick={() => selectOld(row.target, peer)} type="button">
-                <Avatar avatar={oldAvatar(row.title)} />
-                <span className={styles.main}>
-                  <span className={styles.line1}>
-                    <span className={styles.name}>{row.title}</span>
-                    <small>{peer === null ? '旧端' : '新 / 旧'}</small>
-                    {row.time ? <span className={styles.time}>{row.time}</span> : null}
-                  </span>
-                  <span className={styles.summary}>{row.summary}</span>
-                </span>
-              </button>
-            </li>;
-          }
-          const conversation = state.conversations[row.key]!;
-          const avatar = conversationAvatar(state, conversation);
+          const legacy = row.origin === 'old' ? row : null;
+          const peer = legacy ? pairedUser(legacy.target, old.targets, state) : null;
+          const conversation = row.origin === 'new' ? state.conversations[row.key] : undefined;
+          const avatar = conversation ? conversationAvatar(state, conversation) : oldAvatar(row.title);
           const presence = avatar.kind === 'person' && !avatar.bot ? userPresence(state, avatar.userId) : null;
           return (
             <li key={row.key}>
               <button
-                aria-current={!old.selected && state.selected === row.key ? 'true' : undefined}
+                aria-current={(old.selected ?? state.selected) === row.key ? 'true' : undefined}
                 className={styles.row}
-                onClick={() => selectNew(row.key)}
+                onClick={() => row.origin === 'old' ? selectOld(row.target, peer) : selectNew(row.key)}
                 type="button"
               >
                 <Avatar avatar={avatar} presence={presence} />
                 <span className={styles.main}>
                   <span className={styles.line1}>
                     <span className={styles.name}>{row.title}</span>
-                    <small>{row.legacy ? '新 / 旧' : '新端'}</small>
+                    <small>{row.origin === 'old' ? (peer === null ? '旧端' : '新 / 旧') : row.legacy ? '新 / 旧' : '新端'}</small>
                     {row.time ? <span className={styles.time}>{row.time}</span> : null}
                   </span>
                   <span className={styles.line2}>

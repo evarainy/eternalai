@@ -4,11 +4,10 @@ import { PersonalAgentPanel } from '../PersonalAgentPanel';
 import { Icon } from '../../../shared/ui/Icon';
 import { loadStreamTopics, setTopicFilter, useImStore } from '../zulip/imStore';
 import { loadOldHistory, targetKey, useEMobile } from '../emobile/store';
-import type { OldMessage } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { ChatSearch } from './ChatSearch';
 import { useComposerBridge } from './composerStore';
-import { Composer, OldComposer } from './Composer';
+import { Composer } from './Composer';
 import type { TopicSetting } from './Composer';
 import { GroupDrawer } from './GroupDrawer';
 import { useOwnAgentBots } from './ownAgents';
@@ -33,18 +32,11 @@ export function ChatPane() {
   const key = oldState.selected ? null : state.selected;
   const old = oldState.selected ? oldState.targets[oldState.selected] : pairedOld(key, oldState.targets, state);
   const oldKey = old ? targetKey(old) : null;
-  const [reply, setReply] = useState<{ key: string; text: string; nonce: number } | null>(null);
-  const activeReply = reply && reply.key === oldKey ? reply : null;
-  const replyOld = (item: OldMessage) => {
-    if (item.text === null) return;
-    setReply({ key: targetKey(item), text: item.text.split('\n').map((line) => '> ' + line).join('\n'), nonce: Date.now() });
-  };
   useEffect(() => {
     useEMobile.setState({ activeTarget: oldKey });
     if (oldKey && !useEMobile.getState().histories[oldKey]?.loaded) void loadOldHistory(oldKey, false);
     return () => useEMobile.setState({ activeTarget: null });
   }, [oldKey, oldState.status.phase]);
-  useEffect(() => setReply(null), [oldKey, oldState.clearEpoch]);
   const [searching, setSearching] = useState(false);
   const [panel, setPanel] = useState<'group' | 'agent' | null>(null);
   const ownAgents = useOwnAgentBots();
@@ -58,7 +50,7 @@ export function ChatPane() {
     setPanel(null);
     useComposerBridge.getState().reset();
     if (useSelection.getState().key !== key) useSelection.getState().clear();
-  }, [key]);
+  }, [key, oldKey, oldState.clearEpoch]);
 
   // Ctrl+F（ImWorkspace 只在焦点处于 IM 区时转发）与输入框工具栏的「聊天记录」。
   useEffect(() => {
@@ -107,24 +99,12 @@ export function ChatPane() {
   const topicSetting: TopicSetting | undefined = needTopic
     ? { names: topics.filter((topic) => topic !== ''), filter: filterTopic, latest: latestTopic, note: topicNote }
     : undefined;
-  if ((!key || !conversation) && old) {
-    return <>
-      <header className={styles.head}>
-        <Avatar avatar={oldAvatar(old.title)} />
-        <h2 className={styles.title}>{old.title}<span className={styles.tag}>旧端</span></h2>
-      </header>
-      <div className={styles.messageArea}>
-        <MessageList conversationKey={null} messageWindow={undefined} old={old} reply={replyOld} state={state} />
-      </div>
-      <OldComposer key={`${oldKey}/${oldState.clearEpoch}`} target={old} enterSends={state.enterSends} reply={activeReply} />
-    </>;
-  }
-  if (!key || !conversation) {
+  if (!conversation && !old) {
     return <div className={styles.empty}>{state.phase === 'ready' ? '选择左侧的会话开始聊天' : ''}</div>;
   }
 
-  const title = conversationTitle(state, conversation);
-  const avatar = conversationAvatar(state, conversation);
+  const title = conversation ? conversationTitle(state, conversation) : old?.title ?? '';
+  const avatar = conversation ? conversationAvatar(state, conversation) : oldAvatar(title);
   const single = avatar.kind === 'person' ? avatar : null;
   let sub;
   if (single && !single.bot) {
@@ -137,7 +117,7 @@ export function ChatPane() {
         {org ? <><span className={styles.divider} />{org}</> : null}
       </div>
     );
-  } else {
+  } else if (conversation) {
     const count = conversationMemberCount(state, conversation);
     sub = count === null ? null : <div className={styles.sub}>{count} 人</div>;
   }
@@ -150,7 +130,7 @@ export function ChatPane() {
     <>
       <Avatar avatar={avatar} />
       <div className={styles.titleBlock}>
-        <h2 className={styles.title}>{title}{multiTopic ? <span className={styles.tag}>多话题</span> : null}</h2>
+        <h2 className={styles.title}>{title}{!conversation && old ? <span className={styles.tag}>旧端</span> : null}{multiTopic ? <span className={styles.tag}>多话题</span> : null}</h2>
         {sub}
       </div>
     </>
@@ -163,7 +143,7 @@ export function ChatPane() {
           ? <ProfileCard userId={single.userId}><button className={styles.identity} type="button">{identity}</button></ProfileCard>
           : identity}
         <div className={styles.icons}>
-          {multiTopic ? (
+          {multiTopic && key ? (
             <Select
               aria-label="按话题筛选"
               className={styles.topicFilter}
@@ -178,7 +158,7 @@ export function ChatPane() {
               variant="filled"
             />
           ) : null}
-          <button aria-label="在会话内搜索" className={styles.iconButton} onClick={() => setSearching(true)} title="在会话内搜索（Ctrl+F）" type="button">
+          <button aria-label="在会话内搜索" className={styles.iconButton} disabled={!key} onClick={() => setSearching(true)} title="在会话内搜索（Ctrl+F）" type="button">
             <Icon name="search" size={19} />
           </button>
           <button
@@ -207,10 +187,10 @@ export function ChatPane() {
         </div>
       </header>
       <div className={styles.messageArea}>
-        {searching ? <ChatSearch conversationKey={key} onClose={() => setSearching(false)} /> : null}
-        <MessageList conversationKey={key} messageWindow={state.windows[key]} old={old} reply={replyOld} state={state} />
+        {searching && key ? <ChatSearch conversationKey={key} onClose={() => setSearching(false)} /> : null}
+        <MessageList conversationKey={key} messageWindow={key ? state.windows[key] : undefined} old={old} state={state} />
       </div>
-      {selecting
+      {selecting && key
         ? <SelectionBar conversationKey={key} />
         : (
           <Composer
@@ -221,12 +201,11 @@ export function ChatPane() {
             topic={topicSetting}
             interop={old && oldKey ? {
               target: old,
-              suggested: channelFor(oldKey, oldState, state, state.windows[key], true),
-              reply: activeReply,
+              suggested: key ? channelFor(oldKey, oldState, state, state.windows[key]) : 'old',
             } : undefined}
           />
         )}
-      {panel === 'group' && streamId !== null
+      {panel === 'group' && streamId !== null && key
         ? <GroupDrawer conversationKey={key} onClose={() => setPanel(null)} streamId={streamId} />
         : null}
       <Drawer destroyOnHidden onClose={() => setPanel(null)} open={panel === 'agent'} size="large" title="个人助手">

@@ -5,7 +5,7 @@ import type { ImState, MessageWindow } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import { loadOldHistory, targetKey, useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
-import { MessageItem, OldMessageItem } from './MessageItem';
+import { MessageItem } from './MessageItem';
 import { needsSeparator, separatorTime, streamTopicNames } from './viewModel';
 import styles from './ChatPane.module.css';
 
@@ -31,12 +31,11 @@ function foreground(): boolean {
  * 只有点「回到最新」或「N 条新消息」才主动滚到底，贴底时新消息跟随。翻看历史时显示「N 条新消息 ↓」，
  * 视口外（上方或下方）有未读 @ 时显示「有人@你」。消息进入可见区域且页面在前台时批量标为已读。
  */
-export function MessageList({ conversationKey, state, messageWindow, old, reply }: {
+export function MessageList({ conversationKey, state, messageWindow, old }: {
   conversationKey: ConversationKey | null;
   state: ImState;
   messageWindow: MessageWindow | undefined;
   old?: OldTarget;
-  reply?: (item: OldMessage) => void;
 }) {
   const oldKey = old ? targetKey(old) : '';
   const oldPage = useEMobile((legacy) => legacy.histories[oldKey]);
@@ -303,8 +302,8 @@ export function MessageList({ conversationKey, state, messageWindow, old, reply 
             {!oldReady ? '旧端未连接。' : !oldPage?.loaded ? '正在读取旧端消息…' : '当前没有加载到消息。'}
           </p> : null}
           {timeline.map((entry) => {
-            if (entry.source === 'old') return old && reply ? (
-              <OldMessageItem key={'old:' + entry.item.key} item={entry.item} target={old} reply={reply} />
+            if (entry.source === 'old') return old ? (
+              <MessageItem key={'old:' + entry.item.key} item={entry.item} target={old} state={state} />
             ) : null;
             const { message, index } = entry;
             if (!conversationKey) return null;

@@ -37,36 +37,22 @@ export function selectOld(target: OldTarget, userId: number | null) {
 }
 
 export function channelFor(
-  oldKey: string, old: ReturnType<typeof useEMobile.getState>, state: ImState,
-  window: MessageWindow | undefined, dual: boolean,
+  oldKey: string, old: ReturnType<typeof useEMobile.getState>, state: ImState, window: MessageWindow | undefined,
 ): Channel | null {
-  if (!dual) return 'old';
   const page = old.histories[oldKey];
-  if (old.status.phase !== 'ready' || state.phase !== 'ready' || state.offline
-    || !page?.loaded || page.failed || page.loading || !window?.foundNewest || window.status !== 'ready') return null;
-
-  const a = window.messages;
-  const b = page.messages.filter((message) => !message.pending);
-  if (a.length === 0 && window.foundOldest && b.length === 0 && page.emptyConfirmed) return 'old';
-  if (b.some((message) => message.timestamp === null)) return null;
-  const newIncoming = [...a].reverse().find((message) => message.sender_id !== state.selfId);
-  const oldIncoming = [...b].reverse().find((message) => !message.outgoing);
-  const newTime = newIncoming ? newIncoming.timestamp * 1000 : null;
-  const oldTime = oldIncoming?.timestamp ?? null;
-  const newStart = window.foundOldest ? 0 : (a[0]?.timestamp ?? Infinity) * 1000;
-  const oldStart = page.emptyConfirmed ? 0 : page.coversFrom;
-  if (newTime !== null || oldTime !== null) {
-    const newest = Math.max(newTime ?? -1, oldTime ?? -1);
-    if (oldStart === null || newStart > newest || oldStart > newest || newTime === oldTime) return null;
-    return newest === newTime ? 'new' : 'old';
+  if (!page?.loaded || !window?.foundNewest || window.status !== 'ready') return null;
+  const newMessages = window.messages;
+  const oldMessages = page.messages.filter((message) => !message.pending);
+  const newIncoming = [...newMessages].reverse().find((message) => message.sender_id !== state.selfId);
+  const oldIncoming = [...oldMessages].reverse().find((message) => !message.outgoing);
+  const latestNew = newIncoming ?? (oldIncoming ? undefined : newMessages.at(-1));
+  const latestOld = oldIncoming ?? (newIncoming ? undefined : oldMessages.at(-1));
+  if (latestNew && latestOld) {
+    const oldTime = latestOld.timestamp ?? (latestOld.live ? latestOld.receivedAt : null);
+    if (oldTime === null || latestNew.timestamp * 1000 === oldTime) return null;
+    return latestNew.timestamp * 1000 > oldTime ? 'new' : 'old';
   }
-  if (newStart !== 0 || oldStart !== 0) return null;
-  const lastNew = a[a.length - 1]?.timestamp;
-  const lastOld = b[b.length - 1]?.timestamp;
-  if (lastNew === undefined && lastOld != null) return 'old';
-  if (lastNew !== undefined && lastOld == null) return 'new';
-  if (lastNew !== undefined && lastOld != null && lastNew * 1000 !== lastOld) {
-    return lastNew * 1000 > lastOld ? 'new' : 'old';
-  }
-  return null;
+  if (latestNew) return 'new';
+  if (latestOld) return 'old';
+  return page.emptyConfirmed && window.foundOldest ? 'old' : null;
 }

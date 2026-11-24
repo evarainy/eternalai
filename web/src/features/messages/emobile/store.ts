@@ -21,6 +21,8 @@ export interface OldMessage {
   targetId: string;
   isGroup: boolean;
   senderId: string | null;
+  senderName?: string;
+  live?: boolean;
   outgoing: boolean;
   timestamp: number | null;
   receivedAt: number;

@@ -24,7 +24,7 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 - `matchesOwner(client, messageUserId, { username, tenantId, directoryUserId })` 返回布尔值。消息 ID 与查询键已证实一致的站点，用同一 SDK 实例的 `directory('user', { id: messageUserId })` 核对。编号体系不一致的站点用单位已有的权威对应。缺少唯一证明时返回 `false`。
 - `conversations(client, raw, tenantId)` 返回 `{ items, nextCursor }`，`contacts(client, raw, tenantId)` 返回 `items`。每项提供 `targetId`、`isGroup`、`title`、`timestamp`、`personKey`。时间为毫秒或 `null`。单聊的 `personKey` 是与工作台已验证绑定一致的目录人员键，缺少对应时为 `null`。群使用原 ID。会话游标按已经核实的服务端日期规则生成。
 - `messageTime(value)` 按站点证实的单位返回毫秒或 `null`。
-- `target(client, { targetId, isGroup }, tenantId)` 为首次来信中的原生路由读取当前人有权访问的联系人或群，返回同样的窄字段。资料不足时返回 `null`。
+- `target(client, { targetId, isGroup }, tenantId)` 为首次来信中的原生路由读取当前人有权访问的联系人或群，返回同样的窄字段。收到可见旧群的消息时，同一入口也按消息的发件人 ID 查询姓名，使用返回的 `title`。试点人员详情的 `base_user_id` 和 `userlist[].userid` 均匹配原 ID 时，使用 `userlist[].name`。资料不足时返回 `null`。
 - `historyFacts(client, target, page)` 返回 `{ emptyConfirmed, coversFrom }`。有对应的服务端证据时，分别确认指定会话无可见消息，或确认最新历史覆盖到某个毫秒时间。可证覆盖全部可见历史时填 `coversFrom: 0`。未确认时用 `false` / `null`。
 
 当前待现场确认有效消息账号与目录查询键的关系、本人和联系人的唯一对应字段、会话日期字段和指定联系人历史覆盖语义。部署时另行确认真实服务基址、获准私有制品源和试点对象。通过工作台 `/messages` 由授权用户本人完成连接、验证码、双向单聊、原群、翻页、双标签和换号验证。
