@@ -56,6 +56,7 @@ class Connection {
   senderNames = new Map();
   avatarRequests = new Map();
   replyTargets = new Map();
+  pairedSends = new Map();
   disposed = false;
   challenge = null;
   proof = null;
@@ -99,6 +100,7 @@ class Connection {
     this.senderNames.clear();
     this.avatarRequests.clear();
     this.replyTargets.clear();
+    this.pairedSends.clear();
     this.wake();
   }
 
@@ -211,7 +213,10 @@ class Connection {
     this.merge = new MessageMergeIndex({ sourceKey: 'emobile', accountKey: prepared.messageUserId });
     this.unlisten = this.client.onMessage((message) => {
       if (this.phase !== 'ready' || !this.bound() || message.accountId !== this.proof.messageUserId) return;
-      const item = this.project(message);
+      const sentPair = message.direction === 'outgoing' && !message.isGroup
+        ? message.idAliases.map((id) => this.pairedSends.get(JSON.stringify([message.conversationId, id]))).find(Boolean)
+        : undefined;
+      const item = this.project(sentPair ? { ...message, conversationId: sentPair } : message);
       if (!item) return;
       const key = this.targetKey(item.targetId, item.isGroup);
       if (!this.targets.has(key)) {
@@ -412,6 +417,10 @@ class Connection {
         if (op === 'send') {
           const { text, messageId } = request;
           result = { ...this.client.sendText({ targetId: sendTargetId, isGroup, text, messageId }), text };
+          if (sendTargetId !== targetId) {
+            this.pairedSends.set(JSON.stringify([sendTargetId, result.messageId]), targetId);
+            if (this.pairedSends.size > 10_000) this.pairedSends.delete(this.pairedSends.keys().next().value);
+          }
           console.info('im stage=send source=emobile result=queued code=-');
         } else {
           if (isGroup) {
@@ -426,6 +435,8 @@ class Connection {
           }
           this.requireReady();
           if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+          console.info('im stage=authorize_send source=emobile result=accepted target=%s',
+            isGroup ? 'group' : sendTargetId === targetId ? 'direct' : 'pair');
           result = {};
         }
       } else if (op === 'resolve') {
