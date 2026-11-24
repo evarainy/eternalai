@@ -407,9 +407,11 @@ class Connection {
         if (request.replyKey && this.replyTargets.get(request.replyKey) !== this.targetKey(targetId, isGroup)) {
           throw new InteropError('EMOBILE_REPLY_UNVERIFIED');
         }
+        const sendTargetId = isGroup ? targetId : this.directPeerId(targetId);
+        if (sendTargetId === null) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
         if (op === 'send') {
           const { text, messageId } = request;
-          result = { ...this.client.sendText({ targetId, isGroup, text, messageId }), text };
+          result = { ...this.client.sendText({ targetId: sendTargetId, isGroup, text, messageId }), text };
           console.info('im stage=send source=emobile result=queued code=-');
         } else {
           if (isGroup) {
@@ -417,10 +419,10 @@ class Connection {
               throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
             }
           } else {
-            const peer = await this.site.target(this.client, { targetId, isGroup }, this.owner.tenantId);
-            if (peer?.targetId !== targetId || peer.isGroup) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
-            const nativeTextAllowed = this.site.nativeDirectTextAllowed?.(this.owner, targetId) === true;
-            if (!nativeTextAllowed) await this.client.directory('chatRight', { id: targetId });
+            const peer = await this.site.target(this.client, { targetId: sendTargetId, isGroup }, this.owner.tenantId);
+            if (peer?.targetId !== sendTargetId || peer.isGroup) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+            const nativeTextAllowed = this.site.nativeDirectTextAllowed?.(this.owner, sendTargetId) === true;
+            if (!nativeTextAllowed) await this.client.directory('chatRight', { id: sendTargetId });
           }
           this.requireReady();
           if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
