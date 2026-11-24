@@ -53,9 +53,16 @@ interface History {
   coversFrom: number | null;
 }
 
+interface DraftSend {
+  id: string;
+  text: string;
+  phase: 'sending' | 'queued' | 'unconfirmed';
+}
+
 interface State {
   status: Status;
   probed: boolean;
+  draftSends: Record<string, DraftSend>;
   targets: Record<string, OldTarget>;
   histories: Record<string, History>;
   cursor: Cursor | null;
@@ -70,7 +77,7 @@ interface State {
 const DISABLED: Status = { phase: 'disabled', connection: null, generation: null, sequence: 0, code: null };
 const EMPTY = {
   status: DISABLED, probed: false, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
-  image: null, listFailed: false, listLoading: false,
+  image: null, listFailed: false, listLoading: false, draftSends: {},
 };
 const WINDOW: History = {
   messages: [], cursor: null, loaded: false, loading: false, failed: false,
@@ -78,6 +85,16 @@ const WINDOW: History = {
 };
 
 export const useEMobile = create<State>()(() => ({ ...EMPTY, clearEpoch: 0 }));
+export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['phase']) {
+  useEMobile.setState(({ draftSends }) => {
+    const current = draftSends[key];
+    if (current?.id !== id) return {};
+    const next = { ...draftSends };
+    if (phase) next[key] = { ...current, phase };
+    else delete next[key];
+    return { draftSends: next };
+  });
+}
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
 let identity: AbortController | null = null;
 let receiver: AbortController | null = null;
@@ -133,7 +150,7 @@ export function startEMobileLifecycle(): () => void {
 
 function applyStatus(status: Status) {
   const previous = useEMobile.getState().status;
-  if (status.phase === 'unbound' || (previous.connection && status.connection !== previous.connection)
+  if ((previous.connection && status.connection !== previous.connection)
     || (previous.bindingEpoch && status.bindingEpoch !== previous.bindingEpoch)) clear();
   useEMobile.setState({ status, probed: true });
 }

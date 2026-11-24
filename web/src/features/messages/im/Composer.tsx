@@ -3,7 +3,7 @@ import type { ClipboardEvent, DragEvent, KeyboardEvent, PointerEvent, ReactNode 
 import { AutoComplete, Dropdown, Popover } from 'antd';
 import { ApiError } from '../../../api/mutator';
 import { Icon } from '../../../shared/ui/Icon';
-import { sendOld, targetKey, useEMobile } from '../emobile/store';
+import { sendOld, settleOldDraftSend, targetKey, useEMobile } from '../emobile/store';
 import type { Channel, OldTarget } from '../emobile/store';
 import { COMPOSER_HEIGHT, clampComposerHeight, readImPrefs, writeImPrefs } from '../zulip/imPrefs';
 import { currentDraftSlot, draftBusy, requestDraftSave, switchDraftSlot } from '../zulip/draftSync';
@@ -24,7 +24,6 @@ const interopDrafts = new Map<string, string>();
 const interopChannels = new Map<string, Channel | null>();
 const interopReplies = new Map<string, string>();
 const interopRoutes = new Map<string, Promise<InteropRoute>>();
-const unconfirmedOld = new Map<string, string>();
 const draftKey = (key: string, channel: Channel | null | undefined) => JSON.stringify([key, channel ?? null]);
 useEMobile.subscribe((state, previous) => {
   if (state.clearEpoch !== previous.clearEpoch) {
@@ -32,7 +31,6 @@ useEMobile.subscribe((state, previous) => {
     interopChannels.clear();
     interopReplies.clear();
     interopRoutes.clear();
-    unconfirmedOld.clear();
   }
 });
 
@@ -113,6 +111,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const draftEpoch = useRef(oldEpoch);
   const oldKey = interop?.target ? targetKey(interop.target) : null;
   const memoryKey = interop ? conversationKey ?? oldKey : null;
+  const oldSubmission = useEMobile((current) => memoryKey ? current.draftSends[memoryKey] : undefined);
   const localDraft = memoryKey !== null;
   const slot = useRef<DraftSlot | null>(conversationKey ? currentDraftSlot(conversationKey) : null);
   const replyKey = useRef(memoryKey ? interopReplies.get(memoryKey) : undefined);
@@ -168,6 +167,17 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     if (value) interopDrafts.set(key, value);
     else interopDrafts.delete(key);
   };
+
+  useEffect(() => {
+    if (!memoryKey || oldSubmission?.phase !== 'queued' || editing) return;
+    if (latestText.current === oldSubmission.text) {
+      latestText.current = '';
+      replyKey.current = undefined;
+      setText('');
+      setPinned(undefined);
+    }
+    settleOldDraftSend(memoryKey, oldSubmission.id);
+  }, [memoryKey, oldSubmission, editing]);
 
   const startRoute = (): Channel | null => {
     if (!interop || !memoryKey) return null;
@@ -281,6 +291,18 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const persistRef = useRef(persistDraft);
   persistRef.current = persistDraft;
 
+  useEffect(() => {
+    if (localDraft || !conversationKey || !checkingSlotDraft.current) return;
+    checkingSlotDraft.current = false;
+    const value = beforeEdit.current ?? latestText.current;
+    if (value) unsent.set(conversationKey, value);
+    interopDrafts.delete(draftKey(conversationKey, null));
+    interopChannels.delete(conversationKey);
+    interopRoutes.delete(conversationKey);
+    setPinned(undefined);
+    if (value) idleTimer.current = window.setTimeout(() => persistRef.current(), DRAFT_IDLE_MS);
+  }, [conversationKey, localDraft]);
+
   /** 改发送话题：记到当前草稿位，有正文时停顿后随草稿保存。`byUser` 为本人修改，之后不再自动跟随。 */
   const changeTopic = (value: string, byUser: boolean) => {
     if (byUser) topicTouched.current = true;
@@ -390,7 +412,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         rememberReply(undefined);
         if (memoryKey) {
           interopRoutes.delete(memoryKey);
-          unconfirmedOld.delete(memoryKey);
+          if (oldSubmission?.phase === 'unconfirmed') settleOldDraftSend(memoryKey, oldSubmission.id);
         }
       }
       draftSyncAllowed.current = source === 'new';
@@ -517,8 +539,11 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const submit = async () => {
     const content = text.trim();
     if (busy || unavailable || (!content && attachments.length === 0)) return;
-    if (!editing && memoryKey && unconfirmedOld.has(memoryKey)) {
-      setError('发送结果待确认，请先查看旧端消息记录。');
+    const pendingOld = memoryKey ? useEMobile.getState().draftSends[memoryKey] : undefined;
+    if (!editing && pendingOld) {
+      if (pendingOld.phase === 'unconfirmed') {
+        setError('发送结果待确认。请先核对旧端记录，清空草稿后可开始新消息。');
+      }
       return;
     }
     if (!editing && topicSetting && !topic.trim()) {
@@ -550,31 +575,33 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
           return;
         }
         const target = route?.target ?? interop?.target;
-        if (!target || oldPhase !== 'ready' || draftEpoch.current !== oldEpoch
+        if (!target || !memoryKey || oldPhase !== 'ready' || draftEpoch.current !== oldEpoch
           || useEMobile.getState().clearEpoch !== oldEpoch) {
           setError(oldPhase === 'captcha' ? '旧端要求本人完成验证码，草稿已保留。' : '暂时无法确认旧端收件人或连接，草稿已保留。');
           return;
         }
         const messageId = crypto.randomUUID().replaceAll('-', '');
+        const { draftSends } = useEMobile.getState();
+        if (draftSends[memoryKey]) return;
+        useEMobile.setState({ draftSends: {
+          ...draftSends, [memoryKey]: { id: messageId, phase: 'sending', text: sentText },
+        } });
         try {
           await sendOld(target, body, messageId, replyKey.current);
         } catch (failure) {
-          if (failure instanceof ApiError && failure.code === 'EMOBILE_SEND_UNCONFIRMED'
-            && memoryKey && useEMobile.getState().clearEpoch === oldEpoch) unconfirmedOld.set(memoryKey, messageId);
+          settleOldDraftSend(memoryKey, messageId,
+            failure instanceof ApiError && failure.code === 'EMOBILE_SEND_UNCONFIRMED' ? 'unconfirmed' : undefined);
           throw failure;
         }
-        rememberReply(undefined);
-        if (latestText.current === sentText) {
-          setText('');
-          latestText.current = '';
-          setPinned(undefined);
-          if (memoryKey) {
-            interopChannels.delete(memoryKey);
-            interopRoutes.delete(memoryKey);
-          }
+        if (useEMobile.getState().draftSends[memoryKey]?.id !== messageId) return;
+        interopReplies.delete(memoryKey);
+        if (interopDrafts.get(draftKey(memoryKey, 'old')) === sentText) {
+          interopChannels.delete(memoryKey);
+          interopRoutes.delete(memoryKey);
           saveInMemory('', 'old');
           saveInMemory('', null);
         }
+        settleOldDraftSend(memoryKey, messageId, 'queued');
         return;
       }
       if (!conversationKey) return;
@@ -889,7 +916,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         {error ? <span className={styles.error} role="alert">{error}</span> : null}
         {!error && draftStatus ? <span className={styles.draftStatus}>草稿{DRAFT_LABEL[draftStatus]}</span> : null}
         <span className={styles.hint}>{enterSends ? 'Enter 发送 · Shift + Enter 换行' : 'Ctrl + Enter 发送 · Enter 换行'}</span>
-        <button className={styles.send} disabled={busy || unavailable || (text.trim() === '' && attachments.length === 0)} onClick={() => void submit()} type="button">
+        <button className={styles.send} disabled={busy || (!editing && oldSubmission?.phase === 'sending') || unavailable || (text.trim() === '' && attachments.length === 0)} onClick={() => void submit()} type="button">
           {busy ? (editing ? '保存中' : '发送中') : editing ? '保存' : '发送'}
         </button>
       </div>
