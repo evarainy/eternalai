@@ -56,7 +56,11 @@ class _EMobileLogin(BaseModel):
     answer: SecretStr = Field(min_length=1, max_length=128)
 
 
-_Cursor = Annotated[int, Field(strict=True, ge=0)] | Annotated[str, Field(pattern="^[0-9]+$")]
+_CursorDigits = Annotated[str, Field(pattern="^[0-9]+$")]
+_Cursor = Annotated[int, Field(strict=True, ge=0)] | _CursorDigits
+_HistoryCursor = (
+    Annotated[int, Field(strict=True)] | Annotated[float, Field(strict=True, allow_inf_nan=False)] | _CursorDigits
+)
 
 
 class _EMobileConversations(BaseModel):
@@ -75,7 +79,7 @@ class _EMobileTarget(BaseModel):
 
 class _EMobileHistory(_EMobileTarget):
     op: Literal["history"]
-    cursor: _Cursor | None = None
+    cursor: _HistoryCursor | None = None
 
 
 class _EMobileResolve(_EMobileTarget):

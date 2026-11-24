@@ -46,6 +46,30 @@ function projectHistory(raw, context) {
   return { ...page, items, omitted, emptyExtras, hasMoreHint: raw.history.length >= context.pageSize };
 }
 
+function panelHistoryReader(client) {
+  const onRawPage = new WeakMap();
+  const history = client.history.bind(client);
+  // SDK 0.2.6's historyPage passes the same options through to history().
+  client.history = async (options) => {
+    const raw = await history(options);
+    onRawPage.get(options)?.(raw);
+    return raw;
+  };
+  return async (options, context) => {
+    let raw;
+    onRawPage.set(options, (page) => { raw = page; });
+    try {
+      return { ...await client.historyPage(options), omitted: 0, emptyExtras: 0 };
+    } catch (error) {
+      // Retain the existing legacy-row compatibility on the same response.
+      if (raw === undefined || !(error instanceof InteropError) || !HISTORY_ROW_ERRORS.has(error.code)) throw error;
+      return projectHistory(raw, context);
+    } finally {
+      onRawPage.delete(options);
+    }
+  };
+}
+
 class Connection {
   phase = 'starting';
   generation = randomUUID();
@@ -152,6 +176,7 @@ class Connection {
   start() {
     return this.job('starting', async () => {
       this.client = await createNodeClient(this.config.sdk, this.config.runtime);
+      this.readPanelHistory = panelHistoryReader(this.client);
       const policy = await this.client.bootstrap();
       if (this.disposed) return this.state();
       if (policy.customLoginRequired) throw new InteropError('CUSTOM_LOGIN_REQUIRED');
@@ -446,18 +471,21 @@ class Connection {
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
         result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
-        const pageSize = 20;
         const historyTargetId = op === 'history' && !isGroup ? this.directPeerId(targetId) : targetId;
         if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
-        const raw = await this.client.history({ targetId: historyTargetId, isGroup, lastTime: request.cursor, pageSize });
-        this.requireReady();
-        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        const options = { targetId: historyTargetId, isGroup };
+        if (request.cursor !== undefined) options.lastTime = request.cursor;
         const identity = this.client.messageIdentity();
         const selfUserId = identity.mode === 'main-account' ? identity.messageUserId : identity.httpBaseUserId;
         const profile = this.config.sdk.wireProfile;
-        const page = projectHistory(raw, {
-          targetId, isGroup, selfUserId, pageSize, profile: profile?.textType ? profile : undefined,
-        });
+        const context = { targetId: historyTargetId, isGroup, selfUserId, pageSize: 20,
+          profile: profile?.textType ? profile : undefined };
+        const history = op === 'history' ? await this.readPanelHistory(options, context) : await this.client.history(options);
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        const nativePage = op === 'history' ? history : projectHistory(history, context);
+        const page = historyTargetId === targetId ? nativePage
+          : { ...nativePage, items: nativePage.items.map(item => ({ ...item, conversationId: targetId })) };
         const facts = request.cursor === undefined && page.omitted === 0
           ? await this.site.historyFacts(this.client, { targetId, isGroup }, page) : null;
         this.requireReady();
@@ -473,7 +501,7 @@ class Connection {
         result = {
           items,
           omitted: page.omitted,
-          nextCursor: advancing(page.nextCursor, request.cursor),
+          nextCursor: op === 'history' ? historyCursor(page.nextCursor, request.cursor) : advancing(page.nextCursor, request.cursor),
           emptyConfirmed: page.items.length === 0 && facts?.emptyConfirmed === true,
           coversFrom: facts?.coversFrom ?? null,
         };
@@ -486,6 +514,17 @@ class Connection {
 function advancing(next, previous) {
   return (typeof next === 'number' && Number.isFinite(next) || typeof next === 'string' && /^\d+$/.test(next))
     && (previous === undefined || Number(next) < Number(previous)) ? next : null;
+}
+
+function cursorPosition(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return typeof value === 'string' && /^[0-9]+$/.test(value) ? BigInt(value) : null;
+}
+
+function historyCursor(next, previous) {
+  const position = cursorPosition(next);
+  const from = cursorPosition(previous);
+  return position !== null && (previous === undefined || (from !== null && position < from)) ? next : null;
 }
 
 export function connector(config, site) {
