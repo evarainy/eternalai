@@ -5,8 +5,8 @@ import { loadOldConversations, useEMobile } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { NewChatButton } from './NewChatButton';
 import { SearchResults } from './SearchResults';
-import { pairedUser, selectWorkspaceRow, workspaceRows } from './interop';
-import { conversationAvatar, imFailureText, oldAvatar, personAvatar, userPresence } from './viewModel';
+import { selectWorkspaceRow, workspaceRows } from './interop';
+import { avatarText, conversationAvatar, imFailureText, oldAvatar, personAvatar, userPresence } from './viewModel';
 import type { ConversationRow } from './viewModel';
 import styles from './ConversationList.module.css';
 
@@ -65,10 +65,13 @@ export function ConversationList() {
       }}>
         {visible.map((row) => {
           const legacy = row.origin === 'old' ? row : null;
-          const peer = legacy ? pairedUser(legacy.target, old.targets, state) : null;
+          const target = legacy?.target ?? (row.origin === 'new' ? row.legacy : undefined);
+          const peer = target?.isGroup ? undefined : target?.zulipUserId;
           const conversation = row.origin === 'new' ? state.conversations[row.key] : undefined;
-          const avatar = conversation ? conversationAvatar(state, conversation)
-            : peer !== null ? personAvatar(state, peer) : oldAvatar(row.title, row.isGroup);
+          const face = conversation ? conversationAvatar(state, conversation)
+            : peer !== undefined ? personAvatar(state, peer) : oldAvatar(row.title, row.isGroup);
+          const avatar = face.kind === 'person' && !face.url && peer !== undefined
+            ? { ...face, text: avatarText(row.title), url: `/avatar/${peer}` } : face;
           const presence = avatar.kind === 'person' && !avatar.bot ? userPresence(state, avatar.userId) : null;
           return (
             <li key={row.key}>

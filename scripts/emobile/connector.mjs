@@ -2,10 +2,39 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
-import { InteropError, MessageMergeIndex } from 'emobile-interop';
+import { InteropError, MessageMergeIndex, normalizeHistoryPage } from 'emobile-interop';
 import { createNodeClient } from 'emobile-interop/node-runtime';
 
 const BUFFER_SIZE = 512;
+
+function historyRecord(record) {
+  let payload = record?.opBody;
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); }
+    catch { return record; } // Let the SDK handle its supported XML/HTML encoding.
+  }
+  // Native live decoding treats an empty extra exactly like an omitted extra.
+  return payload?.extra === '' ? { ...record, opBody: { ...payload, extra: {} } } : record;
+}
+
+function projectHistory(raw, context) {
+  if (!Array.isArray(raw?.history)) throw new InteropError('INVALID_HISTORY_PAGE');
+  const page = normalizeHistoryPage({ ...raw, history: [] }, context);
+  const items = [];
+  let omitted = 0;
+  let emptyExtras = 0;
+  for (const record of raw.history) {
+    const normalized = historyRecord(record);
+    if (normalized !== record) emptyExtras += 1;
+    try {
+      items.push(...normalizeHistoryPage({ ...raw, history: [normalized] }, context).items);
+    } catch (error) {
+      if (!(error instanceof InteropError) || error.code !== 'INVALID_APPLICATION_JSON') throw error;
+      omitted += 1;
+    }
+  }
+  return { ...page, items, omitted, emptyExtras, hasMoreHint: raw.history.length >= context.pageSize };
+}
 
 class Connection {
   phase = 'starting';
@@ -357,8 +386,17 @@ class Connection {
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
         result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
-        const page = await this.client.historyPage({ targetId, isGroup, lastTime: request.cursor });
-        const facts = request.cursor === undefined
+        const pageSize = 20;
+        const raw = await this.client.history({ targetId, isGroup, lastTime: request.cursor, pageSize });
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        const identity = this.client.messageIdentity();
+        const selfUserId = identity.mode === 'main-account' ? identity.messageUserId : identity.httpBaseUserId;
+        const profile = this.config.sdk.wireProfile;
+        const page = projectHistory(raw, {
+          targetId, isGroup, selfUserId, pageSize, profile: profile?.textType ? profile : undefined,
+        });
+        const facts = request.cursor === undefined && page.omitted === 0
           ? await this.site.historyFacts(this.client, { targetId, isGroup }, page) : null;
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
@@ -368,8 +406,11 @@ class Connection {
           : await this.nameGroupSenders(projected);
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        console.info('im stage=%s source=emobile result=read items=%d empty_extra=%d omitted=%d',
+          op, items.length, page.emptyExtras, page.omitted);
         result = {
           items,
+          omitted: page.omitted,
           nextCursor: advancing(page.nextCursor, request.cursor),
           emptyConfirmed: page.items.length === 0 && facts?.emptyConfirmed === true,
           coversFrom: facts?.coversFrom ?? null,

@@ -304,7 +304,10 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
           {old && oldPage?.failed ? <p className={styles.state}>
             旧端历史读取失败。<button type="button" onClick={() => void loadOldHistory(oldKey, false)}>重试</button>
           </p> : null}
-          {old && !hasMessages ? <p className={styles.state}>
+          {old && oldPage && oldPage.omitted > 0 ? <p className={styles.state} role="status">
+            旧端有 {oldPage.omitted} 条历史记录格式无法读取。
+          </p> : null}
+          {old && !hasMessages && !oldPage?.failed && !oldPage?.omitted ? <p className={styles.state}>
             {!oldReady ? '旧端未连接。' : !oldPage?.loaded ? '正在读取旧端消息…' : '当前没有加载到消息。'}
           </p> : null}
           {timeline.map((entry) => {

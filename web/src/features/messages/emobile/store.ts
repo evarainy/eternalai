@@ -51,6 +51,7 @@ interface History {
   failed: boolean;
   emptyConfirmed: boolean;
   coversFrom: number | null;
+  omitted: number;
 }
 
 interface DraftSend {
@@ -81,7 +82,7 @@ const EMPTY = {
 };
 const WINDOW: History = {
   messages: [], cursor: null, loaded: false, loading: false, failed: false,
-  emptyConfirmed: false, coversFrom: null,
+  emptyConfirmed: false, coversFrom: null, omitted: 0,
 };
 
 export const useEMobile = create<State>()(() => ({ ...EMPTY, clearEpoch: 0 }));
@@ -342,7 +343,7 @@ export async function loadOldHistory(key: string, more: boolean, signal = identi
   try {
     const result = await call<{
       items: OldMessage[]; nextCursor: Cursor | null; emptyConfirmed: boolean;
-      coversFrom: number | null; generation: string;
+      coversFrom: number | null; generation: string; omitted?: number;
     }>({
       op: 'history', targetId: target.targetId, isGroup: target.isGroup, cursor: more ? page.cursor : undefined,
     }, signal);
@@ -352,6 +353,7 @@ export async function loadOldHistory(key: string, more: boolean, signal = identi
       messages, cursor: result.nextCursor, loaded: true, loading: false, failed: false,
       emptyConfirmed: !more && messages.length === 0 && result.emptyConfirmed,
       coversFrom: more ? page.coversFrom : result.coversFrom,
+      omitted: (more ? page.omitted : 0) + (result.omitted ?? 0),
     });
   } catch {
     if (signal && !signal.aborted && useEMobile.getState().status.generation === state.status.generation) {

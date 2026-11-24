@@ -266,6 +266,12 @@ class EMobileService:
         if operation in {"conversations", "search", "resolve", "history", "events"}:
             items = result["events" if operation == "events" else "items"]
             await self._map_peers(principal, items)
+            if operation == "conversations":
+                _log.info(
+                    "im stage=conversation_avatars source=emobile people=%d mapped=%d",
+                    sum(not item["isGroup"] for item in items),
+                    sum("zulipUserId" in item for item in items),
+                )
             for item in items:
                 item.pop("personKey", None)
                 item.pop("senderKey", None)
