@@ -6,12 +6,22 @@ import { InteropError, MessageMergeIndex, normalizeHistoryPage } from 'emobile-i
 import { createNodeClient } from 'emobile-interop/node-runtime';
 
 const BUFFER_SIZE = 512;
+const HISTORY_ROW_ERRORS = new Set([
+  'INVALID_APPLICATION_JSON', 'INVALID_HISTORY_RECORD', 'INVALID_HISTORY_PAYLOAD',
+  'INVALID_HISTORY_EXTRA', 'INVALID_HISTORY_SENDER',
+]);
+const HISTORY_ENTITIES = { lt: '<', gt: '>', nbsp: ' ', amp: '&', quot: '"', apos: "'" };
 
 function historyRecord(record) {
   let payload = record?.opBody;
   if (typeof payload === 'string') {
     try { payload = JSON.parse(payload); }
-    catch { return record; } // Let the SDK handle its supported XML/HTML encoding.
+    catch {
+      // Match SDK 0.2.3's second parse path, without decoding entities in already-valid JSON.
+      const decoded = payload.replace(/&(lt|gt|nbsp|amp|quot|apos);/g, (_, key) => HISTORY_ENTITIES[key]);
+      try { payload = JSON.parse(decoded); }
+      catch { return record; }
+    }
   }
   // Native live decoding treats an empty extra exactly like an omitted extra.
   return payload?.extra === '' ? { ...record, opBody: { ...payload, extra: {} } } : record;
@@ -29,7 +39,7 @@ function projectHistory(raw, context) {
     try {
       items.push(...normalizeHistoryPage({ ...raw, history: [normalized] }, context).items);
     } catch (error) {
-      if (!(error instanceof InteropError) || error.code !== 'INVALID_APPLICATION_JSON') throw error;
+      if (!(error instanceof InteropError) || !HISTORY_ROW_ERRORS.has(error.code)) throw error;
       omitted += 1;
     }
   }
