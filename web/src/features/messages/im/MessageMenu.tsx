@@ -118,9 +118,9 @@ export function MessageMenu(props: {
   return (
     <Dropdown
       menu={{ items, onClick }}
-      popupRender={message ? (menu) => (
+      popupRender={(menu) => (
         <div className={styles.pop}>
-          <div aria-label="表态" className={styles.quick} role="group">
+          {message ? <div aria-label="表态" className={styles.quick} role="group">
             {QUICK_REACTIONS.map((emoji) => (
               <button
                 aria-label={`表态 ${emoji.name}`}
@@ -132,10 +132,10 @@ export function MessageMenu(props: {
                 {emojiChar(emoji.code)}
               </button>
             ))}
-          </div>
+          </div> : null}
           {menu}
         </div>
-      ) : undefined}
+      )}
       trigger={['contextMenu']}
     >
       {props.children}
