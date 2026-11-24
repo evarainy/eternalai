@@ -30,6 +30,7 @@ export function MessageMenu(props: {
 } | {
   children: ReactNode;
   oldText: string;
+  oldKey: string;
 }) {
   const { message: toast, modal } = AntApp.useApp();
   const selfId = useImStore((state) => state.selfId);
@@ -71,16 +72,16 @@ export function MessageMenu(props: {
     const bridge = useComposerBridge.getState();
     if ('oldText' in props) {
       if (key === 'copy') copy(props.oldText, '已复制');
-      else if (key === 'reply' || key === 'quote') bridge.requestInsert(`${quoteBlock(props.oldText)}\n\n`, 'old');
+      else if (key === 'reply' || key === 'quote') bridge.requestInsert(`${quoteBlock(props.oldText)}\n\n`, 'old', props.oldKey);
       return;
     }
     const { conversationKey, message } = props;
     const state = useImStore.getState();
     const text = messageText(message.content);
     if (key === 'reply') {
-      bridge.requestInsert(`@**${userName(state, message.sender_id)}|${message.sender_id}**\n${quoteBlock(text)}\n\n`);
+      bridge.requestInsert(`@**${userName(state, message.sender_id)}|${message.sender_id}**\n${quoteBlock(text)}\n\n`, 'new', conversationKey);
     } else if (key === 'quote') {
-      bridge.requestInsert(`${quoteBlock(text)}\n\n`);
+      bridge.requestInsert(`${quoteBlock(text)}\n\n`, 'new', conversationKey);
     } else if (key === 'copy') {
       copy(text, '已复制');
     } else if (key === 'star') {

@@ -21,7 +21,7 @@ import styles from './Composer.module.css';
 const unsent = new Map<ConversationKey, string>();
 onImReset(() => unsent.clear());
 const interopDrafts = new Map<string, string>();
-const interopChannels = new Map<string, Channel>();
+const interopChannels = new Map<string, Channel | null>();
 const draftKey = (key: string, channel: Channel | null | undefined) => JSON.stringify([key, channel ?? null]);
 useEMobile.subscribe((state, previous) => {
   if (state.clearEpoch !== previous.clearEpoch) {
@@ -100,9 +100,12 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const memoryKey = interop ? targetKey(interop.target) : null;
   const localDraft = memoryKey !== null;
   const slot = useRef<DraftSlot | null>(conversationKey ? currentDraftSlot(conversationKey) : null);
-  const [pinned, setPinned] = useState(() => memoryKey
-    ? interopChannels.get(memoryKey) ?? (conversationKey && (unsent.has(conversationKey) || slot.current?.saved) ? 'new' : undefined)
-    : undefined);
+  const [pinned, setPinned] = useState<Channel | null | undefined>(() => {
+    if (!memoryKey) return undefined;
+    const source = interopChannels.get(memoryKey);
+    if (source !== undefined) return source;
+    return conversationKey && (unsent.has(conversationKey) || slot.current?.saved) ? 'new' : undefined;
+  });
   const syncDraft = !localDraft || pinned === 'new';
   const draftSyncAllowed = useRef(syncDraft);
   draftSyncAllowed.current = syncDraft;
@@ -318,11 +321,11 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     if (interop) {
       const source = starting && value ? interop.suggested : pinned;
       draftSyncAllowed.current = source === 'new';
-      if (source && memoryKey) {
-        if (!pinned) interopDrafts.delete(draftKey(memoryKey, null));
+      if (source !== undefined && memoryKey) {
+        if (pinned == null && source !== null) interopDrafts.delete(draftKey(memoryKey, null));
         interopChannels.set(memoryKey, source);
       }
-      setPinned(source ?? undefined);
+      setPinned(source);
       saveInMemory(value, source);
       if (!draftSyncAllowed.current) return;
     }
@@ -352,8 +355,14 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
 
   // 右键菜单「回复」「引用」。
   useEffect(() => {
-    if (insert && interop) insertReply(insert.source, insert.text);
-    else if (insert) insertAtCaret(insert.text);
+    const bridge = useComposerBridge.getState();
+    if (!insert || bridge.insert?.nonce !== insert.nonce) return;
+    const target = insert.source === 'old' ? memoryKey : conversationKey;
+    if (insert.key !== target || insert.session !== state.session
+      || (insert.source === 'old' && insert.oldEpoch !== useEMobile.getState().clearEpoch)) return;
+    bridge.consumeInsert(insert.nonce);
+    if (interop) insertReply(insert.source, insert.text);
+    else insertAtCaret(insert.text);
     // 只响应新的插入请求。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [insert?.nonce]);

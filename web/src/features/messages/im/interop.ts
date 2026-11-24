@@ -40,19 +40,29 @@ export function channelFor(
   oldKey: string, old: ReturnType<typeof useEMobile.getState>, state: ImState, window: MessageWindow | undefined,
 ): Channel | null {
   const page = old.histories[oldKey];
-  if (!page?.loaded || !window?.foundNewest || window.status !== 'ready') return null;
+  if (old.status.phase !== 'ready' || state.phase !== 'ready' || state.offline
+    || !page?.loaded || page.failed || page.loading || !window?.foundNewest || window.status !== 'ready') return null;
   const newMessages = window.messages;
   const oldMessages = page.messages.filter((message) => !message.pending);
   const newIncoming = [...newMessages].reverse().find((message) => message.sender_id !== state.selfId);
   const oldIncoming = [...oldMessages].reverse().find((message) => !message.outgoing);
-  const latestNew = newIncoming ?? (oldIncoming ? undefined : newMessages.at(-1));
-  const latestOld = oldIncoming ?? (newIncoming ? undefined : oldMessages.at(-1));
-  if (latestNew && latestOld) {
-    const oldTime = latestOld.timestamp ?? (latestOld.live ? latestOld.receivedAt : null);
-    if (oldTime === null || latestNew.timestamp * 1000 === oldTime) return null;
-    return latestNew.timestamp * 1000 > oldTime ? 'new' : 'old';
+  const newTime = newIncoming ? newIncoming.timestamp * 1000 : null;
+  const oldTime = oldIncoming ? oldIncoming.timestamp ?? (oldIncoming.live ? oldIncoming.receivedAt : null) : null;
+  if (oldIncoming && oldTime === null) return null;
+  if (newTime !== null && oldTime !== null) {
+    if (newTime === oldTime) return null;
+    return newTime > oldTime ? 'new' : 'old';
   }
-  if (latestNew) return 'new';
-  if (latestOld) return 'old';
-  return page.emptyConfirmed && window.foundOldest ? 'old' : null;
+  const newStart = window.foundOldest ? 0 : (newMessages[0]?.timestamp ?? Infinity) * 1000;
+  const oldStart = page.emptyConfirmed ? 0 : page.coversFrom;
+  if (newTime !== null) return oldStart !== null && oldStart <= newTime ? 'new' : null;
+  if (oldTime !== null) return newStart <= oldTime ? 'old' : null;
+  if (newStart !== 0 || oldStart !== 0) return null;
+  const lastNew = newMessages.at(-1);
+  const lastOld = oldMessages.at(-1);
+  if (!lastOld) return lastNew ? 'new' : 'old';
+  const lastOldTime = lastOld.timestamp ?? (lastOld.live ? lastOld.receivedAt : null);
+  if (!lastNew) return 'old';
+  if (lastOldTime === null || lastNew.timestamp * 1000 === lastOldTime) return null;
+  return lastNew.timestamp * 1000 > lastOldTime ? 'new' : 'old';
 }

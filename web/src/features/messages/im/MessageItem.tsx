@@ -4,6 +4,7 @@ import { toggleReaction, useImStore } from '../zulip/imStore';
 import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import type { ZulipMessage } from '../zulip/types';
+import { targetKey } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageMenu } from './MessageMenu';
 import { Avatar } from './Avatar';
@@ -94,7 +95,7 @@ export function MessageItem(props: {
             <MessageBody html={message.content} mine={mine} />
           </div>
         </MessageMenu> : item && item.text !== null && !item.pending ? (
-          <MessageMenu oldText={item.text}>{oldBody}</MessageMenu>
+          <MessageMenu oldText={item.text} oldKey={targetKey(item)}>{oldBody}</MessageMenu>
         ) : oldBody}
         <span className={styles.source}>{item ? '旧端' : '新端'}</span>
         {item?.pending ? <div className={styles.marks}>待确认</div> : null}
