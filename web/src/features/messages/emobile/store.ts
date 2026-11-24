@@ -250,6 +250,7 @@ function applyEvents(events: OldMessage[]) {
       targetId: item.targetId, isGroup: item.isGroup,
       title: old?.title ?? (item.isGroup ? '旧群聊' : '旧联系人'),
       zulipUserId: old?.zulipUserId,
+      avatarGeneration: old?.avatarGeneration,
       listed: true,
       timestamp: Math.max(old?.timestamp ?? 0, timestamp),
     };
