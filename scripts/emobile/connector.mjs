@@ -253,7 +253,10 @@ class Connection {
       const sentPair = message.direction === 'outgoing' && !message.isGroup
         ? message.idAliases.map((id) => this.pairedSends.get(JSON.stringify([message.conversationId, id]))).find(Boolean)
         : undefined;
-      const item = this.project(sentPair ? { ...message, conversationId: sentPair } : message);
+      const incomingMedia = message.direction === 'incoming' && !message.isGroup
+        && (message.objectName === messageTypes.img || message.objectName === messageTypes.file);
+      const pair = sentPair ?? (incomingMedia ? this.visiblePair(message.conversationId) : undefined);
+      const item = this.project(pair ? { ...message, conversationId: pair } : message);
       if (!item) return;
       const key = this.targetKey(item.targetId, item.isGroup);
       if (!this.targets.has(key)) {
@@ -312,6 +315,17 @@ class Connection {
     return pair[2] === self ? pair[1] : null;
   }
 
+  visiblePair(peer) {
+    if (!peer) return undefined;
+    let pair;
+    for (const { targetId, isGroup } of this.targets.values()) {
+      if (isGroup || !targetId.includes(',') || this.directPeerId(targetId) !== peer) continue;
+      if (pair) return undefined;
+      pair = targetId;
+    }
+    return pair;
+  }
+
   remember(items) {
     return items.map(({ targetId, isGroup, title, personKey, timestamp }) => {
       const item = { targetId, isGroup, title, personKey, timestamp };
@@ -357,11 +371,13 @@ class Connection {
     if (message.objectName === messageTypes.img) {
       const { imgUrl, thumbnailId } = extra;
       const imgUri = payload?.imgUri;
-      if (!imgUrl && !imgUri) return null;
       const content = typeof message.content === 'string' && message.content.length <= MAX_THUMBNAIL_BYTES * 2
         ? message.content : undefined;
+      const hasOriginal = Boolean(imgUrl || imgUri);
+      const hasThumbnail = Boolean(content || thumbnailId);
+      if (!hasOriginal && !hasThumbnail) return null;
       body = { imgUri, content, extra: { imgUrl, thumbnailId } };
-      attachment = { kind: 'image', reference, hasThumbnail: Boolean(content || thumbnailId) };
+      attachment = { kind: 'image', reference, hasOriginal, hasThumbnail };
     } else if (message.objectName === messageTypes.file && extra.fileid) {
       const name = [extra.file_name, message.content].find(value => typeof value === 'string' && value.trim());
       const size = Number.isSafeInteger(extra.fileSize) && extra.fileSize >= 0 ? extra.fileSize : null;
@@ -371,7 +387,9 @@ class Connection {
     this.attachments.delete(reference);
     this.attachments.set(reference, {
       targetId: message.conversationId, message: body, kind: attachment.kind,
-      thumbnail: attachment.kind === 'image' && attachment.hasThumbnail,
+      variants: attachment.kind === 'image'
+        ? { thumbnail: attachment.hasThumbnail, original: attachment.hasOriginal }
+        : { thumbnail: false, original: true },
     });
     if (this.attachments.size > BUFFER_SIZE) this.attachments.delete(this.attachments.keys().next().value);
     return attachment;
@@ -390,17 +408,22 @@ class Connection {
       if (signal.aborted) throw new InteropError('EMOBILE_REQUEST_CANCELLED');
     };
     allowed();
-    const thumbnail = variant === 'thumbnail';
-    if (thumbnail ? !attachment.thumbnail : variant !== 'original') {
+    if ((variant !== 'thumbnail' && variant !== 'original') || !attachment.variants[variant]) {
       throw new InteropError('ATTACHMENT_VARIANT_UNAVAILABLE');
     }
     const file = await this.client.getChatAttachment({
       message: attachment.message, kind: attachment.kind, variant,
-      ...(thumbnail && { maxBytes: MAX_THUMBNAIL_BYTES }),
+      ...(variant === 'thumbnail' && { maxBytes: MAX_THUMBNAIL_BYTES }),
     });
     allowed();
-    response.setHeader('Content-Type', file.mimeType);
+    let mime = file.mimeType;
+    if (attachment.kind === 'file' && (mime === 'application/pdf' || mime === 'application/octet-stream')) {
+      const signature = Buffer.from(file.bytes.subarray(0, 5)).toString('latin1');
+      mime = signature === '%PDF-' ? 'application/pdf' : 'application/octet-stream';
+    }
+    response.setHeader('Content-Type', mime);
     response.setHeader('Content-Length', file.bytes.length);
+    response.setHeader('X-EMobile-Generation', generation);
     if (file.fileName) response.setHeader('X-EMobile-Filename', encodeURIComponent(file.fileName));
     const chunkSize = 64 * 1024;
     await pipeline(async function* () {
@@ -623,9 +646,11 @@ class Connection {
         throw new InteropError('EMOBILE_MEDIA_UPLOADED_NOT_SENT');
       }
     }
-    const result = this.queueMediaPart(action, part, messageId => this.client.sendApplicationMessage({
-      targetId: action.peer, messageId, payload: part.payload,
-    }));
+    const result = this.queueMediaPart(action, part, messageId => {
+      const { payload } = part;
+      delete part.payload;
+      return this.client.sendApplicationMessage({ targetId: action.peer, messageId, payload });
+    });
     delete part.mediaId;
     return result;
   }
@@ -806,7 +831,9 @@ export function connector(config, site) {
   const idle = { phase: 'idle', connection: null, generation: null, sequence: 0, code: null };
   return createServer(async (request, response) => {
     const cancellation = new AbortController();
-    response.on('close', () => cancellation.abort());
+    response.once('close', () => {
+      if (!response.writableFinished) cancellation.abort();
+    });
     try {
       const binary = request.method === 'POST' && request.url === '/media';
       const attachment = request.method === 'POST' && request.url === '/attachment';
@@ -864,6 +891,7 @@ export function connector(config, site) {
         response.removeHeader('Content-Type');
         response.removeHeader('Content-Length');
         response.removeHeader('X-EMobile-Filename');
+        response.removeHeader('X-EMobile-Generation');
         response.statusCode = 409;
         response.end(JSON.stringify({ code }));
       }

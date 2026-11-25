@@ -141,7 +141,8 @@ export function MessageBody({ html = '', plain, mine, media }: {
   }
   if (shape.kind === 'image') {
     const src = allowedImageSource(shape.src);
-    const href = imFileUrl(shape.href) ?? (src?.startsWith('data:') ? null : src);
+    const original = imFileUrl(shape.href);
+    const href = media ? original : original ?? (src?.startsWith('data:') ? null : src);
     const image = src ? <img alt={shape.title} src={src} /> : <span>{media && href ? '打开图片' : '[图片无法显示]'}</span>;
     return href
       ? <a className={styles.image} href={href} rel="noopener noreferrer" target="_blank" title={shape.title}>{image}</a>

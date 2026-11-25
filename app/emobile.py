@@ -9,7 +9,6 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
-from functools import partial
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
@@ -343,11 +342,20 @@ class EMobileService:
             raise IMClientError(
                 "EMOBILE_ATTACHMENT_NOT_VISIBLE", 404, "Attachment is not available.",
             )
-        revalidate = partial(self._revalidate, lease)
-        await revalidate()
+        await self._revalidate(lease)
         async with self._connector.attachment(
             lease.scope, reference=reference, variant=variant, expiresAt=lease.expires_ms,
         ) as response:
+            generation = response.headers["x-emobile-generation"]
+
+            async def revalidate() -> None:
+                await self._revalidate(lease)
+                current = await self._connector.call(lease.scope, "status")
+                if current["phase"] != "ready" or current["generation"] != generation:
+                    raise IMClientError(
+                        "EMOBILE_CONNECTION_CHANGED", 409, "E-Mobile connection changed.",
+                    )
+
             await revalidate()
             yield response, revalidate
 

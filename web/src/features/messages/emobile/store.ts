@@ -31,7 +31,7 @@ export interface OldMessage {
   text: string | null;
   kind: string;
   attachment?:
-    | { kind: 'image'; reference: string; hasThumbnail: boolean }
+    | { kind: 'image'; reference: string; hasOriginal: boolean; hasThumbnail: boolean }
     | { kind: 'file'; reference: string; name?: string; size: number | null };
   pending?: boolean;
 }
