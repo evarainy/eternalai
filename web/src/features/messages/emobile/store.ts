@@ -162,8 +162,13 @@ function report(error: unknown, current: AbortController, refreshBinding = true)
   const { status, draftSends } = useEMobile.getState();
   const recheck = changed && refreshBinding && status.bindingEpoch;
   if (changed || code === 'authentication_required') {
+    let pending = changed ? mediaAfterBindingCheck : undefined;
+    if (recheck && !pending) {
+      const drafts = lostMediaSends(draftSends);
+      if (Object.keys(drafts).length) pending = { epoch: recheck, drafts };
+    }
     clear();
-    if (recheck) mediaAfterBindingCheck = { epoch: recheck, drafts: lostMediaSends(draftSends) };
+    mediaAfterBindingCheck = pending;
   }
   const phase = ['im_endpoint_not_allowed', 'EMOBILE_DISABLED'].includes(code) ? 'disabled' : 'unavailable';
   useEMobile.setState((state) => ({ probed: phase === 'disabled' || state.probed, status: { ...state.status, phase, code } }));
@@ -176,7 +181,8 @@ export function startEMobileLifecycle(): () => void {
   void updateStatus(current);
   const timer = window.setInterval(() => {
     const { phase, connection } = useEMobile.getState().status;
-    if (!receiver && connection !== null && phase !== 'disabled' && phase !== 'unbound') {
+    if (!receiver && (connection !== null || mediaAfterBindingCheck)
+      && phase !== 'disabled' && phase !== 'unbound') {
       void updateStatus(current);
     }
   }, 5_000);

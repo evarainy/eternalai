@@ -602,8 +602,9 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   };
 
   const submitOldMedia = async (key: string, id: string, sentText: string) => {
+    const signal = abort.current?.signal ?? AbortSignal.abort();
     try {
-      await sendOldMedia(key, id, abort.current?.signal ?? AbortSignal.abort());
+      await sendOldMedia(key, id, signal);
     } catch (failure) {
       const media = useEMobile.getState().draftSends[key]?.media;
       if (media?.actionId) {
@@ -615,6 +616,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
           : code === 'EMOBILE_MEDIA_UPLOADED_UNCONFIRMED' ? '本件已上传，消息结果待确认。'
             : '附件发送结果待确认。';
         settleOldDraftSend(key, id, 'unconfirmed', { lost, warning: progress + stage });
+        return;
+      }
+      if (media && signal.aborted) {
+        settleOldDraftSend(key, id, 'unconfirmed', { warning: '发送准备已中断，附件仍在草稿。' });
         return;
       }
       settleOldDraftSend(key, id);
