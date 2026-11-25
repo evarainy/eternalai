@@ -9,6 +9,7 @@ const BUFFER_SIZE = 512;
 const MEDIA_SEND_LIMIT = 32;
 const MEDIA_SEND_LIFETIME_MS = 15 * 60 * 1000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const MEDIA_ADVANCEABLE_PHASES = new Set(['queued', 'started', 'upload-unknown']);
 const HISTORY_ROW_ERRORS = new Set([
   'INVALID_APPLICATION_JSON', 'INVALID_HISTORY_RECORD', 'INVALID_HISTORY_PAYLOAD',
   'INVALID_HISTORY_EXTRA', 'INVALID_HISTORY_SENDER',
@@ -432,7 +433,7 @@ class Connection {
 
   queueMediaPart(action, part, send) {
     if (part.phase === 'queued') return { messageId: part.messageId };
-    if (part.phase === 'started') throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+    if (part.phase === 'started') throw new InteropError('EMOBILE_MEDIA_PART_UNCONFIRMED');
     part.messageId = randomUUID().replaceAll('-', '');
     part.phase = 'started';
     let messageId;
@@ -453,7 +454,7 @@ class Connection {
     if (!part || part.digest !== createHash('sha256').update(request.text).digest('hex')) {
       throw new InteropError('EMOBILE_MEDIA_ACTION_CHANGED');
     }
-    if (part.phase !== 'queued') await this.authorizeMedia(action, action.files.map(item => item.file), signal);
+    if (part.phase === 'ready') await this.authorizeMedia(action, action.files.map(item => item.file), signal);
     const result = this.queueMediaPart(action, part, messageId =>
       this.client.sendText({ targetId: action.peer, text: request.text, messageId }));
     return { ...result, text: request.text };
@@ -462,8 +463,8 @@ class Connection {
   async uploadMediaPart(request, stream, signal) {
     const action = this.mediaAction(request, signal);
     const part = action.files[request.index];
-    if (!part || (action.text && action.text.phase !== 'queued')
-      || action.files.slice(0, request.index).some(item => item.phase !== 'queued')) {
+    if (!part || (action.text && !MEDIA_ADVANCEABLE_PHASES.has(action.text.phase))
+      || action.files.slice(0, request.index).some(item => !MEDIA_ADVANCEABLE_PHASES.has(item.phase))) {
       throw new InteropError('EMOBILE_MEDIA_ACTION_CHANGED');
     }
     const { file } = part;
@@ -507,7 +508,10 @@ class Connection {
       }
     }
     this.checkMediaSend(action, signal);
-    if (!['uploaded', 'started', 'queued'].includes(part.phase)) {
+    if (part.phase === 'started' || part.phase === 'upload-unknown') {
+      throw new InteropError('EMOBILE_MEDIA_PART_UNCONFIRMED');
+    }
+    if (part.phase !== 'uploaded' && part.phase !== 'queued') {
       throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
     }
     return { commitRef: part.commitRef };

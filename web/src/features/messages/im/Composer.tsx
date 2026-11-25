@@ -177,7 +177,8 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const uncertainMedia = !editing && oldSubmission?.phase === 'unconfirmed' ? oldSubmission.media : undefined;
   const mediaWarning = uncertainMedia && (
     (uncertainMedia.warning ?? '附件发送结果待确认。')
-    + (uncertainMedia.lost ? '原进度已无法续接，请核对旧端记录后清空草稿。' : '再次点击发送可续接同一次操作。')
+    + (uncertainMedia.lost ? '原进度已无法续接，请核对旧端记录后清空草稿。'
+      : uncertainMedia.finished ? '请核对旧端记录后清空草稿。' : '再次点击发送可续接同一次操作。')
   );
 
   const saveInMemory = (value: string, source: Channel | null | undefined) => {
@@ -610,12 +611,14 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       if (media?.actionId) {
         const code = failure instanceof ApiError ? failure.code : null;
         const lost = media.lost || code === 'EMOBILE_MEDIA_PROGRESS_LOST';
-        const queued = Number(media.textQueued ?? false) + (media.nextFile ?? 0);
+        const queued = Number(media.textQueued ?? false) + (media.nextFile ?? 0) - (media.unconfirmedFiles ?? 0);
         const progress = queued ? `${queued} 项已在旧端连接排队。` : '';
+        const unconfirmed = Number(media.textUnconfirmed ?? false) + (media.unconfirmedFiles ?? 0);
+        const prior = unconfirmed ? `${unconfirmed} 项结果待确认，续接时已跳过。` : '';
         const stage = code === 'EMOBILE_MEDIA_UPLOADED_NOT_SENT' ? '本件已上传，本次提交前复核未通过。'
           : code === 'EMOBILE_MEDIA_UPLOADED_UNCONFIRMED' ? '本件已上传，消息结果待确认。'
             : '附件发送结果待确认。';
-        settleOldDraftSend(key, id, 'unconfirmed', { lost, warning: progress + stage });
+        settleOldDraftSend(key, id, 'unconfirmed', { lost, warning: progress + prior + (media.finished ? '' : stage) });
         return;
       }
       if (media && signal.aborted) {
@@ -660,6 +663,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
           setError('原发送进度已无法续接。请核对旧端记录后清空草稿。');
           return;
         }
+        if (pendingOld.media.finished) return;
         if (pendingOld.text !== sentText || pendingOld.media.files.length !== sending.length
           || pendingOld.media.files.some((item, index) => item.id !== sending[index]?.id)) {
           setError('上次附件发送待确认。请恢复原草稿以继续，或核对旧端记录后清空草稿。');

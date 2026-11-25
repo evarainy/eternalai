@@ -71,7 +71,10 @@ export interface MediaSend {
   files: { id: number; file: File }[];
   actionId?: string;
   textQueued?: boolean;
+  textUnconfirmed?: boolean;
   nextFile?: number;
+  unconfirmedFiles?: number;
+  finished?: boolean;
   lost?: boolean;
   warning?: string;
 }
@@ -515,6 +518,8 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
       return { draftSends: { ...draftSends, [key]: { ...entry, media: { ...entry.media, ...changes } } } };
     });
   };
+  const partIsUnconfirmed = (error: unknown) =>
+    error instanceof ApiError && error.code === 'EMOBILE_MEDIA_PART_UNCONFIRMED';
   ensureCurrent();
   let actionId = media.actionId;
   if (!actionId) {
@@ -532,25 +537,42 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
     }, active));
     update({ actionId });
   }
-  if (text && !media.textQueued) {
+  let textUnconfirmed = media.textUnconfirmed ?? false;
+  if (text && !media.textQueued && !textUnconfirmed) {
     ensureCurrent();
-    const result = await call<{ messageId: string; text: string }>({
-      op: 'submitMediaText', connection, generation, actionId, text,
-    }, active);
-    update({ textQueued: true });
-    pendingText(target, result);
+    try {
+      const result = await call<{ messageId: string; text: string }>({
+        op: 'submitMediaText', connection, generation, actionId, text,
+      }, active);
+      update({ textQueued: true });
+      pendingText(target, result);
+    } catch (error) {
+      if (!partIsUnconfirmed(error)) throw error;
+      textUnconfirmed = true;
+      update({ textUnconfirmed });
+    }
   }
   const next = media.nextFile ?? 0;
+  let unconfirmedFiles = media.unconfirmedFiles ?? 0;
   for (const [index, { file }] of files.entries()) {
     if (index < next) continue;
     ensureCurrent();
-    await requestWithResponse({
-      url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST', rawBody: file, signal: active,
-      headers: {
-        'Content-Type': 'application/octet-stream', 'X-EMobile-Connection': connection,
-        'X-EMobile-Generation': generation, 'X-EMobile-Action': actionId, 'X-EMobile-Index': String(index),
-      },
-    });
-    update({ nextFile: index + 1 });
+    try {
+      await requestWithResponse({
+        url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST', rawBody: file, signal: active,
+        headers: {
+          'Content-Type': 'application/octet-stream', 'X-EMobile-Connection': connection,
+          'X-EMobile-Generation': generation, 'X-EMobile-Action': actionId, 'X-EMobile-Index': String(index),
+        },
+      });
+    } catch (error) {
+      if (!partIsUnconfirmed(error)) throw error;
+      unconfirmedFiles += 1;
+    }
+    update({ nextFile: index + 1, unconfirmedFiles });
+  }
+  if (textUnconfirmed || unconfirmedFiles) {
+    update({ finished: true });
+    throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '部分发送结果待确认。');
   }
 }
