@@ -7,7 +7,9 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
@@ -20,17 +22,21 @@ from app.ports.auth import (
     authenticated_session,
 )
 from app.ports.credential_binding import CredentialBindingStorePort, CredentialBindingVerifierPort
-from app.ports.im_client import IMClientError, IMClientRequest
+from app.ports.im_client import IMClientError, IMClientRequest, IMClientResponse
 from app.ports.system_entry import EntryPasswordReaderPort, SystemEntryError
 from app.system_entry.service import verify_oa_owner
 
 _log = logging.getLogger(__name__)
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_MEDIA_THUMBNAIL_BYTES = 128 * 1024
 
 
 class Connector(Protocol):
     async def call(self, scope: str, operation: str, **data: Any) -> dict[str, Any]: ...
     async def upload(self, scope: str, body: AsyncIterator[bytes], **data: Any) -> str: ...
+    def attachment(
+        self, scope: str, **data: Any,
+    ) -> AbstractAsyncContextManager[IMClientResponse]: ...
     async def aclose(self) -> None: ...
 
 
@@ -327,6 +333,23 @@ class EMobileService:
             raise
         await self._revalidate(lease)
         return result
+
+    @asynccontextmanager
+    async def read_attachment(
+        self, principal: Principal, *, reference: str, variant: str,
+    ) -> AsyncIterator[tuple[IMClientResponse, Callable[[], Awaitable[None]]]]:
+        lease = await self._lease(principal)
+        if lease is None:
+            raise IMClientError(
+                "EMOBILE_ATTACHMENT_NOT_VISIBLE", 404, "Attachment is not available.",
+            )
+        revalidate = partial(self._revalidate, lease)
+        await revalidate()
+        async with self._connector.attachment(
+            lease.scope, reference=reference, variant=variant, expiresAt=lease.expires_ms,
+        ) as response:
+            await revalidate()
+            yield response, revalidate
 
     async def aclose(self) -> None:
         watchers = tuple(self._watchers.items())

@@ -1,14 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
-import { InteropError, MessageMergeIndex, normalizeHistoryPage } from 'emobile-interop';
+import { buildChatMediaPayload, InteropError, MessageMergeIndex, normalizeHistoryPage } from 'emobile-interop';
 import { createNodeClient } from 'emobile-interop/node-runtime';
 
 const BUFFER_SIZE = 512;
 const MEDIA_SEND_LIMIT = 32;
 const MEDIA_SEND_LIFETIME_MS = 15 * 60 * 1000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const MAX_THUMBNAIL_BYTES = 128 * 1024;
+const packageEntry = import.meta.resolve('emobile-interop');
+const { messageTypes } = JSON.parse(await readFile(new URL('../message-types.local.json', packageEntry), 'utf8'));
 const MEDIA_ADVANCEABLE_PHASES = new Set(['queued', 'started', 'upload-unknown']);
 const HISTORY_ROW_ERRORS = new Set([
   'INVALID_APPLICATION_JSON', 'INVALID_HISTORY_RECORD', 'INVALID_HISTORY_PAYLOAD',
@@ -53,7 +57,7 @@ function projectHistory(raw, context) {
 function panelHistoryReader(client) {
   const onRawPage = new WeakMap();
   const history = client.history.bind(client);
-  // SDK 0.2.6's historyPage passes the same options through to history().
+  // SDK historyPage passes the same options through to history().
   client.history = async (options) => {
     const raw = await history(options);
     onRawPage.get(options)?.(raw);
@@ -86,6 +90,7 @@ class Connection {
   replyTargets = new Map();
   pairedSends = new Map();
   mediaSends = new Map();
+  attachments = new Map();
   disposed = false;
   challenge = null;
   proof = null;
@@ -131,6 +136,7 @@ class Connection {
     this.replyTargets.clear();
     this.pairedSends.clear();
     this.mediaSends.clear();
+    this.attachments.clear();
     this.wake();
   }
 
@@ -328,6 +334,7 @@ class Connection {
     const outgoing = message.direction === 'outgoing';
     this.replyTargets.set(key, this.targetKey(targetId, isGroup));
     if (this.replyTargets.size > 10_000) this.replyTargets.delete(this.replyTargets.keys().next().value);
+    const attachment = this.projectAttachment(message, opaque(key));
     return {
       key,
       originalId: message.logicalId ?? message.id ?? null,
@@ -338,7 +345,71 @@ class Connection {
       timestamp: time ?? null, receivedAt: Date.now(),
       text: message.kind === 'text' && typeof message.content === 'string' ? message.content : null,
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
+      ...(attachment && { attachment }),
     };
+  }
+
+  projectAttachment(message, reference) {
+    if (message.isGroup || message.kind !== 'business' || message.contentOmitted) return null;
+    const { extra = {}, payload } = message;
+    if (extra.isPrivate) return null;
+    let attachment, body;
+    if (message.objectName === messageTypes.img) {
+      const { imgUrl, thumbnailId } = extra;
+      const imgUri = payload?.imgUri;
+      if (!imgUrl && !imgUri) return null;
+      const content = typeof message.content === 'string' && message.content.length <= MAX_THUMBNAIL_BYTES * 2
+        ? message.content : undefined;
+      body = { imgUri, content, extra: { imgUrl, thumbnailId } };
+      attachment = { kind: 'image', reference, hasThumbnail: Boolean(content || thumbnailId) };
+    } else if (message.objectName === messageTypes.file && extra.fileid) {
+      const name = [extra.file_name, message.content].find(value => typeof value === 'string' && value.trim());
+      const size = Number.isSafeInteger(extra.fileSize) && extra.fileSize >= 0 ? extra.fileSize : null;
+      body = { extra: { fileid: extra.fileid, file_name: name } };
+      attachment = { kind: 'file', reference, name, size };
+    } else return null;
+    this.attachments.delete(reference);
+    this.attachments.set(reference, {
+      targetId: message.conversationId, message: body, kind: attachment.kind,
+      thumbnail: attachment.kind === 'image' && attachment.hasThumbnail,
+    });
+    if (this.attachments.size > BUFFER_SIZE) this.attachments.delete(this.attachments.keys().next().value);
+    return attachment;
+  }
+
+  async streamAttachment({ reference, variant }, response, signal) {
+    this.requireReady();
+    const generation = this.generation;
+    const attachment = this.attachments.get(reference);
+    const allowed = () => {
+      this.requireReady();
+      if (this.generation !== generation || !attachment || !this.attachments.has(reference)
+        || !this.targets.has(this.targetKey(attachment.targetId, false))) {
+        throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
+      }
+      if (signal.aborted) throw new InteropError('EMOBILE_REQUEST_CANCELLED');
+    };
+    allowed();
+    const thumbnail = variant === 'thumbnail';
+    if (thumbnail ? !attachment.thumbnail : variant !== 'original') {
+      throw new InteropError('ATTACHMENT_VARIANT_UNAVAILABLE');
+    }
+    const file = await this.client.getChatAttachment({
+      message: attachment.message, kind: attachment.kind, variant,
+      ...(thumbnail && { maxBytes: MAX_THUMBNAIL_BYTES }),
+    });
+    allowed();
+    response.setHeader('Content-Type', file.mimeType);
+    response.setHeader('Content-Length', file.bytes.length);
+    if (file.fileName) response.setHeader('X-EMobile-Filename', encodeURIComponent(file.fileName));
+    const chunkSize = 64 * 1024;
+    await pipeline(async function* () {
+      for (let offset = 0; offset < file.bytes.length; offset += chunkSize) {
+        allowed();
+        yield file.bytes.subarray(offset, offset + chunkSize);
+      }
+    }, response, { signal });
+    console.info('im stage=media_read source=emobile result=complete variant=%s', variant);
   }
 
   async nameGroupSenders(items) {
@@ -401,11 +472,12 @@ class Connection {
   }
 
   async prepareMedia(request, signal) {
-    if (request.isGroup || !this.config.mediaFileType || !this.site.canShareDirectFiles) {
+    if (request.isGroup || !this.site.canShareDirectFiles) {
       throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
     }
     const { targetId, generation, replyKey, text, files } = request;
-    if (files.some(file => file.contentType.startsWith('image/'))) {
+    if (files.some(file => file.contentType.startsWith('image/')
+      && (this.config.chatImageThumbnailMode !== 'inline' || !file.inlineThumbnail))) {
       throw new InteropError('EMOBILE_IMAGE_CONTRACT_UNAVAILABLE');
     }
     const action = {
@@ -469,39 +541,55 @@ class Connection {
     }
     const { file } = part;
     const chunks = [];
-    const digest = createHash('sha256');
+    const expectedBytes = file.size + (file.inlineThumbnail?.size ?? 0);
     let size = 0;
     for await (const chunk of stream) {
       size += chunk.length;
-      if (size > file.size || size > MAX_MEDIA_BYTES) throw new InteropError('EMOBILE_MEDIA_TOO_LARGE');
+      if (size > expectedBytes || size > MAX_MEDIA_BYTES + MAX_THUMBNAIL_BYTES) {
+        throw new InteropError('EMOBILE_MEDIA_TOO_LARGE');
+      }
       chunks.push(chunk);
-      digest.update(chunk);
     }
-    if (size !== file.size || digest.digest('hex') !== file.digest) {
+    const bytes = Buffer.concat(chunks, size);
+    const original = bytes.subarray(0, file.size);
+    const thumbnail = bytes.subarray(file.size);
+    if (size !== expectedBytes || createHash('sha256').update(original).digest('hex') !== file.digest
+      || (file.inlineThumbnail && createHash('sha256').update(thumbnail).digest('hex') !== file.inlineThumbnail.digest)) {
       throw new InteropError('EMOBILE_MEDIA_ACTION_CHANGED');
     }
     this.checkMediaSend(action, signal);
     if (part.phase === 'ready') {
       await this.authorizeMedia(action, [file], signal);
       if (part.phase === 'ready') {
-        const media = new File(chunks, file.name, { type: file.contentType });
+        const media = new File([original], file.name, { type: file.contentType });
         part.phase = 'uploading';
         let uploaded;
         try {
           const peer = action.peer;
+          const kind = file.contentType.startsWith('image/') ? 'image' : 'file';
           uploaded = await this.client.uploadMedia({
-            media, type: 'file', open: false,
-            parameters: { from: 'file', targetid: peer, touserids: peer, togroupids: '' },
+            media, type: kind, open: false,
+            parameters: { from: kind, targetid: peer, touserids: peer, togroupids: '' },
           });
         } catch {
           part.phase = 'upload-unknown';
           throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
         }
-        if (typeof uploaded.media_id !== 'string' || !uploaded.media_id) {
+        try {
+          part.payload = file.contentType.startsWith('image/')
+            ? buildChatMediaPayload({
+              kind: 'image', objectName: messageTypes.img, mediaId: uploaded.media_id,
+              inlineThumbnail: thumbnail.toString('base64'),
+            })
+            : buildChatMediaPayload({
+              kind: 'file', objectName: messageTypes.file, mediaId: uploaded.media_id,
+              fileName: file.name, fileType: file.contentType, fileSize: file.size,
+            });
+        } catch (error) {
           part.phase = 'upload-unknown';
-          throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+          if (error instanceof InteropError) throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+          throw error;
         }
-        part.mediaId = uploaded.media_id;
         part.commitRef = randomUUID();
         part.phase = 'uploaded';
         console.info('im stage=media_upload source=emobile result=uploaded');
@@ -536,13 +624,7 @@ class Connection {
       }
     }
     const result = this.queueMediaPart(action, part, messageId => this.client.sendApplicationMessage({
-      targetId: action.peer, messageId,
-      payload: {
-        objectName: this.config.mediaFileType, content: file.name,
-        extra: JSON.stringify({
-          fileid: part.mediaId, file_name: file.name, file_type: file.contentType, fileSize: file.size,
-        }),
-      },
+      targetId: action.peer, messageId, payload: part.payload,
     }));
     delete part.mediaId;
     return result;
@@ -727,6 +809,7 @@ export function connector(config, site) {
     response.on('close', () => cancellation.abort());
     try {
       const binary = request.method === 'POST' && request.url === '/media';
+      const attachment = request.method === 'POST' && request.url === '/attachment';
       let control = request.headers['x-emobile-request'];
       if (!binary) {
         const chunks = [];
@@ -740,7 +823,11 @@ export function connector(config, site) {
       }
       if (session && expiresAt && op !== 'status') session.extend(expiresAt);
       let result = idle;
-      if (binary) {
+      if (attachment) {
+        if (!session) throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
+        await session.streamAttachment(args, response, cancellation.signal);
+        return;
+      } else if (binary) {
         if (!session) throw new InteropError('EMOBILE_MEDIA_PROGRESS_LOST');
         result = await session.uploadMediaPart(args, request, cancellation.signal);
       } else if (op === 'invalidate') {
@@ -770,6 +857,13 @@ export function connector(config, site) {
       const code = error instanceof InteropError ? error.code : 'EMOBILE_CONNECTOR_FAILED';
       console.info('im stage=request source=emobile result=failed code=%s', code);
       if (!response.destroyed) {
+        if (response.headersSent) {
+          response.destroy();
+          return;
+        }
+        response.removeHeader('Content-Type');
+        response.removeHeader('Content-Length');
+        response.removeHeader('X-EMobile-Filename');
         response.statusCode = 409;
         response.end(JSON.stringify({ code }));
       }
@@ -792,11 +886,6 @@ async function main() {
     throw new InteropError('EMOBILE_CONFIGURATION_REQUIRED');
   }
   const site = await import(pathToFileURL(config.siteModule).href);
-  if (site.canShareDirectFiles) {
-    const packageEntry = import.meta.resolve('emobile-interop');
-    const catalog = JSON.parse(await readFile(new URL('../message-types.local.json', packageEntry), 'utf8'));
-    config.mediaFileType = catalog.messageTypes.file;
-  }
   process.umask(0o077);
   const server = connector(config, site);
   server.on('error', () => {

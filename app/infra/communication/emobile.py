@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx2
 
-from app.ports.im_client import IMClientError
+from app.ports.im_client import IMClientError, IMClientResponse
 
 
 class EMobileConnector:
@@ -42,6 +43,31 @@ class EMobileConnector:
             ) from None
         reference: str = self._result(response)["commitRef"]
         return reference
+
+    @asynccontextmanager
+    async def attachment(self, scope: str, **data: Any) -> AsyncIterator[IMClientResponse]:
+        try:
+            async with self._http.stream(
+                "POST", "/attachment", json={"scope": scope, **data},
+            ) as response:
+                if response.is_error:
+                    await response.aread()
+                    self._result(response)
+
+                async def body() -> AsyncIterator[bytes]:
+                    try:
+                        async for chunk in response.aiter_bytes():
+                            yield chunk
+                    except httpx2.RequestError:
+                        raise IMClientError(
+                            "EMOBILE_ATTACHMENT_INTERRUPTED", 502, "Attachment stream ended.",
+                        ) from None
+
+                yield IMClientResponse(response.status_code, response.headers, body())
+        except httpx2.RequestError:
+            raise IMClientError(
+                "EMOBILE_UNAVAILABLE", 503, "E-Mobile connector is unavailable.",
+            ) from None
 
     @staticmethod
     def _result(response: httpx2.Response) -> dict[str, Any]:

@@ -7,7 +7,7 @@ import { Icon } from '../../../shared/ui/Icon';
 import { isMergedRecord } from '../zulip/forward';
 import { imDownloadUrl, imFileUrl, messagePagePath, zulipMessageTarget } from '../zulip/links';
 import { messageShape } from './viewModel';
-import type { FileKind } from './viewModel';
+import type { FileKind, MessageShape } from './viewModel';
 import styles from './MessageItem.module.css';
 
 /**
@@ -106,8 +106,10 @@ function useInternalLinks() {
   };
 }
 
-export function MessageBody({ html = '', plain, mine }: { html?: string; plain?: string; mine: boolean }) {
-  const shape = useMemo(() => messageShape(html), [html]);
+export function MessageBody({ html = '', plain, mine, media }: {
+  html?: string; plain?: string; mine: boolean; media?: Exclude<MessageShape, { kind: 'html' }>;
+}) {
+  const shape = useMemo(() => media ?? messageShape(html), [html, media]);
   const onClick = useInternalLinks();
   const clean = useMemo(() => (shape.kind === 'html' ? purifier.sanitize(html, SANITIZE_OPTIONS) : ''), [html, shape]);
 
@@ -119,8 +121,13 @@ export function MessageBody({ html = '', plain, mine }: { html?: string; plain?:
       <div className={styles.file}>
         <FileIcon ext={shape.ext} kind={shape.fileKind} />
         <div className={styles.fileText}>
-          <div className={styles.fileName} title={shape.name}>{shape.name}</div>
-          <div className={styles.fileMeta}>{shape.ext ? `${shape.ext.toUpperCase()} 文件` : '文件'}</div>
+          {shape.preview && url
+            ? <a className={styles.fileName} href={url} rel="noopener noreferrer" target="_blank" title="预览">{shape.name}</a>
+            : <div className={styles.fileName} title={shape.name}>{shape.name}</div>}
+          <div className={styles.fileMeta}>
+            {shape.ext ? `${shape.ext.toUpperCase()} 文件` : '文件'}
+            {shape.size != null ? ` · ${shape.size.toLocaleString()} 字节` : ''}
+          </div>
         </div>
         <div className={styles.fileActions}>
           {url ? (
@@ -135,7 +142,7 @@ export function MessageBody({ html = '', plain, mine }: { html?: string; plain?:
   if (shape.kind === 'image') {
     const src = allowedImageSource(shape.src);
     const href = imFileUrl(shape.href) ?? (src?.startsWith('data:') ? null : src);
-    const image = src ? <img alt={shape.title} src={src} /> : <span>[图片无法显示]</span>;
+    const image = src ? <img alt={shape.title} src={src} /> : <span>{media && href ? '打开图片' : '[图片无法显示]'}</span>;
     return href
       ? <a className={styles.image} href={href} rel="noopener noreferrer" target="_blank" title={shape.title}>{image}</a>
       : <div className={styles.image}>{image}</div>;

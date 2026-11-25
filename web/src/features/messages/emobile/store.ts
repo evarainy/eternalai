@@ -30,6 +30,9 @@ export interface OldMessage {
   receivedAt: number;
   text: string | null;
   kind: string;
+  attachment?:
+    | { kind: 'image'; reference: string; hasThumbnail: boolean }
+    | { kind: 'file'; reference: string; name?: string; size: number | null };
   pending?: boolean;
 }
 
@@ -70,6 +73,7 @@ export interface MediaSend {
   generation: string;
   files: { id: number; file: File }[];
   actionId?: string;
+  thumbnails?: (Blob | null)[];
   textQueued?: boolean;
   textUnconfirmed?: boolean;
   nextFile?: number;
@@ -499,6 +503,24 @@ export async function sendOldMedia(key: string, id: string, composerSignal: Abor
   }
 }
 
+async function digestMedia(blob: Blob): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function makeImageThumbnail(file: File): Promise<Blob> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 192 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+  if (!blob) throw new ApiError(422, 'EMOBILE_IMAGE_PREVIEW_FAILED', '无法生成图片缩略图。');
+  return blob;
+}
+
 async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, active: AbortSignal) {
   const { id } = draft;
   const { files, connection, generation, target, replyKey } = media;
@@ -522,20 +544,26 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
     error instanceof ApiError && error.code === 'EMOBILE_MEDIA_PART_UNCONFIRMED';
   ensureCurrent();
   let actionId = media.actionId;
+  let thumbnails = media.thumbnails;
   if (!actionId) {
     const manifest = [];
+    thumbnails = [];
     for (const { file } of files) {
       ensureCurrent();
-      const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-      const digest = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
-      manifest.push({ name: file.name, size: file.size, contentType: file.type || 'application/octet-stream', digest });
+      const thumbnail = file.type.startsWith('image/') ? await makeImageThumbnail(file) : null;
+      thumbnails.push(thumbnail);
+      manifest.push({
+        name: file.name, size: file.size, contentType: file.type || 'application/octet-stream',
+        digest: await digestMedia(file),
+        inlineThumbnail: thumbnail ? { size: thumbnail.size, digest: await digestMedia(thumbnail) } : undefined,
+      });
     }
     ensureCurrent();
     ({ actionId } = await call<{ actionId: string }>({
       op: 'prepareMedia', connection, generation, targetId: target.targetId, isGroup: target.isGroup,
       replyKey, text: text || undefined, files: manifest,
     }, active));
-    update({ actionId });
+    update({ actionId, thumbnails });
   }
   let textUnconfirmed = media.textUnconfirmed ?? false;
   if (text && !media.textQueued && !textUnconfirmed) {
@@ -557,9 +585,11 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
   for (const [index, { file }] of files.entries()) {
     if (index < next) continue;
     ensureCurrent();
+    const thumbnail = thumbnails?.[index];
     try {
       await requestWithResponse({
-        url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST', rawBody: file, signal: active,
+        url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST',
+        rawBody: thumbnail ? new Blob([file, thumbnail]) : file, signal: active,
         headers: {
           'Content-Type': 'application/octet-stream', 'X-EMobile-Connection': connection,
           'X-EMobile-Generation': generation, 'X-EMobile-Action': actionId, 'X-EMobile-Index': String(index),

@@ -1,6 +1,6 @@
 # E-Mobile 内网试点连接进程
 
-工作台使用 `emobile-interop@0.2.6` 的两个公开入口。将本目录的 `connector.mjs` 放在内网私有运行目录，从获准的制品源把候选包解压到同目录的 `node_modules/emobile-interop`。保留随包的依赖、锁、版本配套 profile 和许可证。交接 ZIP 的 SHA-256 为 `ef8866304dfda050400ae715f4296cd4cd6e7b023251f5ade5ff9aed9fc08919`。
+工作台使用 `emobile-interop@0.2.7` 的两个公开入口。将本目录的 `connector.mjs` 放在内网私有运行目录，从获准的制品源把候选包解压到同目录的 `node_modules/emobile-interop`。保留版本配套 profile、消息类型目录、锁文件和依赖许可证。当前工作版制品 `emobile-interop-0.2.7-workbench.tgz` 的 SHA-256 为 `24e404e8514e4c8723560cf33e578a5b07e9c82ef6d2215a56fa7a692705b1fd`。
 
 试点使用具备 WebSocket 和 Web Crypto 的 Node，候选导入检查使用 Node 24.15.0。连接进程与工作台 API 使用同一个服务账户，Unix socket 放在该账户独享的目录。由已有服务管理器启动一份进程。连接进程和 API worker 都能访问同一路径时，两个标签的请求会落到同一个 SDK 实例。
 
@@ -34,7 +34,9 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 - `nativeDirectTextAllowed(owner, targetId)` 只在站点已确认该本人和原生目标可由原生文字提交裁决时返回 `true`。需要单人预查时调用 `directory('chatRight', { id: targetId })`，SDK `0.2.3` 成功返回即满足数字 `errcode === 0`。群写入须由站点的 `canSendGroup(client, targetId, tenantId)` 确定试点写入许可和当前本人发权均成立。
 - `canShareDirectFiles(client, owner, targetId, files)` 只在站点已核实当前账号可将本次样件上传并分享给该原生单聊目标时返回 `true`。每个样件提供 `name`、`contentType`、`size` 与 SHA-256 `digest`。连接器在准备、上传前和提交前核对范围。未配置此入口时保留草稿。普通文件封套由随 SDK 交付的类型目录提供。
 
-旧端普通文件沿原发送按钮进入传输，每次 POST 一件，工作台上限为每件 20 MiB、每次 10 件；站点按实际权限和上传限制裁决。宿主按原顺序先排队文字，再逐件上传和提交。回包中断后，同一草稿在当前连接内可以续接，已经本地排队的部分复用同一原生消息 ID，结果未知的部分保留提示，继续处理其余可证尚未提交的部分。连接变化或 15 分钟后无法续查时，原操作保持待确认。图片缩略分支、通用认证取件和群文件动作分别等待站点合同与现场验收。
+旧端普通文件和图片沿原发送按钮进入传输，每次 POST 一件，工作台上限为每件原件 20 MiB、每次 10 件。站点确认使用内嵌缩略图时，设置 `chatImageThumbnailMode: "inline"`。浏览器生成一张小缩略图，与原件在同一二进制请求中送入宿主。宿主使用 SDK 构造普通文件或图片封套，按原顺序先排队文字，再逐件上传和提交。回包中断后，同一草稿在当前连接内可以续接，结果未知的部分保留提示，继续处理其余可证尚未提交的部分。连接变化或 15 分钟后无法续查时，原操作保持待确认。
+
+单聊实时消息与历史用 SDK 的 `getChatAttachment` 取指定变体。按随包 `MEDIA.md` 配置本站确需的 `attachmentRedirectOrigin` 和 `attachmentRedirectUserAgent`，配置与头像读取分别管理。工作台消息行可展示原生内嵌或远端缩略图，点开原图或 PDF 预览，文件卡提供原件下载。群聊暂只沿原有历史和元数据范围展示。
 
 工作台在原消息入口启动已装配的插槽。后端根据同一人在两端的来信和历史覆盖范围确定普通草稿去向。用户从旧消息点回复时，连接进程核对该代可见的原消息和原目标。SDK 入队后，仍需通过真实收件证据确认送达。
 

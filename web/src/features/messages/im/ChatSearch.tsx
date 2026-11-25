@@ -48,12 +48,14 @@ export function ChatSearch({ conversationKey, oldKey, onClose }: {
     const old = useEMobile.getState();
     const target = oldKey ? old.targets[oldKey] : undefined;
     const oldHits = (oldKey ? old.histories[oldKey]?.messages ?? [] : []).flatMap((message): Hit[] => {
-      if (!message.text?.toLowerCase().includes(words.toLowerCase())) return [];
+      const media = message.attachment;
+      const summary = message.text ?? (media?.kind === 'file' ? media.name ?? '文件' : media ? '图片' : null);
+      if (!summary?.toLowerCase().includes(words.toLowerCase())) return [];
       return [{
         key: message.key,
         sender: message.outgoing ? '我' : message.senderName ?? (target?.isGroup ? '群成员' : target?.title ?? ''),
         timestamp: (message.timestamp ?? message.receivedAt) / 1000,
-        summary: message.text,
+        summary,
         open: () => document.querySelector(`[data-timeline-key="${CSS.escape(message.key)}"]`)?.scrollIntoView({ block: 'center' }),
       }];
     });

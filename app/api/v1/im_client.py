@@ -7,6 +7,7 @@ from base64 import b64decode
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import AsyncExitStack
 from typing import Annotated, Any, Literal
+from urllib.parse import quote, unquote
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -18,7 +19,7 @@ from starlette.routing import Match
 from starlette.types import Receive, Scope, Send
 
 from app.api.v1.csrf import PrincipalDependency
-from app.emobile import MAX_MEDIA_BYTES, EMobileService
+from app.emobile import MAX_MEDIA_BYTES, MAX_MEDIA_THUMBNAIL_BYTES, EMobileService
 from app.im_client import IMClientService
 from app.ports.auth import Principal
 from app.ports.im_client import IMClientError, IMClientRequest, IMClientResponse
@@ -26,6 +27,8 @@ from app.ports.im_client import IMClientError, IMClientRequest, IMClientResponse
 _LOG = logging.getLogger("uvicorn.error.im_client")
 _NO_STORE = {"Cache-Control": "private, no-store"}
 _METHODS = ["GET", "POST", "PATCH", "DELETE", "PUT", "HEAD", "OPTIONS"]
+_RASTER_MEDIA = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+_MEDIA_PREVIEW_TYPES = {*_RASTER_MEDIA, "application/pdf"}
 
 
 def _error_response(error: IMClientError) -> JSONResponse:
@@ -96,6 +99,13 @@ class _EMobileSend(_EMobileTarget):
 
 _MediaIdentifier = Annotated[str, Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
 _MediaIndex = Annotated[int, Field(ge=0, lt=10)]
+_MediaDigest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class _MediaThumbnail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    size: int = Field(strict=True, gt=0, le=MAX_MEDIA_THUMBNAIL_BYTES)
+    digest: _MediaDigest = Field(repr=False)
 
 
 class _MediaManifestItem(BaseModel):
@@ -105,7 +115,8 @@ class _MediaManifestItem(BaseModel):
         max_length=128, pattern=r"^[a-z0-9][a-z0-9.+_-]*/[a-z0-9][a-z0-9.+_-]*$",
     )
     size: int = Field(strict=True, gt=0, le=MAX_MEDIA_BYTES)
-    digest: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+    digest: _MediaDigest = Field(repr=False)
+    inlineThumbnail: _MediaThumbnail | None = Field(default=None, repr=False)
 
 
 class _EMobilePrepareMedia(_EMobileTarget):
@@ -361,7 +372,7 @@ def make_router(
 
     if emobile is not None:
         async def emobile_until_disconnect(
-            request: Request, run: Callable[[], Awaitable[dict[str, Any]]], *,
+            request: Request, run: Callable[[], Awaitable[Response]], *,
             body_done: anyio.Event | None = None,
         ) -> Response:
             response: Response = Response(status_code=499)
@@ -375,7 +386,7 @@ def make_router(
 
                 tasks.start_soon(disconnect)
                 try:
-                    response = JSONResponse(await run())
+                    response = await run()
                 except IMClientError as error:
                     response = _error_response(error)
                 finally:
@@ -409,7 +420,7 @@ def make_router(
                 try:
                     async for chunk in request.stream():
                         size += len(chunk)
-                        if size > MAX_MEDIA_BYTES:
+                        if size > MAX_MEDIA_BYTES + MAX_MEDIA_THUMBNAIL_BYTES:
                             raise IMClientError(
                                 "EMOBILE_MEDIA_TOO_LARGE", 413, "File exceeds the upload limit.",
                             )
@@ -421,10 +432,62 @@ def make_router(
                     ) from None
                 body_done.set()
 
-            async def run() -> dict[str, Any]:
-                return await emobile.send_media_file(principal, body(), **payload.model_dump())
+            async def run() -> Response:
+                result = await emobile.send_media_file(principal, body(), **payload.model_dump())
+                return JSONResponse(result)
 
             return await emobile_until_disconnect(request, run, body_done=body_done)
+
+        @router.get(
+            "/emobile/attachment/{reference}/{mode}", response_model=None, include_in_schema=False,
+        )
+        async def emobile_attachment(
+            request: Request, reference: str, mode: Literal["thumbnail", "original", "download"],
+            principal: Principal = Depends(require_principal),
+        ) -> Response:
+            path = f"/api/v1/im-client/emobile/attachment/{reference}/{mode}"
+            if (request.method != "GET" or request.scope.get("raw_path") != path.encode()
+                    or len(reference) != 64
+                    or any(char not in "0123456789abcdef" for char in reference)):
+                raise _denied()
+            stack = AsyncExitStack()
+
+            async def run() -> Response:
+                variant = "thumbnail" if mode == "thumbnail" else "original"
+                upstream, revalidate = await stack.enter_async_context(
+                    emobile.read_attachment(principal, reference=reference, variant=variant),
+                )
+                mime = upstream.headers["content-type"]
+                if mode == "thumbnail" and mime not in _RASTER_MEDIA:
+                    raise IMClientError(
+                        "ATTACHMENT_RESPONSE_REJECTED", 502, "Thumbnail is not an image.",
+                    )
+                preview = mode != "download" and mime in _MEDIA_PREVIEW_TYPES
+                disposition = "inline" if preview else "attachment"
+                supplied_name = unquote(upstream.headers.get("x-emobile-filename", ""))
+                name = supplied_name.replace("\\", "/").rsplit("/", 1)[-1]
+                name = "".join(char for char in name if char.isprintable()).strip(" .")
+                if name:
+                    disposition += "; filename*=UTF-8''" + quote(name, safe="")
+                headers = {
+                    "Content-Disposition": disposition,
+                    "Content-Type": mime if preview else "application/octet-stream",
+                    "Content-Length": upstream.headers["content-length"],
+                    "X-Content-Type-Options": "nosniff",
+                }
+                return IMClientStreamingResponse(
+                    IMClientResponse(upstream.status, headers, upstream.body),
+                    stack, revalidate=revalidate,
+                )
+
+            response: Response | None = None
+            try:
+                response = await emobile_until_disconnect(request, run)
+                return response
+            finally:
+                if not isinstance(response, IMClientStreamingResponse):
+                    with anyio.CancelScope(shield=True):
+                        await stack.aclose()
 
         @router.get("/emobile/avatar", response_model=None, include_in_schema=False)
         async def emobile_avatar(
@@ -466,12 +529,12 @@ def make_router(
             values = payload.model_dump(exclude={"op"}, exclude_none=True)
             if isinstance(payload, _EMobileLogin):
                 values["answer"] = payload.answer.get_secret_value()
-            async def run() -> dict[str, Any]:
-                return await emobile.execute(principal, payload.op, **values)
+            async def run() -> Response:
+                return JSONResponse(await emobile.execute(principal, payload.op, **values))
 
             if isinstance(payload, (_EMobileEvents, _EMobileMediaText)):
                 return await emobile_until_disconnect(request, run)
-            return JSONResponse(await run())
+            return await run()
 
     @router.api_route("", methods=_METHODS, response_model=None)
     @router.api_route("/{path:path}", methods=_METHODS, response_model=None)

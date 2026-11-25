@@ -181,7 +181,7 @@ export type FileKind = 'xls' | 'doc' | 'pdf' | 'ppt' | 'zip' | 'other';
 
 export type MessageShape =
   | { kind: 'html' }
-  | { kind: 'file'; name: string; href: string; ext: string; fileKind: FileKind }
+  | { kind: 'file'; name: string; href: string; ext: string; fileKind: FileKind; size?: number | null; preview?: boolean }
   | { kind: 'image'; src: string; href: string; title: string };
 
 const FILE_KINDS: [RegExp, FileKind][] = [
@@ -191,6 +191,12 @@ const FILE_KINDS: [RegExp, FileKind][] = [
   [/^(ppt|pptx|dps)$/, 'ppt'],
   [/^(zip|rar|7z|tar|gz)$/, 'zip'],
 ];
+
+export function fileMessageShape(name: string, href: string): Extract<MessageShape, { kind: 'file' }> {
+  const ext = (name.split('.').pop() ?? '').toLowerCase();
+  const fileKind = FILE_KINDS.find(([pattern]) => pattern.test(ext))?.[1] ?? 'other';
+  return { kind: 'file', name, href, ext, fileKind };
+}
 
 function inertDocument(html: string): Document {
   // DOMParser 生成的文档不执行脚本、不加载资源，只用来读结构和纯文本。
@@ -219,9 +225,7 @@ export function messageShape(html: string): MessageShape {
     const href = link?.getAttribute('href') ?? '';
     if (link?.tagName === 'A' && imFileUrl(href)?.includes('/files/user_uploads/')) {
       const name = link.textContent?.trim() || decodeURIComponent(href.split('/').pop() ?? '文件');
-      const ext = (name.split('.').pop() ?? '').toLowerCase();
-      const fileKind = FILE_KINDS.find(([pattern]) => pattern.test(ext))?.[1] ?? 'other';
-      return { kind: 'file', name, href, ext, fileKind };
+      return fileMessageShape(name, href);
     }
   }
   return { kind: 'html' };

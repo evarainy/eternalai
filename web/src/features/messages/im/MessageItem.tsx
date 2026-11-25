@@ -4,6 +4,7 @@ import { toggleReaction, useImStore } from '../zulip/imStore';
 import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import type { ZulipMessage } from '../zulip/types';
+import { oldAttachmentUrl } from '../zulip/links';
 import { targetKey, useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageMenu } from './MessageMenu';
@@ -11,7 +12,8 @@ import { Avatar } from './Avatar';
 import { MessageBody } from './MessageBody';
 import { ProfileCard } from './ProfileCard';
 import { useSelection } from './selectionStore';
-import { clockTime, groupReactions, oldAvatar, personAvatar, separatorTime, topicLabel, userDept, userName } from './viewModel';
+import { clockTime, fileMessageShape, groupReactions, oldAvatar, personAvatar, separatorTime, topicLabel, userDept, userName } from './viewModel';
+import type { MessageShape } from './viewModel';
 import styles from './MessageItem.module.css';
 
 /** 单条消息：「自己」按真实 sender_id 判断（FE_PLAN §3）；发送人旁的部门没有值时不显示。 */
@@ -63,9 +65,23 @@ export function MessageItem(props: {
     useSelection.getState().toggle(message.id, event.shiftKey, ordered);
   };
 
-  const oldText = item ? item.text ?? (item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
+  const attachment = item?.attachment;
+  let media: Exclude<MessageShape, { kind: 'html' }> | undefined;
+  if (attachment) {
+    const href = oldAttachmentUrl(attachment.reference, 'original');
+    if (attachment.kind === 'image') {
+      const src = attachment.hasThumbnail ? oldAttachmentUrl(attachment.reference, 'thumbnail') : '';
+      media = { kind: 'image', src, href, title: '图片' };
+    } else {
+      const file = fileMessageShape(attachment.name ?? '文件', href);
+      media = { ...file, size: attachment.size, preview: file.fileKind === 'pdf' };
+    }
+  }
+  const oldText = item ? item.text ?? (attachment
+    ? attachment.kind === 'image' ? '[图片]' : attachment.name ?? '[文件]'
+    : item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
   const oldBody = oldText === null ? null : <div className={styles.target}>
-    <MessageBody mine={mine} plain={oldText} />
+    <MessageBody media={media} mine={mine} plain={media ? undefined : oldText} />
   </div>;
 
   return (
