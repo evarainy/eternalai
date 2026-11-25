@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
@@ -20,8 +22,29 @@ class EMobileConnector:
         try:
             response = await self._http.post("/", json={"scope": scope, "op": operation, **data})
         except httpx2.RequestError:
-            code = "EMOBILE_SEND_UNCONFIRMED" if operation == "send" else "EMOBILE_UNAVAILABLE"
+            code = {
+                "send": "EMOBILE_SEND_UNCONFIRMED",
+                "submitMediaFile": "EMOBILE_MEDIA_UNCONFIRMED",
+                "submitMediaText": "EMOBILE_MEDIA_UNCONFIRMED",
+            }.get(operation, "EMOBILE_UNAVAILABLE")
             raise IMClientError(code, 503, "E-Mobile connector is unavailable.") from None
+        return self._result(response)
+
+    async def upload(self, scope: str, body: AsyncIterator[bytes], **data: Any) -> str:
+        try:
+            response = await self._http.post(
+                "/media", content=body,
+                headers={"X-EMobile-Request": json.dumps({"scope": scope, **data})},
+            )
+        except httpx2.RequestError:
+            raise IMClientError(
+                "EMOBILE_MEDIA_UNCONFIRMED", 503, "E-Mobile upload is unconfirmed.",
+            ) from None
+        reference: str = self._result(response)["commitRef"]
+        return reference
+
+    @staticmethod
+    def _result(response: httpx2.Response) -> dict[str, Any]:
         result: dict[str, Any] = response.json()
         if response.is_error:
             raise IMClientError(result["code"], 409, "E-Mobile request failed.")

@@ -60,6 +60,18 @@ interface DraftSend {
   id: string;
   text: string;
   phase: 'sending' | 'queued' | 'unconfirmed';
+  media?: MediaSend;
+}
+
+export interface MediaSend {
+  target: OldTarget;
+  replyKey?: string;
+  connection: string;
+  generation: string;
+  files: { id: number; file: File }[];
+  actionId?: string;
+  textQueued?: boolean;
+  nextFile?: number;
 }
 
 interface State {
@@ -414,6 +426,10 @@ export async function sendOld(target: OldTarget, text: string, messageId: string
   if (useEMobile.getState().status.generation !== result.generation) {
     throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');
   }
+  pendingText(target, result);
+}
+
+function pendingText(target: OldTarget, result: { messageId: string; text: string }) {
   const key = targetKey(target);
   const messages = useEMobile.getState().histories[key]?.messages ?? [];
   if (messages.some((message) => message.originalId === result.messageId || message.aliases.includes(result.messageId))) return;
@@ -422,4 +438,68 @@ export async function sendOld(target: OldTarget, text: string, messageId: string
     targetId: target.targetId, isGroup: target.isGroup, senderId: null, outgoing: true, timestamp: null,
     receivedAt: Date.now(), kind: 'text', text: result.text, pending: true,
   }]);
+}
+
+export async function sendOldMedia(key: string, id: string) {
+  const draft = useEMobile.getState().draftSends[key];
+  const current = identity;
+  if (!draft?.media || draft.id !== id || !current) {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
+  }
+  const { files, connection, generation, target, replyKey } = draft.media;
+  const active = current.signal;
+  const text = draft.text.trim();
+  const ensureCurrent = () => {
+    if (active.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const { status, draftSends } = useEMobile.getState();
+    if (status.connection !== connection || status.generation !== generation || draftSends[key]?.id !== id) {
+      throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '连接已变化，发送结果待确认。');
+    }
+  };
+  const update = (changes: Partial<MediaSend>) => {
+    ensureCurrent();
+    useEMobile.setState(({ draftSends }) => {
+      const entry = draftSends[key];
+      if (!entry?.media) return {};
+      return { draftSends: { ...draftSends, [key]: { ...entry, media: { ...entry.media, ...changes } } } };
+    });
+  };
+  ensureCurrent();
+  let actionId = draft.media.actionId;
+  if (!actionId) {
+    const manifest = [];
+    for (const { file } of files) {
+      ensureCurrent();
+      const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      const digest = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      manifest.push({ name: file.name, size: file.size, contentType: file.type || 'application/octet-stream', digest });
+    }
+    ensureCurrent();
+    ({ actionId } = await call<{ actionId: string }>({
+      op: 'prepareMedia', connection, generation, targetId: target.targetId, isGroup: target.isGroup,
+      replyKey, text: text || undefined, files: manifest,
+    }, active));
+    update({ actionId });
+  }
+  if (text && !draft.media.textQueued) {
+    ensureCurrent();
+    const result = await call<{ messageId: string; text: string }>({
+      op: 'submitMediaText', connection, generation, actionId, text,
+    }, active);
+    update({ textQueued: true });
+    pendingText(target, result);
+  }
+  const next = draft.media.nextFile ?? 0;
+  for (const [index, { file }] of files.entries()) {
+    if (index < next) continue;
+    ensureCurrent();
+    await requestWithResponse({
+      url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST', rawBody: file, signal: active,
+      headers: {
+        'Content-Type': 'application/octet-stream', 'X-EMobile-Connection': connection,
+        'X-EMobile-Generation': generation, 'X-EMobile-Action': actionId, 'X-EMobile-Index': String(index),
+      },
+    });
+    update({ nextFile: index + 1 });
+  }
 }

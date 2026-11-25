@@ -18,7 +18,7 @@ from starlette.routing import Match
 from starlette.types import Receive, Scope, Send
 
 from app.api.v1.csrf import PrincipalDependency
-from app.emobile import EMobileService
+from app.emobile import MAX_MEDIA_BYTES, EMobileService
 from app.im_client import IMClientService
 from app.ports.auth import Principal
 from app.ports.im_client import IMClientError, IMClientRequest, IMClientResponse
@@ -94,6 +94,44 @@ class _EMobileSend(_EMobileTarget):
     messageId: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
+_MediaIdentifier = Annotated[str, Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
+_MediaIndex = Annotated[int, Field(ge=0, lt=10)]
+
+
+class _MediaManifestItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=255, pattern=r"^[^/\\\x00-\x1f\x7f]+$", repr=False)
+    contentType: str = Field(
+        max_length=128, pattern=r"^[a-z0-9][a-z0-9.+_-]*/[a-z0-9][a-z0-9.+_-]*$",
+    )
+    size: int = Field(strict=True, gt=0, le=MAX_MEDIA_BYTES)
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+
+
+class _EMobilePrepareMedia(_EMobileTarget):
+    op: Literal["prepareMedia"]
+    generation: _MediaIdentifier
+    text: str | None = Field(default=None, min_length=1, max_length=10000, repr=False)
+    replyKey: str | None = Field(default=None, max_length=128)
+    files: list[_MediaManifestItem] = Field(min_length=1, max_length=10, repr=False)
+
+
+class _EMobileMediaOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    connection: _MediaIdentifier
+    generation: _MediaIdentifier
+    actionId: _MediaIdentifier
+
+
+class _EMobileMediaText(_EMobileMediaOperation):
+    op: Literal["submitMediaText"]
+    text: str = Field(min_length=1, max_length=10000, repr=False)
+
+
+class _EMobileMediaFile(_EMobileMediaOperation):
+    index: _MediaIndex
+
+
 class _EMobileEvents(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["events"]
@@ -119,9 +157,11 @@ class _EMobilePeer(BaseModel):
 _EMOBILE_INPUT: TypeAdapter[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
     | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
+    | _EMobilePrepareMedia | _EMobileMediaText
 ] = TypeAdapter(Annotated[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
-    | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer,
+    | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
+    | _EMobilePrepareMedia | _EMobileMediaText,
     Field(discriminator="op"),
 ])
 
@@ -320,6 +360,72 @@ def make_router(
         return await proxy(request, principal, "file")
 
     if emobile is not None:
+        async def emobile_until_disconnect(
+            request: Request, run: Callable[[], Awaitable[dict[str, Any]]], *,
+            body_done: anyio.Event | None = None,
+        ) -> Response:
+            response: Response = Response(status_code=499)
+            async with anyio.create_task_group() as tasks:
+                async def disconnect() -> None:
+                    if body_done is not None:
+                        await body_done.wait()
+                    while (await request.receive())["type"] != "http.disconnect":
+                        pass
+                    tasks.cancel_scope.cancel()
+
+                tasks.start_soon(disconnect)
+                try:
+                    response = JSONResponse(await run())
+                except IMClientError as error:
+                    response = _error_response(error)
+                finally:
+                    tasks.cancel_scope.cancel()
+            return response
+
+        @router.post("/emobile/upload", response_model=None, include_in_schema=False)
+        async def emobile_upload(
+            request: Request, principal: Principal = Depends(require_principal),
+        ) -> Response:
+            if (request.method != "POST"
+                    or request.scope.get("raw_path") != b"/api/v1/im-client/emobile/upload"):
+                raise _denied()
+            if request.headers.getlist("content-type") != ["application/octet-stream"]:
+                raise IMClientError("EMOBILE_INPUT_INVALID", 422, "Invalid E-Mobile upload.")
+            try:
+                payload = _EMobileMediaFile.model_validate({
+                    "connection": request.headers.get("x-emobile-connection"),
+                    "generation": request.headers.get("x-emobile-generation"),
+                    "actionId": request.headers.get("x-emobile-action"),
+                    "index": request.headers.get("x-emobile-index"),
+                })
+            except ValidationError:
+                raise IMClientError(
+                    "EMOBILE_INPUT_INVALID", 422, "Invalid E-Mobile upload.",
+                ) from None
+            body_done = anyio.Event()
+
+            async def body() -> AsyncIterator[bytes]:
+                size = 0
+                try:
+                    async for chunk in request.stream():
+                        size += len(chunk)
+                        if size > MAX_MEDIA_BYTES:
+                            raise IMClientError(
+                                "EMOBILE_MEDIA_TOO_LARGE", 413, "File exceeds the upload limit.",
+                            )
+                        if chunk:
+                            yield chunk
+                except ClientDisconnect:
+                    raise IMClientError(
+                        "EMOBILE_REQUEST_CANCELLED", 499, "Upload was cancelled.",
+                    ) from None
+                body_done.set()
+
+            async def run() -> dict[str, Any]:
+                return await emobile.send_media_file(principal, body(), **payload.model_dump())
+
+            return await emobile_until_disconnect(request, run, body_done=body_done)
+
         @router.get("/emobile/avatar", response_model=None, include_in_schema=False)
         async def emobile_avatar(
             request: Request,
@@ -360,24 +466,12 @@ def make_router(
             values = payload.model_dump(exclude={"op"}, exclude_none=True)
             if isinstance(payload, _EMobileLogin):
                 values["answer"] = payload.answer.get_secret_value()
-            if not isinstance(payload, _EMobileEvents):
-                return JSONResponse(await emobile.execute(principal, payload.op, **values))
+            async def run() -> dict[str, Any]:
+                return await emobile.execute(principal, payload.op, **values)
 
-            response: Response = Response(status_code=499)
-            async with anyio.create_task_group() as tasks:
-                async def disconnect() -> None:
-                    while (await request.receive())["type"] != "http.disconnect":
-                        pass
-                    tasks.cancel_scope.cancel()
-
-                tasks.start_soon(disconnect)
-                try:
-                    response = JSONResponse(await emobile.execute(principal, payload.op, **values))
-                except IMClientError as error:
-                    response = _error_response(error)
-                finally:
-                    tasks.cancel_scope.cancel()
-            return response
+            if isinstance(payload, (_EMobileEvents, _EMobileMediaText)):
+                return await emobile_until_disconnect(request, run)
+            return JSONResponse(await run())
 
     @router.api_route("", methods=_METHODS, response_model=None)
     @router.api_route("/{path:path}", methods=_METHODS, response_model=None)

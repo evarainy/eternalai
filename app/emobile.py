@@ -25,10 +25,12 @@ from app.ports.system_entry import EntryPasswordReaderPort, SystemEntryError
 from app.system_entry.service import verify_oa_owner
 
 _log = logging.getLogger(__name__)
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
 
 
 class Connector(Protocol):
     async def call(self, scope: str, operation: str, **data: Any) -> dict[str, Any]: ...
+    async def upload(self, scope: str, body: AsyncIterator[bytes], **data: Any) -> str: ...
     async def aclose(self) -> None: ...
 
 
@@ -260,6 +262,10 @@ class EMobileService:
                     **{key: value for key, value in args.items() if key != "text"},
                 )
                 await self._revalidate(lease)
+            if operation in {"prepareMedia", "submitMediaText"} and "text" in args:
+                args["text"] = legacy_text(args["text"])
+                if not args["text"].strip():
+                    raise IMClientError("EMOBILE_TEXT_EMPTY", 400, "No text to send.")
             result = await self._connector.call(
                 lease.scope, operation, expiresAt=lease.expires_ms, **args,
             )
@@ -287,6 +293,30 @@ class EMobileService:
             result["bindingEpoch"] = hashlib.sha256(
                 b"emobile/startup\0" + lease.scope.encode(),
             ).hexdigest()
+        return result
+
+    async def send_media_file(
+        self, principal: Principal, body: AsyncIterator[bytes], **args: Any,
+    ) -> dict[str, Any]:
+        lease = await self._lease(principal)
+        if lease is None:
+            raise IMClientError("EMOBILE_BINDING_CHANGED", 409, "OA binding changed.")
+        await self._revalidate(lease)
+
+        async def validated_body() -> AsyncIterator[bytes]:
+            async for chunk in body:
+                yield chunk
+            # The connector only starts the upload after receiving the full stream.
+            await self._revalidate(lease)
+
+        reference = await self._connector.upload(
+            lease.scope, validated_body(), expiresAt=lease.expires_ms, **args,
+        )
+        await self._revalidate(lease)
+        result = await self._connector.call(
+            lease.scope, "submitMediaFile", expiresAt=lease.expires_ms, commitRef=reference, **args,
+        )
+        await self._revalidate(lease)
         return result
 
     async def aclose(self) -> None:

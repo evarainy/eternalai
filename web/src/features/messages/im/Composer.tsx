@@ -3,7 +3,7 @@ import type { ClipboardEvent, DragEvent, KeyboardEvent, PointerEvent, ReactNode 
 import { AutoComplete, Dropdown, Popover } from 'antd';
 import { ApiError } from '../../../api/mutator';
 import { Icon } from '../../../shared/ui/Icon';
-import { sendOld, settleOldDraftSend, targetKey, useEMobile } from '../emobile/store';
+import { sendOld, sendOldMedia, settleOldDraftSend, targetKey, useEMobile } from '../emobile/store';
 import type { Channel, OldTarget } from '../emobile/store';
 import { COMPOSER_HEIGHT, clampComposerHeight, readImPrefs, writeImPrefs } from '../zulip/imPrefs';
 import { currentDraftSlot, draftBusy, requestDraftSave, switchDraftSlot } from '../zulip/draftSync';
@@ -60,6 +60,15 @@ function failureText(error: unknown, action: string): string {
   if (error instanceof UnconfirmedResult) return `${action}结果待确认，请查看消息记录后再决定是否重试。`;
   if (error instanceof ApiError && error.code === 'EMOBILE_SEND_UNCONFIRMED') {
     return '发送结果待确认，请查看旧端消息记录。';
+  }
+  if (error instanceof ApiError && error.code === 'EMOBILE_MEDIA_UNCONFIRMED') {
+    return '附件发送结果待确认。再次点击发送可续接同一次操作。';
+  }
+  if (error instanceof ApiError && error.code === 'EMOBILE_FILE_SHARE_UNVERIFIED') {
+    return '当前收件人的旧端文件分享权限尚未核实，草稿已保留。';
+  }
+  if (error instanceof ApiError && error.code === 'EMOBILE_IMAGE_CONTRACT_UNAVAILABLE') {
+    return '旧端图片发送暂不可用，草稿已保留。';
   }
   if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
     return `${action}没有成功：${error.message || '请检查内容后重试'}`;
@@ -145,7 +154,8 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const [topic, setTopicState] = useState(() => slot.current?.topic || topicSetting?.filter || topicSetting?.latest || '');
   const topicTouched = useRef(Boolean(slot.current?.topic));
   const [draftStatus, setDraftStatus] = useState<DraftStatus>(null);
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>(() =>
+    oldSubmission?.media?.files.map((item) => ({ ...item, preview: null, progress: 0 })) ?? []);
   const [mention, setMention] = useState<{ start: number; query: string; index: number } | null>(null);
   const [dropping, setDropping] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -170,11 +180,21 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
 
   useEffect(() => {
     if (!memoryKey || oldSubmission?.phase !== 'queued' || editing) return;
+    const sentFiles = oldSubmission.media?.files;
+    if (sentFiles) {
+      const sent = new Set(sentFiles.map((item) => item.id));
+      for (const item of attachmentsRef.current) {
+        if (sent.has(item.id) && item.preview) URL.revokeObjectURL(item.preview);
+      }
+      setAttachments((current) => current.filter((item) => !sent.has(item.id)));
+    }
     if (latestText.current === oldSubmission.text) {
       latestText.current = '';
       replyKey.current = undefined;
       setText('');
-      setPinned(undefined);
+      if (!sentFiles || attachmentsRef.current.every((item) => sentFiles.some(({ id }) => id === item.id))) {
+        setPinned(undefined);
+      }
     }
     settleOldDraftSend(memoryKey, oldSubmission.id);
   }, [memoryKey, oldSubmission, editing]);
@@ -520,6 +540,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     const removed = attachmentsRef.current.find((item) => item.id === id);
     if (removed?.preview) URL.revokeObjectURL(removed.preview);
     setAttachments((current) => current.filter((item) => item.id !== id));
+    if (memoryKey && oldSubmission?.media && oldSubmission.phase === 'unconfirmed'
+      && attachmentsRef.current.length === 1 && !latestText.current) {
+      settleOldDraftSend(memoryKey, oldSubmission.id);
+    }
   };
 
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -536,11 +560,43 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   };
 
   /* ---------- 发送与编辑 ---------- */
+  const finishOldSend = (key: string, messageId: string, sentText: string) => {
+    const submitted = useEMobile.getState().draftSends[key];
+    if (submitted?.id !== messageId) return;
+    interopReplies.delete(key);
+    const storedText = interopDrafts.get(draftKey(key, 'old')) ?? interopDrafts.get(draftKey(key, null)) ?? '';
+    if (storedText === sentText) {
+      saveInMemory('', 'old');
+      saveInMemory('', null);
+      const remaining = submitted.media && attachmentsRef.current.some((item) =>
+        !submitted.media?.files.some(({ id }) => id === item.id));
+      if (!remaining) {
+        interopChannels.delete(key);
+        interopRoutes.delete(key);
+      }
+    }
+    settleOldDraftSend(key, messageId, 'queued');
+  };
+
+  const submitOldMedia = async (key: string, id: string, sentText: string) => {
+    try {
+      await sendOldMedia(key, id);
+    } catch (failure) {
+      const actionId = useEMobile.getState().draftSends[key]?.media?.actionId;
+      settleOldDraftSend(key, id, actionId ? 'unconfirmed' : undefined);
+      if (actionId && failure instanceof TypeError) {
+        throw new ApiError(503, 'EMOBILE_MEDIA_UNCONFIRMED', '附件发送结果待确认。');
+      }
+      throw failure;
+    }
+    finishOldSend(key, id, sentText);
+  };
+
   const submit = async () => {
     const content = text.trim();
     if (busy || unavailable || (!content && attachments.length === 0)) return;
     const pendingOld = memoryKey ? useEMobile.getState().draftSends[memoryKey] : undefined;
-    if (!editing && pendingOld) {
+    if (!editing && pendingOld && !pendingOld.media) {
       if (pendingOld.phase === 'unconfirmed') {
         setError('发送结果待确认。请先核对旧端记录，清空草稿后可开始新消息。');
       }
@@ -562,6 +618,17 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       const sending = attachments;
       const sentText = text;
       const body = content;
+      if (pendingOld?.media && memoryKey) {
+        if (pendingOld.phase !== 'unconfirmed') return;
+        if (pendingOld.text !== sentText || pendingOld.media.files.length !== sending.length
+          || pendingOld.media.files.some((item, index) => item.id !== sending[index]?.id)) {
+          setError('上次附件发送待确认。请恢复原草稿以继续，或核对旧端记录后清空草稿。');
+          return;
+        }
+        settleOldDraftSend(memoryKey, pendingOld.id, 'sending');
+        await submitOldMedia(memoryKey, pendingOld.id, sentText);
+        return;
+      }
       const route = memoryKey ? await interopRoutes.get(memoryKey) : undefined;
       if (abort.current?.signal.aborted || draftEpoch.current !== oldEpoch) return;
       const source = channel ?? route?.channel;
@@ -570,19 +637,29 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         return;
       }
       if (source === 'old') {
-        if (sending.length) {
-          setError('旧端暂不支持发送附件，正文和附件仍保留在草稿中。');
-          return;
-        }
         const target = route?.target ?? interop?.target;
-        if (!target || !memoryKey || oldPhase !== 'ready' || draftEpoch.current !== oldEpoch
+        const { status, draftSends } = useEMobile.getState();
+        if (!target || !memoryKey || status.phase !== 'ready' || !status.connection || !status.generation
+          || draftEpoch.current !== oldEpoch
           || useEMobile.getState().clearEpoch !== oldEpoch) {
           setError(oldPhase === 'captcha' ? '旧端要求本人完成验证码，草稿已保留。' : '暂时无法确认旧端收件人或连接，草稿已保留。');
           return;
         }
         const messageId = crypto.randomUUID().replace(/-/g, '');
-        const { draftSends } = useEMobile.getState();
         if (draftSends[memoryKey]) return;
+        if (sending.length) {
+          useEMobile.setState({ draftSends: {
+            ...draftSends, [memoryKey]: {
+              id: messageId, phase: 'sending', text: sentText,
+              media: {
+                target, replyKey: replyKey.current, connection: status.connection, generation: status.generation,
+                files: sending.map(({ id, file }) => ({ id, file })),
+              },
+            },
+          } });
+          await submitOldMedia(memoryKey, messageId, sentText);
+          return;
+        }
         useEMobile.setState({ draftSends: {
           ...draftSends, [memoryKey]: { id: messageId, phase: 'sending', text: sentText },
         } });
@@ -593,15 +670,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
             failure instanceof ApiError && failure.code === 'EMOBILE_SEND_UNCONFIRMED' ? 'unconfirmed' : undefined);
           throw failure;
         }
-        if (useEMobile.getState().draftSends[memoryKey]?.id !== messageId) return;
-        interopReplies.delete(memoryKey);
-        if (interopDrafts.get(draftKey(memoryKey, 'old')) === sentText) {
-          interopChannels.delete(memoryKey);
-          interopRoutes.delete(memoryKey);
-          saveInMemory('', 'old');
-          saveInMemory('', null);
-        }
-        settleOldDraftSend(memoryKey, messageId, 'queued');
+        finishOldSend(memoryKey, messageId, sentText);
         return;
       }
       if (!conversationKey) return;
@@ -875,7 +944,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
             <li className={styles.trayItem} key={item.id}>
               {item.preview ? <img alt="" src={item.preview} /> : <span className={styles.trayFile}><Icon name="file" size={18} /></span>}
               <span className={styles.trayName} title={item.file.name}>{item.file.name}</span>
-              {busy ? <span className={styles.trayProgress}>{Math.round(item.progress * 100)}%</span> : (
+              {busy ? <span className={styles.trayProgress}>{oldSubmission?.media ? '发送中' : `${Math.round(item.progress * 100)}%`}</span> : (
                 <button aria-label={`移除 ${item.file.name}`} onClick={() => removeAttachment(item.id)} type="button">
                   <Icon name="close" size={14} />
                 </button>
