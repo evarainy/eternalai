@@ -132,6 +132,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   };
   const [pinned, setPinned] = useState<Channel | null | undefined>(() => {
     if (!memoryKey) return undefined;
+    if (oldSubmission?.media) return 'old';
     const source = interopChannels.get(memoryKey);
     if (source !== undefined) return source;
     return conversationKey && (unsent.has(conversationKey) || slot.current?.saved) ? 'new' : undefined;
@@ -144,7 +145,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const drafts = useMemo(() => conversationKey ? conversationDrafts(state, conversationKey) : [], [state, conversationKey]);
   const [text, setText] = useState(() => {
     const native = conversationKey ? unsent.get(conversationKey) ?? slot.current?.saved ?? '' : '';
-    return memoryKey ? interopDrafts.get(draftKey(memoryKey, pinned)) ?? (pinned === 'new' ? native : '') : native;
+    const mediaText = oldSubmission?.media ? oldSubmission.text : undefined;
+    return memoryKey
+      ? interopDrafts.get(draftKey(memoryKey, pinned)) ?? mediaText ?? (pinned === 'new' ? native : '')
+      : native;
   });
   const [height, setHeight] = useState(() => readImPrefs().composerHeight);
   const [dragging, setDragging] = useState(false);
@@ -170,6 +174,11 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   const insert = useComposerBridge((bridge) => bridge.insert);
   const beforeEdit = useRef<string | null>(null);
   const unavailable = Boolean(interop && !editing && channel === 'new' && (state.offline || state.phase !== 'ready'));
+  const uncertainMedia = !editing && oldSubmission?.phase === 'unconfirmed' ? oldSubmission.media : undefined;
+  const mediaWarning = uncertainMedia && (
+    (uncertainMedia.warning ?? '附件发送结果待确认。')
+    + (uncertainMedia.lost ? '原进度已无法续接，请核对旧端记录后清空草稿。' : '再次点击发送可续接同一次操作。')
+  );
 
   const saveInMemory = (value: string, source: Channel | null | undefined) => {
     if (!memoryKey) return;
@@ -406,6 +415,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
   useEffect(() => {
     if (draftEpoch.current === oldEpoch) return;
     draftEpoch.current = oldEpoch;
+    if (oldSubmission?.media?.lost) return;
     if (pinned !== 'old' && pinned !== null) return;
     const restored = slot.current?.saved ?? '';
     setPinned(restored ? 'new' : undefined);
@@ -417,6 +427,19 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
     // 旧连接换代时只丢弃旧来源的草稿。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [oldEpoch]);
+
+  useEffect(() => {
+    const media = oldSubmission?.media;
+    if (!oldSubmission || !media?.lost || !memoryKey || latestText.current || attachmentsRef.current.length) return;
+    latestText.current = oldSubmission.text;
+    setText(oldSubmission.text);
+    setPinned('old');
+    interopChannels.set(memoryKey, 'old');
+    saveInMemory(oldSubmission.text, 'old');
+    setAttachments(media.files.map((item) => ({ ...item, preview: null, progress: 0 })));
+    // Restore the saved action once after the same binding is confirmed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [oldSubmission?.media?.lost, oldSubmission?.id, memoryKey]);
 
   const update = (value: string, caret?: number) => {
     const starting = latestText.current === '' && attachments.length === 0;
@@ -580,13 +603,21 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
 
   const submitOldMedia = async (key: string, id: string, sentText: string) => {
     try {
-      await sendOldMedia(key, id);
+      await sendOldMedia(key, id, abort.current?.signal ?? AbortSignal.abort());
     } catch (failure) {
-      const actionId = useEMobile.getState().draftSends[key]?.media?.actionId;
-      settleOldDraftSend(key, id, actionId ? 'unconfirmed' : undefined);
-      if (actionId && failure instanceof TypeError) {
-        throw new ApiError(503, 'EMOBILE_MEDIA_UNCONFIRMED', '附件发送结果待确认。');
+      const media = useEMobile.getState().draftSends[key]?.media;
+      if (media?.actionId) {
+        const code = failure instanceof ApiError ? failure.code : null;
+        const lost = media.lost || code === 'EMOBILE_MEDIA_PROGRESS_LOST';
+        const queued = Number(media.textQueued ?? false) + (media.nextFile ?? 0);
+        const progress = queued ? `${queued} 项已在旧端连接排队。` : '';
+        const stage = code === 'EMOBILE_MEDIA_UPLOADED_NOT_SENT' ? '本件已上传，本次提交前复核未通过。'
+          : code === 'EMOBILE_MEDIA_UPLOADED_UNCONFIRMED' ? '本件已上传，消息结果待确认。'
+            : '附件发送结果待确认。';
+        settleOldDraftSend(key, id, 'unconfirmed', { lost, warning: progress + stage });
+        return;
       }
+      settleOldDraftSend(key, id);
       throw failure;
     }
     finishOldSend(key, id, sentText);
@@ -620,6 +651,10 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
       const body = content;
       if (pendingOld?.media && memoryKey) {
         if (pendingOld.phase !== 'unconfirmed') return;
+        if (pendingOld.media.lost) {
+          setError('原发送进度已无法续接。请核对旧端记录后清空草稿。');
+          return;
+        }
         if (pendingOld.text !== sentText || pendingOld.media.files.length !== sending.length
           || pendingOld.media.files.some((item, index) => item.id !== sending[index]?.id)) {
           setError('上次附件发送待确认。请恢复原草稿以继续，或核对旧端记录后清空草稿。');
@@ -982,8 +1017,8 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         />
       </div>
       <div className={styles.foot}>
-        {error ? <span className={styles.error} role="alert">{error}</span> : null}
-        {!error && draftStatus ? <span className={styles.draftStatus}>草稿{DRAFT_LABEL[draftStatus]}</span> : null}
+        {error || mediaWarning ? <span className={styles.error} role="alert">{error || mediaWarning}</span> : null}
+        {!error && !mediaWarning && draftStatus ? <span className={styles.draftStatus}>草稿{DRAFT_LABEL[draftStatus]}</span> : null}
         <span className={styles.hint}>{enterSends ? 'Enter 发送 · Shift + Enter 换行' : 'Ctrl + Enter 发送 · Enter 换行'}</span>
         <button className={styles.send} disabled={busy || (!editing && oldSubmission?.phase === 'sending') || unavailable || (text.trim() === '' && attachments.length === 0)} onClick={() => void submit()} type="button">
           {busy ? (editing ? '保存中' : '发送中') : editing ? '保存' : '发送'}

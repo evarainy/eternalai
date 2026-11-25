@@ -380,7 +380,7 @@ class Connection {
   checkMediaSend(action, signal) {
     this.requireReady();
     if (action.generation !== this.generation || action.expiresAt <= Date.now()) {
-      throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+      throw new InteropError('EMOBILE_MEDIA_PROGRESS_LOST');
     }
     if (signal.aborted) throw new InteropError('EMOBILE_REQUEST_CANCELLED');
     const peer = this.sendTarget(action);
@@ -425,7 +425,7 @@ class Connection {
 
   mediaAction({ actionId, generation }, signal) {
     const action = this.mediaSends.get(actionId);
-    if (!action || action.generation !== generation) throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+    if (!action || action.generation !== generation) throw new InteropError('EMOBILE_MEDIA_PROGRESS_LOST');
     this.checkMediaSend(action, signal);
     return action;
   }
@@ -521,7 +521,16 @@ class Connection {
       throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
     }
     const { file } = part;
-    if (part.phase === 'uploaded') await this.authorizeMedia(action, [file], signal);
+    if (part.phase === 'uploaded') {
+      try {
+        await this.authorizeMedia(action, [file], signal);
+      } catch (error) {
+        if (!(error instanceof InteropError) || part.phase !== 'uploaded'
+          || error.code === 'EMOBILE_MEDIA_PROGRESS_LOST') throw error;
+        console.info('im stage=media_submit source=emobile result=denied code=%s', error.code);
+        throw new InteropError('EMOBILE_MEDIA_UPLOADED_NOT_SENT');
+      }
+    }
     const result = this.queueMediaPart(action, part, messageId => this.client.sendApplicationMessage({
       targetId: action.peer, messageId,
       payload: {
@@ -728,7 +737,7 @@ export function connector(config, site) {
       if (session && expiresAt && op !== 'status') session.extend(expiresAt);
       let result = idle;
       if (binary) {
-        if (!session) throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+        if (!session) throw new InteropError('EMOBILE_MEDIA_PROGRESS_LOST');
         result = await session.uploadMediaPart(args, request, cancellation.signal);
       } else if (op === 'invalidate') {
         connections.delete(scope);

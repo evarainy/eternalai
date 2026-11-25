@@ -72,6 +72,8 @@ export interface MediaSend {
   actionId?: string;
   textQueued?: boolean;
   nextFile?: number;
+  lost?: boolean;
+  warning?: string;
 }
 
 interface State {
@@ -100,12 +102,14 @@ const WINDOW: History = {
 };
 
 export const useEMobile = create<State>()(() => ({ ...EMPTY, clearEpoch: 0 }));
-export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['phase']) {
+export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['phase'], media?: Partial<MediaSend>) {
   useEMobile.setState(({ draftSends }) => {
     const current = draftSends[key];
     if (current?.id !== id) return {};
     const next = { ...draftSends };
-    if (phase) next[key] = { ...current, phase };
+    if (phase) next[key] = {
+      ...current, phase, media: current.media && { ...current.media, ...media },
+    };
     else delete next[key];
     return { draftSends: next };
   });
@@ -121,6 +125,7 @@ export function oldAvatarUrl(target: OldTarget, generation: string | null): stri
 let identity: AbortController | null = null;
 let receiver: AbortController | null = null;
 let automaticStart: string | undefined;
+let mediaAfterBindingCheck: { epoch: string; drafts: State['draftSends'] } | undefined;
 
 async function call<T>(data?: object, signal = identity?.signal): Promise<T> {
   if (!signal || signal.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -133,18 +138,33 @@ async function call<T>(data?: object, signal = identity?.signal): Promise<T> {
   return result;
 }
 
-function clear() {
+function lostMediaSends(drafts: State['draftSends']): State['draftSends'] {
+  const kept: State['draftSends'] = {};
+  for (const [key, draft] of Object.entries(drafts)) {
+    if (draft.media?.actionId && draft.phase !== 'queued') {
+      kept[key] = { ...draft, phase: 'unconfirmed', media: { ...draft.media, lost: true } };
+    }
+  }
+  return kept;
+}
+
+function clear(draftSends = EMPTY.draftSends) {
   receiver?.abort();
   receiver = null;
-  useEMobile.setState((state) => ({ ...EMPTY, clearEpoch: state.clearEpoch + 1 }));
+  mediaAfterBindingCheck = undefined;
+  useEMobile.setState((state) => ({ ...EMPTY, draftSends, clearEpoch: state.clearEpoch + 1 }));
 }
 
 function report(error: unknown, current: AbortController, refreshBinding = true) {
   if (identity !== current || current.signal.aborted) return;
   const code = error instanceof ApiError ? error.code : 'EMOBILE_UNAVAILABLE';
   const changed = code === 'EMOBILE_BINDING_CHANGED';
-  const recheck = changed && refreshBinding && Boolean(useEMobile.getState().status.bindingEpoch);
-  if (changed || code === 'authentication_required') clear();
+  const { status, draftSends } = useEMobile.getState();
+  const recheck = changed && refreshBinding && status.bindingEpoch;
+  if (changed || code === 'authentication_required') {
+    clear();
+    if (recheck) mediaAfterBindingCheck = { epoch: recheck, drafts: lostMediaSends(draftSends) };
+  }
   const phase = ['im_endpoint_not_allowed', 'EMOBILE_DISABLED'].includes(code) ? 'disabled' : 'unavailable';
   useEMobile.setState((state) => ({ probed: phase === 'disabled' || state.probed, status: { ...state.status, phase, code } }));
   if (recheck) void updateStatus(current);
@@ -171,10 +191,20 @@ export function startEMobileLifecycle(): () => void {
 }
 
 function applyStatus(status: Status) {
-  const previous = useEMobile.getState().status;
-  if ((previous.connection && status.connection !== previous.connection)
-    || (previous.bindingEpoch && status.bindingEpoch !== previous.bindingEpoch)) clear();
-  useEMobile.setState({ status, probed: true });
+  const { status: previous, draftSends } = useEMobile.getState();
+  const saved = mediaAfterBindingCheck;
+  const sameBinding = Boolean(previous.bindingEpoch && previous.bindingEpoch === status.bindingEpoch);
+  const connectionChanged = previous.connection && status.connection !== previous.connection;
+  if (connectionChanged || (previous.bindingEpoch && !sameBinding)) {
+    clear(sameBinding ? lostMediaSends(draftSends) : undefined);
+  } else if (sameBinding && previous.generation && status.generation !== previous.generation) {
+    useEMobile.setState({ draftSends: { ...draftSends, ...lostMediaSends(draftSends) } });
+  }
+  mediaAfterBindingCheck = undefined;
+  useEMobile.setState({
+    status, probed: true,
+    ...(saved && saved.epoch === status.bindingEpoch ? { draftSends: saved.drafts } : {}),
+  });
 }
 
 async function updateStatus(current: AbortController) {
@@ -440,20 +470,35 @@ function pendingText(target: OldTarget, result: { messageId: string; text: strin
   }]);
 }
 
-export async function sendOldMedia(key: string, id: string) {
+export async function sendOldMedia(key: string, id: string, composerSignal: AbortSignal) {
   const draft = useEMobile.getState().draftSends[key];
   const current = identity;
   if (!draft?.media || draft.id !== id || !current) {
     throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
   }
-  const { files, connection, generation, target, replyKey } = draft.media;
-  const active = current.signal;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const signals = [current.signal, composerSignal];
+  for (const signal of signals) {
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+  }
+  try {
+    await sendMediaParts(key, draft, draft.media, controller.signal);
+  } finally {
+    for (const signal of signals) signal.removeEventListener('abort', cancel);
+  }
+}
+
+async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, active: AbortSignal) {
+  const { id } = draft;
+  const { files, connection, generation, target, replyKey } = media;
   const text = draft.text.trim();
   const ensureCurrent = () => {
     if (active.aborted) throw new DOMException('Cancelled', 'AbortError');
     const { status, draftSends } = useEMobile.getState();
     if (status.connection !== connection || status.generation !== generation || draftSends[key]?.id !== id) {
-      throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '连接已变化，发送结果待确认。');
+      throw new ApiError(409, 'EMOBILE_MEDIA_PROGRESS_LOST', '连接已变化，发送结果待确认。');
     }
   };
   const update = (changes: Partial<MediaSend>) => {
@@ -465,7 +510,7 @@ export async function sendOldMedia(key: string, id: string) {
     });
   };
   ensureCurrent();
-  let actionId = draft.media.actionId;
+  let actionId = media.actionId;
   if (!actionId) {
     const manifest = [];
     for (const { file } of files) {
@@ -481,7 +526,7 @@ export async function sendOldMedia(key: string, id: string) {
     }, active));
     update({ actionId });
   }
-  if (text && !draft.media.textQueued) {
+  if (text && !media.textQueued) {
     ensureCurrent();
     const result = await call<{ messageId: string; text: string }>({
       op: 'submitMediaText', connection, generation, actionId, text,
@@ -489,7 +534,7 @@ export async function sendOldMedia(key: string, id: string) {
     update({ textQueued: true });
     pendingText(target, result);
   }
-  const next = draft.media.nextFile ?? 0;
+  const next = media.nextFile ?? 0;
   for (const [index, { file }] of files.entries()) {
     if (index < next) continue;
     ensureCurrent();

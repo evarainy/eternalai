@@ -313,9 +313,18 @@ class EMobileService:
             lease.scope, validated_body(), expiresAt=lease.expires_ms, **args,
         )
         await self._revalidate(lease)
-        result = await self._connector.call(
-            lease.scope, "submitMediaFile", expiresAt=lease.expires_ms, commitRef=reference, **args,
-        )
+        try:
+            result = await self._connector.call(
+                lease.scope, "submitMediaFile", expiresAt=lease.expires_ms,
+                commitRef=reference, **args,
+            )
+        except IMClientError as error:
+            if error.code == "EMOBILE_MEDIA_UNCONFIRMED":
+                raise IMClientError(
+                    "EMOBILE_MEDIA_UPLOADED_UNCONFIRMED", 503,
+                    "File uploaded; message is unconfirmed.",
+                ) from None
+            raise
         await self._revalidate(lease)
         return result
 
