@@ -33,10 +33,11 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 - `resolvePerson(client, personKey, tenantId)` 可接站点权威人员目录。明确有旧账号时返回 `{ target }`，明确只有新版时返回 `{ newOnly: true }`。查询失败或无结论时保留未知状态。
 - `nativeDirectTextAllowed(owner, targetId)` 只在站点已确认该本人和原生目标可由原生文字提交裁决时返回 `true`。需要单人预查时调用 `directory('chatRight', { id: targetId })`，SDK `0.2.3` 成功返回即满足数字 `errcode === 0`。群写入须由站点的 `canSendGroup(client, targetId, tenantId)` 确定试点写入许可和当前本人发权均成立。
 - `canShareDirectFiles(client, owner, targetId, files)` 只在站点已核实当前账号可将本次样件上传并分享给该原生单聊目标时返回 `true`。每个样件提供 `name`、`contentType`、`size` 与 SHA-256 `digest`。连接器在准备、上传前和提交前核对范围。未配置此入口时保留草稿。普通文件封套由随 SDK 交付的类型目录提供。
+- `groupAttachmentVariants(owner, { groupId, messageId })` 同步返回本次获准的原生群消息变体，如 `{ original: true, thumbnail: true }`。使用已核实的本人、原群和原消息编号确定范围。只有元数据许可时返回空值。
 
 旧端普通文件和图片沿原发送按钮进入传输，每次 POST 一件，工作台上限为每件原件 20 MiB、每次 10 件。站点确认使用内嵌缩略图时，设置 `chatImageThumbnailMode: "inline"`。浏览器生成一张小缩略图，与原件在同一二进制请求中送入宿主。宿主使用 SDK 构造普通文件或图片封套，按原顺序先排队文字，再逐件上传和提交。回包中断后，同一草稿在当前连接内可以续接，结果未知的部分保留提示，继续处理其余可证尚未提交的部分。连接变化或 15 分钟后无法续查时，原操作保持待确认。
 
-单聊实时消息与历史用 SDK 的 `getChatAttachment` 取指定变体。按随包 `MEDIA.md` 配置本站确需的 `attachmentRedirectOrigin` 和 `attachmentRedirectUserAgent`，配置与头像读取分别管理。工作台消息行可展示原生内嵌或远端缩略图，点开原图或 PDF 预览，文件卡提供原件下载。群聊暂只沿原有历史和元数据范围展示。
+实时消息与历史用 SDK 的 `getChatAttachment` 取指定变体。群聊按站点许可展示，取件时由连接器传入原群 ID。按随包 `MEDIA.md` 配置本站确需的 `attachmentRedirectOrigin` 和 `attachmentRedirectUserAgent`，配置与头像读取分别管理。工作台消息行可展示原生内嵌或远端缩略图，点开原图或 PDF 预览，文件卡提供原件下载。
 
 工作台在原消息入口启动已装配的插槽。后端根据同一人在两端的来信和历史覆盖范围确定普通草稿去向。用户从旧消息点回复时，连接进程核对该代可见的原消息和原目标。SDK 入队后，仍需通过真实收件证据确认送达。
 

@@ -364,7 +364,13 @@ class Connection {
   }
 
   projectAttachment(message, reference) {
-    if (message.isGroup || message.kind !== 'business' || message.contentOmitted) return null;
+    if (message.kind !== 'business' || message.contentOmitted) return null;
+    const group = message.isGroup ? {
+      groupId: message.conversationId,
+      messageId: message.logicalId ?? message.id,
+    } : null;
+    const permission = group?.messageId ? this.site.groupAttachmentVariants?.(this.owner, group) : null;
+    if (group && !permission) return null;
     const { extra = {}, payload } = message;
     if (extra.isPrivate) return null;
     let attachment, body;
@@ -373,12 +379,12 @@ class Connection {
       const imgUri = payload?.imgUri;
       const content = typeof message.content === 'string' && message.content.length <= MAX_THUMBNAIL_BYTES * 2
         ? message.content : undefined;
-      const hasOriginal = Boolean(imgUrl || imgUri);
-      const hasThumbnail = Boolean(content || thumbnailId);
+      const hasOriginal = Boolean(imgUrl || imgUri) && (!group || permission.original === true);
+      const hasThumbnail = Boolean(content || thumbnailId) && (!group || permission.thumbnail === true);
       if (!hasOriginal && !hasThumbnail) return null;
       body = { imgUri, content, extra: { imgUrl, thumbnailId } };
       attachment = { kind: 'image', reference, hasOriginal, hasThumbnail };
-    } else if (message.objectName === messageTypes.file && extra.fileid) {
+    } else if (message.objectName === messageTypes.file && extra.fileid && (!group || permission.original === true)) {
       const name = [extra.file_name, message.content].find(value => typeof value === 'string' && value.trim());
       const size = Number.isSafeInteger(extra.fileSize) && extra.fileSize >= 0 ? extra.fileSize : null;
       body = { extra: { fileid: extra.fileid, file_name: name } };
@@ -386,7 +392,8 @@ class Connection {
     } else return null;
     this.attachments.delete(reference);
     this.attachments.set(reference, {
-      targetId: message.conversationId, message: body, kind: attachment.kind,
+      targetId: message.conversationId, group, kind: attachment.kind,
+      message: group ? { ...body, isGroup: true, conversationId: group.groupId } : body,
       variants: attachment.kind === 'image'
         ? { thumbnail: attachment.hasThumbnail, original: attachment.hasOriginal }
         : { thumbnail: false, original: true },
@@ -402,7 +409,10 @@ class Connection {
     const allowed = () => {
       this.requireReady();
       if (this.generation !== generation || !attachment || !this.attachments.has(reference)
-        || !this.targets.has(this.targetKey(attachment.targetId, false))) {
+        || !this.targets.has(this.targetKey(attachment.targetId, Boolean(attachment.group)))) {
+        throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
+      }
+      if (attachment.group && this.site.groupAttachmentVariants?.(this.owner, attachment.group)?.[variant] !== true) {
         throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
       }
       if (signal.aborted) throw new InteropError('EMOBILE_REQUEST_CANCELLED');
@@ -413,6 +423,7 @@ class Connection {
     }
     const file = await this.client.getChatAttachment({
       message: attachment.message, kind: attachment.kind, variant,
+      ...(attachment.group && { groupId: attachment.group.groupId }),
       ...(variant === 'thumbnail' && { maxBytes: MAX_THUMBNAIL_BYTES }),
     });
     allowed();
