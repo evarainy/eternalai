@@ -1,6 +1,6 @@
 # E-Mobile 内网试点连接进程
 
-工作台使用 `emobile-interop@0.2.7` 的两个公开入口。将本目录的 `connector.mjs` 放在内网私有运行目录，从获准的制品源把候选包解压到同目录的 `node_modules/emobile-interop`。保留版本配套 profile、消息类型目录、锁文件和依赖许可证。当前工作版制品 `emobile-interop-0.2.7-workbench.tgz` 的 SHA-256 为 `24e404e8514e4c8723560cf33e578a5b07e9c82ef6d2215a56fa7a692705b1fd`。
+工作台使用 `emobile-interop@0.2.8` 的两个公开入口。将本目录的 `connector.mjs` 放在内网私有运行目录，从获准的制品源把候选包解压到同目录的 `node_modules/emobile-interop`。保留版本配套 profile、消息类型目录、锁文件和依赖许可证。当前工作版制品 `emobile-interop-0.2.8-avatar.tgz` 的 SHA-256 为 `c733397211e4d0ce2e8217b31a7df2de0d555dcf20c730aec3ad8b08d1bdf7d1`。
 
 试点使用具备 WebSocket 和 Web Crypto 的 Node，候选导入检查使用 Node 24.15.0。连接进程与工作台 API 使用同一个服务账户，Unix socket 放在该账户独享的目录。由已有服务管理器启动一份进程。连接进程和 API worker 都能访问同一路径时，两个标签的请求会落到同一个 SDK 实例。
 
@@ -17,7 +17,7 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 | `runtime` | 单位部署批准的 `appVersion`、`userAgent` |
 | `siteModule` | 经试点维护人员核实字段后提供的站点模块绝对路径 |
 
-本站仅旧端联系人的头像使用 SDK 的 `getContactAvatar`。按随包 `CONTACT-AVATAR-0.2.6.md` 在 `sdk` 配置部署方核准的 `avatarRedirectOrigin` 和 `avatarRedirectUserAgent`。工作台会自动读取本连接已核实可见的旧端单聊联系人头像。已映射人员沿用 Zulip 头像。群标题、群成员和文件下载按各自合同处理。
+本站仅旧端联系人的头像使用 SDK 的 `getContactAvatar`。0.2.8 按返回字节识别图片格式，复用媒体读取上限。按随包 `CONTACT-AVATAR-0.2.6.md` 在 `sdk` 配置部署方核准的 `avatarRedirectOrigin` 和 `avatarRedirectUserAgent`。工作台会自动读取本连接已核实可见的旧端单聊联系人头像。已映射人员沿用 Zulip 头像。群标题、群成员和文件下载按各自合同处理。
 
 本站单聊列表可能返回以逗号连接两个人员编号的会话 ID。连接器用已核验的当前账号识别另一端，将对端人员编号传给旧端的目录取图、历史查询和单聊发送入口。单聊核身和发权检查使用同一个对端编号。历史和能用消息编号关联的本人发送回显显示在工作台所选的会话中。
 
