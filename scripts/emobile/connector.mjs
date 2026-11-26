@@ -369,8 +369,7 @@ class Connection {
       groupId: message.conversationId,
       messageId: message.logicalId ?? message.id,
     } : null;
-    const permission = group?.messageId ? this.site.groupAttachmentVariants?.(this.owner, group) : null;
-    if (group && !permission) return null;
+    if (group && (!group.messageId || !this.site.groupAttachmentVariants)) return null;
     const { extra = {}, payload } = message;
     if (extra.isPrivate) return null;
     let attachment, body;
@@ -379,48 +378,70 @@ class Connection {
       const imgUri = payload?.imgUri;
       const content = typeof message.content === 'string' && message.content.length <= MAX_THUMBNAIL_BYTES * 2
         ? message.content : undefined;
-      const hasOriginal = Boolean(imgUrl || imgUri) && (!group || permission.original === true);
-      const hasThumbnail = Boolean(content || thumbnailId) && (!group || permission.thumbnail === true);
+      const hasOriginal = Boolean(imgUrl || imgUri);
+      const hasThumbnail = Boolean(content || thumbnailId);
       if (!hasOriginal && !hasThumbnail) return null;
       body = { imgUri, content, extra: { imgUrl, thumbnailId } };
       attachment = { kind: 'image', reference, hasOriginal, hasThumbnail };
-    } else if (message.objectName === messageTypes.file && extra.fileid && (!group || permission.original === true)) {
+    } else if (message.objectName === messageTypes.file && extra.fileid) {
       const name = [extra.file_name, message.content].find(value => typeof value === 'string' && value.trim());
       const size = Number.isSafeInteger(extra.fileSize) && extra.fileSize >= 0 ? extra.fileSize : null;
       body = { extra: { fileid: extra.fileid, file_name: name } };
       attachment = { kind: 'file', reference, name, size };
     } else return null;
-    this.attachments.delete(reference);
-    this.attachments.set(reference, {
+    const variants = attachment.kind === 'image'
+      ? { thumbnail: attachment.hasThumbnail, original: attachment.hasOriginal }
+      : { thumbnail: false, original: true };
+    if (group) {
+      const digest = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+      group.originalFingerprint = variants.original
+        ? digest([attachment.kind, body.extra.fileid, body.extra.imgUrl, body.imgUri]) : null;
+      group.thumbnailFingerprint = variants.thumbnail
+        ? digest([body.extra.thumbnailId, body.content]) : null;
+      const permission = this.site.groupAttachmentVariants(this.owner, group);
+      variants.thumbnail = variants.thumbnail && permission?.thumbnail === true;
+      variants.original = variants.original && permission?.original === true;
+      if (!variants.thumbnail && !variants.original) return null;
+      attachment.reference = digest([reference, group]);
+      if (attachment.kind === 'image') {
+        attachment.hasThumbnail = variants.thumbnail;
+        attachment.hasOriginal = variants.original;
+      }
+    }
+    this.attachments.delete(attachment.reference);
+    this.attachments.set(attachment.reference, {
       targetId: message.conversationId, group, kind: attachment.kind,
       message: group ? { ...body, isGroup: true, conversationId: group.groupId } : body,
-      variants: attachment.kind === 'image'
-        ? { thumbnail: attachment.hasThumbnail, original: attachment.hasOriginal }
-        : { thumbnail: false, original: true },
+      variants,
     });
     if (this.attachments.size > BUFFER_SIZE) this.attachments.delete(this.attachments.keys().next().value);
     return attachment;
   }
 
-  async streamAttachment({ reference, variant }, response, signal) {
+  readableAttachment({ reference, variant }) {
     this.requireReady();
-    const generation = this.generation;
     const attachment = this.attachments.get(reference);
-    const allowed = () => {
-      this.requireReady();
-      if (this.generation !== generation || !attachment || !this.attachments.has(reference)
-        || !this.targets.has(this.targetKey(attachment.targetId, Boolean(attachment.group)))) {
-        throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
-      }
-      if (attachment.group && this.site.groupAttachmentVariants?.(this.owner, attachment.group)?.[variant] !== true) {
-        throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
-      }
-      if (signal.aborted) throw new InteropError('EMOBILE_REQUEST_CANCELLED');
-    };
-    allowed();
+    if (!attachment || !this.targets.has(this.targetKey(attachment.targetId, Boolean(attachment.group)))) {
+      throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
+    }
     if ((variant !== 'thumbnail' && variant !== 'original') || !attachment.variants[variant]) {
       throw new InteropError('ATTACHMENT_VARIANT_UNAVAILABLE');
     }
+    if (attachment.group && this.site.groupAttachmentVariants(this.owner, attachment.group)?.[variant] !== true) {
+      throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
+    }
+    return attachment;
+  }
+
+  async streamAttachment(request, response, signal) {
+    const { variant } = request;
+    const generation = this.generation;
+    const attachment = this.readableAttachment(request);
+    const allowed = () => {
+      if (this.generation !== generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+      if (signal.aborted) throw new InteropError('EMOBILE_REQUEST_CANCELLED');
+      this.readableAttachment(request);
+    };
     const file = await this.client.getChatAttachment({
       message: attachment.message, kind: attachment.kind, variant,
       ...(attachment.group && { groupId: attachment.group.groupId }),
@@ -885,6 +906,10 @@ export function connector(config, site) {
         } else if (session) result = session.state();
       } else if (op === 'status') result = session?.state() ?? idle;
       else if (!session) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      else if (op === 'attachmentStatus') {
+        session.readableAttachment(args);
+        result = { generation: session.generation };
+      }
       else if (op === 'captcha') result = await session.captcha();
       else if (op === 'login') result = await session.login(args);
       else if (op === 'reconnect') result = await session.reconnect();

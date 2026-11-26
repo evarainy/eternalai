@@ -350,8 +350,10 @@ class EMobileService:
 
             async def revalidate() -> None:
                 await self._revalidate(lease)
-                current = await self._connector.call(lease.scope, "status")
-                if current["phase"] != "ready" or current["generation"] != generation:
+                current = await self._connector.call(
+                    lease.scope, "attachmentStatus", reference=reference, variant=variant,
+                )
+                if current["generation"] != generation:
                     raise IMClientError(
                         "EMOBILE_CONNECTION_CHANGED", 409, "E-Mobile connection changed.",
                     )
