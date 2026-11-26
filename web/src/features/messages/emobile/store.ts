@@ -99,6 +99,7 @@ interface State {
 }
 
 const DISABLED: Status = { phase: 'disabled', connection: null, generation: null, sequence: 0, code: null };
+const CONNECTION_LOST = new Set(['XMPP_CONNECTION_FAILED', 'XMPP_CONNECTION_CLOSED', 'XMPP_HEARTBEAT_FAILED']);
 const EMPTY = {
   status: DISABLED, probed: false, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
   image: null, listFailed: false, listLoading: false, draftSends: {},
@@ -213,6 +214,7 @@ function applyStatus(status: Status) {
   } else if (sameBinding && previous.generation && status.generation !== previous.generation) {
     useEMobile.setState({ draftSends: { ...draftSends, ...lostMediaSends(draftSends) } });
   }
+  if (status.phase === 'ready') automaticStart = undefined;
   mediaAfterBindingCheck = undefined;
   useEMobile.setState({
     status, probed: true,
@@ -241,17 +243,31 @@ export function refreshOldOnEntry() {
 }
 
 export function startOldOnce() {
-  const { phase, bindingEpoch } = useEMobile.getState().status;
-  if (!identity || phase !== 'idle' || !bindingEpoch || automaticStart === bindingEpoch) return;
+  const status = useEMobile.getState().status;
+  const { phase, bindingEpoch, generation } = status;
+  if (!identity || !bindingEpoch || automaticStart === bindingEpoch) return;
+  if (phase !== 'idle' && (!generation || !connectionLost(status))) return;
   automaticStart = bindingEpoch;
-  void oldAction('start');
+  void oldAction(phase === 'idle' ? 'start' : 'reconnect');
+}
+
+function connectionLost({ phase, code }: Status): boolean {
+  return (phase === 'closed' || phase === 'failed') && code !== null && CONNECTION_LOST.has(code);
+}
+
+export function canRetryOld(status: Status): boolean {
+  return connectionLost(status) || (status.phase === 'failed' && status.code === 'BUSINESS_REQUEST_REJECTED');
 }
 
 export async function oldAction(op: string, payload?: object) {
   const current = identity;
   if (!current) return;
+  const previous = useEMobile.getState().status;
   try {
     if (op !== 'status') {
+      if (op === 'restart' || op === 'reconnect') {
+        useEMobile.setState((state) => ({ status: { ...state.status, phase: 'reconnecting', code: null } }));
+      }
       if (op === 'captcha' || op === 'login') useEMobile.setState({ image: null });
       const status = await call<Status & { image?: string; challenge?: string }>({ op, ...payload }, current.signal);
       applyStatus(status);
@@ -268,7 +284,8 @@ export async function oldAction(op: string, payload?: object) {
       useEMobile.setState((state) => ({
         status: {
           ...state.status, code: error.code,
-          phase: error.code.startsWith('entry_') ? 'failed' : state.status.phase,
+          phase: error.code.startsWith('entry_') ? 'failed'
+            : state.status.phase === 'reconnecting' ? previous.phase : state.status.phase,
         },
       }));
     } else report(error, current);

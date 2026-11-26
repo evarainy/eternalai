@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../../../shared/ui/Icon';
 import { retryIm, useImStore } from '../zulip/imStore';
-import { loadOldConversations, useEMobile } from '../emobile/store';
+import { canRetryOld, loadOldConversations, oldAction, useEMobile } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { NewChatButton } from './NewChatButton';
 import { SearchResults } from './SearchResults';
@@ -127,6 +127,12 @@ export function ConversationList() {
         <NewChatButton className={styles.iconButton ?? ''} />
       </div>
       {state.offline ? <p className={styles.offline} role="status">连接中断，正在重新连接…</p> : null}
+      {old.status.phase === 'reconnecting' ? <p className={styles.offline} role="status">正在重新连接旧 IM…</p> : null}
+      {canRetryOld(old.status) ? (
+        <p className={styles.offline} role="status">
+          旧 IM 连接中断。<button className={styles.retry} onClick={() => void oldAction('restart')} type="button">重新连接旧 IM</button>
+        </p>
+      ) : null}
       {words && (state.phase === 'ready' || old.status.phase === 'ready') ? (
         <SearchResults key={words} query={words} />
       ) : (
