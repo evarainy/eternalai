@@ -99,7 +99,9 @@ interface State {
 }
 
 const DISABLED: Status = { phase: 'disabled', connection: null, generation: null, sequence: 0, code: null };
-const CONNECTION_LOST = new Set(['XMPP_CONNECTION_FAILED', 'XMPP_CONNECTION_CLOSED', 'XMPP_HEARTBEAT_FAILED']);
+const CONNECTION_LOST = new Set([
+  'XMPP_CONNECTION_FAILED', 'XMPP_CONNECTION_CLOSED', 'XMPP_CONNECT_TIMEOUT', 'XMPP_HEARTBEAT_FAILED',
+]);
 const EMPTY = {
   status: DISABLED, probed: false, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
   image: null, listFailed: false, listLoading: false, draftSends: {},
@@ -256,7 +258,8 @@ function connectionLost({ phase, code }: Status): boolean {
 }
 
 export function canRetryOld(status: Status): boolean {
-  return connectionLost(status) || (status.phase === 'failed' && status.code === 'BUSINESS_REQUEST_REJECTED');
+  return connectionLost(status)
+    || (status.phase === 'failed' && status.generation !== null && status.code === 'BUSINESS_REQUEST_REJECTED');
 }
 
 export async function oldAction(op: string, payload?: object) {

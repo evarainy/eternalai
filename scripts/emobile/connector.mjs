@@ -893,7 +893,9 @@ export function connector(config, site) {
         connections.delete(scope);
         session?.expire();
       } else if (op === 'start' || op === 'restart') {
-        if ((!session || session.disposed || op === 'restart' && !session.busy) && expiresAt > Date.now()) {
+        const restart = op === 'restart' && session && !session.busy
+          && ['closed', 'failed', 'identity_unverified'].includes(session.phase);
+        if ((!session || session.disposed || restart) && expiresAt > Date.now()) {
           session?.expire();
           const next = new Connection(config, site, expiresAt, () => {
             connections.delete(scope);
