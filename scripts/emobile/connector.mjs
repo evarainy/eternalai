@@ -13,13 +13,63 @@ const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_THUMBNAIL_BYTES = 128 * 1024;
 const packageEntry = import.meta.resolve('emobile-interop');
 const { messageTypes } = JSON.parse(await readFile(new URL('../message-types.local.json', packageEntry), 'utf8'));
-const TEXT_WITHDRAWAL = messageTypes.ntf + messageTypes.withdraw + messageTypes.text;
+const MESSAGE_LABELS = new Map([
+  [messageTypes.voice, '语音消息'],
+  [messageTypes.cntf, '会话通知'],
+  [messageTypes.ntf, '消息通知'],
+  [messageTypes.dntf, '群通知'],
+  [messageTypes.intf, '应用通知'],
+  [messageTypes.cmdNtf, '系统通知'],
+  [messageTypes.deleted, '消息已删除'],
+  [messageTypes.notice, '公告'],
+  [messageTypes.revote, '投票通知'],
+  [messageTypes.rich, '富文本消息'],
+  [messageTypes.link, '链接消息'],
+  [messageTypes.personCard, '名片'],
+  [messageTypes.news, '图文消息'],
+  [messageTypes.share, '分享消息'],
+  [messageTypes.vote, '投票'],
+  [messageTypes.voteNtf, '投票通知'],
+  [messageTypes.syncQuitGroup, '退群通知'],
+  [messageTypes.custom, '自定义消息'],
+  [messageTypes.shake, '窗口抖动'],
+  [messageTypes.voip, '音视频通话消息'],
+  [messageTypes.system, '系统通知'],
+  [messageTypes.conop, '会话操作通知'],
+  [messageTypes.groupop, '群操作通知'],
+  [messageTypes.cmd, '系统通知'],
+  [messageTypes.gncmd, '系统通知'],
+  [messageTypes.close, '客户端通知'],
+  [messageTypes.xiaoe, '小 e 消息'],
+  [messageTypes.unite, '合并转发消息'],
+  [messageTypes.noShake, '窗口抖动通知'],
+  [messageTypes.extension, '扩展消息'],
+  [messageTypes.emoji, '表情消息'],
+  [messageTypes.action, '操作通知'],
+  [messageTypes.transport, '客户端通知'],
+  [messageTypes.official, '公众号消息'],
+]);
 const MEDIA_ADVANCEABLE_PHASES = new Set(['queued', 'started', 'upload-unknown']);
 const HISTORY_ROW_ERRORS = new Set([
   'INVALID_APPLICATION_JSON', 'INVALID_HISTORY_RECORD', 'INVALID_HISTORY_PAYLOAD',
   'INVALID_HISTORY_EXTRA', 'INVALID_HISTORY_SENDER',
 ]);
 const HISTORY_ENTITIES = { lt: '<', gt: '>', nbsp: ' ', amp: '&', quot: '"', apos: "'" };
+
+function messageText(message) {
+  if (message.kind === 'text') return typeof message.content === 'string' ? message.content : '文本消息';
+  if (message.kind === 'unsupported-private') return null;
+  const { objectName, payload } = message;
+  if (objectName === messageTypes.img || objectName === messageTypes.file) return null;
+  if (objectName?.includes(messageTypes.withdraw)) return '撤回了一条消息';
+  if (objectName === messageTypes.lbs) {
+    const { poi, latitude, longitude } = payload;
+    const place = typeof poi === 'string' && poi ? poi : '位置消息';
+    return Number.isFinite(latitude) && Number.isFinite(longitude)
+      ? `${place}（${latitude}, ${longitude}）` : place;
+  }
+  return MESSAGE_LABELS.get(objectName) ?? '旧端消息';
+}
 
 function historyRecord(record) {
   let payload = record?.opBody;
@@ -318,6 +368,7 @@ class Connection {
 
   project(message) {
     if (!message.conversationId || !['text', 'business', 'unsupported-private'].includes(message.kind)) return null;
+    if (message.objectName === messageTypes.status || message.objectName === messageTypes.clear) return null;
     const item = this.merge.observe(message);
     const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
     const time = message.sendTime == null ? null : this.site.messageTime(message.sendTime);
@@ -329,12 +380,6 @@ class Connection {
     this.replyTargets.set(key, this.targetKey(targetId, isGroup));
     if (this.replyTargets.size > 10_000) this.replyTargets.delete(this.replyTargets.keys().next().value);
     const attachment = this.projectAttachment(message, opaque(key));
-    let text = null;
-    if (message.kind === 'text' && typeof message.content === 'string') {
-      text = message.content;
-    } else if (message.kind === 'business' && message.objectName === TEXT_WITHDRAWAL) {
-      text = '撤回了一条消息';
-    }
     return {
       key,
       originalId: message.logicalId ?? message.id ?? null,
@@ -343,7 +388,7 @@ class Connection {
       targetId, isGroup, senderId, outgoing,
       senderIsPeer: !isGroup && !outgoing && senderId !== null && senderId === this.directPeerId(targetId),
       timestamp: time ?? null, receivedAt: Date.now(),
-      text,
+      text: messageText(message),
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
       ...(attachment && { attachment }),
     };
