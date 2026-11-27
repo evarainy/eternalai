@@ -392,6 +392,7 @@ class Connection {
       : { thumbnail: false, original: Boolean(body.extra.fileid) };
     if (group) {
       const digest = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+      group.kind = attachment.kind;
       group.originalFingerprint = variants.original
         ? digest([attachment.kind, body.extra.fileid, body.extra.imgUrl, body.imgUri]) : null;
       group.thumbnailFingerprint = variants.thumbnail
