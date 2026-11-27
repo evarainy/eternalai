@@ -92,7 +92,6 @@ interface State {
   cursor: Cursor | null;
   selected: string | null;
   activeTarget: string | null;
-  image: { image: string; challenge: string } | null;
   clearEpoch: number;
   listFailed: boolean;
   listLoading: boolean;
@@ -104,7 +103,7 @@ const CONNECTION_LOST = new Set([
 ]);
 const EMPTY = {
   status: DISABLED, probed: false, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
-  image: null, listFailed: false, listLoading: false, draftSends: {},
+  listFailed: false, listLoading: false, draftSends: {},
 };
 const WINDOW: History = {
   messages: [], cursor: null, loaded: false, loading: false, failed: false,
@@ -264,24 +263,17 @@ export function canRetryOld(status: Status): boolean {
     || (status.phase === 'failed' && status.generation !== null && status.code === 'BUSINESS_REQUEST_REJECTED');
 }
 
-export async function oldAction(op: string, payload?: object) {
+export async function oldAction(op: 'start' | 'restart' | 'reconnect', payload?: object) {
   const current = identity;
   if (!current) return;
   const previous = useEMobile.getState().status;
   try {
-    if (op !== 'status') {
-      if (op === 'restart' || op === 'reconnect') {
-        useEMobile.setState((state) => ({ status: { ...state.status, phase: 'reconnecting', code: null } }));
-      }
-      if (op === 'captcha' || op === 'login') useEMobile.setState({ image: null });
-      const status = await call<Status & { image?: string; challenge?: string }>({ op, ...payload }, current.signal);
-      applyStatus(status);
-      if (status.image && status.challenge) {
-        useEMobile.setState({ image: { image: status.image, challenge: status.challenge } });
-      }
-      if (status.phase !== 'ready') return;
+    if (op === 'restart' || op === 'reconnect') {
+      useEMobile.setState((state) => ({ status: { ...state.status, phase: 'reconnecting', code: null } }));
     }
-    await updateStatus(current);
+    const status = await call<Status>({ op, ...payload }, current.signal);
+    applyStatus(status);
+    if (status.phase === 'ready') await updateStatus(current);
   } catch (error) {
     if (error instanceof ApiError && error.code === 'entry_not_bound') {
       applyStatus({ ...DISABLED, phase: 'unbound', code: error.code });
