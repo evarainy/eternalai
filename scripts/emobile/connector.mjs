@@ -56,12 +56,11 @@ const HISTORY_ROW_ERRORS = new Set([
 ]);
 const HISTORY_ENTITIES = { lt: '<', gt: '>', nbsp: ' ', amp: '&', quot: '"', apos: "'" };
 
-function messageText(message) {
+function messageText(message, attachment) {
   if (message.kind === 'text') return typeof message.content === 'string' ? message.content : '文本消息';
-  if (message.kind === 'unsupported-private') return null;
+  if (attachment || message.kind === 'unsupported-private') return null;
   const { objectName, payload } = message;
-  if (objectName === messageTypes.img || objectName === messageTypes.file) return null;
-  if (objectName?.includes(messageTypes.withdraw)) return '撤回了一条消息';
+  if (objectName === messageTypes.withdraw || objectName?.indexOf(messageTypes.withdraw) > 0) return '撤回了一条消息';
   if (objectName === messageTypes.lbs) {
     const { poi, latitude, longitude } = payload;
     const place = typeof poi === 'string' && poi ? poi : '位置消息';
@@ -373,22 +372,20 @@ class Connection {
     const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
     const time = message.sendTime == null ? null : this.site.messageTime(message.sendTime);
     const key = item.key ? opaque(item.key) : 'unkeyed:' + ++this.anonymous;
-    const targetId = message.conversationId;
-    const isGroup = Boolean(message.isGroup);
-    const senderId = message.senderId ?? null;
+    const { conversationId: targetId, isGroup, senderId } = message;
     const outgoing = message.direction === 'outgoing';
     this.replyTargets.set(key, this.targetKey(targetId, isGroup));
     if (this.replyTargets.size > 10_000) this.replyTargets.delete(this.replyTargets.keys().next().value);
     const attachment = this.projectAttachment(message, opaque(key));
     return {
       key,
-      originalId: message.logicalId ?? message.id ?? null,
+      originalId: message.logicalId ?? message.id,
       aliases: message.idAliases ?? [],
       mergedKeys: item.mergedKeys.map(opaque),
       targetId, isGroup, senderId, outgoing,
-      senderIsPeer: !isGroup && !outgoing && senderId !== null && senderId === this.directPeerId(targetId),
+      senderIsPeer: !isGroup && !outgoing && senderId === this.directPeerId(targetId),
       timestamp: time ?? null, receivedAt: Date.now(),
-      text: messageText(message),
+      text: messageText(message, attachment),
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
       ...(attachment && { attachment }),
     };
