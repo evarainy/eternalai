@@ -62,6 +62,8 @@ function messageText(message, attachment) {
   const { objectName, payload } = message;
   if (objectName === messageTypes.withdraw || objectName?.indexOf(messageTypes.withdraw) > 0) return '撤回了一条消息';
   if (objectName === messageTypes.lbs) {
+    // Match the original client's desktop visibility flag.
+    if (message.extra.show_in_pc == 0) return '位置消息';
     const { poi, latitude, longitude } = payload;
     const place = typeof poi === 'string' && poi ? poi : '位置消息';
     return Number.isFinite(latitude) && Number.isFinite(longitude)
