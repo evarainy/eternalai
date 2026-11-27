@@ -190,8 +190,9 @@ export function startEMobileLifecycle(): () => void {
   identity = current;
   void updateStatus(current);
   const timer = window.setInterval(() => {
-    const { phase, connection } = useEMobile.getState().status;
-    if (!receiver && (connection !== null || mediaAfterBindingCheck)
+    const { phase, connection, code } = useEMobile.getState().status;
+    const connectorUnavailable = phase === 'unavailable' && code === 'EMOBILE_UNAVAILABLE';
+    if (!receiver && (connection !== null || mediaAfterBindingCheck || connectorUnavailable)
       && phase !== 'disabled' && phase !== 'unbound') {
       void updateStatus(current);
     }
