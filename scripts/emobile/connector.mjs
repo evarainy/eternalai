@@ -397,7 +397,8 @@ class Connection {
         ? digest([attachment.kind, body.extra.fileid, body.extra.imgUrl, body.imgUri]) : null;
       group.thumbnailFingerprint = variants.thumbnail
         ? digest([body.extra.thumbnailId, body.content]) : null;
-      const permission = group.messageId && this.site.groupAttachmentVariants?.(this.owner, group);
+      const permission = (group.kind === 'image' || group.messageId)
+        && this.site.groupAttachmentVariants?.(this.owner, group);
       variants.thumbnail = variants.thumbnail && permission?.thumbnail === true;
       variants.original = variants.original && permission?.original === true;
       if (attachment.kind === 'image') {

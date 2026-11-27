@@ -33,7 +33,7 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 - `resolvePerson(client, personKey, tenantId)` 可接站点权威人员目录。明确有旧账号时返回 `{ target }`，明确只有新版时返回 `{ newOnly: true }`。查询失败或无结论时保留未知状态。
 - `nativeDirectTextAllowed(owner, targetId)` 只在站点已确认该本人和原生目标可由原生文字提交裁决时返回 `true`。需要单人预查时调用 `directory('chatRight', { id: targetId })`，SDK `0.2.3` 成功返回即满足数字 `errcode === 0`。群写入须由站点的 `canSendGroup(client, targetId, tenantId)` 确定试点写入许可和当前本人发权均成立。
 - `canShareDirectFiles(client, owner, targetId, files)` 只在站点已核实当前账号可将本次样件上传并分享给该原生单聊目标时返回 `true`。每个样件提供 `name`、`contentType`、`size` 与 SHA-256 `digest`。连接器在准备、上传前和提交前核对范围。未配置此入口时保留草稿。普通文件封套由随 SDK 交付的类型目录提供。
-- `groupAttachmentVariants(owner, { groupId, kind, messageId, originalFingerprint, thumbnailFingerprint })` 同步返回本站允许的变体，如 `{ original: true, thumbnail: true }`。启用原端群图片显示时，可按已获准的本人、原群和 `kind: 'image'` 配置，远端取件由原服务裁决。只允许个别消息时，用原消息和变体指纹匹配。原件指纹是 `[kind, fileid, imgUrl, imgUri]` 的 JSON SHA-256，缩略图指纹是 `[thumbnailId, content]` 的 JSON SHA-256。缺失变体的指纹为 `null`。只有元数据许可时返回空值。
+- `groupAttachmentVariants(owner, { groupId, kind, messageId, originalFingerprint, thumbnailFingerprint })` 同步返回本站允许的变体，如 `{ original: true, thumbnail: true }`。启用原端群图片显示时，可按已获准的本人、原群和 `kind: 'image'` 配置，远端取件由原服务裁决。旧图片可能没有 `messageId`。只允许个别消息时，用原消息和变体指纹匹配。原件指纹是 `[kind, fileid, imgUrl, imgUri]` 的 JSON SHA-256，缩略图指纹是 `[thumbnailId, content]` 的 JSON SHA-256。缺失变体的指纹为 `null`。只有元数据许可时返回空值。
 
 旧端普通文件和图片沿原发送按钮进入传输，每次 POST 一件，工作台上限为每件原件 20 MiB、每次 10 件。站点确认使用内嵌缩略图时，设置 `chatImageThumbnailMode: "inline"`。浏览器生成一张小缩略图，与原件在同一二进制请求中送入宿主。宿主使用 SDK 构造普通文件或图片封套，按原顺序先排队文字，再逐件上传和提交。回包中断后，同一草稿在当前连接内可以续接，结果未知的部分保留提示，继续处理其余可证尚未提交的部分。连接变化或 15 分钟后无法续查时，原操作保持待确认。
 
