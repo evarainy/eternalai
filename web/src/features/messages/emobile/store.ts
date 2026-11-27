@@ -251,7 +251,8 @@ export function startOldOnce() {
   if (!identity || !bindingEpoch || automaticStart === bindingEpoch) return;
   if (phase !== 'idle' && (!generation || !connectionLost(status))) return;
   automaticStart = bindingEpoch;
-  void oldAction(phase === 'idle' ? 'start' : 'reconnect');
+  if (phase === 'idle') void oldAction('start', { connection: null });
+  else void oldAction('reconnect');
 }
 
 function connectionLost({ phase, code }: Status): boolean {
