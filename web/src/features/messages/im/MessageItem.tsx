@@ -77,10 +77,11 @@ export function MessageItem(props: {
     media = { kind: 'image', src, href, title: '图片' };
   }
   const oldText = item ? item.text ?? (attachment
-    ? attachment.kind === 'image' ? '图片（暂不可查看）' : attachment.name ?? '文件'
+    ? attachment.kind === 'image' ? '[图片]' : attachment.name ?? '[文件]'
     : item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
+  const unavailableImage = attachment?.kind === 'image' && !attachment.reference;
   const oldBody = oldText === null ? null : <div className={styles.target}>
-    <MessageBody media={media} mine={mine} plain={media ? undefined : oldText} />
+    <MessageBody media={media} mine={mine} plain={media ? undefined : unavailableImage ? '图片（暂不可查看）' : oldText} />
   </div>;
 
   return (
