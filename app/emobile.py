@@ -271,6 +271,8 @@ class EMobileService:
                 }
             raise IMClientError("EMOBILE_BINDING_CHANGED", 409, "OA binding changed.")
         await self._revalidate(lease)
+        if operation != "status":
+            self._track_connection(lease)
         if operation in {"start", "restart"}:
             result = await self._connector.call(
                 lease.scope, operation, expiresAt=lease.expires_ms, **args,
@@ -318,7 +320,7 @@ class EMobileService:
                 expiresAt=lease.expires_ms,
             )
             await self._revalidate(lease)
-        if result.get("connection") or result.get("generation"):
+        if operation == "status" and result.get("connection"):
             self._track_connection(lease)
         if "phase" in result:
             result["bindingEpoch"] = hashlib.sha256(
@@ -333,6 +335,7 @@ class EMobileService:
         if lease is None:
             raise IMClientError("EMOBILE_BINDING_CHANGED", 409, "OA binding changed.")
         await self._revalidate(lease)
+        self._track_connection(lease)
 
         async def validated_body() -> AsyncIterator[bytes]:
             async for chunk in body:
@@ -344,7 +347,6 @@ class EMobileService:
             lease.scope, validated_body(), expiresAt=lease.expires_ms, **args,
         )
         await self._revalidate(lease)
-        self._track_connection(lease)
         try:
             result = await self._connector.call(
                 lease.scope, "submitMediaFile", expiresAt=lease.expires_ms,
@@ -370,6 +372,7 @@ class EMobileService:
                 "EMOBILE_ATTACHMENT_NOT_VISIBLE", 404, "Attachment is not available.",
             )
         await self._revalidate(lease)
+        self._track_connection(lease)
         async with self._connector.attachment(
             lease.scope, reference=reference, variant=variant, expiresAt=lease.expires_ms,
         ) as response:
@@ -386,7 +389,6 @@ class EMobileService:
                     )
 
             await revalidate()
-            self._track_connection(lease)
             yield response, revalidate
 
     async def aclose(self) -> None:
