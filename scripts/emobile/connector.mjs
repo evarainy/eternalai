@@ -369,7 +369,6 @@ class Connection {
       groupId: message.conversationId,
       messageId: message.logicalId ?? message.id,
     } : null;
-    if (group && (!group.messageId || !this.site.groupAttachmentVariants)) return null;
     const { extra = {}, payload } = message;
     if (extra.isPrivate) return null;
     let attachment, body;
@@ -380,34 +379,34 @@ class Connection {
         ? message.content : undefined;
       const hasOriginal = Boolean(imgUrl || imgUri);
       const hasThumbnail = Boolean(content || thumbnailId);
-      if (!hasOriginal && !hasThumbnail) return null;
       body = { imgUri, content, extra: { imgUrl, thumbnailId } };
-      attachment = { kind: 'image', reference, hasOriginal, hasThumbnail };
-    } else if (message.objectName === messageTypes.file && extra.fileid) {
+      attachment = { kind: 'image', hasOriginal, hasThumbnail };
+    } else if (message.objectName === messageTypes.file) {
       const name = [extra.file_name, message.content].find(value => typeof value === 'string' && value.trim());
       const size = Number.isSafeInteger(extra.fileSize) && extra.fileSize >= 0 ? extra.fileSize : null;
       body = { extra: { fileid: extra.fileid, file_name: name } };
-      attachment = { kind: 'file', reference, name, size };
+      attachment = { kind: 'file', name, size };
     } else return null;
     const variants = attachment.kind === 'image'
       ? { thumbnail: attachment.hasThumbnail, original: attachment.hasOriginal }
-      : { thumbnail: false, original: true };
+      : { thumbnail: false, original: Boolean(body.extra.fileid) };
     if (group) {
       const digest = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
       group.originalFingerprint = variants.original
         ? digest([attachment.kind, body.extra.fileid, body.extra.imgUrl, body.imgUri]) : null;
       group.thumbnailFingerprint = variants.thumbnail
         ? digest([body.extra.thumbnailId, body.content]) : null;
-      const permission = this.site.groupAttachmentVariants(this.owner, group);
+      const permission = group.messageId && this.site.groupAttachmentVariants?.(this.owner, group);
       variants.thumbnail = variants.thumbnail && permission?.thumbnail === true;
       variants.original = variants.original && permission?.original === true;
-      if (!variants.thumbnail && !variants.original) return null;
-      attachment.reference = digest([reference, group]);
       if (attachment.kind === 'image') {
         attachment.hasThumbnail = variants.thumbnail;
         attachment.hasOriginal = variants.original;
       }
+      reference = digest([reference, group]);
     }
+    if (!variants.thumbnail && !variants.original) return attachment;
+    attachment.reference = reference;
     this.attachments.delete(attachment.reference);
     this.attachments.set(attachment.reference, {
       targetId: message.conversationId, group, kind: attachment.kind,

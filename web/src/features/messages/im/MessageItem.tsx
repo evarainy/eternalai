@@ -67,18 +67,17 @@ export function MessageItem(props: {
 
   const attachment = item?.attachment;
   let media: Exclude<MessageShape, { kind: 'html' }> | undefined;
-  if (attachment) {
-    const href = oldAttachmentUrl(attachment.reference, 'original');
-    if (attachment.kind === 'image') {
-      const src = attachment.hasThumbnail ? oldAttachmentUrl(attachment.reference, 'thumbnail') : '';
-      media = { kind: 'image', src, href: attachment.hasOriginal ? href : '', title: '图片' };
-    } else {
-      const file = fileMessageShape(attachment.name ?? '文件', href);
-      media = { ...file, size: attachment.size, preview: file.fileKind === 'pdf' };
-    }
+  if (attachment?.kind === 'file') {
+    const href = attachment.reference ? oldAttachmentUrl(attachment.reference, 'original') : '';
+    const file = fileMessageShape(attachment.name ?? '文件', href);
+    media = { ...file, size: attachment.size, preview: file.fileKind === 'pdf' };
+  } else if (attachment?.reference) {
+    const src = attachment.hasThumbnail ? oldAttachmentUrl(attachment.reference, 'thumbnail') : '';
+    const href = attachment.hasOriginal ? oldAttachmentUrl(attachment.reference, 'original') : '';
+    media = { kind: 'image', src, href, title: '图片' };
   }
   const oldText = item ? item.text ?? (attachment
-    ? attachment.kind === 'image' ? '[图片]' : attachment.name ?? '[文件]'
+    ? attachment.kind === 'image' ? '图片（暂不可查看）' : attachment.name ?? '文件'
     : item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
   const oldBody = oldText === null ? null : <div className={styles.target}>
     <MessageBody media={media} mine={mine} plain={media ? undefined : oldText} />
