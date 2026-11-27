@@ -72,8 +72,8 @@ export function MessageItem(props: {
     const file = fileMessageShape(attachment.name ?? '文件', href);
     media = { ...file, size: attachment.size, preview: file.fileKind === 'pdf' };
   } else if (attachment?.reference) {
-    const src = attachment.hasThumbnail ? oldAttachmentUrl(attachment.reference, 'thumbnail') : '';
     const href = attachment.hasOriginal ? oldAttachmentUrl(attachment.reference, 'original') : '';
+    const src = attachment.hasThumbnail ? oldAttachmentUrl(attachment.reference, 'thumbnail') : href;
     media = { kind: 'image', src, href, title: '图片' };
   }
   const oldText = item ? item.text ?? (attachment
