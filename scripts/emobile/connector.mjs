@@ -25,7 +25,7 @@ function historyRecord(record) {
   if (typeof payload === 'string') {
     try { payload = JSON.parse(payload); }
     catch {
-      // Match SDK 0.2.3's second parse path, without decoding entities in already-valid JSON.
+      // Match the SDK's second parse path, without decoding entities in already-valid JSON.
       const decoded = payload.replace(/&(lt|gt|nbsp|amp|quot|apos);/g, (_, key) => HISTORY_ENTITIES[key]);
       try { payload = JSON.parse(decoded); }
       catch { return record; }
@@ -36,7 +36,11 @@ function historyRecord(record) {
 }
 
 function projectHistory(raw, context) {
-  if (!Array.isArray(raw?.history)) throw new InteropError('INVALID_HISTORY_PAGE');
+  try {
+    return { ...normalizeHistoryPage(raw, context), omitted: 0, emptyExtras: 0 };
+  } catch (error) {
+    if (!(error instanceof InteropError) || !HISTORY_ROW_ERRORS.has(error.code)) throw error;
+  }
   const page = normalizeHistoryPage({ ...raw, history: [] }, context);
   const items = [];
   let omitted = 0;
@@ -52,30 +56,6 @@ function projectHistory(raw, context) {
     }
   }
   return { ...page, items, omitted, emptyExtras, hasMoreHint: raw.history.length >= context.pageSize };
-}
-
-function panelHistoryReader(client) {
-  const onRawPage = new WeakMap();
-  const history = client.history.bind(client);
-  // SDK historyPage passes the same options through to history().
-  client.history = async (options) => {
-    const raw = await history(options);
-    onRawPage.get(options)?.(raw);
-    return raw;
-  };
-  return async (options, context) => {
-    let raw;
-    onRawPage.set(options, (page) => { raw = page; });
-    try {
-      return { ...await client.historyPage(options), omitted: 0, emptyExtras: 0 };
-    } catch (error) {
-      // Retain the existing legacy-row compatibility on the same response.
-      if (raw === undefined || !(error instanceof InteropError) || !HISTORY_ROW_ERRORS.has(error.code)) throw error;
-      return projectHistory(raw, context);
-    } finally {
-      onRawPage.delete(options);
-    }
-  };
 }
 
 class Connection {
@@ -188,7 +168,6 @@ class Connection {
   start() {
     return this.job('starting', async () => {
       this.client = await createNodeClient(this.config.sdk, this.config.runtime);
-      this.readPanelHistory = panelHistoryReader(this.client);
       const policy = await this.client.bootstrap();
       if (this.disposed) return this.state();
       if (policy.customLoginRequired) throw new InteropError('CUSTOM_LOGIN_REQUIRED');
@@ -364,17 +343,16 @@ class Connection {
   }
 
   projectAttachment(message, reference) {
-    if (message.kind !== 'business' || message.contentOmitted) return null;
+    if (message.kind !== 'business') return null;
     const group = message.isGroup ? {
       groupId: message.conversationId,
       messageId: message.logicalId ?? message.id,
     } : null;
-    const { extra = {}, payload } = message;
-    if (extra.isPrivate) return null;
+    const { extra, payload } = message;
     let attachment, body;
     if (message.objectName === messageTypes.img) {
       const { imgUrl, thumbnailId } = extra;
-      const imgUri = payload?.imgUri;
+      const imgUri = payload.imgUri;
       const content = typeof message.content === 'string' && message.content.length <= MAX_THUMBNAIL_BYTES * 2
         ? message.content : undefined;
       const hasOriginal = Boolean(imgUrl || imgUri);
@@ -679,13 +657,11 @@ class Connection {
         throw new InteropError('EMOBILE_MEDIA_UPLOADED_NOT_SENT');
       }
     }
-    const result = this.queueMediaPart(action, part, messageId => {
+    return this.queueMediaPart(action, part, messageId => {
       const { payload } = part;
       delete part.payload;
       return this.client.sendApplicationMessage({ targetId: action.peer, messageId, payload });
     });
-    delete part.mediaId;
-    return result;
   }
 
   async read(op, request, signal) {
@@ -805,17 +781,15 @@ class Connection {
       } else {
         const historyTargetId = op === 'history' && !isGroup ? this.directPeerId(targetId) : targetId;
         if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
-        const options = { targetId: historyTargetId, isGroup };
+        const options = { targetId: historyTargetId, isGroup, pageSize: 20 };
         if (request.cursor !== undefined) options.lastTime = request.cursor;
-        const identity = this.client.messageIdentity();
-        const selfUserId = identity.mode === 'main-account' ? identity.messageUserId : identity.httpBaseUserId;
-        const profile = this.config.sdk.wireProfile;
-        const context = { targetId: historyTargetId, isGroup, selfUserId, pageSize: 20,
-          profile: profile?.textType ? profile : undefined };
-        const history = op === 'history' ? await this.readPanelHistory(options, context) : await this.client.history(options);
+        const history = await this.client.history(options);
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
-        const nativePage = op === 'history' ? history : projectHistory(history, context);
+        const nativePage = projectHistory(history, {
+          ...options, selfUserId: this.proof.messageUserId,
+          profile: { textType: messageTypes.text, ...this.config.sdk.wireProfile },
+        });
         const page = historyTargetId === targetId ? nativePage
           : { ...nativePage, items: nativePage.items.map(item => ({ ...item, conversationId: targetId })) };
         const facts = request.cursor === undefined && page.omitted === 0
