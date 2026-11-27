@@ -13,6 +13,7 @@ const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_THUMBNAIL_BYTES = 128 * 1024;
 const packageEntry = import.meta.resolve('emobile-interop');
 const { messageTypes } = JSON.parse(await readFile(new URL('../message-types.local.json', packageEntry), 'utf8'));
+const TEXT_WITHDRAWAL = messageTypes.ntf + messageTypes.withdraw + messageTypes.text;
 const MEDIA_ADVANCEABLE_PHASES = new Set(['queued', 'started', 'upload-unknown']);
 const HISTORY_ROW_ERRORS = new Set([
   'INVALID_APPLICATION_JSON', 'INVALID_HISTORY_RECORD', 'INVALID_HISTORY_PAYLOAD',
@@ -328,6 +329,12 @@ class Connection {
     this.replyTargets.set(key, this.targetKey(targetId, isGroup));
     if (this.replyTargets.size > 10_000) this.replyTargets.delete(this.replyTargets.keys().next().value);
     const attachment = this.projectAttachment(message, opaque(key));
+    let text = null;
+    if (message.kind === 'text' && typeof message.content === 'string') {
+      text = message.content;
+    } else if (message.kind === 'business' && message.objectName === TEXT_WITHDRAWAL) {
+      text = '撤回了一条消息';
+    }
     return {
       key,
       originalId: message.logicalId ?? message.id ?? null,
@@ -336,7 +343,7 @@ class Connection {
       targetId, isGroup, senderId, outgoing,
       senderIsPeer: !isGroup && !outgoing && senderId !== null && senderId === this.directPeerId(targetId),
       timestamp: time ?? null, receivedAt: Date.now(),
-      text: message.kind === 'text' && typeof message.content === 'string' ? message.content : null,
+      text,
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
       ...(attachment && { attachment }),
     };
