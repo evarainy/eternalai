@@ -60,6 +60,7 @@ class Lease:
 @dataclass(slots=True)
 class _ConnectionWatch:
     lease: Lease = field(repr=False)
+    requested_start: bool = False
     task: asyncio.Task[None] = field(init=False, repr=False)
 
 
@@ -117,14 +118,16 @@ class EMobileService:
             raise
         check_im_ticket_deadline(lease.session)
 
-    def _track_connection(self, lease: Lease) -> None:
+    def _track_connection(self, lease: Lease, *, requested_start: bool = False) -> None:
         watch = self._watchers.get(lease.scope)
         if watch is None:
-            watch = _ConnectionWatch(lease)
+            watch = _ConnectionWatch(lease, requested_start=requested_start)
             self._watchers[lease.scope] = watch
             watch.task = asyncio.create_task(self._watch(watch))
-        elif lease.session.expires_at > watch.lease.session.expires_at:
-            watch.lease = lease
+        else:
+            if lease.session.expires_at > watch.lease.session.expires_at:
+                watch.lease = lease
+            watch.requested_start |= requested_start
 
     async def _watch(self, watch: _ConnectionWatch) -> None:
         try:
@@ -272,7 +275,7 @@ class EMobileService:
             raise IMClientError("EMOBILE_BINDING_CHANGED", 409, "OA binding changed.")
         await self._revalidate(lease)
         if operation != "status":
-            self._track_connection(lease)
+            self._track_connection(lease, requested_start=operation in {"start", "restart"})
         if operation in {"start", "restart"}:
             result = await self._connector.call(
                 lease.scope, operation, expiresAt=lease.expires_ms, **args,
@@ -396,5 +399,7 @@ class EMobileService:
         for _, watch in watchers:
             watch.task.cancel()
         await asyncio.gather(*(watch.task for _, watch in watchers), return_exceptions=True)
-        await asyncio.gather(*(self._invalidate(scope) for scope, _ in watchers))
+        await asyncio.gather(*(
+            self._invalidate(scope) for scope, watch in watchers if watch.requested_start
+        ))
         await self._connector.aclose()
