@@ -8,12 +8,18 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
 from app.emobile_text import legacy_text
-from app.im_client import IMClientService, _RequestLease, check_im_session
+from app.im_client import (
+    IMClientService,
+    IMClientTicketExpired,
+    _RequestLease,
+    check_im_session,
+    check_im_ticket_deadline,
+)
 from app.ports.auth import (
     AuthenticatedSessionContext,
     Principal,
@@ -51,6 +57,12 @@ class Lease:
         return int(self.session.expires_at.timestamp() * 1000)
 
 
+@dataclass(slots=True)
+class _ConnectionWatch:
+    lease: Lease = field(repr=False)
+    task: asyncio.Task[None] = field(init=False, repr=False)
+
+
 class EMobileService:
     def __init__(
         self, *, connector: Connector, bindings: CredentialBindingStorePort,
@@ -64,7 +76,7 @@ class EMobileService:
         self._verifier, self._revocations, self._tenant_id = verifier, revocations, tenant_id
         self._zulip, self._peer_ids = zulip, peer_ids
         self._directory_key = directory_key
-        self._watchers: dict[str, asyncio.Task[None]] = {}
+        self._watchers: dict[str, _ConnectionWatch] = {}
 
     async def _lease(self, principal: Principal) -> Lease | None:
         session = authenticated_session.get()
@@ -97,24 +109,38 @@ class EMobileService:
             if (current.binding_id != lease.binding_id or current.binding_revision != lease.revision
                     or current.binding_state not in {"unverified", "active"}):
                 raise IMClientError("EMOBILE_BINDING_CHANGED", 409, "OA binding changed.")
+        except IMClientTicketExpired:
+            # An in-flight request can expire after the same login has renewed.
+            raise
         except IMClientError:
             await self._invalidate(lease.scope)
             raise
+        check_im_ticket_deadline(lease.session)
 
-    async def _watch(self, lease: Lease) -> None:
-        # Subsequent authenticated requests extend the connector's rolling deadline.
-        session = replace(
-            lease.session, expires_at=lease.session.instance_expires_at or lease.session.expires_at,
-        )
-        lease = replace(lease, session=session)
+    def _track_connection(self, lease: Lease) -> None:
+        watch = self._watchers.get(lease.scope)
+        if watch is None:
+            watch = _ConnectionWatch(lease)
+            self._watchers[lease.scope] = watch
+            watch.task = asyncio.create_task(self._watch(watch))
+        elif lease.session.expires_at > watch.lease.session.expires_at:
+            watch.lease = lease
+
+    async def _watch(self, watch: _ConnectionWatch) -> None:
         try:
             while True:
                 await asyncio.sleep(15)
-                await self._revalidate(lease)
+                lease = watch.lease
+                try:
+                    await self._revalidate(lease)
+                except IMClientTicketExpired:
+                    if watch.lease is lease:
+                        # The connector enforces the last validated request's deadline.
+                        return
         except IMClientError:
             return
         finally:
-            self._watchers.pop(lease.scope, None)
+            self._watchers.pop(watch.lease.scope, None)
 
     async def _login(self, lease: Lease, **captcha: Any) -> dict[str, Any]:
         principal = lease.session.principal
@@ -246,8 +272,6 @@ class EMobileService:
             raise IMClientError("EMOBILE_BINDING_CHANGED", 409, "OA binding changed.")
         await self._revalidate(lease)
         if operation in {"start", "restart"}:
-            if lease.scope not in self._watchers:
-                self._watchers[lease.scope] = asyncio.create_task(self._watch(lease))
             result = await self._connector.call(
                 lease.scope, operation, expiresAt=lease.expires_ms, **args,
             )
@@ -294,6 +318,8 @@ class EMobileService:
                 expiresAt=lease.expires_ms,
             )
             await self._revalidate(lease)
+        if result.get("connection") or result.get("generation"):
+            self._track_connection(lease)
         if "phase" in result:
             result["bindingEpoch"] = hashlib.sha256(
                 b"emobile/startup\0" + lease.scope.encode(),
@@ -318,6 +344,7 @@ class EMobileService:
             lease.scope, validated_body(), expiresAt=lease.expires_ms, **args,
         )
         await self._revalidate(lease)
+        self._track_connection(lease)
         try:
             result = await self._connector.call(
                 lease.scope, "submitMediaFile", expiresAt=lease.expires_ms,
@@ -359,12 +386,13 @@ class EMobileService:
                     )
 
             await revalidate()
+            self._track_connection(lease)
             yield response, revalidate
 
     async def aclose(self) -> None:
         watchers = tuple(self._watchers.items())
-        for _, task in watchers:
-            task.cancel()
-        await asyncio.gather(*(task for _, task in watchers), return_exceptions=True)
+        for _, watch in watchers:
+            watch.task.cancel()
+        await asyncio.gather(*(watch.task for _, watch in watchers), return_exceptions=True)
         await asyncio.gather(*(self._invalidate(scope) for scope, _ in watchers))
         await self._connector.aclose()
