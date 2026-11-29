@@ -284,9 +284,8 @@ class Connection {
       const sentPair = message.direction === 'outgoing' && !message.isGroup
         ? message.idAliases.map((id) => this.pairedSends.get(JSON.stringify([message.conversationId, id]))).find(Boolean)
         : undefined;
-      const incomingMedia = message.direction === 'incoming' && !message.isGroup
-        && (message.objectName === messageTypes.img || message.objectName === messageTypes.file);
-      const pair = sentPair ?? (incomingMedia ? this.visiblePair(message.conversationId) : undefined);
+      const incomingDirect = message.direction === 'incoming' && !message.isGroup;
+      const pair = sentPair ?? (incomingDirect ? this.visiblePair(message.conversationId) : undefined);
       const item = this.project(pair ? { ...message, conversationId: pair } : message);
       if (!item) return;
       const key = this.targetKey(item.targetId, item.isGroup);
