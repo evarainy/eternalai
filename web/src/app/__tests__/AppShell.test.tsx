@@ -62,6 +62,11 @@ vi.mock('../../generated/im-context/im-context', () => ({
   configurationApiV1ImContextConfigurationGet: apiMocks.imConfiguration,
 }));
 
+vi.mock('../../features/messages/emobile/store', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../features/messages/emobile/store')>(),
+  startEMobileLifecycle: () => () => undefined,
+}));
+
 const DISPLAY_NAME = '甲用户';
 const DEPARTMENT_NAME = '部门乙';
 
