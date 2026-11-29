@@ -62,7 +62,9 @@ class _EMobileLogin(BaseModel):
 _CursorDigits = Annotated[str, Field(pattern="^[0-9]+$")]
 _Cursor = Annotated[int, Field(strict=True, ge=0)] | _CursorDigits
 _HistoryCursor = (
-    Annotated[int, Field(strict=True)] | Annotated[float, Field(strict=True, allow_inf_nan=False)] | _CursorDigits
+    Annotated[int, Field(strict=True)]
+    | Annotated[float, Field(strict=True, allow_inf_nan=False)]
+    | _CursorDigits
 )
 
 
