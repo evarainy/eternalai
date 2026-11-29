@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 from urllib.parse import urlencode
 
-from app.ports.auth import LoginCredential, Principal
-from app.ports.credential_binding import CredentialBindingVerifierPort
+from app.ports.auth import LoginCredential, OASessionCredential, Principal
+from app.ports.credential_binding import CredentialBindingVerifierPort, PasswordBindingCredential
 from app.ports.system_entry import (
     EntryPasswordReaderPort,
     OAEntryTicketPort,
@@ -21,6 +21,22 @@ from app.ports.system_entry import (
 )
 
 _log = logging.getLogger(__name__)
+
+
+async def verify_oa_owner(
+    verifier: CredentialBindingVerifierPort, principal: Principal,
+    credential: PasswordBindingCredential,
+) -> OASessionCredential:
+    verified = await verifier.verify_for_binding(LoginCredential(
+        loginid=credential.login_id, userpassword=credential.password,
+    ))
+    owner = verified.principal
+    if (owner.org_ctx.tenant_id, owner.ai_user_id) != (
+        principal.org_ctx.tenant_id, principal.ai_user_id,
+    ) or (principal.org_ctx.directory_user_id is not None
+          and owner.org_ctx.directory_user_id != principal.org_ctx.directory_user_id):
+        raise SystemEntryError("entry_credentials_rejected")
+    return verified.session_credential
 
 
 class SystemEntryService:
@@ -78,16 +94,8 @@ class SystemEntryService:
             url = self._u8_base + "/?" + urlencode({"Authorization": token.get_secret_value()})
         else:
             assert self._tickets is not None and self._oa_bridge_base is not None
-            verified = await self._oa_verifier.verify_for_binding(LoginCredential(
-                loginid=credential.login_id, userpassword=credential.password,
-            ))
-            owner = verified.principal
-            if (owner.org_ctx.tenant_id, owner.ai_user_id) != (
-                principal.org_ctx.tenant_id, principal.ai_user_id,
-            ) or (principal.org_ctx.directory_user_id is not None
-                  and owner.org_ctx.directory_user_id != principal.org_ctx.directory_user_id):
-                raise SystemEntryError("entry_credentials_rejected")
-            ticket = await self._tickets.issue(verified.session_credential.cookies)
+            verified = await verify_oa_owner(self._oa_verifier, principal, credential)
+            ticket = await self._tickets.issue(verified.cookies)
             url = self._oa_bridge_base + "/oa-enter/" + ticket
         _log.info("system_entry target=%s stage=handoff result=ready", target)
         return SystemEntryView(url=url)

@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { cloneElement, isValidElement, useState } from 'react';
+import type { MouseEvent, MouseEventHandler, ReactNode } from 'react';
 import { App as AntApp, Dropdown } from 'antd';
 import type { MenuProps } from 'antd';
 import { Icon } from '../../../shared/ui/Icon';
@@ -23,15 +24,30 @@ function quoteBlock(text: string): string {
  * 右键菜单（FE_PLAN §3）：表态、回复、引用、复制、收藏、标为未读、复制消息链接、交给我的 AI，
  * 自己的消息另有编辑、撤回。「回复」是 @发送人加引用块，「引用」只插入引用块；收藏只对本人生效。
  */
-export function MessageMenu({ children, conversationKey, message }: {
+export function MessageMenu(props: {
   children: ReactNode;
   conversationKey: ConversationKey;
   message: ZulipMessage;
+} | {
+  children: ReactNode;
+  oldText: string;
+  oldKey: string;
+  oldMessageKey: string;
 }) {
   const { message: toast, modal } = AntApp.useApp();
   const selfId = useImStore((state) => state.selfId);
-  const mine = message.sender_id === selfId;
-  const starred = message.flags.includes('starred');
+  const native = 'message' in props ? props : null;
+  const [oldPoint, setOldPoint] = useState<{ x: number; y: number } | null>(null);
+  const children = !native && isValidElement<{ onContextMenu: MouseEventHandler }>(props.children)
+    ? cloneElement(props.children, { onContextMenu: ({ clientX, clientY }: MouseEvent) => {
+      setOldPoint({
+        x: Math.max(0, Math.min(clientX, window.innerWidth - 216)),
+        y: Math.max(0, Math.min(clientY, window.innerHeight - 128)),
+      });
+    } }) : props.children;
+  const message = native?.message;
+  const mine = message?.sender_id === selfId;
+  const starred = message?.flags.includes('starred');
 
   const run = (action: () => Promise<void>, failure: string) => {
     action().catch(() => void toast.error(failure));
@@ -40,10 +56,13 @@ export function MessageMenu({ children, conversationKey, message }: {
     navigator.clipboard.writeText(text).then(() => void toast.success(done), () => void toast.error('复制失败，请手动选择文字复制'));
   };
 
-  const items: MenuProps['items'] = [
+  const common: MenuProps['items'] = [
     { key: 'reply', label: '回复', icon: <Icon name="reply" size={16} /> },
     { key: 'quote', label: '引用', icon: <Icon name="quote" size={16} /> },
     { key: 'copy', label: '复制', icon: <Icon name="copy" size={16} /> },
+  ];
+  const items: MenuProps['items'] = native ? [
+    ...common,
     { key: 'star', label: starred ? '取消收藏' : '收藏', icon: <Icon name="star" size={16} /> },
     ...(mine ? [] : [{ key: 'unread', label: '标为未读', icon: <Icon name="mail" size={16} /> }]),
     { key: 'link', label: '复制消息链接', icon: <Icon name="link" size={16} /> },
@@ -57,16 +76,22 @@ export function MessageMenu({ children, conversationKey, message }: {
       { key: 'edit', label: '编辑', icon: <Icon name="pencil" size={16} />, extra: '↑' },
       { key: 'delete', label: '撤回（删除原消息）', icon: <Icon name="trash" size={16} />, danger: true },
     ] : []),
-  ];
+  ] : common;
 
   const onClick: MenuProps['onClick'] = ({ key }) => {
+    const bridge = useComposerBridge.getState();
+    if ('oldText' in props) {
+      if (key === 'copy') copy(props.oldText, '已复制');
+      else if (key === 'reply' || key === 'quote') bridge.requestInsert(`${quoteBlock(props.oldText)}\n\n`, 'old', props.oldKey, key === 'reply' ? props.oldMessageKey : undefined);
+      return;
+    }
+    const { conversationKey, message } = props;
     const state = useImStore.getState();
     const text = messageText(message.content);
-    const bridge = useComposerBridge.getState();
     if (key === 'reply') {
-      bridge.requestInsert(`@**${userName(state, message.sender_id)}|${message.sender_id}**\n${quoteBlock(text)}\n\n`);
+      bridge.requestInsert(`@**${userName(state, message.sender_id)}|${message.sender_id}**\n${quoteBlock(text)}\n\n`, 'new', conversationKey, String(message.id));
     } else if (key === 'quote') {
-      bridge.requestInsert(`${quoteBlock(text)}\n\n`);
+      bridge.requestInsert(`${quoteBlock(text)}\n\n`, 'new', conversationKey);
     } else if (key === 'copy') {
       copy(text, '已复制');
     } else if (key === 'star') {
@@ -105,7 +130,7 @@ export function MessageMenu({ children, conversationKey, message }: {
       menu={{ items, onClick }}
       popupRender={(menu) => (
         <div className={styles.pop}>
-          <div aria-label="表态" className={styles.quick} role="group">
+          {message ? <div aria-label="表态" className={styles.quick} role="group">
             {QUICK_REACTIONS.map((emoji) => (
               <button
                 aria-label={`表态 ${emoji.name}`}
@@ -117,10 +142,11 @@ export function MessageMenu({ children, conversationKey, message }: {
                 {emojiChar(emoji.code)}
               </button>
             ))}
-          </div>
+          </div> : null}
           {menu}
         </div>
       )}
+      styles={oldPoint ? { root: { position: 'fixed', left: oldPoint.x, top: oldPoint.y, right: 'auto', bottom: 'auto' } } : undefined}
       trigger={['contextMenu']}
     >
       {children}

@@ -1,0 +1,622 @@
+import { create } from 'zustand';
+import { ApiError, requestWithResponse } from '../../../api/mutator';
+import { IM_CLIENT_PREFIX } from '../zulip/transport';
+
+type Cursor = number | string;
+export type Channel = 'new' | 'old';
+export interface OldTarget {
+  targetId: string;
+  isGroup: boolean;
+  title: string;
+  timestamp: number | null;
+  zulipUserId?: number;
+  avatarGeneration?: string;
+  listed?: boolean;
+}
+
+export interface OldMessage {
+  key: string;
+  originalId: string | null;
+  aliases: string[];
+  mergedKeys: string[];
+  targetId: string;
+  isGroup: boolean;
+  senderId: string | null;
+  senderIsPeer?: boolean;
+  senderName?: string;
+  senderZulipId?: number;
+  outgoing: boolean;
+  timestamp: number | null;
+  receivedAt: number;
+  text: string | null;
+  kind: string;
+  attachment?:
+    | { kind: 'image'; reference?: string; hasOriginal: boolean; hasThumbnail: boolean }
+    | { kind: 'file'; reference?: string; name?: string; size: number | null };
+  pending?: boolean;
+}
+
+type Phase = 'disabled' | 'unavailable' | 'unbound' | 'idle' | 'starting' | 'password'
+  | 'captcha' | 'authenticating' | 'reconnecting' | 'identity_unverified' | 'ready' | 'failed' | 'closed';
+
+interface Status {
+  phase: Phase;
+  connection: string | null;
+  generation: string | null;
+  sequence: number;
+  bindingEpoch?: string;
+  code: string | null;
+}
+
+interface History {
+  messages: OldMessage[];
+  cursor: Cursor | null;
+  loaded: boolean;
+  loading: boolean;
+  failed: boolean;
+  emptyConfirmed: boolean;
+  coversFrom: number | null;
+  omitted: number;
+}
+
+interface DraftSend {
+  id: string;
+  text: string;
+  phase: 'sending' | 'queued' | 'unconfirmed';
+  media?: MediaSend;
+}
+
+export interface MediaSend {
+  target: OldTarget;
+  replyKey?: string;
+  connection: string;
+  generation: string;
+  files: { id: number; file: File }[];
+  actionId?: string;
+  thumbnails?: (Blob | null)[];
+  textQueued?: boolean;
+  textUnconfirmed?: boolean;
+  nextFile?: number;
+  unconfirmedFiles?: number;
+  finished?: boolean;
+  lost?: boolean;
+  warning?: string;
+}
+
+interface State {
+  status: Status;
+  probed: boolean;
+  draftSends: Record<string, DraftSend>;
+  targets: Record<string, OldTarget>;
+  histories: Record<string, History>;
+  cursor: Cursor | null;
+  selected: string | null;
+  activeTarget: string | null;
+  clearEpoch: number;
+  listFailed: boolean;
+  listLoading: boolean;
+}
+
+const DISABLED: Status = { phase: 'disabled', connection: null, generation: null, sequence: 0, code: null };
+const CONNECTION_LOST = new Set([
+  'XMPP_CONNECTION_FAILED', 'XMPP_CONNECTION_CLOSED', 'XMPP_CONNECT_TIMEOUT', 'XMPP_HEARTBEAT_FAILED',
+]);
+const EMPTY = {
+  status: DISABLED, probed: false, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
+  listFailed: false, listLoading: false, draftSends: {},
+};
+const WINDOW: History = {
+  messages: [], cursor: null, loaded: false, loading: false, failed: false,
+  emptyConfirmed: false, coversFrom: null, omitted: 0,
+};
+
+export const useEMobile = create<State>()(() => ({ ...EMPTY, clearEpoch: 0 }));
+export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['phase'], media?: Partial<MediaSend>) {
+  useEMobile.setState(({ draftSends }) => {
+    const current = draftSends[key];
+    if (current?.id !== id) return {};
+    const next = { ...draftSends };
+    if (phase) next[key] = {
+      ...current, phase, media: current.media && { ...current.media, ...media },
+    };
+    else delete next[key];
+    return { draftSends: next };
+  });
+}
+export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
+
+export function oldAvatarUrl(target: OldTarget, generation: string | null): string | null {
+  if (target.isGroup || target.zulipUserId !== undefined
+    || generation === null || target.avatarGeneration !== generation) return null;
+  const query = new URLSearchParams({ target_id: target.targetId, generation });
+  return `${IM_CLIENT_PREFIX}/emobile/avatar?${query}`;
+}
+let identity: AbortController | null = null;
+let receiver: AbortController | null = null;
+let automaticStart: string | undefined;
+let mediaAfterBindingCheck: { epoch: string; drafts: State['draftSends'] } | undefined;
+
+async function call<T>(data?: object, signal = identity?.signal): Promise<T> {
+  if (!signal || signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+  const { data: result } = await requestWithResponse<T>({
+    url: IM_CLIENT_PREFIX + '/emobile', method: data ? 'POST' : 'GET',
+    data: data ? { connection: useEMobile.getState().status.connection, ...data } : undefined,
+    signal,
+  });
+  if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+  return result;
+}
+
+function lostMediaSends(drafts: State['draftSends']): State['draftSends'] {
+  const kept: State['draftSends'] = {};
+  for (const [key, draft] of Object.entries(drafts)) {
+    if (draft.media?.actionId && draft.phase !== 'queued') {
+      kept[key] = { ...draft, phase: 'unconfirmed', media: { ...draft.media, lost: true } };
+    }
+  }
+  return kept;
+}
+
+function clear(draftSends = EMPTY.draftSends) {
+  receiver?.abort();
+  receiver = null;
+  mediaAfterBindingCheck = undefined;
+  useEMobile.setState((state) => ({ ...EMPTY, draftSends, clearEpoch: state.clearEpoch + 1 }));
+}
+
+function report(error: unknown, current: AbortController, refreshBinding = true) {
+  if (identity !== current || current.signal.aborted) return;
+  const code = error instanceof ApiError ? error.code : 'EMOBILE_UNAVAILABLE';
+  const changed = code === 'EMOBILE_BINDING_CHANGED';
+  const { status, draftSends } = useEMobile.getState();
+  const recheck = changed && refreshBinding && status.bindingEpoch;
+  if (changed || code === 'authentication_required') {
+    let pending = changed ? mediaAfterBindingCheck : undefined;
+    if (recheck && !pending) {
+      const drafts = lostMediaSends(draftSends);
+      if (Object.keys(drafts).length) pending = { epoch: recheck, drafts };
+    }
+    clear();
+    mediaAfterBindingCheck = pending;
+  }
+  const phase = ['im_endpoint_not_allowed', 'EMOBILE_DISABLED'].includes(code) ? 'disabled' : 'unavailable';
+  useEMobile.setState((state) => ({ probed: phase === 'disabled' || state.probed, status: { ...state.status, phase, code } }));
+  if (recheck) void updateStatus(current);
+}
+
+export function startEMobileLifecycle(): () => void {
+  const current = new AbortController();
+  identity = current;
+  void updateStatus(current);
+  const timer = window.setInterval(() => {
+    const { phase, connection, code } = useEMobile.getState().status;
+    const connectorUnavailable = phase === 'unavailable' && code === 'EMOBILE_UNAVAILABLE';
+    if (!receiver && (connection !== null || mediaAfterBindingCheck || connectorUnavailable)
+      && phase !== 'disabled' && phase !== 'unbound') {
+      void updateStatus(current);
+    }
+  }, 5_000);
+  return () => {
+    window.clearInterval(timer);
+    current.abort();
+    if (identity === current) {
+      identity = null;
+      clear();
+    }
+  };
+}
+
+function applyStatus(status: Status) {
+  const { status: previous, draftSends } = useEMobile.getState();
+  const saved = mediaAfterBindingCheck;
+  const sameBinding = Boolean(previous.bindingEpoch && previous.bindingEpoch === status.bindingEpoch);
+  const connectionChanged = previous.connection && status.connection !== previous.connection;
+  if (connectionChanged || (previous.bindingEpoch && !sameBinding)) {
+    clear(sameBinding ? lostMediaSends(draftSends) : undefined);
+  } else if (sameBinding && previous.generation && status.generation !== previous.generation) {
+    useEMobile.setState({ draftSends: { ...draftSends, ...lostMediaSends(draftSends) } });
+  }
+  if (status.phase === 'ready') automaticStart = undefined;
+  mediaAfterBindingCheck = undefined;
+  useEMobile.setState({
+    status, probed: true,
+    ...(saved && saved.epoch === status.bindingEpoch ? { draftSends: saved.drafts } : {}),
+  });
+}
+
+async function updateStatus(current: AbortController) {
+  try {
+    const status = await call<Status>(undefined, current.signal);
+    applyStatus(status);
+    if (status.phase === 'ready' && !receiver) {
+      const stream = new AbortController();
+      receiver = stream;
+      void listen(status, current, stream).finally(() => {
+        if (receiver === stream) receiver = null;
+      });
+    }
+  } catch (error) {
+    report(error, current, false);
+  }
+}
+
+export function refreshOldOnEntry() {
+  if (identity && useEMobile.getState().status.phase === 'unbound') void updateStatus(identity);
+}
+
+export function startOldOnce() {
+  const status = useEMobile.getState().status;
+  const { phase, bindingEpoch, generation } = status;
+  if (!identity || !bindingEpoch || automaticStart === bindingEpoch) return;
+  if (phase !== 'idle' && (!generation || !connectionLost(status))) return;
+  automaticStart = bindingEpoch;
+  if (phase === 'idle') void oldAction('start', { connection: null });
+  else void oldAction('reconnect');
+}
+
+function connectionLost({ phase, code }: Status): boolean {
+  return (phase === 'closed' || phase === 'failed') && code !== null && CONNECTION_LOST.has(code);
+}
+
+export function canRetryOld(status: Status): boolean {
+  return connectionLost(status)
+    || (status.phase === 'failed' && status.generation !== null && status.code === 'BUSINESS_REQUEST_REJECTED');
+}
+
+export async function oldAction(op: 'start' | 'restart' | 'reconnect', payload?: object) {
+  const current = identity;
+  if (!current) return;
+  const previous = useEMobile.getState().status;
+  try {
+    if (op === 'restart' || op === 'reconnect') {
+      useEMobile.setState((state) => ({ status: { ...state.status, phase: 'reconnecting', code: null } }));
+    }
+    const status = await call<Status>({ op, ...payload }, current.signal);
+    applyStatus(status);
+    if (status.phase === 'ready') await updateStatus(current);
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'entry_not_bound') {
+      applyStatus({ ...DISABLED, phase: 'unbound', code: error.code });
+    } else if (error instanceof ApiError && error.status === 409 && error.code !== 'EMOBILE_BINDING_CHANGED') {
+      useEMobile.setState((state) => ({
+        status: {
+          ...state.status, code: error.code,
+          phase: error.code.startsWith('entry_') ? 'failed'
+            : state.status.phase === 'reconnecting' ? previous.phase : state.status.phase,
+        },
+      }));
+    } else report(error, current);
+  }
+}
+
+function merge(messages: OldMessage[], items: OldMessage[]): OldMessage[] {
+  const result = new Map(messages.map((message) => [message.key, message]));
+  for (const item of items) {
+    const pending = result.get('pending:' + item.originalId)
+      ?? item.aliases.map((alias) => result.get('pending:' + alias)).find(Boolean);
+    if (pending && pending.key !== item.key) result.delete(pending.key);
+    for (const key of item.mergedKeys) result.delete(key);
+    const previous = result.get(item.key);
+    result.set(item.key, {
+      ...item, pending: item.pending && !previous,
+      timestamp: item.timestamp ?? previous?.timestamp ?? null,
+      receivedAt: previous?.receivedAt ?? pending?.receivedAt ?? item.receivedAt,
+    });
+  }
+  return [...result.values()].sort((a, b) =>
+    (a.timestamp ?? a.receivedAt) - (b.timestamp ?? b.receivedAt));
+}
+
+function applyEvents(events: OldMessage[]) {
+  const { targets, histories } = useEMobile.getState();
+  const nextTargets = { ...targets };
+  const nextHistories = { ...histories };
+  const unknown = new Map<string, OldMessage>();
+  for (const item of events) {
+    const key = targetKey(item);
+    const old = nextTargets[key];
+    if (!old && !item.pending) unknown.set(key, item);
+    const timestamp = item.timestamp ?? item.receivedAt;
+    nextTargets[key] = {
+      targetId: item.targetId, isGroup: item.isGroup,
+      title: old?.title ?? (item.isGroup ? '旧群聊' : '旧联系人'),
+      zulipUserId: old?.zulipUserId,
+      avatarGeneration: old?.avatarGeneration,
+      listed: true,
+      timestamp: Math.max(old?.timestamp ?? 0, timestamp),
+    };
+    const page = nextHistories[key] ?? WINDOW;
+    nextHistories[key] = { ...page, messages: merge(page.messages, [item]), emptyConfirmed: false };
+  }
+  useEMobile.setState({ targets: nextTargets, histories: nextHistories });
+  for (const item of unknown.values()) void resolveTarget(item);
+}
+
+async function resolveTarget(item: OldMessage) {
+  const current = identity;
+  if (!current) return;
+  try {
+    const result = await call<{ items: OldTarget[]; generation: string }>({
+      op: 'resolve', targetId: item.targetId, isGroup: item.isGroup,
+    }, current.signal);
+    if (useEMobile.getState().status.generation === result.generation) remember(result.items, true);
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
+  }
+}
+
+function remember(items: OldTarget[], listed: boolean) {
+  useEMobile.setState((state) => {
+    const targets = { ...state.targets };
+    for (const target of items) {
+      const key = targetKey(target);
+      targets[key] = {
+        ...target, listed: listed || targets[key]?.listed,
+        timestamp: Math.max(targets[key]?.timestamp ?? 0, target.timestamp ?? 0) || null,
+      };
+    }
+    return { targets };
+  });
+}
+
+async function listen(start: Status, current: AbortController, stream: AbortController) {
+  let status = start;
+  try {
+    while (!stream.signal.aborted && status.phase === 'ready') {
+      const active = useEMobile.getState().activeTarget;
+      useEMobile.setState({ histories: {}, cursor: null, listLoading: false });
+      await loadOldConversations(false, stream.signal);
+      if (active) await loadOldHistory(active, false, stream.signal);
+      let gap = false;
+      while (!gap && status.phase === 'ready') {
+        const page: Status & { gap: boolean; events: OldMessage[] } = await call({
+          op: 'events', connection: status.connection,
+          generation: status.generation, sequence: status.sequence,
+        }, stream.signal);
+        status = page;
+        applyStatus(status);
+        gap = page.gap;
+        if (!gap) applyEvents(page.events);
+      }
+    }
+  } catch (error) {
+    if (stream.signal.aborted || identity !== current) return;
+    if (error instanceof ApiError && error.code === 'EMOBILE_NOT_CONNECTED') {
+      try {
+        applyStatus(await call<Status>(undefined, current.signal));
+      } catch (failure) {
+        report(failure, current);
+      }
+    } else report(error, current);
+  }
+}
+
+export async function loadOldConversations(more: boolean, signal = identity?.signal) {
+  const state = useEMobile.getState();
+  if (state.status.phase !== 'ready' || state.listLoading || (more && state.cursor === null)) return;
+  useEMobile.setState({ listLoading: true, listFailed: false });
+  try {
+    const result = await call<{ items: OldTarget[]; nextCursor: Cursor | null; generation: string }>({
+      op: 'conversations', cursor: more ? state.cursor : undefined,
+    }, signal);
+    if (useEMobile.getState().status.generation !== result.generation) return;
+    remember(result.items, true);
+    useEMobile.setState({ cursor: result.nextCursor });
+  } catch {
+    if (signal && !signal.aborted) useEMobile.setState({ listFailed: true });
+  } finally {
+    if (signal && !signal.aborted) useEMobile.setState({ listLoading: false });
+  }
+}
+
+export async function loadOldHistory(key: string, more: boolean, signal = identity?.signal) {
+  const state = useEMobile.getState();
+  const target = state.targets[key];
+  const page = state.histories[key] ?? WINDOW;
+  if (!target || state.status.phase !== 'ready' || page.loading || (more && page.cursor === null)) return;
+  const setPage = (history: History) => useEMobile.setState((current) => ({
+    histories: { ...current.histories, [key]: history },
+  }));
+  setPage({ ...page, loading: true, failed: false });
+  const current = () => useEMobile.getState().histories[key] ?? WINDOW;
+  try {
+    const result = await call<{
+      items: OldMessage[]; nextCursor: Cursor | null; emptyConfirmed: boolean;
+      coversFrom: number | null; generation: string; omitted?: number;
+    }>({
+      op: 'history', targetId: target.targetId, isGroup: target.isGroup, cursor: more ? page.cursor : undefined,
+    }, signal);
+    if (useEMobile.getState().status.generation !== result.generation) return;
+    const messages = merge(current().messages, result.items);
+    setPage({
+      messages, cursor: result.nextCursor, loaded: true, loading: false, failed: false,
+      emptyConfirmed: !more && messages.length === 0 && result.emptyConfirmed,
+      coversFrom: more ? page.coversFrom : result.coversFrom,
+      omitted: (more ? page.omitted : 0) + (result.omitted ?? 0),
+    });
+  } catch {
+    if (signal && !signal.aborted && useEMobile.getState().status.generation === state.status.generation) {
+      setPage({ ...current(), loading: false, failed: true });
+    }
+  }
+}
+
+export async function resolveOldPeer(zulipUserId: number): Promise<{ target?: OldTarget; channel: Channel | null }> {
+  const status = useEMobile.getState().status;
+  if (status.phase !== 'ready') return { channel: null };
+  try {
+    const result = await call<{ items: OldTarget[]; generation: string; channel: Channel | null }>({ op: 'peer', zulipUserId });
+    if (useEMobile.getState().status.generation !== result.generation) return { channel: null };
+    const target = result.items.find((item) => !item.isGroup && item.zulipUserId === zulipUserId);
+    if (target) remember([target], false);
+    return { target, channel: result.channel };
+  } catch (error) {
+    if (error instanceof ApiError || (error instanceof DOMException && error.name === 'AbortError')) return { channel: null };
+    throw error;
+  }
+}
+
+export async function searchOld(query: string, signal: AbortSignal) {
+  const result = await call<{ items: OldTarget[]; generation: string }>({ op: 'search', query }, signal);
+  if (useEMobile.getState().status.generation !== result.generation) return [];
+  remember(result.items, false);
+  return result.items;
+}
+
+export async function sendOld(target: OldTarget, text: string, messageId: string, replyKey?: string) {
+  const current = identity;
+  const status = useEMobile.getState().status;
+  if (!current || status.phase !== 'ready') {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
+  }
+  const result = await call<{ messageId: string; generation: string; text: string }>({
+    op: 'send', connection: status.connection, generation: status.generation,
+    targetId: target.targetId, isGroup: target.isGroup, text, messageId, replyKey,
+  }, current.signal).catch((error: unknown) => {
+    if (error instanceof ApiError) {
+      if (error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
+      if (error.status < 500 || error.code === 'EMOBILE_UNAVAILABLE' || error.code === 'EMOBILE_SEND_UNCONFIRMED') throw error;
+    }
+    if (current.signal.aborted) throw error;
+    throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');
+  });
+  if (useEMobile.getState().status.generation !== result.generation) {
+    throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');
+  }
+  pendingText(target, result);
+}
+
+function pendingText(target: OldTarget, result: { messageId: string; text: string }) {
+  const key = targetKey(target);
+  const messages = useEMobile.getState().histories[key]?.messages ?? [];
+  if (messages.some((message) => message.originalId === result.messageId || message.aliases.includes(result.messageId))) return;
+  applyEvents([{
+    key: 'pending:' + result.messageId, originalId: result.messageId, aliases: [], mergedKeys: [],
+    targetId: target.targetId, isGroup: target.isGroup, senderId: null, outgoing: true, timestamp: null,
+    receivedAt: Date.now(), kind: 'text', text: result.text, pending: true,
+  }]);
+}
+
+export async function sendOldMedia(key: string, id: string, composerSignal: AbortSignal) {
+  const draft = useEMobile.getState().draftSends[key];
+  const current = identity;
+  if (!draft?.media || draft.id !== id || !current) {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
+  }
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const signals = [current.signal, composerSignal];
+  for (const signal of signals) {
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+  }
+  try {
+    await sendMediaParts(key, draft, draft.media, controller.signal);
+  } finally {
+    for (const signal of signals) signal.removeEventListener('abort', cancel);
+  }
+}
+
+async function digestMedia(blob: Blob): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function makeImageThumbnail(file: File): Promise<Blob> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 192 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+  if (!blob) throw new ApiError(422, 'EMOBILE_IMAGE_PREVIEW_FAILED', '无法生成图片缩略图。');
+  return blob;
+}
+
+async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, active: AbortSignal) {
+  const { id } = draft;
+  const { files, connection, generation, target, replyKey } = media;
+  const text = draft.text.trim();
+  const ensureCurrent = () => {
+    if (active.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const { status, draftSends } = useEMobile.getState();
+    if (status.connection !== connection || status.generation !== generation || draftSends[key]?.id !== id) {
+      throw new ApiError(409, 'EMOBILE_MEDIA_PROGRESS_LOST', '连接已变化，发送结果待确认。');
+    }
+  };
+  const update = (changes: Partial<MediaSend>) => {
+    ensureCurrent();
+    useEMobile.setState(({ draftSends }) => {
+      const entry = draftSends[key];
+      if (!entry?.media) return {};
+      return { draftSends: { ...draftSends, [key]: { ...entry, media: { ...entry.media, ...changes } } } };
+    });
+  };
+  const partIsUnconfirmed = (error: unknown) =>
+    error instanceof ApiError && error.code === 'EMOBILE_MEDIA_PART_UNCONFIRMED';
+  ensureCurrent();
+  let actionId = media.actionId;
+  let thumbnails = media.thumbnails;
+  if (!actionId) {
+    const manifest = [];
+    thumbnails = [];
+    for (const { file } of files) {
+      ensureCurrent();
+      const thumbnail = file.type.startsWith('image/') ? await makeImageThumbnail(file) : null;
+      thumbnails.push(thumbnail);
+      manifest.push({
+        name: file.name, size: file.size, contentType: file.type || 'application/octet-stream',
+        digest: await digestMedia(file),
+        inlineThumbnail: thumbnail ? { size: thumbnail.size, digest: await digestMedia(thumbnail) } : undefined,
+      });
+    }
+    ensureCurrent();
+    ({ actionId } = await call<{ actionId: string }>({
+      op: 'prepareMedia', connection, generation, targetId: target.targetId, isGroup: target.isGroup,
+      replyKey, text: text || undefined, files: manifest,
+    }, active));
+    update({ actionId, thumbnails });
+  }
+  let textUnconfirmed = media.textUnconfirmed ?? false;
+  if (text && !media.textQueued && !textUnconfirmed) {
+    ensureCurrent();
+    try {
+      const result = await call<{ messageId: string; text: string }>({
+        op: 'submitMediaText', connection, generation, actionId, text,
+      }, active);
+      update({ textQueued: true });
+      pendingText(target, result);
+    } catch (error) {
+      if (!partIsUnconfirmed(error)) throw error;
+      textUnconfirmed = true;
+      update({ textUnconfirmed });
+    }
+  }
+  const next = media.nextFile ?? 0;
+  let unconfirmedFiles = media.unconfirmedFiles ?? 0;
+  for (const [index, { file }] of files.entries()) {
+    if (index < next) continue;
+    ensureCurrent();
+    const thumbnail = thumbnails?.[index];
+    try {
+      await requestWithResponse({
+        url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST',
+        rawBody: thumbnail ? new Blob([file, thumbnail]) : file, signal: active,
+        headers: {
+          'Content-Type': 'application/octet-stream', 'X-EMobile-Connection': connection,
+          'X-EMobile-Generation': generation, 'X-EMobile-Action': actionId, 'X-EMobile-Index': String(index),
+        },
+      });
+    } catch (error) {
+      if (!partIsUnconfirmed(error)) throw error;
+      unconfirmedFiles += 1;
+    }
+    update({ nextFile: index + 1, unconfirmedFiles });
+  }
+  if (textUnconfirmed || unconfirmedFiles) {
+    update({ finished: true });
+    throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '部分发送结果待确认。');
+  }
+}

@@ -14,6 +14,8 @@ const FILE_ROOTS = [
 ];
 
 const FILES_PREFIX = `${IM_CLIENT_PREFIX}/files`;
+const EMOBILE_ATTACHMENTS = `${IM_CLIENT_PREFIX}/emobile/attachment`;
+const EMOBILE_RESOURCE = /^\/api\/v1\/im-client\/emobile\/attachment\/[0-9a-f]{64}\/(?:thumbnail|original|download)$/;
 
 let upstreamOrigin: string | null = null;
 
@@ -28,6 +30,7 @@ export function setImUpstreamOrigin(origin: string | null): void {
  */
 export function imFileUrl(raw: string): string | null {
   let path = raw.trim();
+  if (EMOBILE_RESOURCE.test(path)) return path;
   if (path.startsWith(FILES_PREFIX)) return path;
   if (upstreamOrigin && path.startsWith(upstreamOrigin + '/')) path = path.slice(upstreamOrigin.length);
   // Zulip 12.3 把指向本站的绝对链接改写成不带前导 `/` 的根相对形式（如 `user_uploads/2/...`）。
@@ -38,11 +41,18 @@ export function imFileUrl(raw: string): string | null {
 
 /** 文件的强制下载入口：`/user_uploads/{realm}/{path}` → `/user_uploads/download/{realm}/{path}`。 */
 export function imDownloadUrl(fileUrl: string): string {
+  if (fileUrl.startsWith(EMOBILE_ATTACHMENTS) && EMOBILE_RESOURCE.test(fileUrl) && fileUrl.endsWith('/original')) {
+    return fileUrl.slice(0, -'original'.length) + 'download';
+  }
   const marker = `${FILES_PREFIX}/user_uploads/`;
   if (!fileUrl.startsWith(marker) || fileUrl.startsWith(`${marker}download/`) || fileUrl.startsWith(`${marker}thumbnail/`)) {
     return fileUrl;
   }
   return `${marker}download/${fileUrl.slice(marker.length)}`;
+}
+
+export function oldAttachmentUrl(reference: string, variant: 'thumbnail' | 'original'): string {
+  return `${EMOBILE_ATTACHMENTS}/${reference}/${variant}`;
 }
 
 /**

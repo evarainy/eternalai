@@ -1,0 +1,994 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { pipeline } from 'node:stream/promises';
+import { pathToFileURL } from 'node:url';
+import { buildChatMediaPayload, InteropError, MessageMergeIndex, normalizeHistoryPage } from 'emobile-interop';
+import { createNodeClient } from 'emobile-interop/node-runtime';
+
+const BUFFER_SIZE = 512;
+const MEDIA_SEND_LIMIT = 32;
+const MEDIA_SEND_LIFETIME_MS = 15 * 60 * 1000;
+const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+const MAX_THUMBNAIL_BYTES = 128 * 1024;
+const packageEntry = import.meta.resolve('emobile-interop');
+const { messageTypes } = JSON.parse(await readFile(new URL('../message-types.local.json', packageEntry), 'utf8'));
+const MESSAGE_LABELS = new Map([
+  [messageTypes.voice, '语音消息'],
+  [messageTypes.cntf, '会话通知'],
+  [messageTypes.ntf, '消息通知'],
+  [messageTypes.dntf, '群通知'],
+  [messageTypes.intf, '应用通知'],
+  [messageTypes.cmdNtf, '系统通知'],
+  [messageTypes.deleted, '消息已删除'],
+  [messageTypes.notice, '公告'],
+  [messageTypes.revote, '投票通知'],
+  [messageTypes.rich, '富文本消息'],
+  [messageTypes.link, '链接消息'],
+  [messageTypes.personCard, '名片'],
+  [messageTypes.news, '图文消息'],
+  [messageTypes.share, '分享消息'],
+  [messageTypes.vote, '投票'],
+  [messageTypes.voteNtf, '投票通知'],
+  [messageTypes.syncQuitGroup, '退群通知'],
+  [messageTypes.custom, '自定义消息'],
+  [messageTypes.shake, '窗口抖动'],
+  [messageTypes.voip, '音视频通话消息'],
+  [messageTypes.system, '系统通知'],
+  [messageTypes.conop, '会话操作通知'],
+  [messageTypes.groupop, '群操作通知'],
+  [messageTypes.cmd, '系统通知'],
+  [messageTypes.gncmd, '系统通知'],
+  [messageTypes.close, '客户端通知'],
+  [messageTypes.xiaoe, '小 e 消息'],
+  [messageTypes.unite, '合并转发消息'],
+  [messageTypes.noShake, '窗口抖动通知'],
+  [messageTypes.extension, '扩展消息'],
+  [messageTypes.emoji, '表情消息'],
+  [messageTypes.action, '操作通知'],
+  [messageTypes.transport, '客户端通知'],
+  [messageTypes.official, '公众号消息'],
+]);
+const MEDIA_ADVANCEABLE_PHASES = new Set(['queued', 'started', 'upload-unknown']);
+const HISTORY_ROW_ERRORS = new Set([
+  'INVALID_APPLICATION_JSON', 'INVALID_HISTORY_RECORD', 'INVALID_HISTORY_PAYLOAD',
+  'INVALID_HISTORY_EXTRA', 'INVALID_HISTORY_SENDER',
+]);
+const HISTORY_ENTITIES = { lt: '<', gt: '>', nbsp: ' ', amp: '&', quot: '"', apos: "'" };
+
+function messageText(message, attachment) {
+  if (message.kind === 'text') return typeof message.content === 'string' ? message.content : '文本消息';
+  if (attachment || message.kind === 'unsupported-private') return null;
+  const { objectName, payload } = message;
+  if (objectName === messageTypes.withdraw || objectName?.indexOf(messageTypes.withdraw) > 0) return '撤回了一条消息';
+  if (objectName === messageTypes.lbs) {
+    // Match the original client's desktop visibility flag.
+    if (message.extra.show_in_pc == 0) return '位置消息';
+    const { poi, latitude, longitude } = payload;
+    const place = typeof poi === 'string' && poi ? poi : '位置消息';
+    return Number.isFinite(latitude) && Number.isFinite(longitude)
+      ? `${place}（${latitude}, ${longitude}）` : place;
+  }
+  return MESSAGE_LABELS.get(objectName) ?? '旧端消息';
+}
+
+function historyRecord(record) {
+  let payload = record?.opBody;
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload); }
+    catch {
+      // Match the SDK's second parse path, without decoding entities in already-valid JSON.
+      const decoded = payload.replace(/&(lt|gt|nbsp|amp|quot|apos);/g, (_, key) => HISTORY_ENTITIES[key]);
+      try { payload = JSON.parse(decoded); }
+      catch { return record; }
+    }
+  }
+  // Native live decoding treats an empty extra exactly like an omitted extra.
+  return payload?.extra === '' ? { ...record, opBody: { ...payload, extra: {} } } : record;
+}
+
+function projectHistory(raw, context) {
+  try {
+    return { ...normalizeHistoryPage(raw, context), omitted: 0, emptyExtras: 0 };
+  } catch (error) {
+    if (!(error instanceof InteropError) || !HISTORY_ROW_ERRORS.has(error.code)) throw error;
+  }
+  const page = normalizeHistoryPage({ ...raw, history: [] }, context);
+  const items = [];
+  let omitted = 0;
+  let emptyExtras = 0;
+  for (const record of raw.history) {
+    const normalized = historyRecord(record);
+    if (normalized !== record) emptyExtras += 1;
+    try {
+      items.push(...normalizeHistoryPage({ ...raw, history: [normalized] }, context).items);
+    } catch (error) {
+      if (!(error instanceof InteropError) || !HISTORY_ROW_ERRORS.has(error.code)) throw error;
+      omitted += 1;
+    }
+  }
+  return { ...page, items, omitted, emptyExtras, hasMoreHint: raw.history.length >= context.pageSize };
+}
+
+class Connection {
+  phase = 'starting';
+  generation = randomUUID();
+  sequence = 0;
+  events = [];
+  waiters = new Set();
+  targets = new Map();
+  senderNames = new Map();
+  avatarRequests = new Map();
+  replyTargets = new Map();
+  pairedSends = new Map();
+  mediaSends = new Map();
+  attachments = new Map();
+  disposed = false;
+  challenge = null;
+  proof = null;
+  busy = null;
+  unlisten = null;
+  unstatus = null;
+  anonymous = 0;
+
+  constructor(config, site, expiresAt, onExpire, connection) {
+    this.config = config;
+    this.site = site;
+    this.onExpire = onExpire;
+    this.connection = connection ?? randomUUID();
+    this.extend(expiresAt);
+  }
+
+  extend(expiresAt) {
+    if (expiresAt <= (this.expiresAt ?? 0)) return;
+    this.expiresAt = expiresAt;
+    clearTimeout(this.expiry);
+    this.expiry = setTimeout(this.onExpire, Math.min(2_147_483_647, Math.max(0, expiresAt - Date.now())));
+  }
+
+  state() {
+    return {
+      phase: this.phase, code: this.code ?? null,
+      connection: this.connection, generation: this.generation, sequence: this.sequence,
+    };
+  }
+
+  wake() {
+    for (const resume of this.waiters) resume();
+  }
+
+  stopEvents() {
+    this.unlisten?.();
+    this.unstatus?.();
+    this.unlisten = this.unstatus = null;
+    this.proof = null;
+    this.events = [];
+    this.senderNames.clear();
+    this.avatarRequests.clear();
+    this.replyTargets.clear();
+    this.pairedSends.clear();
+    this.mediaSends.clear();
+    this.attachments.clear();
+    this.wake();
+  }
+
+  expire() {
+    this.disposed = true;
+    this.phase = 'idle';
+    this.challenge = null;
+    this.targets.clear();
+    this.stopEvents();
+    clearTimeout(this.expiry);
+    const release = () => {
+      if (!this.client) return;
+      if (['ready', 'connecting'].includes(this.client.status.messages.state)) this.client.disconnect();
+      this.client.forgetSession();
+      this.client = null;
+    };
+    if (this.busy) void this.busy.then(release);
+    else release();
+  }
+
+  job(stage, work) {
+    if (this.busy || this.disposed) return this.state();
+    this.phase = stage;
+    this.code = null;
+    const task = (async () => {
+      try {
+        const result = await work();
+        console.info('im stage=%s source=emobile result=%s code=%s', stage, 'ok', '-');
+        return result;
+      } catch (error) {
+        const code = error instanceof InteropError ? error.code : 'EMOBILE_CONNECTOR_FAILED';
+        if (!this.disposed) {
+          this.phase = code === 'EMOBILE_IDENTITY_UNVERIFIED' ? 'identity_unverified' : 'failed';
+          this.code = code;
+          this.stopEvents();
+          if (this.client?.status.messages.state === 'ready') this.client.disconnect();
+        }
+        console.info('im stage=%s source=emobile result=%s code=%s', stage, 'failed', code);
+        return this.state();
+      } finally {
+        this.busy = null;
+        this.wake();
+      }
+    })();
+    this.busy = task;
+    return task;
+  }
+
+  start() {
+    return this.job('starting', async () => {
+      this.client = await createNodeClient(this.config.sdk, this.config.runtime);
+      const policy = await this.client.bootstrap();
+      if (this.disposed) return this.state();
+      if (policy.customLoginRequired) throw new InteropError('CUSTOM_LOGIN_REQUIRED');
+      this.captchaRequired = policy.captchaRequired;
+      this.phase = policy.captchaRequired ? 'captcha' : 'password';
+      return this.state();
+    });
+  }
+
+  captcha() {
+    if (!this.captchaRequired || !['captcha', 'failed'].includes(this.phase) || this.client.status.http.sessionPresent) {
+      return this.state();
+    }
+    return this.job('captcha', async () => {
+      this.challenge = null;
+      const { bytes, mimeType } = await this.client.captcha({ refresh: true });
+      if (this.disposed) return this.state();
+      this.challenge = randomUUID();
+      return { ...this.state(), challenge: this.challenge, image: 'data:' + mimeType + ';base64,' + Buffer.from(bytes).toString('base64') };
+    });
+  }
+
+  login(parameters) {
+    if (!['password', 'captcha'].includes(this.phase) || this.busy) return this.state();
+    if (this.captchaRequired && (!this.challenge || parameters.challenge !== this.challenge)) {
+      throw new InteropError('EMOBILE_CAPTCHA_EXPIRED');
+    }
+    this.challenge = null;
+    return this.job('authenticating', async () => {
+      const { username, password, answer, tenantId, directoryUserId } = parameters;
+      await this.client.loginPassword({ username, password, captchaText: answer });
+      if (this.disposed) return this.state();
+      this.owner = { username, tenantId, directoryUserId };
+      await this.client.prepareMessages();
+      return this.bind();
+    });
+  }
+
+  reconnect() {
+    if (!this.client || !this.owner || !['closed', 'failed'].includes(this.phase)) return this.state();
+    return this.job('reconnecting', async () => {
+      this.stopEvents();
+      await this.client.refreshMessaging();
+      return this.bind();
+    });
+  }
+
+  async bind() {
+    if (this.disposed) return this.state();
+    const prepared = this.client.messageIdentity();
+    if (prepared.phase !== 'prepared' || !prepared.messageUserId
+      || !await this.site.matchesOwner(this.client, prepared.messageUserId, this.owner)) {
+      throw new InteropError('EMOBILE_IDENTITY_UNVERIFIED');
+    }
+    if (this.disposed) return this.state();
+    this.generation = randomUUID();
+    this.targets.clear();
+    this.sequence = 0;
+    this.merge = new MessageMergeIndex({ sourceKey: 'emobile', accountKey: prepared.messageUserId });
+    this.unlisten = this.client.onMessage((message) => {
+      if (this.phase !== 'ready' || !this.bound() || message.accountId !== this.proof.messageUserId) return;
+      const sentPair = message.direction === 'outgoing' && !message.isGroup
+        ? message.idAliases.map((id) => this.pairedSends.get(JSON.stringify([message.conversationId, id]))).find(Boolean)
+        : undefined;
+      const incomingDirect = message.direction === 'incoming' && !message.isGroup;
+      const pair = sentPair ?? (incomingDirect ? this.visiblePair(message.conversationId) : undefined);
+      const item = this.project(pair ? { ...message, conversationId: pair } : message);
+      if (!item) return;
+      const key = this.targetKey(item.targetId, item.isGroup);
+      if (!this.targets.has(key)) {
+        this.targets.set(key, {
+          targetId: item.targetId, isGroup: item.isGroup, title: item.isGroup ? '旧群聊' : '旧联系人',
+          personKey: null, timestamp: null, unresolved: true,
+        });
+      }
+      const sequence = ++this.sequence;
+      this.events.push({ sequence, item });
+      if (this.events.length > BUFFER_SIZE) this.events.shift();
+      this.wake();
+    });
+    this.unstatus = this.client.messages.onStatus(({ state, code }) => {
+      if (!['ready', 'verified'].includes(this.phase) || !['closed', 'failed'].includes(state)) return;
+      this.phase = state;
+      this.code = code;
+      this.stopEvents();
+    });
+    await this.client.connect();
+    if (this.disposed) return this.state();
+    this.proof = prepared;
+    if (!this.bound()) throw new InteropError('EMOBILE_IDENTITY_UNVERIFIED');
+    this.phase = 'verified';
+    return this.state();
+  }
+
+  bound() {
+    const identity = this.client.messageIdentity();
+    return this.proof && identity.phase === 'bound' && identity.bindingVerified
+      && identity.generation === this.proof.generation && identity.messageUserId === this.proof.messageUserId;
+  }
+
+  activate(generation) {
+    if (this.generation === generation && this.phase === 'verified') {
+      if (!this.bound()) throw new InteropError('EMOBILE_IDENTITY_UNVERIFIED');
+      this.phase = 'ready';
+    }
+    return this.state();
+  }
+
+  requireReady() {
+    if (this.disposed || this.phase !== 'ready' || !this.bound()) throw new InteropError('EMOBILE_NOT_CONNECTED');
+  }
+
+  targetKey(targetId, isGroup) {
+    return JSON.stringify([isGroup, targetId]);
+  }
+
+  directPeerId(targetId) {
+    if (!targetId.includes(',')) return targetId;
+    const pair = /^(\d+),(\d+)$/u.exec(targetId);
+    if (!pair) return null;
+    const self = String(this.proof.messageUserId);
+    if (pair[1] === self) return pair[2];
+    return pair[2] === self ? pair[1] : null;
+  }
+
+  visiblePair(peer) {
+    if (!peer) return undefined;
+    let pair;
+    for (const { targetId, isGroup } of this.targets.values()) {
+      if (isGroup || !targetId.includes(',') || this.directPeerId(targetId) !== peer) continue;
+      if (pair) return undefined;
+      pair = targetId;
+    }
+    return pair;
+  }
+
+  remember(items) {
+    return items.map(({ targetId, isGroup, title, personKey, timestamp }) => {
+      const item = { targetId, isGroup, title, personKey, timestamp };
+      const avatarContactId = isGroup ? null : this.directPeerId(targetId);
+      if (avatarContactId) item.avatarGeneration = this.generation;
+      this.targets.set(this.targetKey(targetId, isGroup), { ...item, avatarContactId });
+      return item;
+    });
+  }
+
+  project(message) {
+    if (!message.conversationId || !['text', 'business', 'unsupported-private'].includes(message.kind)) return null;
+    if (message.objectName === messageTypes.status || message.objectName === messageTypes.clear) return null;
+    const item = this.merge.observe(message);
+    const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
+    const time = message.sendTime == null ? null : this.site.messageTime(message.sendTime);
+    const key = item.key ? opaque(item.key) : 'unkeyed:' + ++this.anonymous;
+    const { conversationId: targetId, isGroup, senderId } = message;
+    const outgoing = message.direction === 'outgoing';
+    this.replyTargets.set(key, this.targetKey(targetId, isGroup));
+    if (this.replyTargets.size > 10_000) this.replyTargets.delete(this.replyTargets.keys().next().value);
+    const attachment = this.projectAttachment(message, opaque(key));
+    return {
+      key,
+      originalId: message.logicalId ?? message.id,
+      aliases: message.idAliases ?? [],
+      mergedKeys: item.mergedKeys.map(opaque),
+      targetId, isGroup, senderId, outgoing,
+      senderIsPeer: !isGroup && !outgoing && senderId === this.directPeerId(targetId),
+      timestamp: time ?? null, receivedAt: Date.now(),
+      text: messageText(message, attachment),
+      kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
+      ...(attachment && { attachment }),
+    };
+  }
+
+  projectAttachment(message, reference) {
+    if (message.kind !== 'business') return null;
+    const group = message.isGroup ? {
+      groupId: message.conversationId,
+      messageId: message.logicalId ?? message.id,
+    } : null;
+    const { extra, payload } = message;
+    let attachment, body;
+    if (message.objectName === messageTypes.img) {
+      const { imgUrl, thumbnailId } = extra;
+      const imgUri = payload.imgUri;
+      const content = typeof message.content === 'string' && message.content.length <= MAX_THUMBNAIL_BYTES * 2
+        ? message.content : undefined;
+      const hasOriginal = Boolean(imgUrl || imgUri);
+      const hasThumbnail = Boolean(content || thumbnailId);
+      body = { imgUri, content, extra: { imgUrl, thumbnailId } };
+      attachment = { kind: 'image', hasOriginal, hasThumbnail };
+    } else if (message.objectName === messageTypes.file) {
+      const name = [extra.file_name, message.content].find(value => typeof value === 'string' && value.trim());
+      const size = Number.isSafeInteger(extra.fileSize) && extra.fileSize >= 0 ? extra.fileSize : null;
+      body = { extra: { fileid: extra.fileid, file_name: name } };
+      attachment = { kind: 'file', name, size };
+    } else return null;
+    const variants = attachment.kind === 'image'
+      ? { thumbnail: attachment.hasThumbnail, original: attachment.hasOriginal }
+      : { thumbnail: false, original: Boolean(body.extra.fileid) };
+    if (group) {
+      const digest = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+      group.kind = attachment.kind;
+      group.originalFingerprint = variants.original
+        ? digest([attachment.kind, body.extra.fileid, body.extra.imgUrl, body.imgUri]) : null;
+      group.thumbnailFingerprint = variants.thumbnail
+        ? digest([body.extra.thumbnailId, body.content]) : null;
+      const permission = (group.kind === 'image' || group.messageId)
+        && this.site.groupAttachmentVariants?.(this.owner, group);
+      variants.thumbnail = variants.thumbnail && permission?.thumbnail === true;
+      variants.original = variants.original && permission?.original === true;
+      if (attachment.kind === 'image') {
+        attachment.hasThumbnail = variants.thumbnail;
+        attachment.hasOriginal = variants.original;
+      }
+      reference = digest([reference, group]);
+    }
+    if (!variants.thumbnail && !variants.original) return attachment;
+    attachment.reference = reference;
+    this.attachments.delete(attachment.reference);
+    this.attachments.set(attachment.reference, {
+      targetId: message.conversationId, group, kind: attachment.kind,
+      message: group ? { ...body, isGroup: true, conversationId: group.groupId } : body,
+      variants,
+    });
+    if (this.attachments.size > BUFFER_SIZE) this.attachments.delete(this.attachments.keys().next().value);
+    return attachment;
+  }
+
+  readableAttachment({ reference, variant }) {
+    this.requireReady();
+    const attachment = this.attachments.get(reference);
+    if (!attachment || !this.targets.has(this.targetKey(attachment.targetId, Boolean(attachment.group)))) {
+      throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
+    }
+    if ((variant !== 'thumbnail' && variant !== 'original') || !attachment.variants[variant]) {
+      throw new InteropError('ATTACHMENT_VARIANT_UNAVAILABLE');
+    }
+    if (attachment.group && this.site.groupAttachmentVariants(this.owner, attachment.group)?.[variant] !== true) {
+      throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
+    }
+    return attachment;
+  }
+
+  async streamAttachment(request, response, signal) {
+    const { variant } = request;
+    const generation = this.generation;
+    const attachment = this.readableAttachment(request);
+    const allowed = () => {
+      if (this.generation !== generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+      if (signal.aborted) throw new InteropError('EMOBILE_REQUEST_CANCELLED');
+      this.readableAttachment(request);
+    };
+    const file = await this.client.getChatAttachment({
+      message: attachment.message, kind: attachment.kind, variant,
+      ...(attachment.group && { groupId: attachment.group.groupId }),
+      ...(variant === 'thumbnail' && { maxBytes: MAX_THUMBNAIL_BYTES }),
+    });
+    allowed();
+    let mime = file.mimeType;
+    if (attachment.kind === 'file' && (mime === 'application/pdf' || mime === 'application/octet-stream')) {
+      const signature = Buffer.from(file.bytes.subarray(0, 5)).toString('latin1');
+      mime = signature === '%PDF-' ? 'application/pdf' : 'application/octet-stream';
+    }
+    response.setHeader('Content-Type', mime);
+    response.setHeader('Content-Length', file.bytes.length);
+    response.setHeader('X-EMobile-Generation', generation);
+    if (file.fileName) response.setHeader('X-EMobile-Filename', encodeURIComponent(file.fileName));
+    const chunkSize = 64 * 1024;
+    await pipeline(async function* () {
+      for (let offset = 0; offset < file.bytes.length; offset += chunkSize) {
+        allowed();
+        yield file.bytes.subarray(offset, offset + chunkSize);
+      }
+    }, response, { signal });
+    console.info('im stage=media_read source=emobile result=complete variant=%s', variant);
+  }
+
+  async nameGroupSenders(items) {
+    return Promise.all(items.map(async (item) => {
+      if (!item.isGroup || item.outgoing || !item.senderId) return item;
+      let name = this.senderNames.get(item.senderId);
+      if (!name) {
+        name = this.site.target(this.client, { targetId: item.senderId, isGroup: false }, this.owner.tenantId)
+          .then((person) => person?.title ? { senderName: person.title, senderKey: person.personKey } : null)
+          .catch((error) => {
+            if (!(error instanceof InteropError)) throw error;
+            console.info('im stage=%s source=emobile result=failed code=%s', 'group_sender_name', error.code);
+            return null;
+          });
+        this.senderNames.set(item.senderId, name);
+      }
+      const person = await name;
+      return person ? { ...item, ...person } : item;
+    }));
+  }
+
+  sendTarget({ targetId, isGroup, generation, replyKey }) {
+    const key = this.targetKey(targetId, isGroup);
+    if (!this.targets.has(key)) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+    if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+    if (replyKey && this.replyTargets.get(replyKey) !== key) {
+      throw new InteropError('EMOBILE_REPLY_UNVERIFIED');
+    }
+    const peer = isGroup ? targetId : this.directPeerId(targetId);
+    if (peer === null) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+    return peer;
+  }
+
+  rememberSend(targetId, peer, messageId) {
+    if (peer === targetId) return;
+    this.pairedSends.set(JSON.stringify([peer, messageId]), targetId);
+    if (this.pairedSends.size > 10_000) this.pairedSends.delete(this.pairedSends.keys().next().value);
+  }
+
+  checkMediaSend(action, signal) {
+    this.requireReady();
+    if (action.generation !== this.generation || action.expiresAt <= Date.now()) {
+      throw new InteropError('EMOBILE_MEDIA_PROGRESS_LOST');
+    }
+    if (signal.aborted) throw new InteropError('EMOBILE_REQUEST_CANCELLED');
+    const peer = this.sendTarget(action);
+    if (peer !== action.peer) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+  }
+
+  async authorizeMedia(action, files, signal) {
+    this.checkMediaSend(action, signal);
+    const { peer } = action;
+    const person = await this.site.target(this.client, { targetId: peer, isGroup: false }, this.owner.tenantId);
+    if (person?.targetId !== peer || person.isGroup) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+    await this.client.directory('chatRight', { id: peer });
+    this.checkMediaSend(action, signal);
+    const allowed = await this.site.canShareDirectFiles(this.client, this.owner, peer, files);
+    this.checkMediaSend(action, signal);
+    if (allowed !== true) throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
+  }
+
+  async prepareMedia(request, signal) {
+    if (request.isGroup || !this.site.canShareDirectFiles) {
+      throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
+    }
+    const { targetId, generation, replyKey, text, files } = request;
+    if (files.some(file => file.contentType.startsWith('image/')
+      && (this.config.chatImageThumbnailMode !== 'inline' || !file.inlineThumbnail))) {
+      throw new InteropError('EMOBILE_IMAGE_CONTRACT_UNAVAILABLE');
+    }
+    const action = {
+      targetId, isGroup: false, generation, replyKey, peer: this.sendTarget(request),
+      expiresAt: Math.min(this.expiresAt, Date.now() + MEDIA_SEND_LIFETIME_MS),
+      text: text && { phase: 'ready', digest: createHash('sha256').update(text).digest('hex') },
+      files: files.map(file => ({ phase: 'ready', file })),
+    };
+    await this.authorizeMedia(action, files, signal);
+    for (const [id, pending] of this.mediaSends) {
+      if (pending.expiresAt <= Date.now()) this.mediaSends.delete(id);
+    }
+    if (this.mediaSends.size >= MEDIA_SEND_LIMIT) throw new InteropError('EMOBILE_MEDIA_ACTION_LIMIT');
+    const actionId = randomUUID();
+    this.mediaSends.set(actionId, action);
+    return { actionId };
+  }
+
+  mediaAction({ actionId, generation }, signal) {
+    const action = this.mediaSends.get(actionId);
+    if (!action || action.generation !== generation) throw new InteropError('EMOBILE_MEDIA_PROGRESS_LOST');
+    this.checkMediaSend(action, signal);
+    return action;
+  }
+
+  queueMediaPart(action, part, send) {
+    if (part.phase === 'queued') return { messageId: part.messageId };
+    if (part.phase === 'started') throw new InteropError('EMOBILE_MEDIA_PART_UNCONFIRMED');
+    part.messageId = randomUUID().replaceAll('-', '');
+    part.phase = 'started';
+    let messageId;
+    try {
+      ({ messageId } = send(part.messageId));
+    } catch {
+      throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+    }
+    this.rememberSend(action.targetId, action.peer, messageId);
+    part.phase = 'queued';
+    console.info('im stage=media_submit source=emobile result=queued');
+    return { messageId };
+  }
+
+  async submitMediaText(request, signal) {
+    const action = this.mediaAction(request, signal);
+    const part = action.text;
+    if (!part || part.digest !== createHash('sha256').update(request.text).digest('hex')) {
+      throw new InteropError('EMOBILE_MEDIA_ACTION_CHANGED');
+    }
+    if (part.phase === 'ready') await this.authorizeMedia(action, action.files.map(item => item.file), signal);
+    const result = this.queueMediaPart(action, part, messageId =>
+      this.client.sendText({ targetId: action.peer, text: request.text, messageId }));
+    return { ...result, text: request.text };
+  }
+
+  async uploadMediaPart(request, stream, signal) {
+    const action = this.mediaAction(request, signal);
+    const part = action.files[request.index];
+    if (!part || (action.text && !MEDIA_ADVANCEABLE_PHASES.has(action.text.phase))
+      || action.files.slice(0, request.index).some(item => !MEDIA_ADVANCEABLE_PHASES.has(item.phase))) {
+      throw new InteropError('EMOBILE_MEDIA_ACTION_CHANGED');
+    }
+    const { file } = part;
+    const chunks = [];
+    const expectedBytes = file.size + (file.inlineThumbnail?.size ?? 0);
+    let size = 0;
+    for await (const chunk of stream) {
+      size += chunk.length;
+      if (size > expectedBytes || size > MAX_MEDIA_BYTES + MAX_THUMBNAIL_BYTES) {
+        throw new InteropError('EMOBILE_MEDIA_TOO_LARGE');
+      }
+      chunks.push(chunk);
+    }
+    const bytes = Buffer.concat(chunks, size);
+    const original = bytes.subarray(0, file.size);
+    const thumbnail = bytes.subarray(file.size);
+    if (size !== expectedBytes || createHash('sha256').update(original).digest('hex') !== file.digest
+      || (file.inlineThumbnail && createHash('sha256').update(thumbnail).digest('hex') !== file.inlineThumbnail.digest)) {
+      throw new InteropError('EMOBILE_MEDIA_ACTION_CHANGED');
+    }
+    this.checkMediaSend(action, signal);
+    if (part.phase === 'ready') {
+      await this.authorizeMedia(action, [file], signal);
+      if (part.phase === 'ready') {
+        const media = new File([original], file.name, { type: file.contentType });
+        part.phase = 'uploading';
+        let uploaded;
+        try {
+          const peer = action.peer;
+          const kind = file.contentType.startsWith('image/') ? 'image' : 'file';
+          uploaded = await this.client.uploadMedia({
+            media, type: kind, open: false,
+            parameters: { from: kind, targetid: peer, touserids: peer, togroupids: '' },
+          });
+        } catch {
+          part.phase = 'upload-unknown';
+          throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+        }
+        try {
+          part.payload = file.contentType.startsWith('image/')
+            ? buildChatMediaPayload({
+              kind: 'image', objectName: messageTypes.img, mediaId: uploaded.media_id,
+              inlineThumbnail: thumbnail.toString('base64'),
+            })
+            : buildChatMediaPayload({
+              kind: 'file', objectName: messageTypes.file, mediaId: uploaded.media_id,
+              fileName: file.name, fileType: file.contentType, fileSize: file.size,
+            });
+        } catch (error) {
+          part.phase = 'upload-unknown';
+          if (error instanceof InteropError) throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+          throw error;
+        }
+        part.commitRef = randomUUID();
+        part.phase = 'uploaded';
+        console.info('im stage=media_upload source=emobile result=uploaded');
+      }
+    }
+    this.checkMediaSend(action, signal);
+    if (part.phase === 'started' || part.phase === 'upload-unknown') {
+      throw new InteropError('EMOBILE_MEDIA_PART_UNCONFIRMED');
+    }
+    if (part.phase !== 'uploaded' && part.phase !== 'queued') {
+      throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+    }
+    return { commitRef: part.commitRef };
+  }
+
+  async submitMediaFile(request, signal) {
+    const action = this.mediaAction(request, signal);
+    const part = action.files[request.index];
+    if (!part || !['uploaded', 'started', 'queued'].includes(part.phase)
+      || request.commitRef !== part.commitRef) {
+      throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
+    }
+    const { file } = part;
+    if (part.phase === 'uploaded') {
+      try {
+        await this.authorizeMedia(action, [file], signal);
+      } catch (error) {
+        if (!(error instanceof InteropError) || part.phase !== 'uploaded'
+          || error.code === 'EMOBILE_MEDIA_PROGRESS_LOST') throw error;
+        console.info('im stage=media_submit source=emobile result=denied code=%s', error.code);
+        throw new InteropError('EMOBILE_MEDIA_UPLOADED_NOT_SENT');
+      }
+    }
+    return this.queueMediaPart(action, part, messageId => {
+      const { payload } = part;
+      delete part.payload;
+      return this.client.sendApplicationMessage({ targetId: action.peer, messageId, payload });
+    });
+  }
+
+  async read(op, request, signal) {
+    this.requireReady();
+    const generation = this.generation;
+    let result;
+    if (op === 'events') {
+      const gap = () => request.generation !== this.generation
+        || request.sequence > this.sequence
+        || request.sequence < this.sequence - this.events.length;
+      if (!gap() && request.sequence === this.sequence) {
+        await new Promise(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            this.waiters.delete(finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, 15_000);
+          this.waiters.add(finish);
+          signal.addEventListener('abort', finish, { once: true });
+        });
+      }
+      const sequence = this.sequence;
+      const items = gap() || this.phase !== 'ready' ? [] : this.events
+        .filter(event => event.sequence > request.sequence).map(event => event.item);
+      const events = await this.nameGroupSenders(items);
+      if (generation !== this.generation || this.phase !== 'ready') return { ...this.state(), gap: true, events: [] };
+      return { ...this.state(), sequence, gap: gap(), events: gap() ? [] : events };
+    }
+    if (op === 'prepareMedia') {
+      result = await this.prepareMedia(request, signal);
+    } else if (op === 'submitMediaText') {
+      result = await this.submitMediaText(request, signal);
+    } else if (op === 'submitMediaFile') {
+      result = await this.submitMediaFile(request, signal);
+    } else if (op === 'avatar') {
+      const { targetId } = request;
+      const target = this.targets.get(this.targetKey(targetId, false));
+      if (request.generation !== generation || target?.avatarGeneration !== generation) {
+        throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+      }
+      const { avatarContactId } = target;
+      let pending = this.avatarRequests.get(avatarContactId);
+      if (!pending) {
+        pending = this.client.getContactAvatar({ id: avatarContactId }).finally(() => {
+          if (this.avatarRequests.get(avatarContactId) === pending) this.avatarRequests.delete(avatarContactId);
+        });
+        this.avatarRequests.set(avatarContactId, pending);
+      }
+      const image = await pending;
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+      console.info('im stage=avatar source=emobile result=%s', image ? 'read' : 'absent');
+      result = { avatar: image && { mimeType: image.mimeType, data: Buffer.from(image.bytes).toString('base64') } };
+    } else if (op === 'conversations') {
+      const raw = request.cursor === undefined ? await this.client.conversations()
+        : await this.client.conversationPage({ lasttime: request.cursor });
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      const page = await this.site.conversations(this.client, raw, this.owner.tenantId);
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      result = { items: this.remember(page.items), nextCursor: advancing(page.nextCursor, request.cursor) };
+    } else if (op === 'search') {
+      const raw = await this.client.directory('searchUsersAndGroups', { keyword: request.query });
+      const items = await this.site.contacts(this.client, raw, this.owner.tenantId);
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      result = { items: this.remember(items) };
+    } else if (op === 'peer') {
+      const { personKey } = request;
+      const known = [...this.targets.values()].filter(target => !target.isGroup && target.personKey === personKey);
+      const peer = known.length === 1 ? known[0] : null;
+      const lookup = !known.length && this.site.resolvePerson
+        ? await this.site.resolvePerson(this.client, personKey, this.owner.tenantId) : null;
+      const resolved = peer ?? lookup?.target ?? (!known.length && !lookup
+        ? await this.site.target(this.client, { targetId: personKey, isGroup: false }, this.owner.tenantId) : null);
+      this.requireReady();
+      if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+      result = resolved && !resolved.isGroup && resolved.personKey === personKey
+        ? { items: this.remember([resolved]) } : { items: [], newOnly: lookup?.newOnly === true };
+    } else if (op === 'history' || op === 'routeHistory' || op === 'send' || op === 'authorizeSend' || op === 'resolve') {
+      const { targetId, isGroup } = request;
+      const target = this.targets.get(this.targetKey(targetId, isGroup));
+      if (!target) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+      if (op === 'send' || op === 'authorizeSend') {
+        const sendTargetId = this.sendTarget(request);
+        if (op === 'send') {
+          const { text, messageId } = request;
+          result = { ...this.client.sendText({ targetId: sendTargetId, isGroup, text, messageId }), text };
+          this.rememberSend(targetId, sendTargetId, result.messageId);
+          console.info('im stage=send source=emobile result=queued code=-');
+        } else {
+          if (isGroup) {
+            if (await this.site.canSendGroup?.(this.client, targetId, this.owner.tenantId) !== true) {
+              throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+            }
+          } else {
+            const peer = await this.site.target(this.client, { targetId: sendTargetId, isGroup }, this.owner.tenantId);
+            if (peer?.targetId !== sendTargetId || peer.isGroup) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+            const nativeTextAllowed = this.site.nativeDirectTextAllowed?.(this.owner, sendTargetId) === true;
+            if (!nativeTextAllowed) await this.client.directory('chatRight', { id: sendTargetId });
+          }
+          this.requireReady();
+          if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+          console.info('im stage=authorize_send source=emobile result=accepted target=%s',
+            isGroup ? 'group' : sendTargetId === targetId ? 'direct' : 'pair');
+          result = {};
+        }
+      } else if (op === 'resolve') {
+        const projected = target.unresolved
+          ? await this.site.target(this.client, { targetId, isGroup }, this.owner.tenantId) : target;
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
+      } else {
+        const historyTargetId = op === 'history' && !isGroup ? this.directPeerId(targetId) : targetId;
+        if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+        const options = { targetId: historyTargetId, isGroup, pageSize: 20 };
+        if (request.cursor !== undefined) options.lastTime = request.cursor;
+        const history = await this.client.history(options);
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        const nativePage = projectHistory(history, {
+          ...options, selfUserId: this.proof.messageUserId,
+          profile: { textType: messageTypes.text, ...this.config.sdk.wireProfile },
+        });
+        const page = historyTargetId === targetId ? nativePage
+          : { ...nativePage, items: nativePage.items.map(item => ({ ...item, conversationId: targetId })) };
+        const facts = request.cursor === undefined && page.omitted === 0
+          ? await this.site.historyFacts(this.client, { targetId, isGroup }, page) : null;
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        const projected = page.items.map(item => this.project(item)).filter(Boolean);
+        const items = op === 'routeHistory'
+          ? projected.concat(this.events.map(event => event.item).filter(item => !item.isGroup && item.targetId === targetId))
+          : await this.nameGroupSenders(projected);
+        this.requireReady();
+        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        console.info('im stage=%s source=emobile result=read items=%d empty_extra=%d omitted=%d target=%s',
+          op, items.length, page.emptyExtras, page.omitted, isGroup ? 'group' : historyTargetId === targetId ? 'direct' : 'pair');
+        result = {
+          items,
+          omitted: page.omitted,
+          nextCursor: op === 'history' ? historyCursor(page.nextCursor, request.cursor) : advancing(page.nextCursor, request.cursor),
+          emptyConfirmed: page.items.length === 0 && facts?.emptyConfirmed === true,
+          coversFrom: facts?.coversFrom ?? null,
+        };
+      }
+    } else throw new InteropError('EMOBILE_INPUT_INVALID');
+    return { ...result, generation };
+  }
+}
+
+function advancing(next, previous) {
+  return (typeof next === 'number' && Number.isFinite(next) || typeof next === 'string' && /^\d+$/.test(next))
+    && (previous === undefined || Number(next) < Number(previous)) ? next : null;
+}
+
+function cursorPosition(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return typeof value === 'string' && /^[0-9]+$/.test(value) ? BigInt(value) : null;
+}
+
+function historyCursor(next, previous) {
+  const position = cursorPosition(next);
+  const from = cursorPosition(previous);
+  return position !== null && (previous === undefined || (from !== null && position < from)) ? next : null;
+}
+
+export function connector(config, site) {
+  const connections = new Map();
+  const idle = { phase: 'idle', connection: null, generation: null, sequence: 0, code: null };
+  return createServer(async (request, response) => {
+    const cancellation = new AbortController();
+    response.once('close', () => {
+      if (!response.writableFinished) cancellation.abort();
+    });
+    try {
+      const binary = request.method === 'POST' && request.url === '/media';
+      const attachment = request.method === 'POST' && request.url === '/attachment';
+      let control = request.headers['x-emobile-request'];
+      if (!binary) {
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        control = Buffer.concat(chunks);
+      }
+      const { scope, expiresAt, op, ...args } = JSON.parse(control);
+      let session = connections.get(scope);
+      if (args.connection && args.connection !== session?.connection) {
+        throw new InteropError('EMOBILE_BINDING_CHANGED');
+      }
+      if (session && expiresAt && op !== 'status') session.extend(expiresAt);
+      let result = idle;
+      if (attachment) {
+        if (!session) throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
+        await session.streamAttachment(args, response, cancellation.signal);
+        return;
+      } else if (binary) {
+        if (!session) throw new InteropError('EMOBILE_MEDIA_PROGRESS_LOST');
+        result = await session.uploadMediaPart(args, request, cancellation.signal);
+      } else if (op === 'invalidate') {
+        connections.delete(scope);
+        session?.expire();
+      } else if (op === 'start' || op === 'restart') {
+        const restart = op === 'restart' && session && !session.busy
+          && ['closed', 'failed', 'identity_unverified'].includes(session.phase);
+        if ((!session || session.disposed || restart) && expiresAt > Date.now()) {
+          session?.expire();
+          const next = new Connection(config, site, expiresAt, () => {
+            connections.delete(scope);
+            next.expire();
+          }, session?.connection);
+          session = next;
+          connections.set(scope, session);
+          result = await session.start();
+          if (result.phase === 'password') result = { ...result, loginRequested: true };
+        } else if (session) result = session.state();
+      } else if (op === 'status') result = session?.state() ?? idle;
+      else if (!session) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      else if (op === 'attachmentStatus') {
+        session.readableAttachment(args);
+        result = { generation: session.generation };
+      }
+      else if (op === 'captcha') result = await session.captcha();
+      else if (op === 'login') result = await session.login(args);
+      else if (op === 'reconnect') result = await session.reconnect();
+      else if (op === 'activate') result = session.activate(args.generation);
+      else result = await session.read(op, args, cancellation.signal);
+      if (!response.destroyed) response.end(JSON.stringify(result));
+    } catch (error) {
+      const code = error instanceof InteropError ? error.code : 'EMOBILE_CONNECTOR_FAILED';
+      console.info('im stage=request source=emobile result=failed code=%s', code);
+      if (!response.destroyed) {
+        if (response.headersSent) {
+          response.destroy();
+          return;
+        }
+        response.removeHeader('Content-Type');
+        response.removeHeader('Content-Length');
+        response.removeHeader('X-EMobile-Filename');
+        response.removeHeader('X-EMobile-Generation');
+        response.statusCode = 409;
+        response.end(JSON.stringify({ code }));
+      }
+    }
+  });
+}
+
+async function main() {
+  const config = JSON.parse(await readFile(process.env.EMOBILE_CONNECTOR_CONFIG, 'utf8'));
+  const { sdk } = config;
+  const baseProtocol = new URL(sdk.baseUrl).protocol;
+  const messageProtocol = sdk.xmppUrl ? new URL(sdk.xmppUrl).protocol : null;
+  const secure = baseProtocol === 'https:' && !sdk.allowInsecureHttp && !sdk.allowInsecureWs
+    && (messageProtocol === null || messageProtocol === 'wss:');
+  const httpWsPilot = baseProtocol === 'http:' && messageProtocol === 'ws:'
+    && sdk.allowInsecureHttp === true && sdk.allowInsecureWs === true
+    && sdk.passwordLoginMode === 'native';
+  if (!config.socketPath || (!secure && !httpWsPilot)
+    || !config.runtime?.appVersion || !config.runtime?.userAgent) {
+    throw new InteropError('EMOBILE_CONFIGURATION_REQUIRED');
+  }
+  const site = await import(pathToFileURL(config.siteModule).href);
+  process.umask(0o077);
+  const server = connector(config, site);
+  server.on('error', () => {
+    console.error('im stage=startup source=emobile result=failed code=EMOBILE_SOCKET_FAILED');
+    process.exitCode = 1;
+  });
+  server.listen(config.socketPath);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    console.error('im stage=startup source=emobile result=failed code=EMOBILE_CONFIGURATION_REQUIRED');
+    process.exitCode = 1;
+  });
+}

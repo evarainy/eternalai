@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../../../shared/ui/Icon';
-import { openConversation, retryIm, useImStore } from '../zulip/imStore';
+import { retryIm, useImStore } from '../zulip/imStore';
+import { canRetryOld, loadOldConversations, oldAction, useEMobile } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { NewChatButton } from './NewChatButton';
 import { SearchResults } from './SearchResults';
-import { conversationAvatar, conversationRows, imFailureText, userPresence } from './viewModel';
+import { selectWorkspaceRow, workspaceRows } from './interop';
+import { avatarText, conversationAvatar, imFailureText, oldAvatar, personAvatar, userPresence } from './viewModel';
 import type { ConversationRow } from './viewModel';
 import styles from './ConversationList.module.css';
 
@@ -14,7 +16,7 @@ const FILTERS: { key: Filter; label: string }[] = [
   { key: 'dm', label: '单聊' }, { key: 'group', label: '群聊' },
 ];
 
-function matches(row: ConversationRow, filter: Filter): boolean {
+function matches(row: Pick<ConversationRow, 'unread' | 'mentioned' | 'isGroup'>, filter: Filter): boolean {
   if (filter === 'unread') return row.unread > 0;
   if (filter === 'mentions') return row.mentioned;
   if (filter === 'dm') return !row.isGroup;
@@ -24,19 +26,27 @@ function matches(row: ConversationRow, filter: Filter): boolean {
 
 export function ConversationList() {
   const state = useImStore();
+  const old = useEMobile();
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
-  const rows = useMemo(() => conversationRows(state), [state]);
+  const listRef = useRef<HTMLUListElement>(null);
+  const rows = workspaceRows(state, old);
   const visible = rows.filter((row) => matches(row, filter));
   // 输入框有字时整列换成搜索页（v3-5）；Esc 清空回到会话列表。
   const words = query.trim();
 
+  useEffect(() => {
+    const list = listRef.current;
+    if (!words && filter === 'all' && old.cursor !== null && !old.listLoading && !old.listFailed
+      && (!list || list.scrollHeight <= list.clientHeight)) void loadOldConversations(true);
+  }, [filter, old.cursor, old.listFailed, old.listLoading, words]);
+
   let body;
-  if (state.phase === 'loading' || state.phase === 'idle') {
+  if (visible.length === 0 && (state.phase === 'loading' || state.phase === 'idle')) {
     body = <p className={styles.state} role="status">正在读取会话…</p>;
-  } else if (state.phase === 'disabled') {
+  } else if (visible.length === 0 && state.phase === 'disabled') {
     body = <p className={styles.state}>单位消息尚未启用，请联系维护人员核对连接配置。</p>;
-  } else if (state.phase === 'failed') {
+  } else if (visible.length === 0 && state.phase === 'failed') {
     const retryable = state.failure !== 'im_mapping_required' && state.failure !== 'im_identity_mismatch';
     body = (
       <p className={styles.state} role="alert">
@@ -48,20 +58,30 @@ export function ConversationList() {
     body = <p className={styles.state}>{rows.length === 0 ? '还没有会话。' : '没有符合条件的会话。'}</p>;
   } else {
     body = (
-      <ul className={styles.rows}>
+      <ul className={styles.rows} ref={listRef} onScroll={(event) => {
+        const list = event.currentTarget;
+        if (old.cursor !== null && !old.listLoading && !old.listFailed
+          && list.scrollHeight - list.clientHeight - list.scrollTop < 64) void loadOldConversations(true);
+      }}>
         {visible.map((row) => {
-          const conversation = state.conversations[row.key]!;
-          const avatar = conversationAvatar(state, conversation);
+          const legacy = row.origin === 'old' ? row : null;
+          const target = legacy?.target ?? (row.origin === 'new' ? row.legacy : undefined);
+          const peer = target?.isGroup ? undefined : target?.zulipUserId;
+          const conversation = row.origin === 'new' ? state.conversations[row.key] : undefined;
+          const face = conversation ? conversationAvatar(state, conversation)
+            : peer !== undefined ? personAvatar(state, peer) : oldAvatar(row.title, row.isGroup);
+          const avatar = face.kind === 'person' && !face.url && peer !== undefined
+            ? { ...face, text: avatarText(row.title), url: `/avatar/${peer}` } : face;
           const presence = avatar.kind === 'person' && !avatar.bot ? userPresence(state, avatar.userId) : null;
           return (
             <li key={row.key}>
               <button
-                aria-current={state.selected === row.key ? 'true' : undefined}
+                aria-current={(old.selected ?? state.selected) === row.key ? 'true' : undefined}
                 className={styles.row}
-                onClick={() => openConversation(row.key)}
+                onClick={() => selectWorkspaceRow(row)}
                 type="button"
               >
-                <Avatar avatar={avatar} presence={presence} />
+                <Avatar avatar={avatar} legacy={target} presence={presence} />
                 <span className={styles.main}>
                   <span className={styles.line1}>
                     <span className={styles.name}>{row.title}</span>
@@ -107,7 +127,15 @@ export function ConversationList() {
         <NewChatButton className={styles.iconButton ?? ''} />
       </div>
       {state.offline ? <p className={styles.offline} role="status">连接中断，正在重新连接…</p> : null}
-      {words && state.phase === 'ready' ? <SearchResults key={words} query={words} /> : (
+      {old.status.phase === 'reconnecting' ? <p className={styles.offline} role="status">正在重新连接旧 IM…</p> : null}
+      {canRetryOld(old.status) ? (
+        <p className={styles.offline} role="status">
+          旧 IM 连接中断。<button className={styles.retry} onClick={() => void oldAction('restart')} type="button">重新连接旧 IM</button>
+        </p>
+      ) : null}
+      {words && (state.phase === 'ready' || old.status.phase === 'ready') ? (
+        <SearchResults key={words} query={words} />
+      ) : (
       <>
       <div className={styles.tabs} role="group" aria-label="筛选会话">
         {FILTERS.map((item) => (

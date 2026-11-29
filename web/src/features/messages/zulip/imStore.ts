@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { ApiError } from '../../../api/mutator';
+import { useEMobile } from '../emobile/store';
 import { applyEvents, profileFieldIds } from './events';
 import type { ImTransport } from './transport';
 import type {
@@ -379,8 +380,10 @@ function startPresence(session: number, api: ImTransport): void {
  * 否则取最新 60 条。读取在途期间已归并的事件按顺序重放到新窗口上，旧结果盖不掉新的编辑、撤回、
  * 标记和新消息；队列重建或会话被移除后，此前发起的读取直接作废。
  */
-async function loadWindow(key: ConversationKey, session: number, anchor?: number): Promise<void> {
-  const conversation = useImStore.getState().conversations[key];
+async function loadWindow(key: ConversationKey, session: number, anchor?: number, before?: number): Promise<void> {
+  const current = useImStore.getState();
+  const conversation = current.conversations[key];
+  const previous = before === undefined ? undefined : current.windows[key];
   if (!transport || !conversation) return;
   const sequence = nextWindowRequest(key);
   const epoch = cacheEpoch;
@@ -392,15 +395,19 @@ async function loadWindow(key: ConversationKey, session: number, anchor?: number
   loadsInFlight += 1;
   try {
     const result = await transport.messages({
-      anchor: anchor ?? 'newest', numBefore: anchor ? 30 : 60, numAfter: anchor ? 30 : 0,
+      anchor: before ?? anchor ?? 'newest', numBefore: anchor ? 30 : 60, numAfter: anchor ? 30 : 0,
       narrow: [...conversationNarrow(conversation), ...topicNarrow(key)],
     }, controller.signal);
     if (!latestRequest()) return;
     const replay = eventLog.filter((entry) => entry.seq > startSeq).flatMap((entry) => entry.events);
     useImStore.setState((state) => {
       if (!state.conversations[key]) return {};
+      const messages = previous
+        ? [...result.messages.filter((message) => message.id < before!), ...previous.messages]
+        : result.messages;
       const fresh: MessageWindow = {
-        status: 'ready', messages: result.messages, foundOldest: result.found_oldest, foundNewest: result.found_newest,
+        status: 'ready', messages, foundOldest: result.found_oldest,
+        foundNewest: previous?.foundNewest ?? result.found_newest,
       };
       // 只取重放后的这一个窗口；未读、摘要等其余状态早已由这些事件归并过。
       const window = applyEvents({ ...state, windows: { ...state.windows, [key]: fresh } }, replay).windows[key];
@@ -416,6 +423,14 @@ async function loadWindow(key: ConversationKey, session: number, anchor?: number
     loadsInFlight -= 1;
     if (loadsInFlight === 0) eventLog.length = 0;
   }
+}
+
+export function loadOlderMessages(key: ConversationKey): Promise<void> | undefined {
+  const state = useImStore.getState();
+  const window = state.windows[key];
+  const first = window?.messages[0];
+  if (!first || window.status === 'loading' || window.foundOldest) return;
+  return loadWindow(key, state.session, undefined, first.id);
 }
 
 function withoutWindow(windows: ImState['windows'], key: ConversationKey): ImState['windows'] {
@@ -441,6 +456,7 @@ function nextWindowRequest(key: ConversationKey): number {
  * 按锚点重读窗口。换到别的会话时，上一会话里「标为未读」的保护随之结束。
  */
 export function openConversation(key: ConversationKey, anchorMessageId?: number, fromSearch = false): void {
+  useEMobile.setState({ selected: null });
   let state = useImStore.getState();
   // 离开按话题读取的会话、或要定位的消息可能不在当前话题时，取消话题筛选并丢掉按话题读的窗口。
   if (state.topicFilter && (state.topicFilter.key !== key || anchorMessageId !== undefined)) {

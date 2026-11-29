@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { useCurrentIdentity } from '../../../app/identity';
 import { Drawer, Select } from 'antd';
 import { PersonalAgentPanel } from '../PersonalAgentPanel';
 import { Icon } from '../../../shared/ui/Icon';
 import { loadStreamTopics, setTopicFilter, useImStore } from '../zulip/imStore';
+import { loadOldHistory, resolveOldPeer, targetKey, useEMobile } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { ChatSearch } from './ChatSearch';
 import { useComposerBridge } from './composerStore';
@@ -12,10 +14,11 @@ import { GroupDrawer } from './GroupDrawer';
 import { useOwnAgentBots } from './ownAgents';
 import { ProfileCard } from './ProfileCard';
 import { MessageList } from './MessageList';
+import { pairedOld } from './interop';
 import { SelectionBar } from './SelectionBar';
 import { useSelection } from './selectionStore';
 import {
-  PRESENCE_LABEL, conversationAvatar, conversationMemberCount, conversationTitle, streamTopicNames, topicLabel, userDept,
+  PRESENCE_LABEL, conversationAvatar, conversationMemberCount, conversationTitle, oldAvatar, streamTopicNames, topicLabel, userDept,
   userPresence, userTitle,
 } from './viewModel';
 import styles from './ChatPane.module.css';
@@ -26,7 +29,16 @@ const ALL_TOPICS = '\u0000all';
 /** 聊天区：头部、消息记录、输入框。会话内搜索、加成员、群设置抽屉在 lane 2/4 接入。 */
 export function ChatPane() {
   const state = useImStore();
-  const key = state.selected;
+  const ownAvatarPath = useCurrentIdentity().avatarPath;
+  const oldState = useEMobile();
+  const key = oldState.selected ? null : state.selected;
+  const old = oldState.selected ? oldState.targets[oldState.selected] : pairedOld(key, oldState.targets, state);
+  const oldKey = old ? targetKey(old) : null;
+  useEffect(() => {
+    useEMobile.setState({ activeTarget: oldKey });
+    if (oldKey && !useEMobile.getState().histories[oldKey]?.loaded) void loadOldHistory(oldKey, false);
+    return () => useEMobile.setState({ activeTarget: null });
+  }, [oldKey, oldState.status.phase]);
   const [searching, setSearching] = useState(false);
   const [panel, setPanel] = useState<'group' | 'agent' | null>(null);
   const ownAgents = useOwnAgentBots();
@@ -34,13 +46,14 @@ export function ChatPane() {
   const [topicStatus, setTopicStatus] = useState<Record<number, 'loading' | 'failed' | 'ready'>>({});
   const [topicRetry, setTopicRetry] = useState(0);
 
+  const activeKey = key ?? oldKey;
   // 换会话时关掉搜索、清掉输入框的回复/编辑请求。
   useEffect(() => {
     setSearching(false);
     setPanel(null);
     useComposerBridge.getState().reset();
     if (useSelection.getState().key !== key) useSelection.getState().clear();
-  }, [key]);
+  }, [key, activeKey, oldState.clearEpoch]);
 
   // Ctrl+F（ImWorkspace 只在焦点处于 IM 区时转发）与输入框工具栏的「聊天记录」。
   useEffect(() => {
@@ -51,6 +64,15 @@ export function ChatPane() {
 
   const selecting = useSelection((selection) => selection.key !== null && selection.key === key);
   const conversation = key ? state.conversations[key] : undefined;
+  const oldPossible = !oldState.probed || !['disabled', 'unbound'].includes(oldState.status.phase);
+  const peerId = conversation?.kind === 'dm' && conversation.userIds.length === 1 ? conversation.userIds[0] ?? null : null;
+  const resolveRoute = useMemo(() => peerId === null ? undefined : () => resolveOldPeer(peerId), [peerId]);
+  const interop = Boolean(old || (oldPossible && peerId !== null && peerId !== state.selfId && !state.users[peerId]?.is_bot));
+  useEffect(() => {
+    if (interop && !oldKey && peerId !== null && oldState.status.phase === 'ready') {
+      void resolveOldPeer(peerId);
+    }
+  }, [interop, oldKey, peerId, oldState.status.phase, oldState.status.generation]);
   const streamId = conversation?.kind === 'stream' ? conversation.streamId : null;
   const topicsPolicy = streamId === null ? undefined : state.subscriptions[streamId]?.topics_policy;
   const topics = conversation ? streamTopicNames(state, conversation) : [];
@@ -89,12 +111,12 @@ export function ChatPane() {
   const topicSetting: TopicSetting | undefined = needTopic
     ? { names: topics.filter((topic) => topic !== ''), filter: filterTopic, latest: latestTopic, note: topicNote }
     : undefined;
-  if (!key || !conversation) {
+  if (!conversation && !old) {
     return <div className={styles.empty}>{state.phase === 'ready' ? '选择左侧的会话开始聊天' : ''}</div>;
   }
 
-  const title = conversationTitle(state, conversation);
-  const avatar = conversationAvatar(state, conversation);
+  const title = conversation ? conversationTitle(state, conversation) : old?.title ?? '';
+  const avatar = conversation ? conversationAvatar(state, conversation) : oldAvatar(title, old?.isGroup);
   const single = avatar.kind === 'person' ? avatar : null;
   let sub;
   if (single && !single.bot) {
@@ -107,7 +129,7 @@ export function ChatPane() {
         {org ? <><span className={styles.divider} />{org}</> : null}
       </div>
     );
-  } else {
+  } else if (conversation) {
     const count = conversationMemberCount(state, conversation);
     sub = count === null ? null : <div className={styles.sub}>{count} 人</div>;
   }
@@ -118,7 +140,7 @@ export function ChatPane() {
   const agentRetry = single?.bot === true && ownAgents.failed;
   const identity = (
     <>
-      <Avatar avatar={avatar} />
+      <Avatar avatar={avatar} legacy={old} />
       <div className={styles.titleBlock}>
         <h2 className={styles.title}>{title}{multiTopic ? <span className={styles.tag}>多话题</span> : null}</h2>
         {sub}
@@ -133,7 +155,7 @@ export function ChatPane() {
           ? <ProfileCard userId={single.userId}><button className={styles.identity} type="button">{identity}</button></ProfileCard>
           : identity}
         <div className={styles.icons}>
-          {multiTopic ? (
+          {multiTopic && key ? (
             <Select
               aria-label="按话题筛选"
               className={styles.topicFilter}
@@ -177,21 +199,26 @@ export function ChatPane() {
         </div>
       </header>
       <div className={styles.messageArea}>
-        {searching ? <ChatSearch conversationKey={key} onClose={() => setSearching(false)} /> : null}
-        <MessageList conversationKey={key} messageWindow={state.windows[key]} state={state} />
+        {searching ? <ChatSearch conversationKey={key} oldKey={oldKey} onClose={() => setSearching(false)} /> : null}
+        <MessageList conversationKey={key} messageWindow={key ? state.windows[key] : undefined} old={old} ownAvatarPath={ownAvatarPath} state={state} />
       </div>
-      {selecting
+      {selecting && key
         ? <SelectionBar conversationKey={key} />
         : (
           <Composer
             conversationKey={key}
             enterSends={state.enterSends}
-            key={key}
+            key={key ?? `${oldKey}/${oldState.clearEpoch}`}
             placeholder={`发给 ${title}`}
             topic={topicSetting}
+            interop={interop ? {
+              target: old,
+              checking: !oldState.probed,
+              resolveRoute,
+            } : undefined}
           />
         )}
-      {panel === 'group' && streamId !== null
+      {panel === 'group' && streamId !== null && key
         ? <GroupDrawer conversationKey={key} onClose={() => setPanel(null)} streamId={streamId} />
         : null}
       <Drawer destroyOnHidden onClose={() => setPanel(null)} open={panel === 'agent'} size="large" title="个人助手">

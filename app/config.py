@@ -543,6 +543,7 @@ class ProductionSettings:
     fixed_document: FixedDocumentSettings | None = field(default=None, repr=False)
     file_artifacts: FileArtifactSettings | None = field(default=None, repr=False)
     zulip: ZulipSettings | None = field(default=None, repr=False)
+    emobile_socket_path: str | None = None
 
     def __post_init__(self) -> None:
         if self.zulip is not None and (
@@ -759,6 +760,7 @@ class ProductionSettings:
             csrf_allowed_origins=csrf_allowed_origins,
             runtime_engine=_runtime_engine(source),
             zulip=_zulip_settings(source),
+            emobile_socket_path=source.get("EMOBILE_SOCKET_PATH") or None,
             oa_read_adapter_mode=oa_read_adapter_mode,
             oa_read_contract_pack_dir=oa_read_contract_pack_dir,
             oa_pending_workflows_contract_pack_dir=_oa_live_contract_pack_dir(

@@ -39,6 +39,9 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | `P2-MEMORY-001` | 必达 | A（高风险） | 已完成：2026-11-20 合并（PR #308） |
 | `P3-IDENTITY-SWITCH-001` | 机会 | A（高风险） | 已完成：2026-11-21 合并（PR #310） |
 | `P3-CHAT-HISTORY-FIX-001` | 机会 | B（高风险） | 已完成：2026-11-22 合并（PR #311） |
+| `P3-EMOBILE-BROWSER-INTEROP-001` | 机会 | A（高风险） | 内网试点已确认 HTTP＋WS，验证文字收发及指定旧群发言人。后续由统一会话接续。 |
+| `P3-EMOBILE-UNIFIED-CHAT-001` | 机会 | A（高风险） | 已在试点验证原消息页文字收发、回复、插槽开关、部分头像及历史分页。首次联系和更早的历史留存仍缺证据。 |
+| `P3-EMOBILE-BROWSER-MEDIA-001` | 机会 | A（高风险） | 已接认证取件，内网试点验证了获准群图片。双向媒体实收及组合发送、重试待验收。 |
 | `P3-KNOWLEDGE-SPACE-001` | 机会 | A（预判） | 待开棒：先出方案（个人/部门两级、权限、文档入库），开棒前与雨爷确认范围 |
 | `P2-WORK-DISPATCH-LEADER-ROSTER-001` | 机会 | B（高风险） | 名单管理功能已完成：2026-10-26 合并（只在专用测试库建表）；现场名单与唯一负责人资料、真实目录联动验收（P2 PLAN X01 行）、负责人岗位代码集合迁表（P2 PLAN 同名行）、真实库升级（另行确认）仍未完成 |
 | `P2-ORGDIR-OA-SOURCE-001` | 机会 | B | 可开工；首步真实 OA 只读取数，执行前说明数据流向 |
@@ -50,6 +53,25 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | `P2-RUNTIME-DIRECT-ANSWER-001` | 机会 | A | 独立设计聊天回退终态 |
 
 ## 4. P3 新增欠债
+
+### 工作台兼容 E-Mobile 文字消息 `P3-EMOBILE-BROWSER-INTEROP-001`
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 内网身份映射、历史语义与实收验收 | 交接包给出接口，现场目录查询键、唯一人员字段、会话日期和历史语义待维护人员确认 | 无 | 获准试点输入后续接本棒 | 工作台与原客户端在授权会话双向实收，通过原群、双标签、历史和换号验证 | [内网试点连接进程](../../scripts/emobile/README.md) |
+
+### 工作台统一会话 `P3-EMOBILE-UNIFIED-CHAT-001`
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 仅旧端人员的真人头像 | SDK 0.2.6 已实测认证取图与本机解码，工作台按当前账号可见的旧端单聊联系人自动取图 | 无 | `P3-EMOBILE-UNIFIED-CHAT-001` 试点现场验收 | 已知有照片且当前人有权的仅旧端联系人，其照片在原头像位实际解码 | SDK 0.2.6 外层验收记录，工作台接线见[内网试点连接进程](../../scripts/emobile/README.md) |
+| E-Mobile 验证码入口 | 后端保留挑战，现有本人认证入口未接同一次挑战的提交 | 无 | 出现要求验证码的已授权试点时 | 本人在已有认证入口完成同一次挑战并回到工作台收发 | [内网试点连接进程](../../scripts/emobile/README.md) |
+
+### 工作台 E-Mobile 媒体互通 `P3-EMOBILE-BROWSER-MEDIA-001`
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 私聊媒体发送与实收 | 站点私聊文件分享判据待核实，独立原厂客户端的双向样件未验收 | 无 | 站点判据与独立原厂试点就绪后续接本棒 | 双向图片、文件与已支持表情各实收一次，核对预览和原件，组合发送与中断重试无重复 | [内网试点连接进程](../../scripts/emobile/README.md)，脱敏验收摘要随 PR |
 
 ### 聊天总览绑定提示 `P2-OA-OVERVIEW-BINDING-HINT-001`（2026-11-20，PR #303）
 

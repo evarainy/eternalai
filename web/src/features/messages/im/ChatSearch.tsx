@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import { Icon } from '../../../shared/ui/Icon';
+import { useEMobile } from '../emobile/store';
 import { openConversation, searchConversation, useImStore } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
-import type { ZulipMessage } from '../zulip/types';
 import { messageSummary, separatorTime, userName } from './viewModel';
 import styles from './ChatSearch.module.css';
+
+type Hit = { key: string | number; sender: string; timestamp: number; summary: string; open: () => void };
 
 type SearchState =
   | { phase: 'idle' }
   | { phase: 'loading'; query: string }
-  | { phase: 'done'; query: string; results: ZulipMessage[] }
+  | { phase: 'done'; query: string; results: Hit[] }
   | { phase: 'failed'; query: string };
 
 function highlight(text: string, query: string) {
@@ -23,7 +25,11 @@ function highlight(text: string, query: string) {
  * 会话内搜索（Ctrl+F 或输入框工具栏的「聊天记录」）：在本会话 narrow 上加 search 词，点命中后按锚点
  * 定位（FE_PLAN §2.1 第 1 条）。Esc 关闭。
  */
-export function ChatSearch({ conversationKey, onClose }: { conversationKey: ConversationKey; onClose: () => void }) {
+export function ChatSearch({ conversationKey, oldKey, onClose }: {
+  conversationKey: ConversationKey | null;
+  oldKey: string | null;
+  onClose: () => void;
+}) {
   const [query, setQuery] = useState('');
   const [search, setSearch] = useState<SearchState>({ phase: 'idle' });
   const input = useRef<HTMLInputElement>(null);
@@ -39,9 +45,37 @@ export function ChatSearch({ conversationKey, onClose }: { conversationKey: Conv
     if (!words) return;
     const current = ++sequence.current;
     setSearch({ phase: 'loading', query: words });
-    searchConversation(conversationKey, words).then(
-      (results) => { if (sequence.current === current) setSearch({ phase: 'done', query: words, results }); },
-      () => { if (sequence.current === current) setSearch({ phase: 'failed', query: words }); },
+    const old = useEMobile.getState();
+    const target = oldKey ? old.targets[oldKey] : undefined;
+    const oldHits = (oldKey ? old.histories[oldKey]?.messages ?? [] : []).flatMap((message): Hit[] => {
+      const media = message.attachment;
+      const summary = message.text ?? (media?.kind === 'file' ? media.name ?? '文件' : media ? '图片' : null);
+      if (!summary?.toLowerCase().includes(words.toLowerCase())) return [];
+      return [{
+        key: message.key,
+        sender: message.outgoing ? '我' : message.senderName ?? (target?.isGroup ? '群成员' : target?.title ?? ''),
+        timestamp: (message.timestamp ?? message.receivedAt) / 1000,
+        summary,
+        open: () => document.querySelector(`[data-timeline-key="${CSS.escape(message.key)}"]`)?.scrollIntoView({ block: 'center' }),
+      }];
+    });
+    const native = conversationKey ? searchConversation(conversationKey, words) : Promise.resolve([]);
+    void native.then(
+      (messages) => {
+        if (sequence.current !== current) return;
+        const state = useImStore.getState();
+        const results = [...messages.map((message): Hit => ({
+          key: message.id, sender: userName(state, message.sender_id), timestamp: message.timestamp,
+          summary: messageSummary(state, message),
+          open: () => { if (conversationKey) openConversation(conversationKey, message.id); },
+        })), ...oldHits];
+        if (oldHits.length) results.sort((a, b) => b.timestamp - a.timestamp);
+        setSearch({ phase: 'done', query: words, results });
+      },
+      () => {
+        if (sequence.current !== current) return;
+        setSearch(oldHits.length ? { phase: 'done', query: words, results: oldHits } : { phase: 'failed', query: words });
+      },
     );
   };
 
@@ -52,7 +86,6 @@ export function ChatSearch({ conversationKey, onClose }: { conversationKey: Conv
     }
   };
 
-  const state = useImStore.getState();
   return (
     <div className={styles.panel} onKeyDown={onKeyDown}>
       <form className={styles.bar} onSubmit={submit} role="search">
@@ -75,13 +108,13 @@ export function ChatSearch({ conversationKey, onClose }: { conversationKey: Conv
       {search.phase === 'done' && search.results.length > 0 ? (
         <ul aria-label={`${search.results.length} 条结果`} className={styles.results}>
           {search.results.map((message) => (
-            <li key={message.id}>
-              <button onClick={() => openConversation(conversationKey, message.id)} type="button">
+            <li key={message.key}>
+              <button onClick={message.open} type="button">
                 <span className={styles.meta}>
-                  <b>{userName(state, message.sender_id)}</b>
+                  <b>{message.sender}</b>
                   <span>{separatorTime(message.timestamp)}</span>
                 </span>
-                <span className={styles.snippet}>{highlight(messageSummary(state, message), search.query)}</span>
+                <span className={styles.snippet}>{highlight(message.summary, search.query)}</span>
               </button>
             </li>
           ))}

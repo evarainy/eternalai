@@ -74,6 +74,11 @@ export type ConversationAvatar =
   | { kind: 'person'; userId: number; text: string; tone: AvatarTone; url: string | null; bot: boolean }
   | { kind: 'group'; cells: { text: string; tone: AvatarTone }[] };
 
+export function oldAvatar(title: string, group = false): ConversationAvatar {
+  if (group) return { kind: 'group', cells: [{ text: [...title][0] ?? '群', tone: avatarTone(title.length) }] };
+  return { kind: 'person', userId: 0, bot: false, text: avatarText(title), tone: 'c2', url: null };
+}
+
 export function conversationTitle(state: ImState, conversation: Conversation): string {
   if (conversation.kind === 'stream') return state.subscriptions[conversation.streamId]?.name ?? '未知群聊';
   if (conversation.userIds.length === 1 && conversation.userIds[0] === state.selfId) {
@@ -176,7 +181,7 @@ export type FileKind = 'xls' | 'doc' | 'pdf' | 'ppt' | 'zip' | 'other';
 
 export type MessageShape =
   | { kind: 'html' }
-  | { kind: 'file'; name: string; href: string; ext: string; fileKind: FileKind }
+  | { kind: 'file'; name: string; href: string; ext: string; fileKind: FileKind; size?: number | null; preview?: boolean }
   | { kind: 'image'; src: string; href: string; title: string };
 
 const FILE_KINDS: [RegExp, FileKind][] = [
@@ -186,6 +191,12 @@ const FILE_KINDS: [RegExp, FileKind][] = [
   [/^(ppt|pptx|dps)$/, 'ppt'],
   [/^(zip|rar|7z|tar|gz)$/, 'zip'],
 ];
+
+export function fileMessageShape(name: string, href: string): Extract<MessageShape, { kind: 'file' }> {
+  const ext = (name.split('.').pop() ?? '').toLowerCase();
+  const fileKind = FILE_KINDS.find(([pattern]) => pattern.test(ext))?.[1] ?? 'other';
+  return { kind: 'file', name, href, ext, fileKind };
+}
 
 function inertDocument(html: string): Document {
   // DOMParser 生成的文档不执行脚本、不加载资源，只用来读结构和纯文本。
@@ -214,9 +225,7 @@ export function messageShape(html: string): MessageShape {
     const href = link?.getAttribute('href') ?? '';
     if (link?.tagName === 'A' && imFileUrl(href)?.includes('/files/user_uploads/')) {
       const name = link.textContent?.trim() || decodeURIComponent(href.split('/').pop() ?? '文件');
-      const ext = (name.split('.').pop() ?? '').toLowerCase();
-      const fileKind = FILE_KINDS.find(([pattern]) => pattern.test(ext))?.[1] ?? 'other';
-      return { kind: 'file', name, href, ext, fileKind };
+      return fileMessageShape(name, href);
     }
   }
   return { kind: 'html' };

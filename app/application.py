@@ -53,6 +53,7 @@ from app.browser_skill.supervisor import BrowserWorkerSupervisor
 from app.composition import ProductionComponents, build_production_components
 from app.config import ProductionSettings
 from app.credential_polling import CredentialPollingScheduler
+from app.emobile import EMobileService
 from app.file_artifacts import FileArtifactService
 from app.im_client import IMClientService
 from app.im_context import IMContextService
@@ -147,6 +148,7 @@ def create_app(
     close_im_deliveries: Callable[[], Awaitable[None]] | None = None,
     im_context: IMContextService | None = None,
     im_client: IMClientService | None = None,
+    emobile: EMobileService | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
@@ -223,8 +225,12 @@ def create_app(
                                 if im_client is not None:
                                     await im_client.aclose()
                             finally:
-                                if close_system_entry is not None:
-                                    await close_system_entry()
+                                try:
+                                    if emobile is not None:
+                                        await emobile.aclose()
+                                finally:
+                                    if close_system_entry is not None:
+                                        await close_system_entry()
 
     application = FastAPI(title="EternalAI", version="0.1.0", lifespan=lifespan)
 
@@ -320,7 +326,7 @@ def create_app(
         prefix="/api/v1/im-context",
     )
     application.include_router(
-        make_im_client_router(im_client, csrf_protected_principal),
+        make_im_client_router(im_client, csrf_protected_principal, emobile=emobile),
         prefix="/api/v1/im-client",
     )
     application.include_router(
@@ -634,6 +640,7 @@ def create_production_app(
         close_im_deliveries=components.close_im_deliveries,
         im_context=components.im_context,
         im_client=components.im_client,
+        emobile=components.emobile,
         personal_agent_service=components.personal_agents,
         **({"background_sync_disabled_receipt": True} if not background_sync_enabled else {}),
         **({"d_form_execution_without_sync": True} if d_form_execution_without_sync else {}),

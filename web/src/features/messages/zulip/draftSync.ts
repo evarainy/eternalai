@@ -57,7 +57,7 @@ export function currentDraftSlot(key: ConversationKey): DraftSlot {
 }
 
 /** 换到本会话的另一份草稿。旧草稿位保留自己的保存队列，之后的完成回调只改它自己。 */
-export function switchDraftSlot(key: ConversationKey, draft: StoredDraft): DraftSlot {
+export function switchDraftSlot(key: ConversationKey, draft?: StoredDraft): DraftSlot {
   const slot = newSlot(key, useImStore.getState().session, draft);
   slots.set(key, slot);
   return slot;
