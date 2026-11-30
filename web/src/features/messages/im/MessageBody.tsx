@@ -77,6 +77,17 @@ function fileLabel(ext: string): string {
   return ext ? ext.toUpperCase().slice(0, 4) : 'FILE';
 }
 
+function formatFileSize(bytes: number): string {
+  let size = bytes / 1024;
+  let unit = 'KB';
+  for (const largerUnit of ['MB', 'GB']) {
+    if (size < 1024) break;
+    size /= 1024;
+    unit = largerUnit;
+  }
+  return `${size.toLocaleString('zh-CN', { maximumFractionDigits: size < 0.01 ? 3 : 2 })} ${unit}`;
+}
+
 export function FileIcon({ ext, kind }: { ext: string; kind: FileKind }) {
   return <div aria-hidden="true" className={styles.fileIcon} data-kind={kind}>{fileLabel(ext)}</div>;
 }
@@ -126,7 +137,7 @@ export function MessageBody({ html = '', plain, mine, media }: {
             : <div className={styles.fileName} title={shape.name}>{shape.name}</div>}
           <div className={styles.fileMeta}>
             {shape.ext ? `${shape.ext.toUpperCase()} 文件` : '文件'}
-            {shape.size != null ? ` · ${shape.size.toLocaleString()} 字节` : ''}
+            {shape.size != null ? ` · ${formatFileSize(shape.size)}` : ''}
           </div>
         </div>
         <div className={styles.fileActions}>

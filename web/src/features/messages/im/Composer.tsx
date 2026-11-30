@@ -67,6 +67,9 @@ function failureText(error: unknown, action: string): string {
   if (error instanceof ApiError && error.code === 'EMOBILE_FILE_SHARE_UNVERIFIED') {
     return '当前收件人的旧端文件分享权限尚未核实，草稿已保留。';
   }
+  if (error instanceof ApiError && error.code === 'EMOBILE_GROUP_MEDIA_TEXT_UNAVAILABLE') {
+    return '此群暂不支持附件和文字一起发送，可只发附件。草稿已保留。';
+  }
   if (error instanceof ApiError && error.code === 'EMOBILE_IMAGE_CONTRACT_UNAVAILABLE') {
     return '旧端图片发送暂不可用，草稿已保留。';
   }
