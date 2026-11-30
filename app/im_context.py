@@ -7,6 +7,7 @@ import logging
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from app.ports.auth import (
     Principal,
@@ -19,16 +20,22 @@ from app.ports.communication import (
     CommunicationReaderPort,
     IMAccountBinding,
     IMLoginForm,
+    IMMessage,
     IMReadContext,
     IMReadIdentity,
     IMSelection,
 )
+from app.ports.im_client import IMClientError
 from app.ports.im_context import (
     AuthorizedIMContext,
+    EMobileSourceSelection,
     IMAccountBindingStorePort,
     IMContextError,
     IMSourceReference,
 )
+
+if TYPE_CHECKING:
+    from app.emobile import EMobileService
 
 _LOG = logging.getLogger("uvicorn.error.im_context")
 
@@ -43,35 +50,40 @@ class _Reference:
     user: str
     login: str = field(repr=False)
     session: str = field(repr=False)
-    selection: IMSelection = field(repr=False)
+    selection: IMSelection | EMobileSourceSelection = field(repr=False)
     expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class NativeIMContext:
+    store: IMAccountBindingStorePort
+    reader: CommunicationReaderPort
+    login: CommunicationLoginPort
+    provider: str
+    im_instance_id: str
+    realm_id: str
+    im_origin: str
+    helper_url: str
+    host_origin: str
 
 
 class IMContextService:
     def __init__(
         self,
-        store: IMAccountBindingStorePort,
-        reader: CommunicationReaderPort,
-        login: CommunicationLoginPort,
         revocations: SessionRevocationStorePort,
         *,
-        provider: str,
-        im_instance_id: str,
-        realm_id: str,
-        im_origin: str,
-        helper_url: str,
-        host_origin: str,
+        native: NativeIMContext | None = None,
+        emobile: EMobileService | None = None,
     ) -> None:
-        self._store, self._reader, self._login, self._revocations = (
-            store,
-            reader,
-            login,
-            revocations,
-        )
-        self.provider, self.im_instance_id, self.realm_id = provider, im_instance_id, realm_id
-        self.im_origin, self.helper_url = im_origin, helper_url
-        self.host_origin = host_origin
+        self._revocations = revocations
+        self.native = native
+        self._emobile = emobile
         self._refs: dict[str, _Reference] = {}
+
+    def require_native(self) -> NativeIMContext:
+        if self.native is None:
+            raise IMContextError("im_not_enabled", 503)
+        return self.native
 
     async def _session(
         self, principal: Principal, bound_session: str,
@@ -99,12 +111,12 @@ class IMContextService:
     async def check_session(self, principal: Principal, bound_session: str) -> None:
         await self._session(principal, bound_session)
 
-    async def _binding(self, principal: Principal) -> IMAccountBinding:
-        binding = await self._store.current(
+    async def _binding(self, native: NativeIMContext, principal: Principal) -> IMAccountBinding:
+        binding = await native.store.current(
             principal,
-            provider=self.provider,
-            im_instance_id=self.im_instance_id,
-            realm_id=self.realm_id,
+            provider=native.provider,
+            im_instance_id=native.im_instance_id,
+            realm_id=native.realm_id,
         )
         if binding is None or binding.status != "active":
             raise IMContextError("im_mapping_required")
@@ -114,19 +126,20 @@ class IMContextService:
             or binding.ai_user_id != principal.ai_user_id
             or binding.directory_user_id != principal.org_ctx.directory_user_id
             or (binding.provider, binding.im_instance_id, binding.realm_id)
-            != (self.provider, self.im_instance_id, self.realm_id)
+            != (native.provider, native.im_instance_id, native.realm_id)
         ):
             raise IMContextError("im_identity_mismatch")
         return binding
 
     async def issue_login(self, principal: Principal) -> tuple[IMAccountBinding, IMLoginForm]:
+        native = self.require_native()
         await self._session(principal, "im-login-form")
-        binding = await self._binding(principal)
+        binding = await self._binding(native, principal)
         # Establish that the login subject still identifies the verified remote account.
-        async with self._reader.current_identity(binding) as identity:
+        async with native.reader.current_identity(binding) as identity:
             self._check_identity(binding, identity)
         await self._session(principal, "im-login-form")
-        return binding, self._login.build_login_form(binding)
+        return binding, native.login.build_login_form(binding)
 
     @staticmethod
     def _check_identity(binding: IMAccountBinding, identity: IMReadIdentity) -> None:
@@ -139,7 +152,9 @@ class IMContextService:
             _LOG.info("im_stage stage=identity result=mismatch body_reads=0")
             raise IMContextError("im_identity_mismatch")
 
-    async def _read(self, binding: IMAccountBinding, selection: IMSelection) -> IMReadContext:
+    async def _read(
+        self, reader: CommunicationReaderPort, binding: IMAccountBinding, selection: IMSelection,
+    ) -> IMReadContext:
         if (
             selection.provider,
             selection.im_instance_id,
@@ -147,13 +162,13 @@ class IMContextService:
             selection.im_user_id,
         ) != (binding.provider, binding.im_instance_id, binding.realm_id, binding.im_user_id):
             raise IMContextError("im_identity_mismatch")
-        async with self._reader.current_identity(binding) as identity:
+        async with reader.current_identity(binding) as identity:
             self._check_identity(binding, identity)
             _LOG.info("im_stage stage=identity result=verified")
-            anchor = await self._reader.read_anchor(identity, selection)
+            anchor = await reader.read_anchor(identity, selection)
             if anchor.message_id != selection.message_ids[-1]:
                 raise IMContextError("im_source_not_found", 404)
-            result = await self._reader.read_context(identity, selection)
+            result = await reader.read_context(identity, selection)
         ids = tuple(m.message_id for m in result.messages)
         if ids != selection.message_ids:
             # Only an ordered proper subset means selected messages became unreadable.
@@ -162,6 +177,39 @@ class IMContextService:
             raise IMContextError("im_source_changed")
         _LOG.info("im_stage stage=context result=read count=%s", len(ids))
         return result
+
+    async def _read_for_session(
+        self,
+        principal: Principal,
+        bound_session: str,
+        selection: IMSelection | EMobileSourceSelection,
+    ) -> IMReadContext:
+        if isinstance(selection, EMobileSourceSelection):
+            if self._emobile is None:
+                raise IMContextError("im_not_enabled", 503)
+            try:
+                result = await self._emobile.execute(
+                    principal, "readSource", messageKey=selection.message_key,
+                    generation=str(selection.generation),
+                )
+            except IMClientError as error:
+                if error.code == "EMOBILE_SOURCE_NOT_FOUND":
+                    raise IMContextError("im_source_not_found", 404) from None
+                if error.code in {"EMOBILE_BINDING_CHANGED", "EMOBILE_NOT_CONNECTED"}:
+                    raise IMContextError("im_source_changed") from None
+                raise IMContextError(error.code, error.http_status) from None
+            await self._session(principal, bound_session)
+            link = f"/messages?emobile_message={result['messageKey']}"
+            return IMReadContext(
+                (IMMessage(selection.message_key, link, result["text"]),), True, link,
+            )
+        native = self.require_native()
+        binding = await self._binding(native, principal)
+        context = await self._read(native.reader, binding, selection)
+        await self._session(principal, bound_session)
+        if await self._binding(native, principal) != binding:
+            raise IMContextError("im_identity_mismatch")
+        return context
 
     def _sweep(self) -> None:
         now = datetime.now(UTC)
@@ -172,14 +220,10 @@ class IMContextService:
         self,
         principal: Principal,
         bound_session: str,
-        selection: IMSelection,
+        selection: IMSelection | EMobileSourceSelection,
     ) -> IMSourceReference:
         login, session, expires = await self._session(principal, bound_session)
-        binding = await self._binding(principal)
-        result = await self._read(binding, selection)
-        await self._session(principal, bound_session)
-        if await self._binding(principal) != binding:
-            raise IMContextError("im_identity_mismatch")
+        result = await self._read_for_session(principal, bound_session, selection)
         self._sweep()
         reference = _Reference(
             principal.org_ctx.tenant_id,
@@ -211,11 +255,7 @@ class IMContextService:
             raise IMContextError("im_source_not_found", 404)
         if (ref.login, ref.session) != (login, session):
             raise IMContextError("im_source_expired")
-        binding = await self._binding(principal)
-        result = await self._read(binding, ref.selection)
-        await self._session(principal, bound_session)
-        if await self._binding(principal) != binding:
-            raise IMContextError("im_identity_mismatch")
+        result = await self._read_for_session(principal, bound_session, ref.selection)
         if ref.expires_at <= datetime.now(UTC):
             raise IMContextError("im_source_expired")
         _LOG.info("im_stage stage=revalidate result=verified")

@@ -55,6 +55,18 @@ export function oldAttachmentUrl(reference: string, variant: 'thumbnail' | 'orig
   return `${EMOBILE_ATTACHMENTS}/${reference}/${variant}`;
 }
 
+const OLD_MESSAGE_PATH = '/messages?emobile_message=';
+
+export function isOldMessageKey(key: string): boolean {
+  return /^[a-f0-9]{64}$/.test(key);
+}
+
+/** 旧端来源只接受工作台内这一种完整相对地址。 */
+export function oldMessageKeyFromLink(link: string): string | null {
+  const key = link.slice(OLD_MESSAGE_PATH.length);
+  return link.startsWith(OLD_MESSAGE_PATH) && isOldMessageKey(key) ? key : null;
+}
+
 /**
  * 消息页内的消息链接，由消息页解析并定位（`ImWorkspace`）。群消息带上频道，定位时按频道读，入群前的
  * 共享历史也能找到。

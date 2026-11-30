@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Modal } from 'antd';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError } from '../../api/mutator';
 import { useReauthForm } from '../../app/reauthRestore';
+import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
 import { isCurrentDraftSession, useDraftSession } from '../../stores/sessionDraftStore';
 import type { DraftSessionToken } from '../../stores/sessionDraftStore';
 import { readOptions, postDispatch, validReceipt, optionKey, targetOf, trimDispatchText } from './dispatchApi';
 import type { DispatchOption, DispatchOptionsResponse, DispatchRequest, OptionScope } from './dispatchApi';
 import { accessLost, dispatchFailure, logDispatchFailure } from './dispatchErrors';
 import { browserZone, localTime, timeChoices } from './dispatchTime';
-import { DISPATCH_KINDS, EMPTY_DRAFT, REMINDER_CHOICES, loadDraft, saveDraft, clearDraft, parseDraft } from './dispatchDraft';
+import { DISPATCH_KINDS, EMPTY_DRAFT, REMINDER_CHOICES,
+  loadDraft, saveDraft, clearDraft, draftFromMessage, otherSavedDraft, parseDraft } from './dispatchDraft';
 import type { DispatchDraft } from './dispatchDraft';
 import AttachmentsPanel from './AttachmentsPanel';
 import type { AttachmentView } from './AttachmentsPanel';
@@ -54,7 +57,10 @@ const DISPATCH_MODE_OPTIONS = (['independent', 'collaborative'] as const).map((v
 const COMPLETION_MODE_OPTIONS = (['submit_completes', 'confirm_required'] as const).map((value) => ({ value, text: COMPLETION_MODE_LABELS[value] }));
 
 const STATUS_HREF = '/work-dispatch';
-const NEW_HREF = '/work-dispatch?tab=new';
+
+function draftInZone(draft: DispatchDraft, zone: string): DispatchDraft {
+  return draft.dueInstant ? { ...draft, dueAt: localTime(draft.dueInstant, zone) } : draft;
+}
 
 /**
  * 任务交办：默认看「交办情况」，「新建交办」是第二个标签（地址带 `?tab=new`）。
@@ -63,6 +69,7 @@ const NEW_HREF = '/work-dispatch?tab=new';
 export default function WorkDispatchPage() {
   const token = useDraftSession();
   const queryClient = useQueryClient();
+  const { state } = useLocation();
   const [searchParams] = useSearchParams();
   const tab = searchParams.get('tab') === 'new' ? 'new' : 'status';
   const [composerOpened, setComposerOpened] = useState(tab === 'new');
@@ -71,22 +78,23 @@ export default function WorkDispatchPage() {
   return <PageFrame
     actions={<>
       <Link className="wb-btn wb-btn-quiet" to="/work-object-series">周期任务规则</Link>
-      {tab === 'status' ? <Link className="wb-btn wb-btn-primary" to={NEW_HREF}><Icon name="plus" size={16} />新建交办</Link> : null}
+      {tab === 'status' ? <Link className="wb-btn wb-btn-primary" to={NEW_DISPATCH_HREF}><Icon name="plus" size={16} />新建交办</Link> : null}
     </>}
     lead={<nav aria-label="任务交办" className="wb-seg">
       <Link aria-current={tab === 'status' ? 'page' : undefined} to={STATUS_HREF}>交办情况</Link>
-      <Link aria-current={tab === 'new' ? 'page' : undefined} to={NEW_HREF}>新建交办</Link>
+      <Link aria-current={tab === 'new' ? 'page' : undefined} to={NEW_DISPATCH_HREF}>新建交办</Link>
     </nav>}
     title="任务交办"
   >
-    {tab === 'status' ? <DispatchStatus newHref={NEW_HREF} /> : null}
+    {tab === 'status' ? <DispatchStatus newHref={NEW_DISPATCH_HREF} /> : null}
     {composerOpened ? <div hidden={tab !== 'new'}><DispatchComposer key={`${token.generation}:${token.revision}`} token={token}
-    onSubmit={async (request, key) => {
+    messageDraftId={typeof state?.messageDraftId === 'string' ? state.messageDraftId : undefined}
+    onSubmit={async (request, key, messageDraftId) => {
       const result = await postDispatch(request, key);
       const count = request.dispatch_mode === 'collaborative' ? 1 : request.targets.length;
       if (!validReceipt(result, count)) throw new Error('invalid_receipt');
       if (isCurrentDraftSession(token)) {
-        clearDraft(token);
+        if (!otherSavedDraft(token, messageDraftId)) clearDraft(token);
         try { await queryClient.invalidateQueries({ queryKey: ['work-objects', token.generation] }, { throwOnError: true }); }
         catch { return `${result.replayed ? '已确认原提交' : '已发布'}，共 ${result.created_count} 条工作事项。列表刷新失败，请到工作事项重新读取。`; }
       }
@@ -97,18 +105,20 @@ export default function WorkDispatchPage() {
 
 export interface DispatchComposerProps {
   token: DraftSessionToken;
+  messageDraftId?: string;
   initialRequest?: DispatchRequest;
   initialAttachments?: AttachmentView[];
   series?: boolean;
   children?: ReactNode | ((locked: boolean) => ReactNode);
   submitLabel?: string;
-  onSubmit: (request: DispatchRequest, idempotencyKey: string) => Promise<string>;
+  onSubmit: (request: DispatchRequest, idempotencyKey: string, messageDraftId?: string) => Promise<string>;
   onAccessLost?: () => void;
 }
 
 /** Ordinary dispatch and recurring templates share the same target and mode fields. */
-export function DispatchComposer({ token, initialRequest, initialAttachments = [], series = false,
+export function DispatchComposer({ token, messageDraftId, initialRequest, initialAttachments = [], series = false,
   children, submitLabel = '发布', onSubmit, onAccessLost }: DispatchComposerProps) {
+  const navigate = useNavigate();
   const [zone] = useState(browserZone);
   const [draft, setDraft] = useState<DispatchDraft>(() => {
     if (initialRequest) return { ...EMPTY_DRAFT, kind: initialRequest.kind, title: initialRequest.title,
@@ -116,9 +126,16 @@ export function DispatchComposer({ token, initialRequest, initialAttachments = [
       dispatchMode: initialRequest.dispatch_mode, completionMode: initialRequest.completion_mode,
       dueAt: initialRequest.due_at ? localTime(initialRequest.due_at, zone) : '',
       dueInstant: initialRequest.due_at ?? undefined, reminders: initialRequest.reminder_choices ?? [] };
+    const incoming = messageDraftId ? pendingDispatchMessage.read(token) : null;
+    if (incoming && incoming.id === messageDraftId) return draftFromMessage(incoming.id, incoming.text);
     const saved = series ? { ...EMPTY_DRAFT } : loadDraft(token);
-    return saved.dueInstant ? { ...saved, dueAt: localTime(saved.dueInstant, zone) } : saved;
+    if (messageDraftId && saved.messageDraftId !== messageDraftId) return { ...EMPTY_DRAFT, messageDraftId };
+    return draftInZone(saved, zone);
   });
+  useEffect(() => {
+    // 仅在表单已挂载后消费，React 可安全地重复初始化或放弃一次渲染。
+    if (messageDraftId && pendingDispatchMessage.read(token)?.id === messageDraftId) pendingDispatchMessage.clear(token);
+  }, [messageDraftId, token]);
   const [selected, setSelected] = useState<Selected[]>(() => initialRequest?.targets.map((target) => ({
     option: target.kind === 'user' ? { ...target, display_name: target.directory_user_id,
       department_display_name: target.department_id } : { ...target, department_display_name: target.department_id },
@@ -133,22 +150,23 @@ export function DispatchComposer({ token, initialRequest, initialAttachments = [
   const [directoryError, setDirectoryError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeError, setNoticeError] = useState(false);
+  const [confirmReplace, setConfirmReplace] = useState(false);
   const [phase, setPhase] = useState<'editing' | 'pending' | 'uncertain' | 'success' | 'stopped'>('editing');
   const [chosenInstant, setChosenInstant] = useState(draft.dueInstant ?? '');
   const [legacyConfirmed, setLegacyConfirmed] = useState(false);
   const [timeConfirmed, setTimeConfirmed] = useState(!draft.dueAt || !!draft.dueInstant);
-  const [initialDraft] = useState(draft);
+  const [initialDraft, setInitialDraft] = useState(draft);
   // 目录选择面板：新建时默认摊开；「更多」里是办理方式和完成条件。
   const [pickerOpen, setPickerOpen] = useState(initialRequest === undefined);
   const [moreOpen, setMoreOpen] = useState(false);
-  // Only the page-level new dispatch keeps unsaved text across a same-account re-login.
+  // 消息带入的内容只留在本次会话内存；普通交办沿用同账号重登恢复。
   useReauthForm('work-dispatch', {
-    enabled: !series && initialRequest === undefined,
+    enabled: !series && initialRequest === undefined && !draft.messageDraftId,
     read: () => draft,
     parse: parseDraft,
     isPristine: () => JSON.stringify(draft) === JSON.stringify(initialDraft),
     apply: (restored) => {
-      const next = restored.dueInstant ? { ...restored, dueAt: localTime(restored.dueInstant, zone) } : restored;
+      const next = draftInZone(restored, zone);
       setDraft(next);
       setChosenInstant(next.dueInstant ?? '');
       setTimeConfirmed(!next.dueAt || !!next.dueInstant);
@@ -214,7 +232,7 @@ export function DispatchComposer({ token, initialRequest, initialAttachments = [
     if (!current() || sending.current) return;
     sending.current = true; setPhase('pending'); setNotice(null);
     try {
-      const result = await onSubmit(submission.body, submission.key);
+      const result = await onSubmit(submission.body, submission.key, draft.messageDraftId);
       if (!current()) return;
       frozen.current = null; setPhase('success'); setNoticeError(false); setNotice(result);
       console.info('[work-dispatch]', { stage: 'request_confirmed', operation: series ? 'series_save' : 'dispatch' });
@@ -265,7 +283,13 @@ export function DispatchComposer({ token, initialRequest, initialAttachments = [
   const canPublish = directoryState === 'ready' && selected.length > 0 && selected.every((item) => item.confirmed)
     && !(legacy && !legacyConfirmed) && timeValid;
   const reset = () => {
-    setDraft({ ...EMPTY_DRAFT }); setSelected([]); setAttachments([]); setLeadKey(''); setPhase('editing'); setNotice(null);
+    const saved = otherSavedDraft(token, draft.messageDraftId);
+    const next = draftInZone(saved ?? { ...EMPTY_DRAFT }, zone);
+    setDraft(next); setInitialDraft(next); setChosenInstant(next.dueInstant ?? '');
+    setTimeConfirmed(!next.dueAt || !!next.dueInstant); setLegacyConfirmed(false);
+    setSelected([]); setAttachments([]); setLeadKey(''); setPhase('editing');
+    setNotice(saved ? '已打开先前暂存的交办草稿，请重新选择对象和附件。' : null);
+    if (messageDraftId) navigate(NEW_DISPATCH_HREF, { replace: true });
   };
 
   // 版式照 v7 样板：左边是一张可以直接改的表（大标题 + 一行一项），右边是「发布后」会发生什么和发布按钮。
@@ -363,8 +387,12 @@ export function DispatchComposer({ token, initialRequest, initialAttachments = [
 
       <div className={styles.f} data-focus-ring="host">
         <label className={styles.fl} htmlFor="dispatch-requirement">办理要求</label>
-        <textarea className={styles.box} disabled={locked} id="dispatch-requirement" maxLength={10000}
-          onChange={(event) => update('requirement', event.target.value)} placeholder="要对方做什么、交什么" rows={3} value={draft.requirement} />
+        <div>
+          <textarea className={styles.box} disabled={locked} id="dispatch-requirement" maxLength={10000}
+            onChange={(event) => update('requirement', event.target.value)} placeholder="要对方做什么、交什么" rows={3} value={draft.requirement} />
+          {draft.messageDraftId && draft.requirement.length > 10000 && Array.from(trimDispatchText(draft.requirement)).length > 10000
+            ? <p className={styles.alert} role="alert">消息全文已带入，请将办理要求缩短至 10000 字以内再发布。</p> : null}
+        </div>
       </div>
 
       <div className={styles.f} data-focus-ring="host">
@@ -436,7 +464,13 @@ export function DispatchComposer({ token, initialRequest, initialAttachments = [
         <Link className="wb-btn" to="/work-objects">查看工作事项</Link>
         <button className="wb-btn wb-btn-quiet" onClick={reset} type="button">继续创建</button>
       </> : null}
-      {!series && phase === 'editing' ? <button className="wb-btn wb-btn-quiet" onClick={store} type="button">暂存草稿</button> : null}
+      {!series && phase === 'editing' ? <button className="wb-btn wb-btn-quiet" onClick={() => {
+        if (otherSavedDraft(token, draft.messageDraftId)) setConfirmReplace(true); else store();
+      }} type="button">暂存草稿</button> : null}
+      {confirmReplace ? <Modal open title="替换已暂存的交办草稿？" okText="替换并暂存" cancelText="保留原草稿"
+        onCancel={() => setConfirmReplace(false)} onOk={() => { setConfirmReplace(false); store(); }}>
+        当前会话只能暂存一份交办草稿。替换后，原草稿的内容将被覆盖。
+      </Modal> : null}
       {notice ? <p aria-label="交办状态" className={styles.notice} data-tone={noticeError ? 'error' : 'ok'} role={noticeError ? 'alert' : 'status'}>{notice}</p> : null}
       {/* 刷新后本页不记得上一次提交有没有成功，所以核对的去处一直写在这里。 */}
       <p className={styles.asideNote}>发布前请核对要求与目标。草稿仅在本次会话内暂存，刷新后需到工作事项核对先前发布结果。 <Link to="/work-objects">核对工作事项</Link></p>

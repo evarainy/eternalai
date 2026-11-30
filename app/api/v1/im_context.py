@@ -11,10 +11,14 @@ from app.api.v1.runtime import _bind_session, _PrivateHandleRoute
 from app.im_context import IMContextService
 from app.ports.auth import Principal
 from app.ports.communication import IMSelection
-from app.ports.im_context import IMContextError
+from app.ports.im_context import EMobileSourceSelection, IMContextError
 
 
 class SourceRequest(IMSelection):
+    session_id: str = Field(min_length=1)
+
+
+class EMobileSourceRequest(EMobileSourceSelection):
     session_id: str = Field(min_length=1)
 
 
@@ -62,18 +66,20 @@ def make_router(
     @router.get("/configuration", response_model=IMConfiguration | None)
     async def configuration() -> IMConfiguration | None:
         # Logout needs fixed, non-secret configuration even after host authentication expires.
-        if service is None:
+        if service is None or service.native is None:
             return None
+        native = service.native
         return IMConfiguration(
-            provider=service.provider, im_instance_id=service.im_instance_id,
-            im_origin=service.im_origin, host_origin=service.host_origin,
-            helper_url=service.helper_url,
+            provider=native.provider, im_instance_id=native.im_instance_id,
+            im_origin=native.im_origin, host_origin=native.host_origin,
+            helper_url=native.helper_url,
         )
 
     @router.post("/login", response_model=IMLoginResponse)
     async def login(principal: Principal = Depends(require_principal)) -> IMLoginResponse:
         current = available()
         try:
+            native = current.require_native()
             binding, form = await current.issue_login(principal)
         except IMContextError as error:
             raise HTTPException(
@@ -84,9 +90,9 @@ def make_router(
             im_instance_id=binding.im_instance_id,
             realm_id=binding.realm_id,
             im_user_id=binding.im_user_id,
-            im_origin=current.im_origin,
-            host_origin=current.host_origin,
-            helper_url=current.helper_url,
+            im_origin=native.im_origin,
+            host_origin=native.host_origin,
+            helper_url=native.helper_url,
             action_url=form.action_url,
             fields=form.fields,
             expires_at=form.expires_at,
@@ -94,19 +100,22 @@ def make_router(
 
     @router.post("/sources", response_model=SourceResponse)
     async def select(
-        body: SourceRequest,
+        body: SourceRequest | EMobileSourceRequest,
         principal: Principal = Depends(require_principal),
     ) -> SourceResponse:
         current = available()
         bound_session = _bind_session(
             principal=principal, requested_session_id=body.session_id, session_binder=session_binder
         )
-        try:
-            result = await current.select(
-                principal,
-                bound_session,
-                IMSelection.model_construct(**body.model_dump(exclude={"session_id"})),
+        selection: IMSelection | EMobileSourceSelection
+        if isinstance(body, EMobileSourceRequest):
+            selection = EMobileSourceSelection.model_construct(
+                **body.model_dump(exclude={"session_id"}),
             )
+        else:
+            selection = IMSelection.model_construct(**body.model_dump(exclude={"session_id"}))
+        try:
+            result = await current.select(principal, bound_session, selection)
         except IMContextError as error:
             raise HTTPException(
                 error.http_status, {"code": error.code, "message": "消息来源核验未完成。"}

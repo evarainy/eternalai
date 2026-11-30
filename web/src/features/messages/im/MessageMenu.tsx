@@ -2,14 +2,20 @@ import { cloneElement, isValidElement, useState } from 'react';
 import type { MouseEvent, MouseEventHandler, ReactNode } from 'react';
 import { App as AntApp, Dropdown } from 'antd';
 import type { MenuProps } from 'antd';
+import { useNavigate } from 'react-router-dom';
 import { Icon } from '../../../shared/ui/Icon';
+import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../../stores/messageDispatchHandoff';
+import { useDraftSession } from '../../../stores/sessionDraftStore';
+import { targetKey, useEMobile } from '../emobile/store';
+import type { OldMessage } from '../emobile/store';
+import { imBridgeBlocked, imLogoutInProgress } from '../hostBridge';
 import {
   deleteMessage, markUnread, readRawContent, toggleReaction, toggleStar, useImStore,
 } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import { messageLink } from '../zulip/links';
 import type { ZulipMessage } from '../zulip/types';
-import { sendToAi } from '../zulip/aiSource';
+import { canUseOldMessageAsSource, sendToAi } from '../zulip/aiSource';
 import { useComposerBridge } from './composerStore';
 import { useSelection } from './selectionStore';
 import { QUICK_REACTIONS, emojiChar, unicodeEmojiRef } from './emoji';
@@ -18,6 +24,13 @@ import styles from './MessageMenu.module.css';
 
 function quoteBlock(text: string): string {
   return text.split('\n').map((line) => `> ${line}`).join('\n');
+}
+
+function oldDispatchText(item: OldMessage): string | null {
+  if (item.pending || item.attachment || item.kind === 'private' || !item.text?.trim()) return null;
+  if (canUseOldMessageAsSource(item)) return item.text;
+  // 即时文字可以没有可回读的 ID。没有原文的文字记录在旧端也会显示“文本消息”。
+  return (item.kind === 'RC:TxtMsg' || item.kind === 'text') && item.text !== '文本消息' ? item.text : null;
 }
 
 /**
@@ -31,18 +44,23 @@ export function MessageMenu(props: {
 } | {
   children: ReactNode;
   oldText: string;
-  oldKey: string;
-  oldMessageKey: string;
+  oldMessage: OldMessage;
 }) {
   const { message: toast, modal } = AntApp.useApp();
+  const navigate = useNavigate();
+  const draftSession = useDraftSession();
   const selfId = useImStore((state) => state.selfId);
   const native = 'message' in props ? props : null;
+  const oldGeneration = useEMobile((state) => !native && state.status.phase === 'ready' ? state.status.generation : null);
+  const oldAi = Boolean(oldGeneration && 'oldMessage' in props && canUseOldMessageAsSource(props.oldMessage));
+  const oldDispatch = Boolean(oldGeneration && 'oldMessage' in props && oldDispatchText(props.oldMessage));
+  const oldMenuHeight = 128 + (oldAi ? 44 : 0) + (oldDispatch ? 44 : 0);
   const [oldPoint, setOldPoint] = useState<{ x: number; y: number } | null>(null);
   const children = !native && isValidElement<{ onContextMenu: MouseEventHandler }>(props.children)
     ? cloneElement(props.children, { onContextMenu: ({ clientX, clientY }: MouseEvent) => {
       setOldPoint({
         x: Math.max(0, Math.min(clientX, window.innerWidth - 216)),
-        y: Math.max(0, Math.min(clientY, window.innerHeight - 128)),
+        y: Math.max(0, Math.min(clientY, window.innerHeight - oldMenuHeight)),
       });
     } }) : props.children;
   const message = native?.message;
@@ -61,28 +79,57 @@ export function MessageMenu(props: {
     { key: 'quote', label: '引用', icon: <Icon name="quote" size={16} /> },
     { key: 'copy', label: '复制', icon: <Icon name="copy" size={16} /> },
   ];
+  const aiItem = { key: 'ai', label: '交给我的 AI', icon: <Icon name="spark" size={16} />, className: styles.toAi };
   const items: MenuProps['items'] = native ? [
     ...common,
     { key: 'star', label: starred ? '取消收藏' : '收藏', icon: <Icon name="star" size={16} /> },
     ...(mine ? [] : [{ key: 'unread', label: '标为未读', icon: <Icon name="mail" size={16} /> }]),
     { key: 'link', label: '复制消息链接', icon: <Icon name="link" size={16} /> },
     { key: 'select', label: '多选', icon: <Icon name="checkdouble" size={16} /> },
-    { type: 'divider' as const },
-    {
-      key: 'ai', label: '交给我的 AI', icon: <Icon name="spark" size={16} />, className: styles.toAi,
-    },
+    { type: 'divider' }, aiItem,
     ...(mine ? [
       { type: 'divider' as const },
       { key: 'edit', label: '编辑', icon: <Icon name="pencil" size={16} />, extra: '↑' },
       { key: 'delete', label: '撤回（删除原消息）', icon: <Icon name="trash" size={16} />, danger: true },
     ] : []),
-  ] : common;
+  ] : [
+    ...common,
+    ...(oldAi || oldDispatch ? [{ type: 'divider' as const }] : []),
+    ...(oldAi ? [aiItem] : []),
+    ...(oldDispatch ? [{ key: 'dispatch', label: '发送到交办', icon: <Icon name="todo" size={16} /> }] : []),
+  ];
 
   const onClick: MenuProps['onClick'] = ({ key }) => {
     const bridge = useComposerBridge.getState();
+    if (key === 'ai') {
+      const handoff = 'oldMessage' in props
+        ? sendToAi(props.oldMessage)
+        : sendToAi(props.conversationKey, [props.message.id]);
+      void handoff.then((result) => {
+        if (result.kind === 'failed') void toast.error(result.text);
+      });
+      return;
+    }
     if ('oldText' in props) {
-      if (key === 'copy') copy(props.oldText, '已复制');
-      else if (key === 'reply' || key === 'quote') bridge.requestInsert(`${quoteBlock(props.oldText)}\n\n`, 'old', props.oldKey, key === 'reply' ? props.oldMessageKey : undefined);
+      if (key === 'dispatch') {
+        const { histories, status } = useEMobile.getState();
+        const row = histories[targetKey(props.oldMessage)]?.messages.find((item) => item.key === props.oldMessage.key);
+        const text = row && oldDispatchText(row);
+        if (!text || text !== props.oldMessage.text || !oldGeneration || status.phase !== 'ready' || status.generation !== oldGeneration
+          || imBridgeBlocked() || imLogoutInProgress()) {
+          void toast.error('所选旧端消息已变化，请重新选择。');
+          return;
+        }
+        const messageDraftId = crypto.randomUUID();
+        if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text })) {
+          void toast.error('请核对登录状态后再发送到交办。'); return;
+        }
+        console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'emobile' });
+        navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
+      } else if (key === 'copy') copy(props.oldText, '已复制');
+      else if (key === 'reply' || key === 'quote') {
+        bridge.requestInsert(`${quoteBlock(props.oldText)}\n\n`, 'old', targetKey(props.oldMessage), key === 'reply' ? props.oldMessage.key : undefined);
+      }
       return;
     }
     const { conversationKey, message } = props;
@@ -98,10 +145,6 @@ export function MessageMenu(props: {
       run(() => toggleStar(message), '收藏没有成功，请重试');
     } else if (key === 'unread') {
       run(() => markUnread(conversationKey, message), '标为未读没有成功，请重试');
-    } else if (key === 'ai') {
-      void sendToAi(conversationKey, [message.id]).then((result) => {
-        if (result.kind === 'failed') void toast.error(result.text);
-      });
     } else if (key === 'select') {
       useSelection.getState().start(conversationKey, message.id);
     } else if (key === 'link') {

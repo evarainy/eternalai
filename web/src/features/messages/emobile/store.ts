@@ -25,6 +25,8 @@ export interface OldMessage {
   senderIsPeer?: boolean;
   senderName?: string;
   senderZulipId?: number;
+  senderAvatar?: { targetId: string; generation: string };
+  sourceKey?: string;
   outgoing: boolean;
   timestamp: number | null;
   receivedAt: number;
@@ -38,6 +40,12 @@ export interface OldMessage {
 
 type Phase = 'disabled' | 'unavailable' | 'unbound' | 'idle' | 'starting' | 'password'
   | 'captcha' | 'authenticating' | 'reconnecting' | 'identity_unverified' | 'ready' | 'failed' | 'closed';
+
+export interface OldSourceAnchor {
+  targetKey: string;
+  messageKey: string;
+  sourceKey: string;
+}
 
 interface Status {
   phase: Phase;
@@ -91,6 +99,7 @@ interface State {
   histories: Record<string, History>;
   cursor: Cursor | null;
   selected: string | null;
+  sourceAnchor: OldSourceAnchor | null;
   activeTarget: string | null;
   clearEpoch: number;
   listFailed: boolean;
@@ -103,7 +112,7 @@ const CONNECTION_LOST = new Set([
 ]);
 const EMPTY = {
   status: DISABLED, probed: false, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
-  listFailed: false, listLoading: false, draftSends: {},
+  sourceAnchor: null, listFailed: false, listLoading: false, draftSends: {},
 };
 const WINDOW: History = {
   messages: [], cursor: null, loaded: false, loading: false, failed: false,
@@ -125,9 +134,11 @@ export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['p
 }
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
 
-export function oldAvatarUrl(target: OldTarget, generation: string | null): string | null {
-  if (target.isGroup || target.zulipUserId !== undefined
-    || generation === null || target.avatarGeneration !== generation) return null;
+export function oldAvatarUrl(target: OldTarget | NonNullable<OldMessage['senderAvatar']>, generation: string | null): string | null {
+  if (generation === null) return null;
+  if ('isGroup' in target) {
+    if (target.isGroup || target.zulipUserId !== undefined || target.avatarGeneration !== generation) return null;
+  } else if (target.generation !== generation) return null;
   const query = new URLSearchParams({ target_id: target.targetId, generation });
   return `${IM_CLIENT_PREFIX}/emobile/avatar?${query}`;
 }

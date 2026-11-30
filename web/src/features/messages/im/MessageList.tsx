@@ -41,6 +41,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   const oldKey = old ? targetKey(old) : '';
   const oldPage = useEMobile((legacy) => legacy.histories[oldKey]);
   const oldReady = useEMobile((legacy) => legacy.status.phase === 'ready');
+  const oldAnchor = useEMobile((legacy) => legacy.sourceAnchor?.targetKey === oldKey ? legacy.sourceAnchor : null);
   const viewKey = conversationKey ?? (old ? `old:${oldKey}` : '');
   const scroller = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLDivElement>(null);
@@ -68,6 +69,11 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   const latestOld = oldPage?.messages[oldPage.messages.length - 1];
   const hasMessages = lastId !== undefined || latestOld !== undefined;
   const anchorId = state.anchor?.key === conversationKey ? state.anchor.messageId : null;
+  const oldAnchorKey = oldAnchor && oldPage?.messages.some((item) =>
+    item.key === oldAnchor.messageKey && item.sourceKey === oldAnchor.sourceKey) ? oldAnchor.messageKey : null;
+  const anchorSelector = oldAnchorKey !== null ? `[data-timeline-key="${oldAnchorKey}"]`
+    : anchorId !== null ? `[data-message-id="${anchorId}"]` : null;
+  const zulipAnchorLastId = oldAnchorKey === null && anchorId !== null ? lastId : undefined;
 
   const stickToBottom = (element: HTMLDivElement) => {
     element.scrollTop = element.scrollHeight;
@@ -105,7 +111,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
       lastOld.current = latestOld;
       setNewCount(0);
       setUnreadLine(messages.find((message) => !message.flags.includes('read') && message.sender_id !== state.selfId)?.id ?? null);
-      const anchored = anchorId !== null ? element.querySelector(`[data-message-id="${anchorId}"]`) : null;
+      const anchored = anchorSelector ? element.querySelector(anchorSelector) : null;
       if (anchored) {
         anchored.scrollIntoView({ block: 'center' });
         autoTop.current = element.scrollTop;
@@ -131,18 +137,18 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     else setNewCount((count) => count + arrived + Number(arrivedOld));
     // messages/state 每次渲染都变；这里只在会话或最后一条变化时定位。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewKey, lastId, latestOld?.key, anchorId]);
+  }, [viewKey, lastId, latestOld?.key, anchorSelector]);
 
   // 锚点在已加载窗口里时直接定位（搜索命中、消息链接）。
   useLayoutEffect(() => {
     const element = scroller.current;
-    if (!element || anchorId === null || placedKey.current !== viewKey) return;
-    const anchored = element.querySelector(`[data-message-id="${anchorId}"]`);
+    if (!element || !anchorSelector || (!oldAnchor && placedKey.current !== viewKey)) return;
+    const anchored = element.querySelector(anchorSelector);
     if (!anchored) return;
     anchored.scrollIntoView({ block: 'center' });
     autoTop.current = element.scrollTop;
     nearBottom.current = false;
-  }, [anchorId, viewKey, lastId]);
+  }, [anchorSelector, oldAnchor, viewKey, zulipAnchorLastId]);
 
   // 新消息、标读、编辑后重算视口外的 @，并把仍在可见区的未读再报一次。
   useEffect(() => {
@@ -224,6 +230,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     positions.set(viewKey, element.scrollTop);
     findHiddenMention(element);
     if (Math.abs(element.scrollTop - autoTop.current) < 2) return;
+    if (oldAnchor) useEMobile.setState({ sourceAnchor: null });
     nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < BOTTOM_SLACK;
     if (nearBottom.current) setNewCount(0);
     const moreOld = oldReady && oldPage?.cursor != null && !oldPage.loading && !oldPage.failed;
@@ -233,6 +240,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
 
   const jumpToLatest = () => {
     clearAnchor();
+    if (oldAnchor) useEMobile.setState({ sourceAnchor: null });
     if (messageWindow && !messageWindow.foundNewest) {
       if (!conversationKey) return;
       positions.delete(viewKey);
@@ -312,7 +320,8 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
           </p> : null}
           {timeline.map((entry) => {
             if (entry.source === 'old') return old ? (
-              <MessageItem key={'old:' + entry.item.key} item={entry.item} target={old} ownAvatarPath={ownAvatarPath} state={state} />
+              <MessageItem key={'old:' + entry.item.key} highlighted={entry.item.key === oldAnchorKey}
+                item={entry.item} target={old} ownAvatarPath={ownAvatarPath} state={state} />
             ) : null;
             const { message, index } = entry;
             if (!conversationKey) return null;

@@ -96,7 +96,7 @@ export type TranscriptEntry =
   | ProjectedResponse;
 
 interface AIDockState {
-  imSource: { source: SourceResponse; authGeneration: number; sessionId: string } | null;
+  imSource: { source: SourceResponse; authGeneration: number; sessionId: string; emobileGeneration?: string } | null;
   setIMSource: (source: AIDockState['imSource']) => void;
   contextNotice: string | null;
   draft: string;

@@ -60,7 +60,7 @@ from app.evaluator.overview import OverviewPostconditionEvaluator
 from app.execution_fabric.mock_adapters.oa.mock_oa_adapter import MockOAAdapter
 from app.file_artifacts import FileArtifactService
 from app.im_client import IMClientService
-from app.im_context import IMContextService
+from app.im_context import IMContextService, NativeIMContext
 from app.im_deliveries import IMDeliveryService
 from app.infra.adapters.business_mcp.adapter import BusinessMcpAdapter
 from app.infra.adapters.business_mcp.catalog import catalog as mcp_catalog
@@ -995,17 +995,16 @@ def build_production_components(
         ):
             raise RuntimeError("mcp_isolated_contract_boundary_invalid")
     session_revocations = PostgreSQLSessionRevocationStore(session_factory)
-    im_context = None
+    native_im_context = None
     im_client = None
     if settings.zulip is not None:
         adapter = ZulipCommunicationAdapter(settings.zulip)
         binding_store = PostgreSQLIMAccountBindingStore(session_factory)
-        im_context = IMContextService(
-            binding_store, adapter, adapter, session_revocations,
+        native_im_context = NativeIMContext(
+            binding_store, adapter, adapter,
             provider="zulip", im_instance_id=settings.zulip.im_instance_id,
             realm_id=settings.zulip.realm_id, im_origin=settings.zulip.origin,
-            helper_url=settings.zulip.helper_url,
-            host_origin=settings.zulip.host_origin,
+            helper_url=settings.zulip.helper_url, host_origin=settings.zulip.host_origin,
         )
         im_client = IMClientService(
             binding_store, adapter, session_revocations, provider="zulip",
@@ -1514,6 +1513,10 @@ def build_production_components(
                 ) if settings.zulip is not None else None
             ),
         )
+    im_context = (
+        IMContextService(session_revocations, native=native_im_context, emobile=emobile)
+        if native_im_context is not None or emobile is not None else None
+    )
     credential_binding_service = CredentialBindingService(
         store=credential_store,
         verifier=resolved_binding_verifier,

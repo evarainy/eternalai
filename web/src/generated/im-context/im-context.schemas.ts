@@ -4,6 +4,15 @@
  * EternalAI
  * OpenAPI spec version: 0.1.0
  */
+export interface EMobileSourceRequest {
+  generation: string;
+  /** @pattern ^[0-9a-f]{64}$ */
+  message_key: string;
+  provider: 'emobile';
+  /** @minLength 1 */
+  session_id: string;
+}
+
 export interface HTTPValidationError {
   detail?: ValidationError[];
 }
@@ -77,3 +86,5 @@ export interface ValidationError {
 }
 
 export type ConfigurationApiV1ImContextConfigurationGet200 = IMConfiguration | null;
+
+export type SelectApiV1ImContextSourcesPostBody = SourceRequest | EMobileSourceRequest;

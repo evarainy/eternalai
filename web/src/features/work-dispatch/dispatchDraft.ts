@@ -26,6 +26,8 @@ export const DEFAULT_REMINDERS: readonly ReminderChoice[] = [
 ];
 
 export interface DispatchDraft {
+  /** 区分消息起草的任务与当前会话里已经暂存的另一项交办。 */
+  messageDraftId?: string;
   dispatchMode: DispatchMode;
   completionMode: CompletionMode;
   /** 顶部一句话输入。 */
@@ -100,6 +102,7 @@ export function parseDraft(raw: unknown): DispatchDraft {
       )
     : [...DEFAULT_REMINDERS];
   return {
+    ...(typeof candidate.messageDraftId === 'string' && { messageDraftId: candidate.messageDraftId }),
     dispatchMode: candidate.dispatchMode === 'collaborative' ? 'collaborative' : 'independent',
     completionMode: candidate.completionMode === 'confirm_required' ? 'confirm_required' : 'submit_completes',
     brief: textField(candidate.brief),
@@ -136,8 +139,18 @@ export function dedupeTargets(values: readonly string[]): string[] {
 const slot = createSessionDraftStore<DispatchDraft>(parseDraft);
 if (import.meta.hot) import.meta.hot.dispose(() => slot.dispose());
 
+export function draftFromMessage(messageDraftId: string, text: string): DispatchDraft {
+  const firstLine = text.trim().split(/[\r\n\u2028\u2029]/u, 1)[0]!;
+  return parseDraft({ messageDraftId, kind: '工作任务', title: Array.from(firstLine).slice(0, 60).join(''), requirement: text });
+}
+
 export function loadDraft(token: DraftSessionToken | null): DispatchDraft {
   return slot.read(token) ?? parseDraft(null);
+}
+
+export function otherSavedDraft(token: DraftSessionToken, messageDraftId?: string): DispatchDraft | null {
+  const saved = slot.read(token);
+  return saved && saved.messageDraftId !== messageDraftId ? saved : null;
 }
 
 export function saveDraft(draft: DispatchDraft, token: DraftSessionToken | null): boolean {
