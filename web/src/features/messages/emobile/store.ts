@@ -494,17 +494,20 @@ export async function sendOld(target: OldTarget, text: string, messageId: string
   if (useEMobile.getState().status.generation !== result.generation) {
     throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');
   }
-  pendingText(target, result);
+  pendingMessage(target, result.messageId, result.text);
 }
 
-function pendingText(target: OldTarget, result: { messageId: string; text: string }) {
+function pendingMessage(target: OldTarget, messageId: string, content: string | NonNullable<OldMessage['attachment']>) {
   const key = targetKey(target);
   const messages = useEMobile.getState().histories[key]?.messages ?? [];
-  if (messages.some((message) => message.originalId === result.messageId || message.aliases.includes(result.messageId))) return;
+  if (messages.some((message) => message.originalId === messageId || message.aliases.includes(messageId))) return;
   applyEvents([{
-    key: 'pending:' + result.messageId, originalId: result.messageId, aliases: [], mergedKeys: [],
+    key: 'pending:' + messageId, originalId: messageId, aliases: [], mergedKeys: [],
     targetId: target.targetId, isGroup: target.isGroup, senderId: null, outgoing: true, timestamp: null,
-    receivedAt: Date.now(), kind: 'text', text: result.text, pending: true,
+    receivedAt: Date.now(), pending: true,
+    ...(typeof content === 'string'
+      ? { kind: 'text', text: content }
+      : { kind: content.kind, text: null, attachment: content }),
   }]);
 }
 
@@ -598,7 +601,7 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
         op: 'submitMediaText', connection, generation, actionId, text,
       }, active);
       update({ textQueued: true });
-      pendingText(target, result);
+      pendingMessage(target, result.messageId, result.text);
     } catch (error) {
       if (!partIsUnconfirmed(error)) throw error;
       textUnconfirmed = true;
@@ -612,7 +615,7 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
     ensureCurrent();
     const thumbnail = thumbnails?.[index];
     try {
-      await requestWithResponse({
+      const { data } = await requestWithResponse<{ messageId: string; generation: string }>({
         url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST',
         rawBody: thumbnail ? new Blob([file, thumbnail]) : file, signal: active,
         headers: {
@@ -620,6 +623,13 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
           'X-EMobile-Generation': generation, 'X-EMobile-Action': actionId, 'X-EMobile-Index': String(index),
         },
       });
+      ensureCurrent();
+      if (data?.generation !== generation || typeof data.messageId !== 'string' || !data.messageId) {
+        throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '附件发送结果待确认。');
+      }
+      pendingMessage(target, data.messageId, file.type.startsWith('image/')
+        ? { kind: 'image', hasOriginal: false, hasThumbnail: false }
+        : { kind: 'file', name: file.name, size: file.size });
     } catch (error) {
       if (!partIsUnconfirmed(error)) throw error;
       unconfirmedFiles += 1;
