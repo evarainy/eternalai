@@ -305,15 +305,8 @@ class Connection {
     this.merge = new MessageMergeIndex({ sourceKey: 'emobile', accountKey: prepared.messageUserId });
     this.unlisten = this.client.onMessage((message) => {
       if (this.phase !== 'ready' || !this.bound() || message.accountId !== this.proof.messageUserId) return;
-      if (message.kind === 'receipt') {
-        for (const action of this.mediaSends.values()) {
-          if (action.generation === this.generation
-            && action.peer === message.conversationId && action.isGroup === message.isGroup
-            && action.files.some(part => part.phase === 'queued' && part.messageId === message.id)) {
-            console.info('im stage=media_receipt source=emobile result=matched');
-            break;
-          }
-        }
+      if (message.kind === 'receipt' || message.kind === 'message-error') {
+        this.logMediaMatch(message, message.kind);
         return;
       }
       const sentPair = message.direction === 'outgoing' && !message.isGroup
@@ -643,6 +636,26 @@ class Connection {
     if (this.pairedSends.size > 10_000) this.pairedSends.delete(this.pairedSends.keys().next().value);
   }
 
+  logMediaMatch(message, result) {
+    const peer = result === 'archived' && !message.isGroup
+      ? this.directPeerId(message.conversationId) : message.conversationId;
+    for (const action of this.mediaSends.values()) {
+      if (action.generation !== this.generation || action.peer !== peer || action.isGroup !== message.isGroup) continue;
+      const caption = action.text;
+      if (caption?.messageId && message.idAliases.includes(caption.messageId)) {
+        if (!caption.loggedResults.has(result)) {
+          caption.loggedResults.add(result);
+          console.info('im stage=media_caption source=emobile result=%s', result);
+        }
+        return;
+      }
+      if (result === 'receipt' && action.files.some(part => part.phase === 'queued' && part.messageId === message.id)) {
+        console.info('im stage=media_receipt source=emobile result=matched');
+        return;
+      }
+    }
+  }
+
   messageExtra(messageId, recipients) {
     return {
       senderid: this.proof.messageUserId, msg_id: messageId, receiverids: recipients,
@@ -708,7 +721,9 @@ class Connection {
     const action = {
       targetId, isGroup, generation, replyKey, peer: this.sendTarget(request),
       expiresAt: Math.min(this.expiresAt, Date.now() + MEDIA_SEND_LIFETIME_MS),
-      text: text && { phase: 'ready', digest: createHash('sha256').update(text).digest('hex') },
+      text: text && {
+        phase: 'ready', digest: createHash('sha256').update(text).digest('hex'), loggedResults: new Set(),
+      },
       files: files.map(file => ({ phase: 'ready', file })),
     };
     await this.mediaRecipients(action, files, signal);
@@ -742,7 +757,7 @@ class Connection {
     }
     this.rememberSend(action.targetId, action.peer, messageId);
     part.phase = 'queued';
-    console.info('im stage=media_submit source=emobile result=queued');
+    console.info('im stage=%s source=emobile result=queued', part === action.text ? 'media_caption' : 'media_submit');
     return { messageId };
   }
 
@@ -996,6 +1011,9 @@ class Connection {
           ...options, selfUserId: this.proof.messageUserId,
           profile: { textType: messageTypes.text, ...this.config.sdk.wireProfile },
         });
+        for (const message of nativePage.items) {
+          if (message.kind === 'text' && message.direction === 'outgoing') this.logMediaMatch(message, 'archived');
+        }
         const page = historyTargetId === targetId ? nativePage
           : { ...nativePage, items: nativePage.items.map(item => ({ ...item, conversationId: targetId })) };
         const facts = request.cursor === undefined && page.omitted === 0

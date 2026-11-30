@@ -39,6 +39,8 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 
 文件和图片按泛微 20260909 发行包的格式提交。XML 的 `id` 和附件的 `extra.msg_id` 共用同一 UUID，`senderid` 取当前绑定的消息账号，`receiverids` 取提交时再次核实的上传收件人。日志 `media_receipt` / `matched` 表示旧端回执与当前连接、会话和已排队的附件 ID 匹配。
 
+组合草稿的 `media_caption` 日志中，`queued` 表示附言已入队，`receipt` 和 `message-error` 表示收到与附言 ID 匹配的原端回执或消息错误。用户正常读取原端历史时，只有同一会话里本人发出的文字 ID 与附言匹配才记 `archived`。关联只在当前连接保有该草稿记录时有效。
+
 连接器优先采用站点的 `canSendGroup` 确认群发权。未提供时，群草稿可发送文件和图片，带文字的草稿会保留并提示。连接器从 SDK 已认证的 `getinit` 成功响应读取 `msg_info.group_chat_disabled`，按原端约定将有效 `msg_info` 里的缺省值视作 0。只有确认本站未启用群禁言时才继续。同一 HTTP 登录会话刷新消息令牌后沿用该结论，重新登录或会话结束时清除。重连后仍须重新核实本人和目标群。群详情、收件人和禁言开关的字段来自泛微 20260909 公开发行包。试点的群发权及双端实收须在获准会话验证。[泛微发行页](https://emobile.weaver.com.cn/emp/download/download.html?v=20240229)
 
 实时消息与历史用 SDK 的 `getChatAttachment` 取指定变体。群聊按站点许可展示，取件时由连接器传入原群 ID。按随包 `MEDIA.md` 配置本站确需的 `attachmentRedirectOrigin` 和 `attachmentRedirectUserAgent`，配置与头像读取分别管理。工作台消息行可展示原生内嵌或远端缩略图，点开原图或 PDF 预览，文件卡提供原件下载。
