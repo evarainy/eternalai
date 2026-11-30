@@ -65,7 +65,10 @@ function failureText(error: unknown, action: string): string {
     return '附件发送结果待确认。再次点击发送可续接同一次操作。';
   }
   if (error instanceof ApiError && error.code === 'EMOBILE_FILE_SHARE_UNVERIFIED') {
-    return '无法核实旧端文件的收件范围，草稿已保留。';
+    return '当前收件人的旧端文件分享权限尚未核实，草稿已保留。';
+  }
+  if (error instanceof ApiError && error.code === 'EMOBILE_GROUP_MEDIA_TEXT_UNAVAILABLE') {
+    return '此群暂不支持附件和文字一起发送，可只发附件。草稿已保留。';
   }
   if (error instanceof ApiError && error.code === 'EMOBILE_IMAGE_CONTRACT_UNAVAILABLE') {
     return '旧端图片发送暂不可用，草稿已保留。';
@@ -615,12 +618,9 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         const progress = queued ? `${queued} 项已在旧端连接排队。` : '';
         const unconfirmed = Number(media.textUnconfirmed ?? false) + (media.unconfirmedFiles ?? 0);
         const prior = unconfirmed ? `${unconfirmed} 项结果待确认，续接时已跳过。` : '';
-        const stages: Record<string, string> = {
-          EMOBILE_MEDIA_UPLOAD_REJECTED: '旧端未确认这件附件上传，消息未提交。',
-          EMOBILE_MEDIA_UPLOADED_NOT_SENT: '本件已上传，本次提交前复核未通过。',
-          EMOBILE_MEDIA_UPLOADED_UNCONFIRMED: '本件已上传，消息结果待确认。',
-        };
-        const stage = stages[code ?? ''] ?? '附件发送结果待确认。';
+        const stage = code === 'EMOBILE_MEDIA_UPLOADED_NOT_SENT' ? '本件已上传，本次提交前复核未通过。'
+          : code === 'EMOBILE_MEDIA_UPLOADED_UNCONFIRMED' ? '本件已上传，消息结果待确认。'
+            : '附件发送结果待确认。';
         settleOldDraftSend(key, id, 'unconfirmed', { lost, warning: progress + prior + (media.finished ? '' : stage) });
         return;
       }

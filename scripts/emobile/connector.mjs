@@ -645,6 +645,7 @@ class Connection {
   async mediaRecipients(action, files, signal, withText = false) {
     const { peer, isGroup } = action;
     if (isGroup) {
+      if (action.text && !this.site.canSendGroup) throw new InteropError('EMOBILE_GROUP_MEDIA_TEXT_UNAVAILABLE');
       const canSend = this.site.canSendGroup
         ? await this.site.canSendGroup(this.client, peer, this.owner.tenantId) : this.nativeGroupMuteOff;
       if (canSend !== true) throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
@@ -767,11 +768,8 @@ class Connection {
             media, type: kind, open: false,
             parameters: { from: kind, targetid: action.peer, touserids: recipients, togroupids: action.isGroup ? action.peer : '' },
           });
-        } catch (error) {
+        } catch {
           part.phase = 'upload-unknown';
-          if (error instanceof InteropError && error.code === 'BUSINESS_REQUEST_REJECTED') {
-            throw new InteropError('EMOBILE_MEDIA_UPLOAD_REJECTED');
-          }
           throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
         }
         try {
