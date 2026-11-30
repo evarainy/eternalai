@@ -5,14 +5,15 @@ import { Modal } from 'antd';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError } from '../../api/mutator';
 import { useReauthForm } from '../../app/reauthRestore';
+import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
 import { isCurrentDraftSession, useDraftSession } from '../../stores/sessionDraftStore';
 import type { DraftSessionToken } from '../../stores/sessionDraftStore';
 import { readOptions, postDispatch, validReceipt, optionKey, targetOf, trimDispatchText } from './dispatchApi';
 import type { DispatchOption, DispatchOptionsResponse, DispatchRequest, OptionScope } from './dispatchApi';
 import { accessLost, dispatchFailure, logDispatchFailure } from './dispatchErrors';
 import { browserZone, localTime, timeChoices } from './dispatchTime';
-import { DISPATCH_KINDS, EMPTY_DRAFT, NEW_DISPATCH_HREF, REMINDER_CHOICES,
-  loadDraft, saveDraft, clearDraft, otherSavedDraft, parseDraft, pendingMessageDraft } from './dispatchDraft';
+import { DISPATCH_KINDS, EMPTY_DRAFT, REMINDER_CHOICES,
+  loadDraft, saveDraft, clearDraft, draftFromMessage, otherSavedDraft, parseDraft } from './dispatchDraft';
 import type { DispatchDraft } from './dispatchDraft';
 import AttachmentsPanel from './AttachmentsPanel';
 import type { AttachmentView } from './AttachmentsPanel';
@@ -125,15 +126,15 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       dispatchMode: initialRequest.dispatch_mode, completionMode: initialRequest.completion_mode,
       dueAt: initialRequest.due_at ? localTime(initialRequest.due_at, zone) : '',
       dueInstant: initialRequest.due_at ?? undefined, reminders: initialRequest.reminder_choices ?? [] };
-    const incoming = messageDraftId ? pendingMessageDraft.read(token) : null;
-    if (incoming && incoming.messageDraftId === messageDraftId) return incoming;
+    const incoming = messageDraftId ? pendingDispatchMessage.read(token) : null;
+    if (incoming && incoming.id === messageDraftId) return draftFromMessage(incoming.id, incoming.text);
     const saved = series ? { ...EMPTY_DRAFT } : loadDraft(token);
     if (messageDraftId && saved.messageDraftId !== messageDraftId) return { ...EMPTY_DRAFT, messageDraftId };
     return draftInZone(saved, zone);
   });
   useEffect(() => {
     // 仅在表单已挂载后消费，React 可安全地重复初始化或放弃一次渲染。
-    if (messageDraftId && pendingMessageDraft.read(token)?.messageDraftId === messageDraftId) pendingMessageDraft.clear(token);
+    if (messageDraftId && pendingDispatchMessage.read(token)?.id === messageDraftId) pendingDispatchMessage.clear(token);
   }, [messageDraftId, token]);
   const [selected, setSelected] = useState<Selected[]>(() => initialRequest?.targets.map((target) => ({
     option: target.kind === 'user' ? { ...target, display_name: target.directory_user_id,

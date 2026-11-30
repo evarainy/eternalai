@@ -4,8 +4,8 @@ import { App as AntApp, Dropdown } from 'antd';
 import type { MenuProps } from 'antd';
 import { useNavigate } from 'react-router-dom';
 import { Icon } from '../../../shared/ui/Icon';
+import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../../stores/messageDispatchHandoff';
 import { useDraftSession } from '../../../stores/sessionDraftStore';
-import { NEW_DISPATCH_HREF, prepareMessageDraft } from '../../work-dispatch/dispatchDraft';
 import { targetKey, useEMobile } from '../emobile/store';
 import type { OldMessage } from '../emobile/store';
 import { imBridgeBlocked, imLogoutInProgress } from '../hostBridge';
@@ -120,8 +120,10 @@ export function MessageMenu(props: {
           void toast.error('所选旧端消息已变化，请重新选择。');
           return;
         }
-        const messageDraftId = prepareMessageDraft(text, draftSession);
-        if (!messageDraftId) { void toast.error('请核对登录状态后再发送到交办。'); return; }
+        const messageDraftId = crypto.randomUUID();
+        if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text })) {
+          void toast.error('请核对登录状态后再发送到交办。'); return;
+        }
         console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'emobile' });
         navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
       } else if (key === 'copy') copy(props.oldText, '已复制');

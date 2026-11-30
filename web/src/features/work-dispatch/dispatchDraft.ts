@@ -68,7 +68,6 @@ export const EMPTY_DRAFT: DispatchDraft = {
 };
 
 export const DRAFT_STORAGE_KEY = LEGACY_DISPATCH_DRAFT_KEY;
-export const NEW_DISPATCH_HREF = '/work-dispatch?tab=new';
 
 function isDispatchKind(value: unknown): value is DispatchKind {
   return DISPATCH_KINDS.some((kind) => kind === value);
@@ -138,15 +137,11 @@ export function dedupeTargets(values: readonly string[]): string[] {
 }
 
 const slot = createSessionDraftStore<DispatchDraft>(parseDraft);
-export const pendingMessageDraft = createSessionDraftStore<DispatchDraft>(parseDraft);
-if (import.meta.hot) import.meta.hot.dispose(() => { slot.dispose(); pendingMessageDraft.dispose(); });
+if (import.meta.hot) import.meta.hot.dispose(() => slot.dispose());
 
-export function prepareMessageDraft(text: string, token: DraftSessionToken | null): string | null {
-  const messageDraftId = crypto.randomUUID();
+export function draftFromMessage(messageDraftId: string, text: string): DispatchDraft {
   const firstLine = text.trim().split(/[\r\n\u2028\u2029]/u, 1)[0]!;
-  const draft: DispatchDraft = { ...EMPTY_DRAFT, messageDraftId, kind: '工作任务',
-    title: Array.from(firstLine).slice(0, 60).join(''), requirement: text };
-  return pendingMessageDraft.save(token, draft) ? messageDraftId : null;
+  return parseDraft({ messageDraftId, kind: '工作任务', title: Array.from(firstLine).slice(0, 60).join(''), requirement: text });
 }
 
 export function loadDraft(token: DraftSessionToken | null): DispatchDraft {
