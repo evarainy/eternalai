@@ -7,7 +7,7 @@
 import type {
   ConfigurationApiV1ImContextConfigurationGet200,
   IMLoginResponse,
-  SourceRequest,
+  SelectApiV1ImContextSourcesPostBody,
   SourceResponse
 } from './im-context.schemas';
 
@@ -43,12 +43,12 @@ export const loginApiV1ImContextLoginPost = (
  * @summary Select
  */
 export const selectApiV1ImContextSourcesPost = (
-    sourceRequest: SourceRequest,
+    selectApiV1ImContextSourcesPostBody: SelectApiV1ImContextSourcesPostBody,
  ) => {
       return customInstance<SourceResponse>(
       {url: `/api/v1/im-context/sources`, method: 'POST',
       headers: {'Content-Type': 'application/json', },
-      data: sourceRequest
+      data: selectApiV1ImContextSourcesPostBody
     },
       );
     }

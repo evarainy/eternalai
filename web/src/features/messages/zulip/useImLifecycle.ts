@@ -5,7 +5,7 @@ import { configurationApiV1ImContextConfigurationGet } from '../../../generated/
 import { useAIDockStore } from '../../../stores/aiDockStore';
 import { useAuthStore } from '../../../stores/authStore';
 import { configureIM, imBridgeBlocked, imLogoutInProgress, registerIMView } from '../hostBridge';
-import { startEMobileLifecycle } from '../emobile/store';
+import { startEMobileLifecycle, useEMobile } from '../emobile/store';
 import { disableIm, resetIm, setImRestart, startIm, useImStore } from './imStore';
 import { messagePagePath, setImUpstreamOrigin, zulipMessageTarget } from './links';
 import { createHttpTransport } from './transport';
@@ -38,17 +38,27 @@ export function useImLifecycle(): void {
     let live = true;
     const isCurrent = () => live && useAuthStore.getState().generation === generation;
     const stopEMobile = startEMobileLifecycle();
+    const unsubscribeSource = useEMobile.subscribe((state, previous) => {
+      const dock = useAIDockStore.getState();
+      const selectedGeneration = dock.imSource?.emobileGeneration;
+      if (selectedGeneration !== undefined && (state.clearEpoch !== previous.clearEpoch
+        || state.status.phase !== 'ready' || state.status.generation !== selectedGeneration)) dock.setIMSource(null);
+    });
     const freeze = () => {
       live = false;
       stopEMobile();
       resetIm();
     };
-    // 返回原消息（FE_PLAN §5.3）：hostBridge 已按固定上游 origin 校验 deep_link，这里取消息 id 与所在频道，
-    // 交给消息页的定位地址（ImWorkspace 读取后定位，找不到时提示）。
+    // hostBridge 已校验旧端的固定站内路由或 Zulip 的上游 origin。
     const unregister = registerIMView(freeze, (link) => {
-      const target = zulipMessageTarget(new URL(link).hash);
-      if (!target || !isCurrent()) return;
-      navigateRef.current(messagePagePath(target));
+      if (!isCurrent()) return;
+      if (link.startsWith('/')) {
+        navigateRef.current(link);
+      } else {
+        const target = zulipMessageTarget(new URL(link).hash);
+        if (!target) return;
+        navigateRef.current(messagePagePath(target));
+      }
       useAIDockStore.getState().closeDock();
     });
     const start = async () => {
@@ -78,6 +88,7 @@ export function useImLifecycle(): void {
     return () => {
       live = false;
       stopEMobile();
+      unsubscribeSource();
       setImRestart(null);
       unregister();
       setImUpstreamOrigin(null);

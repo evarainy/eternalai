@@ -1,7 +1,7 @@
 import { openConversation, ensureDirect, useImStore } from '../zulip/imStore';
 import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
-import type { OldTarget } from '../emobile/store';
+import type { OldSourceAnchor, OldTarget } from '../emobile/store';
 import { targetKey, useEMobile } from '../emobile/store';
 import { conversationRows, listTime } from './viewModel';
 
@@ -27,12 +27,14 @@ export function selectNew(key: ConversationKey) {
   openConversation(key);
 }
 
-export function selectOld(target: OldTarget, userId: number | null) {
-  if (userId !== null) selectNew(ensureDirect([userId]));
-  else {
+export function selectOld(target: OldTarget, userId: number | null, sourceAnchor: OldSourceAnchor | null = null) {
+  if (userId !== null) {
+    selectNew(ensureDirect([userId]));
+    if (sourceAnchor) useEMobile.setState({ sourceAnchor });
+  } else {
     const selected = targetKey(target);
     useEMobile.setState((state) => ({
-      selected, targets: { ...state.targets, [selected]: { ...state.targets[selected] ?? target, listed: true } },
+      selected, sourceAnchor, targets: { ...state.targets, [selected]: { ...state.targets[selected] ?? target, listed: true } },
     }));
   }
 }

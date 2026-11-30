@@ -5,7 +5,7 @@ import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import type { ZulipMessage } from '../zulip/types';
 import { oldAttachmentUrl } from '../zulip/links';
-import { targetKey, useEMobile } from '../emobile/store';
+import { useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageMenu } from './MessageMenu';
 import { Avatar } from './Avatar';
@@ -26,6 +26,7 @@ export function MessageItem(props: {
   topic: string | null;
 } | {
   item: OldMessage;
+  highlighted: boolean;
   target: OldTarget;
   state: ImState;
   ownAvatarPath?: string | null;
@@ -50,6 +51,7 @@ export function MessageItem(props: {
       ? { kind: 'person' as const, userId: state.selfId, bot: false, text: '我', tone: 'c2' as const, url: avatarPath }
       : mapped ?? oldAvatar(mine ? '我' : sender);
   const legacyContact = item?.senderIsPeer ? legacy?.target : undefined;
+  const senderAvatar = item?.isGroup && !item.pending ? item.senderAvatar : undefined;
   const topic = native?.topic ?? null;
   const dept = message && !mine ? userDept(state, message.sender_id) : null;
   const reactions = message ? groupReactions(message, state.selfId) : [];
@@ -93,13 +95,15 @@ export function MessageItem(props: {
       data-timeline-key={message?.id ?? item?.key}
       data-selecting={selecting ? 'true' : 'false'}
       onClickCapture={onPick}
-      data-highlighted={native?.highlighted ? 'true' : 'false'}
+      data-highlighted={props.highlighted ? 'true' : 'false'}
       data-self={mine ? 'true' : 'false'}
     >
       {selecting ? (
         <span aria-hidden="true" className={styles.check} data-checked={selected ? 'true' : 'false'} />
       ) : null}
-      {mine || selecting || !message ? <Avatar avatar={avatar} legacy={legacyContact} size={36} own={item !== undefined && mine} /> : (
+      {mine || selecting || !message ? (
+        <Avatar avatar={avatar} legacy={legacyContact} senderAvatar={senderAvatar} size={36} own={item !== undefined && mine} />
+      ) : (
         <ProfileCard userId={message.sender_id}>
           <button aria-label={`${sender}的资料`} className={styles.avatarButton} type="button">
             <Avatar avatar={avatar} size={36} />
@@ -120,7 +124,7 @@ export function MessageItem(props: {
             <MessageBody html={message.content} mine={mine} />
           </div>
         </MessageMenu> : item && oldText !== null && item.kind !== 'private' && !item.pending ? (
-          <MessageMenu oldText={oldText} oldKey={targetKey(item)} oldMessageKey={item.key}>{oldBody}</MessageMenu>
+          <MessageMenu oldText={oldText} oldMessage={item}>{oldBody}</MessageMenu>
         ) : oldBody}
         {slotEnabled ? <span className={styles.source}>{item ? '旧端' : '新端'}</span> : null}
         {item?.pending ? <div className={styles.marks}>待确认</div> : null}

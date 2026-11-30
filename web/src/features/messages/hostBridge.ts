@@ -2,6 +2,8 @@ import type { IMConfiguration } from '../../generated/im-context/im-context.sche
 import { useAuthStore } from '../../stores/authStore';
 import type { AuthenticationStatus } from '../../stores/authStore';
 import { useAIDockStore } from '../../stores/aiDockStore';
+import { useEMobile } from './emobile/store';
+import { oldMessageKeyFromLink } from './zulip/links';
 
 type Selection = {
   realm_id: string; im_user_id: string; message_id: string; conversation_ref: string;
@@ -92,8 +94,21 @@ export function registerIMView(freeze: () => void, returnTo: (link: string) => v
     if (freezeCurrent === freeze) { freezeCurrent = null; returnCurrent = null; }
   };
 }
+export function currentOldSourceKey(link: string): string | null {
+  const dock = useAIDockStore.getState();
+  const selected = dock.imSource;
+  if (!selected?.emobileGeneration || loggingOut || bridgeBlocked
+      || selected.authGeneration !== useAuthStore.getState().generation || selected.sessionId !== dock.sessionId
+      || selected.source.deep_link !== link || oldMessageKeyFromLink(link) === null) return null;
+  const { status } = useEMobile.getState();
+  return status.phase === 'ready' && status.generation === selected.emobileGeneration
+    ? selected.source.messages[0]?.message_id ?? null : null;
+}
 export function returnToIMSource(link: string): void {
-  if (configuration !== null && returnCurrent !== null && !loggingOut) {
+  if (!returnCurrent || loggingOut || bridgeBlocked) return;
+  if (useAIDockStore.getState().imSource?.emobileGeneration !== undefined) {
+    if (currentOldSourceKey(link)) returnCurrent(link);
+  } else if (configuration !== null) {
     returnCurrent(safeIMLink(link, configuration));
   }
 }

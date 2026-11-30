@@ -7,6 +7,7 @@ import { buildChatMediaPayload, InteropError, MessageMergeIndex, normalizeHistor
 import { createNodeClient } from 'emobile-interop/node-runtime';
 
 const BUFFER_SIZE = 512;
+const SOURCE_LOOKUP_PAGES = 5;
 const MEDIA_SEND_LIMIT = 32;
 const MEDIA_SEND_LIFETIME_MS = 15 * 60 * 1000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
@@ -118,8 +119,10 @@ class Connection {
   waiters = new Set();
   targets = new Map();
   senderNames = new Map();
+  groupSenderAvatars = new Map();
   avatarRequests = new Map();
   replyTargets = new Map();
+  sourceMessages = new Map();
   pairedSends = new Map();
   mediaSends = new Map();
   attachments = new Map();
@@ -164,8 +167,10 @@ class Connection {
     this.proof = null;
     this.events = [];
     this.senderNames.clear();
+    this.groupSenderAvatars.clear();
     this.avatarRequests.clear();
     this.replyTargets.clear();
+    this.sourceMessages.clear();
     this.pairedSends.clear();
     this.mediaSends.clear();
     this.attachments.clear();
@@ -366,7 +371,7 @@ class Connection {
     });
   }
 
-  project(message) {
+  project(message, history) {
     if (!message.conversationId || !['text', 'business', 'unsupported-private'].includes(message.kind)) return null;
     if (message.objectName === messageTypes.status || message.objectName === messageTypes.clear) return null;
     const item = this.merge.observe(message);
@@ -375,8 +380,13 @@ class Connection {
     const key = item.key ? opaque(item.key) : 'unkeyed:' + ++this.anonymous;
     const { conversationId: targetId, isGroup, senderId } = message;
     const outgoing = message.direction === 'outgoing';
+    const sourceKey = message.kind === 'text' && item.key
+      && typeof message.content === 'string' && message.content.trim() && senderId
+      && this.rememberSourceMessage(key, message, history);
     this.replyTargets.set(key, this.targetKey(targetId, isGroup));
     if (this.replyTargets.size > 10_000) this.replyTargets.delete(this.replyTargets.keys().next().value);
+    const senderAvatar = isGroup && senderId && message.kind !== 'unsupported-private'
+      ? this.rememberGroupSenderAvatar(targetId, senderId) : null;
     const attachment = this.projectAttachment(message, opaque(key));
     return {
       key,
@@ -388,8 +398,78 @@ class Connection {
       timestamp: time ?? null, receivedAt: Date.now(),
       text: messageText(message, attachment),
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
+      ...(sourceKey && { sourceKey }),
+      ...(senderAvatar && { senderAvatar }),
       ...(attachment && { attachment }),
     };
+  }
+
+  rememberSourceMessage(key, message, history) {
+    if (!message.idAliases?.length) return null;
+    const aliases = [...message.idAliases].sort();
+    const target = this.targetKey(message.conversationId, message.isGroup);
+    // The SDK's timeline merge key alone does not bind the actual sender.
+    const sourceKey = createHash('sha256')
+      .update(JSON.stringify([key, target, message.senderId, aliases])).digest('hex');
+    const previous = this.sourceMessages.get(sourceKey);
+    this.sourceMessages.delete(sourceKey);
+    this.sourceMessages.set(sourceKey, {
+      key, target, senderId: message.senderId, aliases,
+      history: history ?? previous?.history,
+    });
+    if (this.sourceMessages.size > 10_000) {
+      this.sourceMessages.delete(this.sourceMessages.keys().next().value);
+    }
+    return sourceKey;
+  }
+
+  async readSource({ messageKey, generation }, signal) {
+    const source = this.sourceMessages.get(messageKey);
+    const target = source && this.targets.get(source.target);
+    if (generation !== this.generation || !target) {
+      throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
+    }
+    const { targetId, isGroup } = target;
+    const historyTargetId = isGroup ? targetId : this.directPeerId(targetId);
+    if (!historyTargetId) throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
+    const options = { targetId: historyTargetId, isGroup, pageSize: 20 };
+    let cursor = source.history?.cursor;
+    for (let pageNumber = 0; pageNumber < SOURCE_LOOKUP_PAGES; pageNumber += 1) {
+      if (cursor !== undefined) options.lastTime = cursor;
+      const raw = await this.client.history(options);
+      this.requireReady();
+      if (generation !== this.generation || signal.aborted || !this.targets.has(source.target)) {
+        throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
+      }
+      const page = projectHistory(raw, {
+        ...options, selfUserId: this.proof.messageUserId,
+        profile: { textType: messageTypes.text, ...this.config.sdk.wireProfile },
+      });
+      const matches = page.items.filter(item => item.idAliases?.some(alias => source.aliases.includes(alias)));
+      if (matches.length > 0) {
+        const [message] = matches;
+        if (matches.length !== 1 || message.senderId !== source.senderId || message.kind !== 'text'
+          || typeof message.content !== 'string' || !message.content.trim()) {
+          throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
+        }
+        console.info('im stage=source_read source=emobile result=read');
+        return { messageKey: source.key, text: message.content };
+      }
+      cursor = historyCursor(page.nextCursor, cursor);
+      if (cursor === null) break;
+    }
+    throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
+  }
+
+  rememberGroupSenderAvatar(groupId, senderId) {
+    const targetId = 'group-sender:' + createHash('sha256')
+      .update(JSON.stringify([this.generation, groupId, senderId])).digest('hex');
+    this.groupSenderAvatars.delete(targetId);
+    this.groupSenderAvatars.set(targetId, { groupId, senderId });
+    if (this.groupSenderAvatars.size > 10_000) {
+      this.groupSenderAvatars.delete(this.groupSenderAvatars.keys().next().value);
+    }
+    return { targetId, generation: this.generation };
   }
 
   projectAttachment(message, reference) {
@@ -748,13 +828,19 @@ class Connection {
       result = await this.submitMediaText(request, signal);
     } else if (op === 'submitMediaFile') {
       result = await this.submitMediaFile(request, signal);
+    } else if (op === 'readSource') {
+      result = await this.readSource(request, signal);
     } else if (op === 'avatar') {
       const { targetId } = request;
       const target = this.targets.get(this.targetKey(targetId, false));
-      if (request.generation !== generation || target?.avatarGeneration !== generation) {
+      const groupSender = this.groupSenderAvatars.get(targetId);
+      const directContactId = target?.avatarGeneration === generation ? target.avatarContactId : null;
+      const groupContactId = groupSender && this.targets.has(this.targetKey(groupSender.groupId, true))
+        ? groupSender.senderId : null;
+      const avatarContactId = directContactId ?? groupContactId;
+      if (request.generation !== generation || !avatarContactId) {
         throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
       }
-      const { avatarContactId } = target;
       let pending = this.avatarRequests.get(avatarContactId);
       if (!pending) {
         pending = this.client.getContactAvatar({ id: avatarContactId }).finally(() => {
@@ -765,7 +851,8 @@ class Connection {
       const image = await pending;
       this.requireReady();
       if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
-      console.info('im stage=avatar source=emobile result=%s', image ? 'read' : 'absent');
+      console.info('im stage=avatar source=emobile result=%s target=%s',
+        image ? 'read' : 'absent', directContactId ? 'direct' : 'group_sender');
       result = { avatar: image && { mimeType: image.mimeType, data: Buffer.from(image.bytes).toString('base64') } };
     } else if (op === 'conversations') {
       const raw = request.cursor === undefined ? await this.client.conversations()
@@ -846,7 +933,7 @@ class Connection {
           ? await this.site.historyFacts(this.client, { targetId, isGroup }, page) : null;
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
-        const projected = page.items.map(item => this.project(item)).filter(Boolean);
+        const projected = page.items.map(item => this.project(item, { cursor: request.cursor })).filter(Boolean);
         const items = op === 'routeHistory'
           ? projected.concat(this.events.map(event => event.item).filter(item => !item.isGroup && item.targetId === targetId))
           : await this.nameGroupSenders(projected);

@@ -1,7 +1,9 @@
 import { useEffect } from 'react';
 import { App as AntApp } from 'antd';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import type { KeyboardEvent } from 'react';
+import { currentOldSourceKey } from '../hostBridge';
+import { oldMessageKeyFromLink } from '../zulip/links';
 import { locateMessage, useImStore } from '../zulip/imStore';
 import { loadOldConversations, refreshOldOnEntry, startOldOnce, useEMobile } from '../emobile/store';
 import { ChatPane } from './ChatPane';
@@ -24,6 +26,9 @@ export function ImWorkspace() {
   const oldSelected = useEMobile((state) => state.selected);
   const oldTargets = useEMobile((state) => state.targets);
   const tab = useImView((view) => view.tab);
+  const location = useLocation();
+  const sourceLink = location.pathname + location.search + location.hash;
+  const linkedOldMessage = oldMessageKeyFromLink(sourceLink);
 
   const oldPhase = useEMobile((state) => state.status.phase);
   const bindingEpoch = useEMobile((state) => state.status.bindingEpoch);
@@ -39,15 +44,15 @@ export function ImWorkspace() {
     const old = oldSelected ? oldTargets[oldSelected] : undefined;
     if (!old || phase !== 'ready') return;
     const peer = pairedUser(old, oldTargets, useImStore.getState());
-    if (peer !== null) selectOld(old, peer);
+    if (peer !== null) selectOld(old, peer, useEMobile.getState().sourceAnchor);
   }, [oldSelected, oldTargets, phase]);
 
   // 首次就绪时打开最上面的会话，之后保持用户的选择。
   useEffect(() => {
-    if ((phase !== 'ready' && oldPhase !== 'ready') || selected || oldSelected) return;
+    if ((phase !== 'ready' && oldPhase !== 'ready') || selected || oldSelected || linkedOldMessage) return;
     const first = workspaceRows(useImStore.getState(), useEMobile.getState())[0];
     if (first) selectWorkspaceRow(first);
-  }, [phase, selected, oldSelected, oldPhase, oldTargets]);
+  }, [phase, selected, oldSelected, oldPhase, oldTargets, linkedOldMessage]);
 
   // 消息链接与返回原消息（`?im_message=<id>&im_stream=<id>`）：IM 就绪后定位一次，并去掉参数。
   const { message: toast } = AntApp.useApp();
@@ -56,7 +61,7 @@ export function ImWorkspace() {
   const linkedStream = params.get('im_stream');
   useEffect(() => {
     if (phase !== 'ready' || !linkedMessage) return;
-    useEMobile.setState({ selected: null });
+    useEMobile.setState({ selected: null, sourceAnchor: null });
     setParams((current) => {
       const next = new URLSearchParams(current);
       next.delete('im_message');
@@ -75,13 +80,35 @@ export function ImWorkspace() {
   const anchor = useImStore((state) => state.anchor);
   useEffect(() => {
     if (anchor) {
-      useEMobile.setState({ selected: null });
+      useEMobile.setState({ selected: null, sourceAnchor: null });
       useImView.getState().showMessages();
     }
   }, [anchor]);
   useEffect(() => {
-    if (tab === 'contacts') useEMobile.setState({ selected: null });
+    if (tab === 'contacts') useEMobile.setState({ selected: null, sourceAnchor: null });
   }, [tab]);
+
+  useEffect(() => {
+    if (!linkedOldMessage) return;
+    setParams({}, { replace: true });
+    const old = useEMobile.getState();
+    const sourceKey = currentOldSourceKey(sourceLink);
+    const matches = sourceKey ? Object.entries(old.histories).flatMap(([key, page]) => {
+      const found = page.messages.some((row) => row.key === linkedOldMessage && row.sourceKey === sourceKey);
+      const target = old.targets[key];
+      return target && found ? [{ target, targetKey: key }] : [];
+    }) : [];
+    const match = matches.length === 1 ? matches[0] : undefined;
+    if (!match || !sourceKey) {
+      void toast.warning({ key: 'emobile-source-missing', content: '这条旧端消息不在当前账号已加载的记录中。' });
+      return;
+    }
+    const im = useImStore.getState();
+    useImView.getState().showMessages();
+    selectOld(match.target, im.phase === 'ready' && !im.offline ? pairedUser(match.target, old.targets, im) : null, {
+      targetKey: match.targetKey, messageKey: linkedOldMessage, sourceKey,
+    });
+  }, [linkedOldMessage, sourceLink, setParams, toast]);
 
   // 快捷键只在焦点处于 IM 区时生效（FE_PLAN §3「快捷键」）：Ctrl+F 会话内搜索，Alt+↑/↓ 切换会话。
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {

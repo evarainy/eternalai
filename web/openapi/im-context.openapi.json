@@ -1,6 +1,39 @@
 {
   "components": {
     "schemas": {
+      "EMobileSourceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uuid4",
+            "title": "Generation",
+            "type": "string"
+          },
+          "message_key": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Message Key",
+            "type": "string"
+          },
+          "provider": {
+            "const": "emobile",
+            "title": "Provider",
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "message_key",
+          "generation",
+          "session_id"
+        ],
+        "title": "EMobileSourceRequest",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -320,7 +353,15 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SourceRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SourceRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/EMobileSourceRequest"
+                  }
+                ],
+                "title": "Body"
               }
             }
           },

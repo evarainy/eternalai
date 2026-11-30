@@ -3,13 +3,15 @@ import type { MouseEvent, MouseEventHandler, ReactNode } from 'react';
 import { App as AntApp, Dropdown } from 'antd';
 import type { MenuProps } from 'antd';
 import { Icon } from '../../../shared/ui/Icon';
+import { targetKey, useEMobile } from '../emobile/store';
+import type { OldMessage } from '../emobile/store';
 import {
   deleteMessage, markUnread, readRawContent, toggleReaction, toggleStar, useImStore,
 } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import { messageLink } from '../zulip/links';
 import type { ZulipMessage } from '../zulip/types';
-import { sendToAi } from '../zulip/aiSource';
+import { canUseOldMessageAsSource, sendToAi } from '../zulip/aiSource';
 import { useComposerBridge } from './composerStore';
 import { useSelection } from './selectionStore';
 import { QUICK_REACTIONS, emojiChar, unicodeEmojiRef } from './emoji';
@@ -31,18 +33,19 @@ export function MessageMenu(props: {
 } | {
   children: ReactNode;
   oldText: string;
-  oldKey: string;
-  oldMessageKey: string;
+  oldMessage: OldMessage;
 }) {
   const { message: toast, modal } = AntApp.useApp();
   const selfId = useImStore((state) => state.selfId);
   const native = 'message' in props ? props : null;
+  const oldReady = useEMobile((state) => !native && state.status.phase === 'ready' && Boolean(state.status.generation));
+  const oldAi = oldReady && 'oldMessage' in props && canUseOldMessageAsSource(props.oldMessage);
   const [oldPoint, setOldPoint] = useState<{ x: number; y: number } | null>(null);
   const children = !native && isValidElement<{ onContextMenu: MouseEventHandler }>(props.children)
     ? cloneElement(props.children, { onContextMenu: ({ clientX, clientY }: MouseEvent) => {
       setOldPoint({
         x: Math.max(0, Math.min(clientX, window.innerWidth - 216)),
-        y: Math.max(0, Math.min(clientY, window.innerHeight - 128)),
+        y: Math.max(0, Math.min(clientY, window.innerHeight - (oldAi ? 172 : 128))),
       });
     } }) : props.children;
   const message = native?.message;
@@ -61,28 +64,40 @@ export function MessageMenu(props: {
     { key: 'quote', label: '引用', icon: <Icon name="quote" size={16} /> },
     { key: 'copy', label: '复制', icon: <Icon name="copy" size={16} /> },
   ];
+  const aiItems: MenuProps['items'] = [
+    { type: 'divider' },
+    { key: 'ai', label: '交给我的 AI', icon: <Icon name="spark" size={16} />, className: styles.toAi },
+  ];
   const items: MenuProps['items'] = native ? [
     ...common,
     { key: 'star', label: starred ? '取消收藏' : '收藏', icon: <Icon name="star" size={16} /> },
     ...(mine ? [] : [{ key: 'unread', label: '标为未读', icon: <Icon name="mail" size={16} /> }]),
     { key: 'link', label: '复制消息链接', icon: <Icon name="link" size={16} /> },
     { key: 'select', label: '多选', icon: <Icon name="checkdouble" size={16} /> },
-    { type: 'divider' as const },
-    {
-      key: 'ai', label: '交给我的 AI', icon: <Icon name="spark" size={16} />, className: styles.toAi,
-    },
+    ...aiItems,
     ...(mine ? [
       { type: 'divider' as const },
       { key: 'edit', label: '编辑', icon: <Icon name="pencil" size={16} />, extra: '↑' },
       { key: 'delete', label: '撤回（删除原消息）', icon: <Icon name="trash" size={16} />, danger: true },
     ] : []),
-  ] : common;
+  ] : oldAi ? [...common, ...aiItems] : common;
 
   const onClick: MenuProps['onClick'] = ({ key }) => {
     const bridge = useComposerBridge.getState();
+    if (key === 'ai') {
+      const handoff = 'oldMessage' in props
+        ? sendToAi(props.oldMessage)
+        : sendToAi(props.conversationKey, [props.message.id]);
+      void handoff.then((result) => {
+        if (result.kind === 'failed') void toast.error(result.text);
+      });
+      return;
+    }
     if ('oldText' in props) {
       if (key === 'copy') copy(props.oldText, '已复制');
-      else if (key === 'reply' || key === 'quote') bridge.requestInsert(`${quoteBlock(props.oldText)}\n\n`, 'old', props.oldKey, key === 'reply' ? props.oldMessageKey : undefined);
+      else if (key === 'reply' || key === 'quote') {
+        bridge.requestInsert(`${quoteBlock(props.oldText)}\n\n`, 'old', targetKey(props.oldMessage), key === 'reply' ? props.oldMessage.key : undefined);
+      }
       return;
     }
     const { conversationKey, message } = props;
@@ -98,10 +113,6 @@ export function MessageMenu(props: {
       run(() => toggleStar(message), '收藏没有成功，请重试');
     } else if (key === 'unread') {
       run(() => markUnread(conversationKey, message), '标为未读没有成功，请重试');
-    } else if (key === 'ai') {
-      void sendToAi(conversationKey, [message.id]).then((result) => {
-        if (result.kind === 'failed') void toast.error(result.text);
-      });
     } else if (key === 'select') {
       useSelection.getState().start(conversationKey, message.id);
     } else if (key === 'link') {

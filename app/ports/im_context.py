@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
+
+from pydantic import UUID4, BaseModel, ConfigDict, Field
 
 from app.ports.auth import Principal
 from app.ports.communication import IMAccountBinding, IMMessage, IMSelection
@@ -15,6 +17,14 @@ class IMContextError(RuntimeError):
         super().__init__(code)
         self.code = code
         self.http_status = http_status
+
+
+class EMobileSourceSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider: Literal["emobile"]
+    message_key: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+    generation: UUID4 = Field(repr=False)
 
 
 class IMAccountBindingStorePort(Protocol):
@@ -52,7 +62,7 @@ class IMContextPort(Protocol):
         self,
         principal: Principal,
         bound_session: str,
-        selection: IMSelection,
+        selection: IMSelection | EMobileSourceSelection,
     ) -> IMSourceReference: ...
 
     async def revalidate(
