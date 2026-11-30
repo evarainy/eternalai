@@ -37,7 +37,7 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 
 旧端普通文件和图片沿原发送按钮进入传输，每次 POST 一件，工作台上限为每件原件 20 MiB、每次 10 件。图片默认使用内嵌缩略图。浏览器生成一张小缩略图，与原件在同一二进制请求中送入宿主。宿主使用 SDK 构造普通文件或图片封套，按原顺序先排队文字，再逐件上传和提交。回包中断后，同一草稿在当前连接内可以续接，结果未知的部分保留提示，继续处理其余可证尚未提交的部分。连接变化或 15 分钟后无法续查时，原操作保持待确认。
 
-连接器优先采用站点的 `canSendGroup` 确认群发权。未提供时，连接器从 SDK 已认证的 `getinit` 成功响应读取 `msg_info.group_chat_disabled`，按原端约定将有效 `msg_info` 里的缺省值视作 0。只有确认本站未启用群禁言时才继续。断线会清除这个结论，仅刷新消息令牌时须重新取得群发权证明。群详情、收件人和禁言开关的字段来自泛微 20260909 公开发行包。试点的群发权及双端实收须在获准会话验证。[泛微发行页](https://emobile.weaver.com.cn/emp/download/download.html?v=20240229)
+连接器优先采用站点的 `canSendGroup` 确认群发权。未提供时，连接器从 SDK 已认证的 `getinit` 成功响应读取 `msg_info.group_chat_disabled`，按原端约定将有效 `msg_info` 里的缺省值视作 0。只有确认本站未启用群禁言时才继续。同一 HTTP 登录会话刷新消息令牌后沿用该结论，重新登录或会话结束时清除。重连后仍须重新核实本人和目标群。群详情、收件人和禁言开关的字段来自泛微 20260909 公开发行包。试点的群发权及双端实收须在获准会话验证。[泛微发行页](https://emobile.weaver.com.cn/emp/download/download.html?v=20240229)
 
 实时消息与历史用 SDK 的 `getChatAttachment` 取指定变体。群聊按站点许可展示，取件时由连接器传入原群 ID。按随包 `MEDIA.md` 配置本站确需的 `attachmentRedirectOrigin` 和 `attachmentRedirectUserAgent`，配置与头像读取分别管理。工作台消息行可展示原生内嵌或远端缩略图，点开原图或 PDF 预览，文件卡提供原件下载。
 

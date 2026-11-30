@@ -166,7 +166,6 @@ class Connection {
     this.unstatus?.();
     this.unlisten = this.unstatus = null;
     this.proof = null;
-    this.nativeGroupMuteOff = false;
     this.events = [];
     this.senderNames.clear();
     this.groupSenderAvatars.clear();
@@ -187,6 +186,7 @@ class Connection {
     this.stopEvents();
     clearTimeout(this.expiry);
     const release = () => {
+      this.nativeGroupMuteOff = false;
       if (!this.client) return;
       if (['ready', 'connecting'].includes(this.client.status.messages.state)) this.client.disconnect();
       this.client.forgetSession();
@@ -272,6 +272,7 @@ class Connection {
     }
     this.challenge = null;
     return this.job('authenticating', async () => {
+      this.nativeGroupMuteOff = false;
       const { username, password, answer, tenantId, directoryUserId } = parameters;
       await this.client.loginPassword({ username, password, captchaText: answer });
       if (this.disposed) return this.state();
