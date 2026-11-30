@@ -643,6 +643,22 @@ class Connection {
     if (this.pairedSends.size > 10_000) this.pairedSends.delete(this.pairedSends.keys().next().value);
   }
 
+  messageExtra(messageId, recipients) {
+    return {
+      senderid: this.proof.messageUserId, msg_id: messageId, receiverids: recipients,
+      countids: '', bubblecolor: '', issetted: '',
+    };
+  }
+
+  sendText(parameters) {
+    if (parameters.isGroup) return this.client.sendText(parameters);
+    // Keep the API's compact UUID stable when writing its native form.
+    const id = parameters.messageId?.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, '$1-$2-$3-$4-$5') ?? randomUUID();
+    return this.client.sendText({
+      ...parameters, messageId: id, extra: { ...this.messageExtra(id, parameters.targetId), msg_at_userid: [] },
+    });
+  }
+
   checkMediaSend(action, signal) {
     this.requireReady();
     if (action.generation !== this.generation || action.expiresAt <= Date.now()) {
@@ -716,7 +732,7 @@ class Connection {
     if (part.phase === 'queued') return { messageId: part.messageId };
     if (part.phase === 'started') throw new InteropError('EMOBILE_MEDIA_PART_UNCONFIRMED');
     const uuid = randomUUID();
-    part.messageId = part.file ? uuid : uuid.replaceAll('-', '');
+    part.messageId = action.isGroup && !part.file ? uuid.replaceAll('-', '') : uuid;
     part.phase = 'started';
     let messageId;
     try {
@@ -738,7 +754,7 @@ class Connection {
     }
     if (part.phase === 'ready') await this.mediaRecipients(action, action.files.map(item => item.file), signal, true);
     const result = this.queueMediaPart(action, part, messageId =>
-      this.client.sendText({ targetId: action.peer, isGroup: action.isGroup, text: request.text, messageId }));
+      this.sendText({ targetId: action.peer, isGroup: action.isGroup, text: request.text, messageId }));
     return { ...result, text: request.text };
   }
 
@@ -838,9 +854,7 @@ class Connection {
       const { payload } = part;
       delete part.payload;
       const extra = {
-        ...JSON.parse(payload.extra),
-        senderid: this.proof.messageUserId, msg_id: messageId, receiverids: part.recipients,
-        countids: '', bubblecolor: '', issetted: '', msg_at_userid: '',
+        ...JSON.parse(payload.extra), ...this.messageExtra(messageId, part.recipients), msg_at_userid: '',
       };
       return this.client.sendApplicationMessage({
         targetId: action.peer, isGroup: action.isGroup, messageId,
@@ -944,7 +958,7 @@ class Connection {
         const sendTargetId = this.sendTarget(request);
         if (op === 'send') {
           const { text, messageId } = request;
-          result = { ...this.client.sendText({ targetId: sendTargetId, isGroup, text, messageId }), text };
+          result = { ...this.sendText({ targetId: sendTargetId, isGroup, text, messageId }), text };
           this.rememberSend(targetId, sendTargetId, result.messageId);
           console.info('im stage=send source=emobile result=queued code=-');
         } else {
