@@ -305,6 +305,17 @@ class Connection {
     this.merge = new MessageMergeIndex({ sourceKey: 'emobile', accountKey: prepared.messageUserId });
     this.unlisten = this.client.onMessage((message) => {
       if (this.phase !== 'ready' || !this.bound() || message.accountId !== this.proof.messageUserId) return;
+      if (message.kind === 'receipt') {
+        for (const action of this.mediaSends.values()) {
+          if (action.generation === this.generation
+            && action.peer === message.conversationId && action.isGroup === message.isGroup
+            && action.files.some(part => part.phase === 'queued' && part.messageId === message.id)) {
+            console.info('im stage=media_receipt source=emobile result=matched');
+            break;
+          }
+        }
+        return;
+      }
       const sentPair = message.direction === 'outgoing' && !message.isGroup
         ? message.idAliases.map((id) => this.pairedSends.get(JSON.stringify([message.conversationId, id]))).find(Boolean)
         : undefined;
@@ -704,7 +715,8 @@ class Connection {
   queueMediaPart(action, part, send) {
     if (part.phase === 'queued') return { messageId: part.messageId };
     if (part.phase === 'started') throw new InteropError('EMOBILE_MEDIA_PART_UNCONFIRMED');
-    part.messageId = randomUUID().replaceAll('-', '');
+    const uuid = randomUUID();
+    part.messageId = part.file ? uuid : uuid.replaceAll('-', '');
     part.phase = 'started';
     let messageId;
     try {
@@ -825,7 +837,15 @@ class Connection {
     return this.queueMediaPart(action, part, messageId => {
       const { payload } = part;
       delete part.payload;
-      return this.client.sendApplicationMessage({ targetId: action.peer, isGroup: action.isGroup, messageId, payload });
+      const extra = {
+        ...JSON.parse(payload.extra),
+        senderid: this.proof.messageUserId, msg_id: messageId, receiverids: part.recipients,
+        countids: '', bubblecolor: '', issetted: '', msg_at_userid: '',
+      };
+      return this.client.sendApplicationMessage({
+        targetId: action.peer, isGroup: action.isGroup, messageId,
+        payload: { ...payload, extra: JSON.stringify(extra) },
+      });
     });
   }
 
