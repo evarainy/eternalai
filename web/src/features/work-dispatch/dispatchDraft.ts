@@ -26,6 +26,8 @@ export const DEFAULT_REMINDERS: readonly ReminderChoice[] = [
 ];
 
 export interface DispatchDraft {
+  /** 区分消息起草的任务与当前会话里已经暂存的另一项交办。 */
+  messageDraftId?: string;
   dispatchMode: DispatchMode;
   completionMode: CompletionMode;
   /** 顶部一句话输入。 */
@@ -66,6 +68,7 @@ export const EMPTY_DRAFT: DispatchDraft = {
 };
 
 export const DRAFT_STORAGE_KEY = LEGACY_DISPATCH_DRAFT_KEY;
+export const NEW_DISPATCH_HREF = '/work-dispatch?tab=new';
 
 function isDispatchKind(value: unknown): value is DispatchKind {
   return DISPATCH_KINDS.some((kind) => kind === value);
@@ -100,6 +103,7 @@ export function parseDraft(raw: unknown): DispatchDraft {
       )
     : [...DEFAULT_REMINDERS];
   return {
+    ...(typeof candidate.messageDraftId === 'string' && { messageDraftId: candidate.messageDraftId }),
     dispatchMode: candidate.dispatchMode === 'collaborative' ? 'collaborative' : 'independent',
     completionMode: candidate.completionMode === 'confirm_required' ? 'confirm_required' : 'submit_completes',
     brief: textField(candidate.brief),
@@ -134,7 +138,16 @@ export function dedupeTargets(values: readonly string[]): string[] {
 }
 
 const slot = createSessionDraftStore<DispatchDraft>(parseDraft);
-if (import.meta.hot) import.meta.hot.dispose(() => slot.dispose());
+export const pendingMessageDraft = createSessionDraftStore<DispatchDraft>(parseDraft);
+if (import.meta.hot) import.meta.hot.dispose(() => { slot.dispose(); pendingMessageDraft.dispose(); });
+
+export function prepareMessageDraft(text: string, token: DraftSessionToken | null): string | null {
+  const messageDraftId = crypto.randomUUID();
+  const firstLine = text.trim().split(/[\r\n\u2028\u2029]/u, 1)[0]!;
+  const draft: DispatchDraft = { ...EMPTY_DRAFT, messageDraftId, kind: '工作任务',
+    title: Array.from(firstLine).slice(0, 60).join(''), requirement: text };
+  return pendingMessageDraft.save(token, draft) ? messageDraftId : null;
+}
 
 export function loadDraft(token: DraftSessionToken | null): DispatchDraft {
   return slot.read(token) ?? parseDraft(null);
