@@ -129,6 +129,7 @@ class Connection {
   disposed = false;
   challenge = null;
   proof = null;
+  nativeGroupMuteOff = false;
   busy = null;
   unlisten = null;
   unstatus = null;
@@ -165,6 +166,7 @@ class Connection {
     this.unstatus?.();
     this.unlisten = this.unstatus = null;
     this.proof = null;
+    this.nativeGroupMuteOff = false;
     this.events = [];
     this.senderNames.clear();
     this.groupSenderAvatars.clear();
@@ -224,7 +226,23 @@ class Connection {
 
   start() {
     return this.job('starting', async () => {
-      this.client = await createNodeClient(this.config.sdk, this.config.runtime);
+      const { sdk, runtime } = this.config;
+      const base = new URL(sdk.baseUrl).href.replace(/\/$/, '');
+      const prefix = (sdk.apiPrefix ?? sdk.wireProfile?.apiPrefix ?? '/emp').replace(/\/$/, '');
+      const initEndpoint = base + prefix + '/api/passport/getinit';
+      const fetch = async (url, options) => {
+        const response = await (runtime?.fetch ?? globalThis.fetch)(url, options);
+        if (!this.site.canSendGroup && ['authenticating', 'reconnecting'].includes(this.phase)
+          && options.method === 'GET' && url.split('?')[0] === initEndpoint && response.ok) {
+          // The native client defaults the missing flag to zero only inside a valid msg_info.
+          const data = await response.clone().json();
+          const info = data?.msg_info;
+          this.nativeGroupMuteOff = data?.errcode === 0 && info != null && typeof info === 'object'
+            && !Array.isArray(info) && [undefined, 0, '0'].includes(info.group_chat_disabled);
+        }
+        return response;
+      };
+      this.client = await createNodeClient(sdk, { ...runtime, fetch });
       const policy = await this.client.bootstrap();
       if (this.disposed) return this.state();
       if (policy.customLoginRequired) throw new InteropError('CUSTOM_LOGIN_REQUIRED');
@@ -623,34 +641,48 @@ class Connection {
     if (peer !== action.peer) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
   }
 
-  async authorizeMedia(action, files, signal) {
-    this.checkMediaSend(action, signal);
-    const { peer } = action;
+  async mediaRecipients(action, files, signal, withText = false) {
+    const { peer, isGroup } = action;
+    if (isGroup) {
+      const canSend = this.site.canSendGroup
+        ? await this.site.canSendGroup(this.client, peer, this.owner.tenantId) : this.nativeGroupMuteOff;
+      if (canSend !== true) throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
+      const group = await this.client.directory('group', { groupid: peer });
+      this.checkMediaSend(action, signal);
+      if (group.groupid !== peer || group.status !== 1 || !Array.isArray(group.memberlist)) {
+        throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
+      }
+      const ids = group.memberlist.map(member => member?.base_user_id);
+      if (!ids.includes(this.proof.messageUserId) || ids.some(id => typeof id !== 'string' || !id.trim() || id.includes(','))) {
+        throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
+      }
+      return [...new Set(ids)].sort().join(',');
+    }
     const person = await this.site.target(this.client, { targetId: peer, isGroup: false }, this.owner.tenantId);
     if (person?.targetId !== peer || person.isGroup) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
-    await this.client.directory('chatRight', { id: peer });
+    if (this.site.canShareDirectFiles && await this.site.canShareDirectFiles(this.client, this.owner, peer, files) !== true) {
+      throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
+    }
+    if (withText && this.site.nativeDirectTextAllowed?.(this.owner, peer) !== true) {
+      await this.client.directory('chatRight', { id: peer });
+    }
     this.checkMediaSend(action, signal);
-    const allowed = await this.site.canShareDirectFiles(this.client, this.owner, peer, files);
-    this.checkMediaSend(action, signal);
-    if (allowed !== true) throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
+    return peer;
   }
 
   async prepareMedia(request, signal) {
-    if (request.isGroup || !this.site.canShareDirectFiles) {
-      throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
-    }
-    const { targetId, generation, replyKey, text, files } = request;
+    const { targetId, isGroup, generation, replyKey, text, files } = request;
     if (files.some(file => file.contentType.startsWith('image/')
-      && (this.config.chatImageThumbnailMode !== 'inline' || !file.inlineThumbnail))) {
+      && (!file.inlineThumbnail || (this.config.chatImageThumbnailMode ?? 'inline') !== 'inline'))) {
       throw new InteropError('EMOBILE_IMAGE_CONTRACT_UNAVAILABLE');
     }
     const action = {
-      targetId, isGroup: false, generation, replyKey, peer: this.sendTarget(request),
+      targetId, isGroup, generation, replyKey, peer: this.sendTarget(request),
       expiresAt: Math.min(this.expiresAt, Date.now() + MEDIA_SEND_LIFETIME_MS),
       text: text && { phase: 'ready', digest: createHash('sha256').update(text).digest('hex') },
       files: files.map(file => ({ phase: 'ready', file })),
     };
-    await this.authorizeMedia(action, files, signal);
+    await this.mediaRecipients(action, files, signal);
     for (const [id, pending] of this.mediaSends) {
       if (pending.expiresAt <= Date.now()) this.mediaSends.delete(id);
     }
@@ -690,9 +722,9 @@ class Connection {
     if (!part || part.digest !== createHash('sha256').update(request.text).digest('hex')) {
       throw new InteropError('EMOBILE_MEDIA_ACTION_CHANGED');
     }
-    if (part.phase === 'ready') await this.authorizeMedia(action, action.files.map(item => item.file), signal);
+    if (part.phase === 'ready') await this.mediaRecipients(action, action.files.map(item => item.file), signal, true);
     const result = this.queueMediaPart(action, part, messageId =>
-      this.client.sendText({ targetId: action.peer, text: request.text, messageId }));
+      this.client.sendText({ targetId: action.peer, isGroup: action.isGroup, text: request.text, messageId }));
     return { ...result, text: request.text };
   }
 
@@ -723,20 +755,22 @@ class Connection {
     }
     this.checkMediaSend(action, signal);
     if (part.phase === 'ready') {
-      await this.authorizeMedia(action, [file], signal);
+      const recipients = await this.mediaRecipients(action, [file], signal);
       if (part.phase === 'ready') {
         const media = new File([original], file.name, { type: file.contentType });
         part.phase = 'uploading';
         let uploaded;
         try {
-          const peer = action.peer;
           const kind = file.contentType.startsWith('image/') ? 'image' : 'file';
           uploaded = await this.client.uploadMedia({
             media, type: kind, open: false,
-            parameters: { from: kind, targetid: peer, touserids: peer, togroupids: '' },
+            parameters: { from: kind, targetid: action.peer, touserids: recipients, togroupids: action.isGroup ? action.peer : '' },
           });
-        } catch {
+        } catch (error) {
           part.phase = 'upload-unknown';
+          if (error instanceof InteropError && error.code === 'BUSINESS_REQUEST_REJECTED') {
+            throw new InteropError('EMOBILE_MEDIA_UPLOAD_REJECTED');
+          }
           throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
         }
         try {
@@ -754,6 +788,7 @@ class Connection {
           if (error instanceof InteropError) throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
           throw error;
         }
+        part.recipients = recipients;
         part.commitRef = randomUUID();
         part.phase = 'uploaded';
         console.info('im stage=media_upload source=emobile result=uploaded');
@@ -779,7 +814,8 @@ class Connection {
     const { file } = part;
     if (part.phase === 'uploaded') {
       try {
-        await this.authorizeMedia(action, [file], signal);
+        const recipients = await this.mediaRecipients(action, [file], signal);
+        if (recipients !== part.recipients) throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
       } catch (error) {
         if (!(error instanceof InteropError) || part.phase !== 'uploaded'
           || error.code === 'EMOBILE_MEDIA_PROGRESS_LOST') throw error;
@@ -790,7 +826,7 @@ class Connection {
     return this.queueMediaPart(action, part, messageId => {
       const { payload } = part;
       delete part.payload;
-      return this.client.sendApplicationMessage({ targetId: action.peer, messageId, payload });
+      return this.client.sendApplicationMessage({ targetId: action.peer, isGroup: action.isGroup, messageId, payload });
     });
   }
 
