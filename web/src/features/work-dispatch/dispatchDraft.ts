@@ -153,6 +153,11 @@ export function loadDraft(token: DraftSessionToken | null): DispatchDraft {
   return slot.read(token) ?? parseDraft(null);
 }
 
+export function otherSavedDraft(token: DraftSessionToken, messageDraftId?: string): DispatchDraft | null {
+  const saved = slot.read(token);
+  return saved && saved.messageDraftId !== messageDraftId ? saved : null;
+}
+
 export function saveDraft(draft: DispatchDraft, token: DraftSessionToken | null): boolean {
   return slot.save(token, draft);
 }
