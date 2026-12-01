@@ -71,13 +71,6 @@ async def _import_once(
                 session_factory=make_async_session_factory(engine=source),
                 encryption_key=settings.credential_encryption_key,
             )
-            locked = await resources.enter_async_context(
-                credential_store.poll_lock(
-                    settings.source_ai_user_id, "oa", tenant_id=settings.source_tenant_id
-                )
-            )
-            if not locked:
-                raise DirectorySourceError("source_binding_unavailable")
             store = PostgreSQLOrganizationDirectorySync(make_async_session_factory(engine=target))
             async with store.try_acquire() as lease:
                 if lease is None:
@@ -108,11 +101,21 @@ async def _import_once(
                 async def confirm_source() -> None:
                     try:
                         async with asyncio.timeout(settings.oa_timeout_seconds):
+                            locked = await resources.enter_async_context(
+                                credential_store.lock_session_binding(
+                                    settings.source_ai_user_id, "oa",
+                                    tenant_id=settings.source_tenant_id,
+                                )
+                            )
+                            if not locked:
+                                raise DirectorySourceError("source_binding_unavailable")
                             await confirm_binding()
                     except TimeoutError:
                         raise _SourceConfirmationFailed("source_timeout") from None
                     except DirectorySourceError as exc:
                         raise _SourceConfirmationFailed(exc.code) from None
+                    except Exception:
+                        raise _SourceConfirmationFailed("storage_unavailable") from None
 
                 may_have_committed = True
                 try:
