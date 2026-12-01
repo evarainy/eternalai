@@ -39,6 +39,10 @@ class _PublicationUnconfirmed(RuntimeError):
     pass
 
 
+class _SourceConfirmationFailed(DirectorySourceError):
+    """The source check failed before the target transaction could commit."""
+
+
 def _confirm_target(identity: tuple[int, str, str], expected: str) -> None:
     encoded = json.dumps(identity, ensure_ascii=True, separators=(",", ":")).encode()
     if hashlib.sha256(encoded).hexdigest() != expected:
@@ -67,6 +71,13 @@ async def _import_once(
                 session_factory=make_async_session_factory(engine=source),
                 encryption_key=settings.credential_encryption_key,
             )
+            locked = await resources.enter_async_context(
+                credential_store.poll_lock(
+                    settings.source_ai_user_id, "oa", tenant_id=settings.source_tenant_id
+                )
+            )
+            if not locked:
+                raise DirectorySourceError("source_binding_unavailable")
             store = PostgreSQLOrganizationDirectorySync(make_async_session_factory(engine=target))
             async with store.try_acquire() as lease:
                 if lease is None:
@@ -99,13 +110,17 @@ async def _import_once(
                         async with asyncio.timeout(settings.oa_timeout_seconds):
                             await confirm_binding()
                     except TimeoutError:
-                        raise DirectorySourceError("source_timeout") from None
+                        raise _SourceConfirmationFailed("source_timeout") from None
+                    except DirectorySourceError as exc:
+                        raise _SourceConfirmationFailed(exc.code) from None
 
                 may_have_committed = True
                 try:
                     await lease.publish_initial_snapshot(snapshot, confirm_source=confirm_source)
                 except DirectorySourceError as exc:
-                    if exc.code == "storage_unavailable":
+                    if exc.code == "storage_unavailable" and not isinstance(
+                        exc, _SourceConfirmationFailed
+                    ):
                         raise _PublicationUnconfirmed from None
                     may_have_committed = False
                     await lease.mark_initial_attempt_failed(fetched_at, exc.code)
