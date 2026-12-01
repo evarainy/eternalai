@@ -1716,6 +1716,41 @@ def _directory_source_user(source: Mapping[str, str]) -> str | None:
     return raw
 
 
+@dataclass(frozen=True, repr=False, slots=True)
+class OADirectoryProbeSettings:
+    """Only the existing connection settings used by the isolated directory probe."""
+
+    database_url: str
+    credential_encryption_key: bytes
+    oa_base_url: str
+    oa_timeout_seconds: float
+    oa_user_profile_path: str
+    source_tenant_id: str
+    source_ai_user_id: str
+
+    @classmethod
+    def from_environment(
+        cls, environment: Mapping[str, str] | None = None
+    ) -> OADirectoryProbeSettings:
+        source = os.environ if environment is None else environment
+        ai_user_id = _directory_source_user(source)
+        if ai_user_id is None:
+            raise RuntimeError("organization_directory_source_unconfigured")
+        return cls(
+            database_url=get_database_url(source),
+            credential_encryption_key=_base64_key(
+                source, "ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64", exact_bytes=32
+            ),
+            oa_base_url=_http_base_url(source, "OA_BASE_URL"),
+            oa_timeout_seconds=_positive_float(source, "OA_TIMEOUT_S", _DEFAULT_OA_TIMEOUT_SECONDS),
+            oa_user_profile_path=_oa_path_with_default(
+                source, "OA_USER_PROFILE_PATH", _DEFAULT_OA_USER_PROFILE_PATH
+            ),
+            source_tenant_id=_required(source, "OA_TENANT_ID"),
+            source_ai_user_id=ai_user_id,
+        )
+
+
 def _mcp_services(source: Mapping[str, str]) -> tuple[ServiceConfig, ...]:
     from app.mcp.models import ServiceConfig
 

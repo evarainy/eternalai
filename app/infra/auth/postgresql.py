@@ -714,6 +714,19 @@ class PostgreSQLCredentialStore:
             await session.commit()
         return _binding_view(row, target_system)
 
+    @asynccontextmanager
+    async def lock_session_binding(
+        self, ai_user_id: str, target_system: CredentialTargetSystem, *, tenant_id: str
+    ) -> AsyncIterator[bool]:
+        """Hold the selected binding row stable while a caller publishes its result."""
+        _validate_binding_key(ai_user_id, target_system)
+        async with self._session_factory() as session, session.begin():
+            result = await session.execute(
+                text(f"SELECT 1 FROM oa_session_credentials WHERE {_KEY_WHERE} FOR SHARE"),
+                _key(tenant_id, ai_user_id, target_system),
+            )
+            yield result.scalar_one_or_none() is not None
+
     async def list_poll_candidates(self, *, tenant_id: str) -> list[CredentialPollCandidate]:
         async with self._session_factory() as session:
             rows = (

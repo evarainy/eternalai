@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -18,7 +18,6 @@ from app.ports.organization_directory import OrganizationDirectorySnapshot
 from app.ports.organization_directory_sync import (
     DirectoryErrorCode,
     DirectorySourceError,
-    OrganizationDirectorySyncLease,
     OrganizationDirectorySyncStatus,
 )
 
@@ -65,21 +64,66 @@ class PostgreSQLDirectorySyncLease:
         async with self._connection.begin():
             return await read_status(self._connection)
 
-    async def start_attempt(self) -> datetime:
+    async def read_target_identity(self) -> tuple[int, str, str]:
         async with self._connection.begin():
-            value = (
+            row = (
                 await self._connection.execute(
                     text(
-                        "UPDATE organization_directory_sync_state SET "
-                        "last_attempt_started_at=clock_timestamp(), last_attempt_finished_at=NULL, "
-                        "last_attempt_status='running', last_error_code=NULL WHERE singleton_id=1 "
-                        "RETURNING last_attempt_started_at"
+                        "SELECT system_identifier, current_database(), current_user "
+                        "FROM pg_control_system()"
                     )
                 )
-            ).scalar_one()
-            if not isinstance(value, datetime):
-                raise DirectorySourceError("storage_unavailable")
-            return value
+            ).one()
+            return row[0], row[1], row[2]
+
+    async def start_attempt(self) -> datetime:
+        async with self._connection.begin():
+            return await self._record_attempt_start()
+
+    async def _record_attempt_start(self) -> datetime:
+        value = (
+            await self._connection.execute(
+                text(
+                    "UPDATE organization_directory_sync_state SET "
+                    "last_attempt_started_at=clock_timestamp(), last_attempt_finished_at=NULL, "
+                    "last_attempt_status='running', last_error_code=NULL WHERE singleton_id=1 "
+                    "RETURNING last_attempt_started_at"
+                )
+            )
+        ).scalar_one()
+        if not isinstance(value, datetime):
+            raise DirectorySourceError("storage_unavailable")
+        return value
+
+    async def start_initial_attempt(self) -> datetime:
+        async with self._connection.begin():
+            state = await self._lock_empty_initial_target()
+            if state.last_attempt_status == "running":
+                raise DirectorySourceError("sync_interrupted")
+            return await self._record_attempt_start()
+
+    async def _lock_empty_initial_target(self) -> OrganizationDirectorySyncStatus:
+        await self._connection.execute(
+            text(
+                "LOCK TABLE organization_directory_sync_state, "
+                "organization_departments, organization_user_memberships "
+                "IN SHARE ROW EXCLUSIVE MODE"
+            )
+        )
+        state = await read_status(self._connection)
+        if state.snapshot_version != 0 or state.source_fetched_at is not None:
+            raise DirectorySourceError("snapshot_invalid")
+        has_rows = (
+            await self._connection.execute(
+                text(
+                    "SELECT EXISTS(SELECT 1 FROM organization_departments) OR "
+                    "EXISTS(SELECT 1 FROM organization_user_memberships)"
+                )
+            )
+        ).scalar_one()
+        if has_rows:
+            raise DirectorySourceError("snapshot_invalid")
+        return state
 
     async def mark_failed(self, code: DirectoryErrorCode) -> None:
         async with self._connection.begin():
@@ -92,7 +136,38 @@ class PostgreSQLDirectorySyncLease:
                 {"code": code},
             )
 
+    async def mark_initial_attempt_failed(
+        self, fetched_at: datetime, code: DirectoryErrorCode
+    ) -> None:
+        async with self._connection.begin():
+            await self._connection.execute(
+                text(
+                    "UPDATE organization_directory_sync_state SET "
+                    "last_attempt_status='failed', last_error_code=:code, "
+                    "last_attempt_finished_at=clock_timestamp() "
+                    "WHERE singleton_id=1 AND snapshot_version=0 AND source_fetched_at IS NULL "
+                    "AND last_attempt_status='running' AND last_attempt_started_at=:fetched_at"
+                ),
+                {"code": code, "fetched_at": fetched_at},
+            )
+
     async def replace_snapshot(self, snapshot: OrganizationDirectorySnapshot) -> None:
+        await self._publish_snapshot(snapshot, confirm_source=None)
+
+    async def publish_initial_snapshot(
+        self,
+        snapshot: OrganizationDirectorySnapshot,
+        *,
+        confirm_source: Callable[[], Awaitable[None]],
+    ) -> None:
+        await self._publish_snapshot(snapshot, confirm_source=confirm_source)
+
+    async def _publish_snapshot(
+        self,
+        snapshot: OrganizationDirectorySnapshot,
+        *,
+        confirm_source: Callable[[], Awaitable[None]] | None,
+    ) -> None:
         # Validation before entering publication is a confirmed pre-commit failure.
         validate_snapshot(snapshot)
         async with self._connection.begin():
@@ -103,8 +178,18 @@ class PostgreSQLDirectorySyncLease:
             raise DirectorySourceError("snapshot_invalid")
         try:
             async with self._connection.begin():
-                await self._connection.execute(text("DELETE FROM organization_user_memberships"))
-                await self._connection.execute(text("DELETE FROM organization_departments"))
+                if confirm_source is None:
+                    await self._connection.execute(
+                        text("DELETE FROM organization_user_memberships")
+                    )
+                    await self._connection.execute(text("DELETE FROM organization_departments"))
+                else:
+                    initial_state = await self._lock_empty_initial_target()
+                    if (
+                        initial_state.last_attempt_status != "running"
+                        or initial_state.last_attempt_started_at != snapshot.fetched_at
+                    ):
+                        raise DirectorySourceError("snapshot_invalid")
                 for department in snapshot.departments:
                     await self._connection.execute(
                         text(
@@ -126,6 +211,8 @@ class PostgreSQLDirectorySyncLease:
                         ),
                         {**member.model_dump(), "fetched_at": snapshot.fetched_at},
                     )
+                if confirm_source is not None:
+                    await confirm_source()
                 await self._connection.execute(
                     text(
                         "WITH moment AS (SELECT clock_timestamp() AS now) "
@@ -137,6 +224,8 @@ class PostgreSQLDirectorySyncLease:
                     ),
                     {"fetched_at": snapshot.fetched_at},
                 )
+        except DirectorySourceError:
+            raise
         except Exception:
             # The server may have committed. No failure overwrite or immediate recovery.
             raise DirectorySourceError("storage_unavailable") from None
@@ -155,7 +244,7 @@ class PostgreSQLOrganizationDirectorySync:
             raise DirectorySourceError("storage_unavailable") from None
 
     @asynccontextmanager
-    async def try_acquire(self) -> AsyncIterator[OrganizationDirectorySyncLease | None]:
+    async def try_acquire(self) -> AsyncIterator[PostgreSQLDirectorySyncLease | None]:
         # Use an engine connection: a Session would return it to the pool after commit.
         async with self._session_factory() as session:
             bind = session.bind

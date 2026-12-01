@@ -61,6 +61,10 @@ class _OrgInfoParser(HTMLParser):
         self._text_length = 0
         self._anchor_count = 0
 
+    @property
+    def complete(self) -> bool:
+        return self._kind is None and not self.rawdata
+
     def handle_starttag(
         self,
         tag: str,
@@ -139,7 +143,7 @@ def normalize_label(raw: str) -> str | None:
     return text
 
 
-def parse_orginfo(value: object) -> OrgInfo | None:
+def parse_orginfo(value: object, *, require_complete: bool = False) -> OrgInfo | None:
     """Return the placement, or ``None`` for any malformed or ambiguous input."""
 
     try:
@@ -150,6 +154,8 @@ def parse_orginfo(value: object) -> OrgInfo | None:
         parser = _OrgInfoParser()
         try:
             parser.feed(value)
+            if require_complete and not parser.complete:
+                return None
             parser.close()
         except Exception:
             return None
