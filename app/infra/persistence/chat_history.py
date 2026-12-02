@@ -15,7 +15,10 @@ from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.infra.sdui.response_envelope_builder import sanitize_response_data
+from app.infra.sdui.response_envelope_builder import (
+    sanitize_display_text,
+    sanitize_response_data,
+)
 from app.ports.conversation_history import (
     ConversationHistoryError,
     ConversationListItem,
@@ -61,7 +64,7 @@ def _summary(row: RowMapping) -> ConversationSummary:
 
 
 def _sanitize_history_text(value: str) -> str:
-    return cast(str, sanitize_response_data(_CREDENTIAL_ASSIGNMENT.sub(r"\g<1>***", value)))
+    return cast(str, sanitize_display_text(_CREDENTIAL_ASSIGNMENT.sub(r"\g<1>***", value)))
 
 
 def _display_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -72,18 +75,21 @@ def _display_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def _display_envelope(envelope: ResponseEnvelope) -> dict[str, Any]:
-    fields: dict[str, Any] = sanitize_response_data(
-        envelope.model_dump(
-            mode="json",
-            include={
-                "status": True,
-                "message": True,
-                "ui": {"component_type", "title"},
-                "data": True,
-            },
-        )
+    raw = envelope.model_dump(
+        mode="json",
+        include={
+            "status": True,
+            "message": True,
+            "ui": {"component_type", "title"},
+            "data": True,
+        },
     )
-    fields["data"] = _display_data(fields["data"])
+    fields: dict[str, Any] = {
+        "status": sanitize_response_data(raw["status"]),
+        "message": sanitize_display_text(raw["message"]),
+        "ui": sanitize_response_data(raw["ui"]),
+        "data": _display_data(sanitize_response_data(raw["data"])),
+    }
     # A reply, a query input or a result cell may repeat a credential written in Chinese.
     return cast(dict[str, Any], _mask_assignments(fields))
 
