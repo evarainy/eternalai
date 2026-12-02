@@ -944,17 +944,20 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           }
         }
         const uncertain = isBrowserUnconfirmed(response, submission.requestId);
-        const result = uncertain ? unconfirmedSubmission() : projectResponse(response);
+        const projected = uncertain ? unconfirmedSubmission() : projectResponse(response);
+        const unconfirmedSuccess = uncertain
+          || (submission.owner !== null && projected.presentationKind === 'incompatible');
+        const result = unconfirmedSuccess ? unconfirmedSubmission() : projected;
         if (result.dFormCollection !== undefined
             && !/^sid_v1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(boundSessionId)) {
           throw new Error('collection_session_mismatch');
         }
         if (submission.owner !== null && submissionIsCurrent(submission)) {
           setPendingSubmission(null);
-          setRetrySubmission(uncertain ? submission : null);
+          setRetrySubmission(unconfirmedSuccess ? submission : null);
         }
         if (!submissionIsCurrent(submission)) return null;
-        if (!uncertain && result.presentationKind !== 'unconfirmed') {
+        if (!unconfirmedSuccess && result.presentationKind !== 'unconfirmed') {
           setCollection(result.dFormCollection === undefined ? null : {
             reference: result.dFormCollection, sessionId,
             serverSessionId: boundSessionId,

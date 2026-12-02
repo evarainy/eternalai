@@ -82,6 +82,7 @@ let readSkillSelection: ((generation: number) => SkillSelection | null) | null =
 const usePendingSkillSelection = create<{ pending: {
   generation: number;
   conversationGeneration: number;
+  sessionId: string | null;
   draft: string;
   selection: SkillSelection;
 } | null }>(() => ({ pending: null }));
@@ -357,8 +358,13 @@ function consumeSnapshot(scope: string | null, generation: number): void {
   removeStored();
   knownScope = scope === null ? null : { generation, scope };
   // Generations restart on a full reload, so only the account scope decides here.
-  if (snapshot === null || scope === null || snapshot.scope !== scope) return;
+  if (snapshot === null || scope === null || snapshot.scope !== scope) {
+    usePendingSkillSelection.setState({ pending: null });
+    return;
+  }
   const current = useAIDockStore.getState();
+  const previousGeneration = current.conversationGeneration;
+  const draftWasEmpty = current.draft.length === 0;
   const collection = storedCollection(snapshot.dock.collection);
   current.restoreSession({
     draft: snapshot.dock.draft,
@@ -374,10 +380,15 @@ function consumeSnapshot(scope: string | null, generation: number): void {
     draftAttachments: storedAttachments(snapshot.dock.draftAttachments),
     savedConversation: storedSavedConversation(snapshot.dock.savedConversation),
   });
-  const selection = storedSkillSelection(snapshot.dock.skillSelection, snapshot.dock.draft);
+  const restored = useAIDockStore.getState();
+  const sessionRestored = restored.conversationGeneration !== previousGeneration
+    && restored.sessionId === snapshot.dock.sessionId;
+  const selection = sessionRestored && draftWasEmpty && restored.draft === snapshot.dock.draft
+    ? storedSkillSelection(snapshot.dock.skillSelection, snapshot.dock.draft)
+    : null;
   usePendingSkillSelection.setState({ pending: selection === null ? null : {
-    generation, conversationGeneration: useAIDockStore.getState().conversationGeneration,
-    draft: snapshot.dock.draft, selection,
+    generation, conversationGeneration: restored.conversationGeneration,
+    sessionId: restored.sessionId, draft: snapshot.dock.draft, selection,
   } });
   useAIDockStore.setState({
     ...(current.mode === 'closed' && snapshot.dock.mode !== 'closed' ? {
@@ -426,6 +437,7 @@ export function useReauthSkillSelection(
     if (auth.status === 'authenticated' && auth.generation === generation
         && pending.generation === generation
         && dock.conversationGeneration === pending.conversationGeneration
+        && dock.sessionId === pending.sessionId
         && dock.draft === pending.draft) restore(pending.draft, pending.selection);
   }, [generation, pending, restore]);
 }
