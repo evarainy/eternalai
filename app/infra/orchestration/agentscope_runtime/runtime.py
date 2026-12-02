@@ -1292,8 +1292,12 @@ class AgentScopeRuntime:
                 turn.memory_owner = None
                 # Narrow this turn's own granted tools to its read groups; never rebuild.
                 catalog = read_only_catalog(catalog)
-            elif turn.user_skill.tools:
-                catalog, named = with_user_skill_tools(catalog, turn.user_skill.tools)
+            elif turn.user_skill.tools or turn.user_skill.invalid_count:
+                catalog, named = with_user_skill_tools(
+                    catalog,
+                    turn.user_skill.tools,
+                    invalid_count=turn.user_skill.invalid_count,
+                )
                 turn.user_skill.exposures = named
                 ledger.user_skill_tools = {
                     name: UserSkillExposure(
