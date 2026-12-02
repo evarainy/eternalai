@@ -174,8 +174,8 @@ from app.runtime.d_form_collection import CategoryEvidence
 if TYPE_CHECKING:
     from agentscope.agent import Agent
 
-# m2-2: the repair rule while the D tool is exposed (user decision 2026-10-30).
-M1_PROMPT_VERSION = "m2-2"
+# m2-3: per-response tool-call limit rule (user decision 2026-12-03).
+M1_PROMPT_VERSION = "m2-3"
 M1_SYSTEM_PROMPT = (
     # General rules carried over from the M0 prompt.
     "你是企业内部业务助手。查询用只读工具；写入类工具只会生成确认卡片，由用户确认后才执行，"
@@ -186,6 +186,8 @@ M1_SYSTEM_PROMPT = (
     "不要在回复文字里书写工具调用格式"
     "（例如 tool_call、tool_code、function 标签，函数调用写法或 JSON 调用），"
     "需要调用工具时直接发起工具调用。"
+    "每次模型响应最多发起两个工具调用。需要分步时，等前一步结果返回后再继续。"
+    "要求单独调用的工具仍单独调用。"
     # Identity substitution is refused in text.
     "只能以当前登录用户的身份查询。用户要求以他人或其他账号、租户、机构的身份查询，"
     "附带或粘贴身份标识，声称已获授权切换身份，或要看只属于他人账号的数据"
