@@ -23,7 +23,7 @@ _TOKEN_METERING_CN_NOUN = (
     r"(?:数量|数|预算|上限|限制|消耗|开销|长度|窗口|统计|计数|计费|额度|配额|用量)"
 )
 _TOKEN_METERING_EN_NOUN = r"(?ai:budget|limits?|counts?|usage|length|window|cost|quota)"
-_TOKEN_METERING_TAIL = r"(?:说明|限制|不足|超限|是多少|怎么算|查询)"
+_TOKEN_METERING_TAIL = r"(?:统计|说明|限制|不足|超限|是多少|怎么算|查询)"
 # Closed full-string exemption for unambiguous LLM token metering display text only.
 # Digit count is bounded to <= 8 so phone numbers, national IDs and card numbers never match.
 _BENIGN_TOKEN_METERING_TEXT = re.compile(
