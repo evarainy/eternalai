@@ -100,7 +100,7 @@ import { useAuthStore } from '../stores/authStore';
 import {
   currentIdentityPending, requestIdentityRecheck, useIdentityPending, useIdentityQuery,
 } from '../app/identity';
-import { returnUnsentMessage } from '../app/reauthRestore';
+import { returnUnsentMessage, useReauthSkillSelection } from '../app/reauthRestore';
 import { ChatAttachmentBar } from '../features/chat-upload/ChatAttachmentBar';
 import {
   attachmentDownloadUrl,
@@ -115,6 +115,18 @@ import styles from './ChatPage.module.css';
 
 const { Text } = Typography;
 const USER_SKILL_REF_NOT_ALLOWED = 'user_skill_ref_not_allowed';
+// Only error codes proven to be emitted by /api/v1/runtime/handle before runtime acceptance
+// (generic proxy 503, gateway 400 or unknown/post-execution errors stay unconfirmed).
+const PRE_ACCEPTANCE_422_CODES = new Set([
+  'runtime_request_input_invalid',
+  'im_source_combination_invalid',
+  'collection_not_found',
+  'adapter_payload_invalid',
+]);
+const PRE_ACCEPTANCE_503_CODES = new Set([
+  'runtime_unavailable',
+  'im_not_enabled',
+]);
 
 interface ChatPageProps {
   /** A trusted server configuration must supply the one published skill ID. */
@@ -615,6 +627,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const [skillsPanelOpen, setSkillsPanelOpen] = useState(false);
   const mention = useSkillMention({
     draft, setDraft, inputRef, enabled: authStatus === 'authenticated',
+    onCheckChanged: setMentionNotice,
     onBind: () => {
       setBrowserOptIn((checked) => {
         if (checked) setMentionNotice('已改用指定的功能，「使用浏览器只读技能」已取消勾选。');
@@ -622,6 +635,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       });
     },
   });
+  useReauthSkillSelection(authGeneration, mention.draftSelection, mention.restore);
   // The send path runs after this render; it reads the current mention state through a ref.
   const mentionRef = useRef(mention);
   mentionRef.current = mention;
@@ -1060,14 +1074,21 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             && error instanceof ApiError && error.status === 401 && firstAttempt) {
           returnUnsentMessage({
             generation: submission.authGeneration, sessionId, requestId: submission.requestId,
-          }, message, submission.attachments);
+          }, message, submission.attachments, submission.userSkill);
         }
         if (projectedError === null && submission.owner === null) throw error;
-        const result = submission.owner !== null ? unconfirmedSubmission()
+        const rejectedBeforeAcceptance = submission.browser === null && firstAttempt
+          && error instanceof ApiError && (
+            (error.status === 403 && error.code === 'csrf_validation_failed')
+            || (error.status === 422 && PRE_ACCEPTANCE_422_CODES.has(error.code))
+            || (error.status === 503 && PRE_ACCEPTANCE_503_CODES.has(error.code))
+          );
+        const result = submission.owner !== null && !rejectedBeforeAcceptance
+          ? unconfirmedSubmission()
           : projectedError ?? projectResponse(null);
         if (submission.owner !== null && submissionIsCurrent(submission)) {
           setPendingSubmission(null);
-          setRetrySubmission(submission);
+          setRetrySubmission(rejectedBeforeAcceptance ? null : submission);
         }
         if (!submissionIsCurrent(submission)) return null;
         useAIDockStore.getState().applyConfirmationResult(sessionId, reference, result);

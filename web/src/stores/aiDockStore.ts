@@ -286,6 +286,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       chatSheetOpen: true,
       confirmationResults: {},
       collection: null,
+      savedConversation: null,
     })),
   clearPageContext: (expectedSurfaceId) =>
     set((state) => {

@@ -65,7 +65,6 @@ interface Token {
 const MAX_CANDIDATES = 8;
 const TRIGGERS = new Set(['$', '＄']);
 const DIGIT = /^[\d.,]/;
-const STANDALONE_AMOUNT = /^[\d.,]+(?=[\s\p{P}]|$)/u;
 
 function norm(text: string): string {
   return text.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
@@ -177,18 +176,13 @@ function resolveTyped(message: string, items: readonly SkillListItem[]): Mention
   if (!TRIGGERS.has(message[0] ?? '')) return { kind: 'none' };
   const rest = message.slice(1);
   if (!rest.trim()) return { kind: 'none' };
-  const amount = STANDALONE_AMOUNT.test(rest.normalize('NFKC'));
   const folded = fold(rest);
   const usable = items.filter((item) => item.state === 'usable');
   const matches = usable.filter((item) => {
     const name = fold(item.name.trim());
     return folded.startsWith(name) && endsWord(folded[name.length]);
   });
-  if (matches.length === 0) {
-    if (amount) return { kind: 'none' };
-    const word = rest.split(/\s/)[0] ?? rest;
-    return { kind: 'blocked', reason: `没有找到名为「${word}」的可用功能，请从列表中选择。` };
-  }
+  if (matches.length === 0) return { kind: 'none' };
   const longest = Math.max(...matches.map((item) => fold(item.name.trim()).length));
   const top = matches.filter((item) => fold(item.name.trim()).length === longest);
   const same = usable.filter((item) => norm(item.name) === norm(top[0]!.name));
@@ -237,13 +231,14 @@ function typedAt(value: string, items: readonly SkillListItem[], from: number, t
     ? { kind: 'bind', found: { ...span, start, end, skillId } } : null;
 }
 
-export function useSkillMention({ draft, setDraft, inputRef, enabled, onBind }: {
+export function useSkillMention({ draft, setDraft, inputRef, enabled, onBind, onCheckChanged }: {
   draft: string;
   setDraft: (value: string) => void;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   enabled: boolean;
   /** Called when a flow is bound (to clear a conflicting browser-skill choice). */
   onBind?: () => void;
+  onCheckChanged?: (reason: string) => void;
 }) {
   const generation = useAuthStore((state) => state.generation);
   const queryClient = useQueryClient();
@@ -322,12 +317,17 @@ export function useSkillMention({ draft, setDraft, inputRef, enabled, onBind }: 
     }
     if (current !== null && current.start !== typed.found.start) return;
     setBinding({ ...typed.found, generation, typed: true });
+    return true;
   }, [generation]);
   useEffect(() => {
     const range = awaiting.current;
     if (!ready || range === null || composing.current) return;
-    bindTyped(draft, range.from, range.to, bindingRef.current);
-  }, [ready, items, draft, bindTyped]);
+    if (bindTyped(draft, range.from, range.to, bindingRef.current)
+        && checking.current === sendCheck.current) {
+      sendCheck.current += 1;
+      onCheckChanged?.(CHANGED);
+    }
+  }, [ready, items, draft, bindTyped, onCheckChanged]);
 
   const candidates = useMemo(() => (token === null ? [] : rank(usable, token.text)),
     [token, usable]);
@@ -461,6 +461,10 @@ export function useSkillMention({ draft, setDraft, inputRef, enabled, onBind }: 
       return true;
     }
     const modified = event.shiftKey || event.ctrlKey || event.altKey || event.metaKey;
+    if (event.key === 'Enter' && !modified && active === null && skills.isLoading) {
+      setToken(null);
+      return false;
+    }
     if ((event.key === 'Enter' && !modified) || (event.key === 'Tab' && active !== null)) {
       event.preventDefault();
       if (active !== null) select(active);
@@ -560,10 +564,14 @@ export function useSkillMention({ draft, setDraft, inputRef, enabled, onBind }: 
 
   const shown: SkillBinding | null = binding === null ? null
     : { skillId: binding.skillId, name: binding.name };
+  const draftSelection: SkillSelection | null = binding === null ? null : {
+    skillId: binding.skillId, name: binding.name, typed: binding.typed,
+    span: { name: binding.name, text: binding.text, start: binding.start, end: binding.end },
+  };
   return {
     open, candidates, active, select, insert, clear, reset, restore, sync, onKeyDown,
     composition, isComposing, binding: shown, needsCheck, resolveForSend, isChecking, voidCheck,
-    renamed,
+    renamed, draftSelection,
     loading: skills.isLoading, failed: skills.isError,
     setActiveId,
   };

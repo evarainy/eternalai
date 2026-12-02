@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
+import type { SkillSelection } from '../features/my-skills/useSkillMention';
 import { getReturnPath } from '../pages/loginNavigation';
 import { useAIDockStore } from '../stores/aiDockStore';
 import type {
@@ -34,6 +35,7 @@ type OpenDockMode = Exclude<AIDockMode, 'closed'>;
 
 interface DockSnapshot {
   draft: string;
+  skillSelection?: SkillSelection;
   pageContext?: PageContextDeclaration | null;
   mode: AIDockMode;
   lastOpenMode: OpenDockMode;
@@ -76,6 +78,13 @@ interface FormReader {
 
 let knownScope: { generation: number; scope: string } | null = null;
 const formReaders = new Map<string, FormReader>();
+let readSkillSelection: ((generation: number) => SkillSelection | null) | null = null;
+const usePendingSkillSelection = create<{ pending: {
+  generation: number;
+  conversationGeneration: number;
+  draft: string;
+  selection: SkillSelection;
+} | null }>(() => ({ pending: null }));
 // Restored forms wait here until their component is mounted and still untouched.
 const usePendingForms = create<{ forms: Record<string, unknown> }>(() => ({ forms: {} }));
 // Why the session ended in this tab; null until it ends, 'logged_out' for a deliberate logout.
@@ -137,14 +146,19 @@ function captureForReauth(
   }
   if (reason === 'auth' && next.status === 'authenticated') {
     notice = null;
+    usePendingSkillSelection.setState({ pending: null });
     return;
   }
   if (previous.status !== 'authenticated' || (reason !== 'auth' && reason !== 'pagehide')) return;
   if (reason === 'auth' && notice === null) notice = 'expired';
   const forms = captureForms();
-  if (reason === 'auth') usePendingForms.setState({ forms: {} });
+  if (reason === 'auth') {
+    usePendingForms.setState({ forms: {} });
+    usePendingSkillSelection.setState({ pending: null });
+  }
   if (knownScope === null || knownScope.generation !== previous.generation) return;
   const dock = useAIDockStore.getState();
+  const skillSelection = storedSkillSelection(readSkillSelection?.(previous.generation), dock.draft);
   writeStored({
     v: 1,
     scope: knownScope.scope,
@@ -152,6 +166,7 @@ function captureForReauth(
     path: getReturnPath({ from: `${window.location.pathname}${window.location.search}` }),
     dock: {
       draft: dock.draft,
+      ...(skillSelection === null ? {} : { skillSelection }),
       pageContext: dock.pageContextDeclaration ?? dock.restoredPageContext,
       mode: dock.mode,
       lastOpenMode: dock.lastOpenMode,
@@ -191,6 +206,7 @@ export function discardReauthSnapshot(reason: 'logged_out' | 'principal_changed'
   knownScope = null;
   notice = reason;
   usePendingForms.setState({ forms: {} });
+  usePendingSkillSelection.setState({ pending: null });
   removeStored();
 }
 
@@ -215,6 +231,7 @@ export function reauthLoginNotice(): string | null {
  */
 export function returnUnsentMessage(
   identity: UnsentIdentity, message: string, attachments: readonly ChatAttachment[] = [],
+  selection: SkillSelection | null = null,
 ): void {
   const snapshot = readStored();
   if (snapshot === null || snapshot.generation !== identity.generation
@@ -224,6 +241,13 @@ export function returnUnsentMessage(
     entry.role === 'user' && entry.requestId === identity.requestId);
   if (index === -1) return;
   const draft = snapshot.dock.draft;
+  const kept = storedSkillSelection(snapshot.dock.skillSelection, draft);
+  const offset = message.length + 1;
+  const skillSelection = storedSkillSelection(selection, message) ?? (
+    kept?.span == null ? undefined : {
+      ...kept, span: { ...kept.span, start: kept.span.start + offset, end: kept.span.end + offset },
+    }
+  );
   const waiting = storedAttachments(snapshot.dock.draftAttachments);
   const returned = attachments.filter((attachment) =>
     !waiting.some((kept) => kept.artifact_id === attachment.artifact_id));
@@ -232,11 +256,25 @@ export function returnUnsentMessage(
     dock: {
       ...snapshot.dock,
       draft: draft.length > 0 ? `${message}\n${draft}` : message,
+      skillSelection,
       transcript: snapshot.dock.transcript.filter((_, position) => position !== index),
       draftAttachments: [...returned, ...waiting].slice(0, MAX_DRAFT_ATTACHMENTS),
     },
     returned: [...snapshot.returned, identity.requestId],
   });
+}
+
+function storedSkillSelection(value: unknown, draft: string): SkillSelection | null {
+  if (!isRecord(value) || typeof value.skillId !== 'string' || value.skillId.length === 0
+      || typeof value.name !== 'string' || value.name.length === 0 || !isRecord(value.span)
+      || !(value.typed === undefined || typeof value.typed === 'boolean')) return null;
+  const { start, end, text } = value.span;
+  if (typeof start !== 'number' || !Number.isInteger(start) || start < 0
+      || typeof end !== 'number' || !Number.isInteger(end) || end <= start || end > draft.length
+      || typeof text !== 'string' || draft.slice(start, end) !== text
+      || value.span.name !== value.name) return null;
+  return { skillId: value.skillId, name: value.name, typed: value.typed,
+    span: { name: value.name, text, start, end } };
 }
 
 const MAX_DRAFT_ATTACHMENTS = 5;
@@ -336,6 +374,11 @@ function consumeSnapshot(scope: string | null, generation: number): void {
     draftAttachments: storedAttachments(snapshot.dock.draftAttachments),
     savedConversation: storedSavedConversation(snapshot.dock.savedConversation),
   });
+  const selection = storedSkillSelection(snapshot.dock.skillSelection, snapshot.dock.draft);
+  usePendingSkillSelection.setState({ pending: selection === null ? null : {
+    generation, conversationGeneration: useAIDockStore.getState().conversationGeneration,
+    draft: snapshot.dock.draft, selection,
+  } });
   useAIDockStore.setState({
     ...(current.mode === 'closed' && snapshot.dock.mode !== 'closed' ? {
       mode: snapshot.dock.mode === 'pinned' ? 'pinned' : 'drawer',
@@ -359,6 +402,32 @@ export function useReauthRestore(): void {
       ? data.restore_scope : null;
     consumeSnapshot(scope, generation);
   }, [status, generation, data]);
+}
+
+/** Capture the visible chat tag and restore it once to the same unsealed draft. */
+export function useReauthSkillSelection(
+  generation: number,
+  selection: SkillSelection | null,
+  restore: (draft: string, selection: SkillSelection) => void,
+): void {
+  const latest = useRef(selection);
+  latest.current = selection;
+  useEffect(() => {
+    const reader = (requested: number) => requested === generation ? latest.current : null;
+    readSkillSelection = reader;
+    return () => { if (readSkillSelection === reader) readSkillSelection = null; };
+  }, [generation]);
+  const pending = usePendingSkillSelection((state) => state.pending);
+  useEffect(() => {
+    if (pending === null || usePendingSkillSelection.getState().pending !== pending) return;
+    usePendingSkillSelection.setState({ pending: null });
+    const auth = useAuthStore.getState();
+    const dock = useAIDockStore.getState();
+    if (auth.status === 'authenticated' && auth.generation === generation
+        && pending.generation === generation
+        && dock.conversationGeneration === pending.conversationGeneration
+        && dock.draft === pending.draft) restore(pending.draft, pending.selection);
+  }, [generation, pending, restore]);
 }
 
 interface ReauthForm<T> {

@@ -111,7 +111,15 @@ export const requestWithResponse = async <T>(
     throw new ApiError(response.status, 'logout_unconfirmed', 'Logout was not confirmed.');
   }
   if (!response.ok) {
-    const errorBody: unknown = response.headers.get('content-type')?.includes('json') ? await response.json() : null;
+    let errorBody: unknown = null;
+    if (response.headers.get('content-type')?.includes('json')) {
+      try {
+        errorBody = await response.json();
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        // An unreadable error body still has the original HTTP status.
+      }
+    }
     if (isAdminErrorEnvelope(errorBody)) throw new ApiError(response.status, errorBody.detail.code, errorBody.detail.message);
     if (response.status === 409 && isSessionBusyBody(errorBody)) {
       throw new ApiError(409, RUNTIME_SESSION_BUSY_CODE, 'The previous message is still being handled.');
