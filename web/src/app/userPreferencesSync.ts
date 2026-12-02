@@ -155,9 +155,10 @@ export function startUserPreferencesSync(): void {
     const { status, generation } = useAuthStore.getState();
     const next = status === 'authenticated' ? generation : undefined;
     if (next === active) return;
-    stop?.();
+    const stopPrevious = stop;
     stop = undefined;
     active = next;
+    stopPrevious?.();
     if (next !== undefined) stop = startSession(next);
   };
   follow();

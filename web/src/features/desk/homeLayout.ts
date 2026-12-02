@@ -131,8 +131,14 @@ export const useHomeLayoutStore = create<HomeLayoutState>()(
 );
 
 subscribeCloseHomeCustomizing(() => {
-  if (useHomeLayoutStore.getState().customizing) {
+  if (!useHomeLayoutStore.getState().customizing) return;
+  try {
     useHomeLayoutStore.setState({ customizing: false });
+  } catch (error) {
+    // Zustand `persist` writes `columns` to localStorage after updating in-memory state.
+    // Once `customizing` is cleared in memory, ignore storage write failures (e.g.
+    // QuotaExceededError) so identity switches and sync teardown are never interrupted.
+    if (useHomeLayoutStore.getState().customizing) throw error;
   }
 });
 
