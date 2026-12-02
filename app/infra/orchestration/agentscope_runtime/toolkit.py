@@ -85,6 +85,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     current_tool_call_id,
 )
 from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
+    PROPOSE_USER_SKILL,
     ProposeUserSkill,
     SavedFlowTool,
     UserSkillTurn,
@@ -113,7 +114,7 @@ ASK_USER = "ask_user"
 EXPORT_OA_PENDING_REPORT = "export_oa_pending_report"
 PROPOSE_SHEET_FILL = "propose_sheet_fill"
 CONTROL_TOOLS = frozenset(
-    {REPORT_UNSUPPORTED, ASK_USER, EXPORT_OA_PENDING_REPORT, PROPOSE_SHEET_FILL}
+    {REPORT_UNSUPPORTED, ASK_USER, EXPORT_OA_PENDING_REPORT, PROPOSE_SHEET_FILL, PROPOSE_USER_SKILL}
 )
 SHEET_FILL_MAX_ATTEMPTS = 3
 RESET_TOOLS = "reset_tools"
@@ -140,6 +141,7 @@ DISCOVERY_CODES = frozenset(
         "write_proposal_conflict",
         # A rejected sheet fill proposal: the model may correct it and call again.
         "sheet_fill_proposal_rejected",
+        "user_skill_proposal_rejected",
     }
 )
 _RESET_COUNT_KEY = "eternalai_reset_count"

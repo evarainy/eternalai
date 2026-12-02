@@ -42,6 +42,7 @@ from app.infra.orchestration.agentscope_runtime.catalog import (
     with_browser_tool,
 )
 from app.infra.orchestration.agentscope_runtime.ledger import BrowserSettled, TurnLedger
+from app.infra.orchestration.agentscope_runtime.personal_memory import _schema_unsupported
 from app.knowledge.capability_selection import canonical_json, capability_fingerprint
 from app.memory import SessionMemoryKey
 from app.ports.agent_orchestration import AgentOrchestrationPort, AgentResponseContext
@@ -180,8 +181,10 @@ async def _json_call(
     prompt: str,
     data: dict[str, Any],
     schema: dict[str, Any],
+    *,
+    allow_json_object_fallback: bool = False,
 ) -> dict[str, Any] | None:
-    """One JSON-schema constrained model call; None when it fails or is not an object."""
+    """Request a JSON object with schema constraints when supported and required."""
 
     started = monotonic()
     response_format = {
@@ -191,16 +194,19 @@ async def _json_call(
     result: dict[str, Any] | None = None
     outcome = "invalid"
     try:
-        response = await model(
-            [
-                SystemMsg(name="system", content=prompt),
-                UserMsg(
-                    name="user",
-                    content=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
-                ),
-            ],
-            response_format=response_format,
-        )
+        messages = [
+            SystemMsg(name="system", content=prompt),
+            UserMsg(
+                name="user",
+                content=json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+            ),
+        ]
+        try:
+            response = await model(messages, response_format=response_format)
+        except openai.BadRequestError as error:
+            if not allow_json_object_fallback or not _schema_unsupported(error):
+                raise
+            response = await model(messages, response_format={"type": "json_object"})
         assert isinstance(response, ChatResponse)
         text = "".join(block.text for block in response.content if isinstance(block, TextBlock))
         value = json.loads(text)
@@ -228,10 +234,18 @@ async def extract_position(model: ChatModelBase, message: str) -> dict[str, str]
             "properties": {"position": {"type": "string"}},
             "additionalProperties": False,
         },
+        allow_json_object_fallback=True,
     )
-    if (result is None or not set(result) <= {"position"}
-            or any(type(value) is not str or value not in message for value in result.values())):
+    if (
+        result is None
+        or not set(result) <= {"position"}
+        or any(type(value) is not str for value in result.values())
+    ):
         return None
+    position = result.get("position")
+    if position is not None and (not position.strip() or position not in message):
+        # Drop an unverified rewrite on the first turn so collection asks only for position.
+        return {}
     return result
 
 
@@ -255,6 +269,7 @@ async def extract_reply_fields(
             "properties": {name: {"type": "string"} for name in names},
             "additionalProperties": False,
         },
+        allow_json_object_fallback=True,
     )
     if (
         result is None
