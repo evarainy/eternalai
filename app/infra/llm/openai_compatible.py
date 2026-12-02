@@ -300,11 +300,14 @@ class OpenAICompatibleLLMProvider:
                 )
             return completion
         except HTTPError as exc:
+            provider_error = _safe_provider_error_headers(exc)
             error_code = _error_code_for_http_status(exc.code)
+            if exc.code in {400, 413, 422} and provider_error[1] == "context_length_exceeded":
+                error_code = "context_length_exceeded"
             _record_failure(
                 "http_status", status=exc.code, error_code=error_code,
                 started=started, facts=facts,
-                provider_error=_safe_provider_error_headers(exc),
+                provider_error=provider_error,
             )
             return _failure(error_code)
         except (TimeoutError, socket.timeout):
