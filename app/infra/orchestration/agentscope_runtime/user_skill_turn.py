@@ -61,6 +61,7 @@ class UserSkillTurn:
     # Tool name -> flow, filled once the catalog registered the tools.
     exposures: dict[str, UserSkillTool] = field(default_factory=dict)
     proposal_attempts: int = 0
+    invalid_count: int = 0
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -88,21 +89,32 @@ async def prepare_user_skill_turn(
         turn.takeover = await service.take_takeover(turn.key, turn.owner)
         if turn.takeover is not None:
             return turn
+        usable_versions = await service.usable(turn.owner)
         tools: list[UserSkillTool] = []
-        for version in await service.usable(turn.owner):
-            definition = UserSkillDefinition.model_validate(version.payload.definition)
-            tools.append(UserSkillTool(
-                skill_id=version.skill_id, version=version.current_version,
-                digest_hex=definition_digest(definition).hex(), name=version.display_name,
-                purpose=version.payload.purpose, input_schema=params_schema(definition),
-            ))
-        turn.usable_count = len(tools)
+        invalid_count = 0
+        for version in usable_versions:
+            try:
+                definition = UserSkillDefinition.model_validate(version.payload.definition)
+                tools.append(UserSkillTool(
+                    skill_id=version.skill_id, version=version.current_version,
+                    digest_hex=definition_digest(definition).hex(), name=version.display_name,
+                    purpose=version.payload.purpose, input_schema=params_schema(definition),
+                ))
+            except Exception as exc:
+                invalid_count += 1
+                _LOGGER.info("user_skill.definition_invalid error=%s", type(exc).__name__)
+                continue
+        turn.usable_count = len(usable_versions)
         turn.tools = tools
-        if await service.has_records(turn.key):
-            turn.summary = await service.summary(turn.key, [message])
+        turn.invalid_count = invalid_count
+        try:
+            if await service.has_records(turn.key):
+                turn.summary = await service.summary(turn.key, [message])
+        except Exception as exc:
+            _LOGGER.info("user_skill.summary_prepare_failed error=%s", type(exc).__name__)
         _LOGGER.info(
-            "user_skill.turn_prepared usable=%d records=%s",
-            turn.usable_count, turn.summary is not None,
+            "user_skill.turn_prepared usable=%d invalid=%d records=%s",
+            len(turn.tools), turn.invalid_count, turn.summary is not None,
         )
     except Exception as exc:
         _LOGGER.info("user_skill.turn_prepare_failed error=%s", type(exc).__name__)
