@@ -11,5 +11,40 @@ _CREDENTIAL_MARKER = re.compile(
 )
 
 
+_H = r"[ \t\u00a0\u3000]"
+_TOKEN_PREFIX = (
+    r"(?:模型|大模型|本轮|本次|单次|当前|系统|输入|输出|上下文|回复|回答|"
+    r"最大|最多|约|共|已|支持|消耗|使用|限制|设置|保留)"
+)
+_TOKEN_NUMERIC_SUFFIX = (
+    r"(?:的?(?:输出|输入|上下文)?(?:预算|上限|限制|额度|配额|消耗|开销|长度|窗口|用量|计数|计费))"
+)
+_TOKEN_METERING_CN_NOUN = (
+    r"(?:数量|数|预算|上限|限制|消耗|开销|长度|窗口|统计|计数|计费|额度|配额|用量)"
+)
+_TOKEN_METERING_EN_NOUN = r"(?ai:budget|limits?|counts?|usage|length|window|cost|quota)"
+_TOKEN_METERING_TAIL = r"(?:说明|限制|不足|超限|是多少|怎么算|查询)"
+# Closed full-string exemption for unambiguous LLM token metering display text only.
+# Digit count is bounded to <= 8 so phone numbers, national IDs and card numbers never match.
+_BENIGN_TOKEN_METERING_TEXT = re.compile(
+    rf"\A{_H}*"
+    rf"(?:{_TOKEN_PREFIX}{_H}*){{0,3}}"
+    rf"(?:"
+    rf"[0-9]{{1,8}}(?:\.[0-9]{{1,2}})?[kKmM]?{_H}*(?ai:tokens?)"
+    rf"(?:{_H}*{_TOKEN_NUMERIC_SUFFIX})?"
+    rf"|(?ai:tokens?)(?:{_H}*{_TOKEN_METERING_CN_NOUN}|{_H}+{_TOKEN_METERING_EN_NOUN})"
+    rf"(?:{_H}*{_TOKEN_METERING_TAIL})?"
+    rf")"
+    rf"{_H}*[。.!！?？]?{_H}*\Z"
+)
+
+
 def has_credential_marker(value: str) -> bool:
     return bool(_CREDENTIAL_MARKER.search(value))
+
+
+def has_display_text_credential_marker(value: str) -> bool:
+    """Credential marker check for user-facing display text (never keys or structured fields)."""
+    if _BENIGN_TOKEN_METERING_TEXT.fullmatch(value) is not None:
+        return False
+    return has_credential_marker(value)

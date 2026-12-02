@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.infra.sdui.credential_markers import has_credential_marker
+from app.infra.sdui.credential_markers import (
+    has_credential_marker,
+    has_display_text_credential_marker,
+)
 from app.ports.response_envelope import (
     BindingRequiredCard,
     ConfirmCard,
@@ -365,8 +368,8 @@ def _sanitize_envelope_fields(
     trace_summary: str | None,
 ) -> dict[str, Any]:
     return {
-        "message": _sanitize_value(message),
-        "fallback_text": _sanitize_value(fallback_text),
+        "message": sanitize_display_text(message),
+        "fallback_text": sanitize_display_text(fallback_text),
         "data": _sanitize_value(data),
         "trace_summary": _sanitize_value(trace_summary),
     }
@@ -376,6 +379,15 @@ def _sanitize_ui_fields(ui_fields: dict[str, Any]) -> dict[str, Any]:
     sanitized_fields = dict(ui_fields)
     sanitized_fields["payload"] = _sanitize_value(sanitized_fields.get("payload", {}))
     return sanitized_fields
+
+
+def sanitize_display_text(value: Any) -> Any:
+    """Sanitize user-facing display text while keeping narrow token-metering terms readable."""
+    if isinstance(value, str):
+        if has_display_text_credential_marker(value):
+            return REDACTED_TEXT
+        return value
+    return _sanitize_value(value)
 
 
 def _sanitize_value(value: Any) -> Any:
