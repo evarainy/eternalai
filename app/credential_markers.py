@@ -24,18 +24,20 @@ _TOKEN_METERING_CN_NOUN = (
 )
 _TOKEN_METERING_EN_NOUN = r"(?ai:budget|limits?|counts?|usage|length|window|cost|quota)"
 _TOKEN_METERING_TAIL = r"(?:统计|说明|限制|不足|超限|是多少|怎么算|查询)"
+_TOKEN_NUMBER = r"(?:[0-9]{1,6}\.[0-9]{1,2}|[0-9]{7}\.[0-9]|[0-9]{1,8})"
 # Closed full-string exemption for unambiguous LLM token metering display text only.
-# Digit count is bounded to <= 8 so phone numbers, national IDs and card numbers never match.
+# Total ASCII digits are bounded to <= 8 (including decimals) so phone numbers, national IDs
+# and card numbers never match; possessive whitespace quantifiers prevent backtracking.
 _BENIGN_TOKEN_METERING_TEXT = re.compile(
-    rf"\A{_H}*"
-    rf"(?:{_TOKEN_PREFIX}{_H}*){{0,3}}"
+    rf"\A{_H}*+"
+    rf"(?:{_TOKEN_PREFIX}{_H}*+){{0,3}}"
     rf"(?:"
-    rf"[0-9]{{1,8}}(?:\.[0-9]{{1,2}})?[kKmM]?{_H}*(?ai:tokens?)"
-    rf"(?:{_H}*{_TOKEN_NUMERIC_SUFFIX})?"
-    rf"|(?ai:tokens?)(?:{_H}*{_TOKEN_METERING_CN_NOUN}|{_H}+{_TOKEN_METERING_EN_NOUN})"
-    rf"(?:{_H}*{_TOKEN_METERING_TAIL})?"
+    rf"{_TOKEN_NUMBER}[kKmM]?{_H}*+(?ai:tokens?)"
+    rf"(?:{_H}*+{_TOKEN_NUMERIC_SUFFIX})?"
+    rf"|(?ai:tokens?)(?:{_H}*+{_TOKEN_METERING_CN_NOUN}|{_H}++{_TOKEN_METERING_EN_NOUN})"
+    rf"(?:{_H}*+{_TOKEN_METERING_TAIL})?"
     rf")"
-    rf"{_H}*[。.!！?？]?{_H}*\Z"
+    rf"{_H}*+(?:[。.!！?？]{_H}*+)?\Z"
 )
 
 
