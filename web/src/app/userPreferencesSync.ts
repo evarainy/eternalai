@@ -101,8 +101,8 @@ function startSession(generation: number): () => void {
   });
   unsubscribe = offInitialAppearance;
 
-  void Promise.all([loadStores(), readMeApiV1MeGet(), getUserPreferences()]).then(
-    ([modules, identity, document]) => {
+  void Promise.all([loadStores(), readMeApiV1MeGet(), getUserPreferences()])
+    .then(([modules, identity, document]) => {
       offInitialAppearance();
       if (!current()) return;
       const [appearance, layout] = modules;
@@ -129,14 +129,13 @@ function startSession(generation: number): () => void {
         offLayout();
       };
       if (JSON.stringify(snapshot(modules)) !== saved) schedule();
-    },
-    () => {
+    })
+    .catch(() => {
       offInitialAppearance();
       if (!current()) return;
       endHomeLayoutSync(generation);
       void message.warning('外观和首页摆法暂时没能从服务器读取，这次的修改不会保存。');
-    },
-  );
+    });
 
   return () => {
     live = false;
