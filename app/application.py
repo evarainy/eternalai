@@ -556,9 +556,7 @@ def create_production_app(
             PostgreSQLBrowserIntentHandoff(components.browser_session_factory),
             browser_vertical.submission,
             registration=registered,
-            configured_d_form_model=(
-                resolved_settings.llm_model if registered.effect == "fill_stop" else None
-            ),
+            configured_d_form_model=resolved_settings.llm_model,
             d_form_category_options=(
                 d_form_category_options if registered.effect == "fill_stop" else None
             ),
