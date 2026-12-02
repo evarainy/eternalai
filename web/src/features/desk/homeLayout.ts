@@ -1,5 +1,9 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import {
+  isHomeLayoutSyncPending,
+  subscribeCloseHomeCustomizing,
+} from '../../app/preferencesSyncBridge';
 
 /**
  * 首页的摆法：每一列有哪些卡片、各是什么大小。每个人可以自己增删、排列、改大小。
@@ -76,9 +80,13 @@ export const useHomeLayoutStore = create<HomeLayoutState>()(
     (set) => ({
       columns: DEFAULT_COLUMNS,
       customizing: false,
-      startCustomizing: () => set({ customizing: true }),
+      startCustomizing: () => {
+        if (isHomeLayoutSyncPending()) return;
+        set({ customizing: true });
+      },
       finishCustomizing: () => set({ customizing: false }),
-      place: (id, column, index, size) =>
+      place: (id, column, index, size) => {
+        if (isHomeLayoutSyncPending()) return;
         set((state) => {
           const current = state.columns.flat().find((slot) => slot.id === id);
           const from = state.columns.findIndex((slots) => slots.some((slot) => slot.id === id));
@@ -93,14 +101,23 @@ export const useHomeLayoutStore = create<HomeLayoutState>()(
             size: size ?? current?.size ?? 'M',
           });
           return { columns: next };
-        }),
-      resize: (id, size) =>
+        });
+      },
+      resize: (id, size) => {
+        if (isHomeLayoutSyncPending()) return;
         set((state) => ({
           columns: state.columns.map((column) =>
             column.map((slot) => (slot.id === id ? { ...slot, size } : slot))),
-        })),
-      remove: (id) => set((state) => ({ columns: without(state.columns, id) })),
-      reset: () => set({ columns: DEFAULT_COLUMNS }),
+        }));
+      },
+      remove: (id) => {
+        if (isHomeLayoutSyncPending()) return;
+        set((state) => ({ columns: without(state.columns, id) }));
+      },
+      reset: () => {
+        if (isHomeLayoutSyncPending()) return;
+        set({ columns: DEFAULT_COLUMNS });
+      },
     }),
     {
       name: HOME_LAYOUT_STORAGE_KEY,
@@ -113,6 +130,12 @@ export const useHomeLayoutStore = create<HomeLayoutState>()(
   ),
 );
 
+subscribeCloseHomeCustomizing(() => {
+  if (useHomeLayoutStore.getState().customizing) {
+    useHomeLayoutStore.setState({ customizing: false });
+  }
+});
+
 /** 采用服务器上本人的摆法（`{ columns }`）；没有记录或认不得就是默认摆法。 */
 export function adoptHomeLayout(value: unknown): void {
   const columns = value !== null && typeof value === 'object'
@@ -121,7 +144,9 @@ export function adoptHomeLayout(value: unknown): void {
   useHomeLayoutStore.setState({ columns: columns ?? DEFAULT_COLUMNS });
 }
 
-/** 给外壳的设置菜单用：进入自定义首页。 */
-export function startCustomizingHome(): void {
+/** 给外壳的设置菜单用：进入自定义首页；首读尚未完成时返回 false。 */
+export function startCustomizingHome(): boolean {
+  if (isHomeLayoutSyncPending()) return false;
   useHomeLayoutStore.getState().startCustomizing();
+  return true;
 }

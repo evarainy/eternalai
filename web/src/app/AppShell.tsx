@@ -1,9 +1,14 @@
 import { normalizeSearchQuery } from '../shared/query/workObjectSearchNormalization';
-import { lazy, useEffect, useRef, useState } from 'react';
+import { lazy, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import AntApp from 'antd/es/app';
+import message from 'antd/es/message';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { startCustomizingHome } from '../features/desk/homeLayout';
+import {
+  isHomeLayoutSyncPending,
+  subscribeHomeLayoutSync,
+} from './preferencesSyncBridge';
 import { leaderRosterQueryKey, readLeaderRoster } from '../features/leader-roster/leaderRosterApi';
 import { getBindingApiV1CredentialBindingsTargetSystemGet as getBinding } from '../generated/credential-bindings/credential-bindings';
 import type { CredentialBindingView } from '../generated/credential-bindings/credential-bindings.schemas';
@@ -260,6 +265,11 @@ export function AppShell() {
   const setSize = useAppearanceStore((state) => state.setSize);
   const setClock = useAppearanceStore((state) => state.setClock);
   const setFx = useAppearanceStore((state) => state.setFx);
+  const homeLayoutSyncPending = useSyncExternalStore(
+    subscribeHomeLayoutSync,
+    isHomeLayoutSyncPending,
+    () => false,
+  );
   const [openPanel, setOpenPanel] = useState<ShellPanel | null>(null);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const [hasOpenedDock, setHasOpenedDock] = useState(
@@ -571,15 +581,18 @@ export function AppShell() {
                 className={styles.menuRow}
                 data-testid="user-menu-customize-home"
                 onClick={() => {
+                  if (!startCustomizingHome()) {
+                    void message.info('正在读取您的首页摆法，请稍候');
+                    return;
+                  }
                   setOpenPanel(null);
-                  startCustomizingHome();
                   navigate(AI_ASSISTANT_PATH);
                 }}
                 type="button"
               >
                 <Icon name="grid" size={18} />
                 <span>自定义首页</span>
-                <em>增删、排列卡片</em>
+                <em>{homeLayoutSyncPending ? '正在读取您的首页摆法，请稍候' : '增删、排列卡片'}</em>
               </button>
               <div className={styles.option}>
                 <Icon name="droplet" size={18} />

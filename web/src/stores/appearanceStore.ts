@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { notifyAppearanceEdit } from '../app/preferencesSyncBridge';
 import {
   CLOCK_STYLES,
   DEFAULT_FONT_SIZE,
@@ -61,14 +62,29 @@ function parseAppearance(value: unknown): AppearanceChoices {
  */
 export const useAppearanceStore = create<AppearanceState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       ...DEFAULTS,
-      setSkin: (skin) => set({ skin }),
-      setSize: (size) => set({ size }),
-      setClock: (clock) => set({ clock }),
-      toggleClock: () =>
-        set((state) => ({ clock: state.clock === 'digit' ? 'dial' : 'digit' })),
-      setFx: (fx) => set({ fx }),
+      setSkin: (skin) => {
+        set({ skin });
+        notifyAppearanceEdit({ skin });
+      },
+      setSize: (size) => {
+        set({ size });
+        notifyAppearanceEdit({ size });
+      },
+      setClock: (clock) => {
+        set({ clock });
+        notifyAppearanceEdit({ clock });
+      },
+      toggleClock: () => {
+        const clock: ClockStyle = get().clock === 'digit' ? 'dial' : 'digit';
+        set({ clock });
+        notifyAppearanceEdit({ clock });
+      },
+      setFx: (fx) => {
+        set({ fx });
+        notifyAppearanceEdit({ fx });
+      },
     }),
     {
       name: APPEARANCE_STORAGE_KEY,
