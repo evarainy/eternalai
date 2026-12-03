@@ -10,6 +10,26 @@ interface AdminErrorEnvelope {
 /** The runtime's session-busy 409 carries only a code in `detail`, never a message. */
 export const RUNTIME_SESSION_BUSY_CODE = 'runtime_session_busy';
 export const MEMORY_INPUT_INVALID_CODE = 'memory_input_invalid';
+/** Code-only protocol errors returned by `POST /api/v1/runtime/handle`. */
+const RUNTIME_CODE_ONLY_422_CODES = new Set([
+  'runtime_request_input_invalid',
+  'im_source_combination_invalid',
+  'collection_not_found',
+  'adapter_payload_invalid',
+]);
+const RUNTIME_CODE_ONLY_503_CODES = new Set(['im_not_enabled']);
+const D_FORM_COLLECTION_409_CODES = new Set([
+  'collection_expired',
+  'collection_version_conflict',
+  'collection_consumed',
+  'collection_request_conflict',
+  'collection_limit_reached',
+]);
+
+export function isDFormCollectionError(status: number, code: string): boolean {
+  return (status === 404 && code === 'collection_not_found')
+    || (status === 409 && D_FORM_COLLECTION_409_CODES.has(code));
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -41,6 +61,18 @@ function isSessionBusyBody(value: unknown): boolean {
   const detail = value.detail;
   return typeof detail === 'object' && detail !== null && 'code' in detail
     && detail.code === RUNTIME_SESSION_BUSY_CODE;
+}
+
+function runtimeHandleCodeOnlyError(status: number, value: unknown): string | null {
+  if (typeof value !== 'object' || value === null || !('detail' in value)) return null;
+  const detail = value.detail;
+  if (typeof detail !== 'object' || detail === null || !('code' in detail) || typeof detail.code !== 'string') {
+    return null;
+  }
+  if (status === 422 && RUNTIME_CODE_ONLY_422_CODES.has(detail.code)) return detail.code;
+  if (status === 503 && RUNTIME_CODE_ONLY_503_CODES.has(detail.code)) return detail.code;
+  if (isDFormCollectionError(status, detail.code)) return detail.code;
+  return null;
 }
 
 function isAdminErrorEnvelope(value: unknown): value is AdminErrorEnvelope {
@@ -118,6 +150,11 @@ export const requestWithResponse = async <T>(
     }
     const reason = response.status === 422 ? memoryInputReason(errorBody) : null;
     if (reason !== null) throw new ApiError(422, MEMORY_INPUT_INVALID_CODE, 'Memory input was rejected.', reason);
+    const isRuntimeHandle = method.toUpperCase() === 'POST' && url === '/api/v1/runtime/handle';
+    const runtimeCode = isRuntimeHandle ? runtimeHandleCodeOnlyError(response.status, errorBody) : null;
+    if (runtimeCode !== null) {
+      throw new ApiError(response.status, runtimeCode, `HTTP ${response.status}: ${response.statusText}`);
+    }
     throw new ApiError(response.status, `http_${response.status}`, `HTTP ${response.status}: ${response.statusText}`);
   }
   const binary = responseType === 'blob';
