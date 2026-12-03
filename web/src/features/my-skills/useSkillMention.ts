@@ -278,7 +278,10 @@ export function useSkillMention({ draft, setDraft, inputRef, enabled, onBind, on
   const refreshList = () => {
     void queryClient.invalidateQueries({ queryKey: ['my-skills', generation] });
   };
+  const lastGeneration = useRef(generation);
   useEffect(() => {
+    if (lastGeneration.current === generation) return;
+    lastGeneration.current = generation;
     setBinding(null);
     setToken(null);
     awaiting.current = null;

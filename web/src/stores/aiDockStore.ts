@@ -354,6 +354,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           state.draft.length > 0
         ) {
           return {
+            conversationGeneration: state.conversationGeneration + 1,
             contextNotice: '页面上下文已重新建立；已默认开始新的临时对话。',
             draft: '',
             draftAttachments: [],
@@ -362,12 +363,14 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             transcript: [],
             confirmationResults: {},
             collection: null,
+            savedConversation: null,
           };
         }
         return { contextNotice: null, pageContextDeclaration: next };
       }
       if (authorityScopeChanged(previous, next)) {
         return {
+          conversationGeneration: state.conversationGeneration + 1,
           contextNotice: '权限或数据范围已切换；已默认开始新的临时对话。',
           draft: '',
           draftAttachments: [],
@@ -377,10 +380,12 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           transcript: [],
           confirmationResults: {},
           collection: null,
+          savedConversation: null,
         };
       }
       if (pageBindingChanged(previous, next)) {
         return {
+          conversationGeneration: state.conversationGeneration + 1,
           contextNotice: '页面对象或筛选已切换；已默认开始新的临时对话。',
           draft: '',
           draftAttachments: [],
@@ -390,6 +395,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           transcript: [],
           confirmationResults: {},
           collection: null,
+          savedConversation: null,
         };
       }
       return { pageContextDeclaration: next, restoredPageContext: null };
