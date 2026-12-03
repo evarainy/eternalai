@@ -10,7 +10,7 @@ interface AdminErrorEnvelope {
 /** The runtime's session-busy 409 carries only a code in `detail`, never a message. */
 export const RUNTIME_SESSION_BUSY_CODE = 'runtime_session_busy';
 export const MEMORY_INPUT_INVALID_CODE = 'memory_input_invalid';
-/** Code-only pre-acceptance protocol errors returned by `/api/v1/runtime/handle`. */
+/** Code-only protocol errors returned by `POST /api/v1/runtime/handle`. */
 const RUNTIME_CODE_ONLY_422_CODES = new Set([
   'runtime_request_input_invalid',
   'im_source_combination_invalid',
@@ -18,6 +18,18 @@ const RUNTIME_CODE_ONLY_422_CODES = new Set([
   'adapter_payload_invalid',
 ]);
 const RUNTIME_CODE_ONLY_503_CODES = new Set(['im_not_enabled']);
+const D_FORM_COLLECTION_409_CODES = new Set([
+  'collection_expired',
+  'collection_version_conflict',
+  'collection_consumed',
+  'collection_request_conflict',
+  'collection_limit_reached',
+]);
+
+export function isDFormCollectionError(status: number, code: string): boolean {
+  return (status === 404 && code === 'collection_not_found')
+    || (status === 409 && D_FORM_COLLECTION_409_CODES.has(code));
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -51,7 +63,7 @@ function isSessionBusyBody(value: unknown): boolean {
     && detail.code === RUNTIME_SESSION_BUSY_CODE;
 }
 
-function runtimeCodeOnlyError(status: number, value: unknown): string | null {
+function runtimeHandleCodeOnlyError(status: number, value: unknown): string | null {
   if (typeof value !== 'object' || value === null || !('detail' in value)) return null;
   const detail = value.detail;
   if (typeof detail !== 'object' || detail === null || !('code' in detail) || typeof detail.code !== 'string') {
@@ -59,6 +71,7 @@ function runtimeCodeOnlyError(status: number, value: unknown): string | null {
   }
   if (status === 422 && RUNTIME_CODE_ONLY_422_CODES.has(detail.code)) return detail.code;
   if (status === 503 && RUNTIME_CODE_ONLY_503_CODES.has(detail.code)) return detail.code;
+  if (isDFormCollectionError(status, detail.code)) return detail.code;
   return null;
 }
 
@@ -130,22 +143,15 @@ export const requestWithResponse = async <T>(
     throw new ApiError(response.status, 'logout_unconfirmed', 'Logout was not confirmed.');
   }
   if (!response.ok) {
-    let errorBody: unknown = null;
-    if (response.headers.get('content-type')?.includes('json')) {
-      try {
-        errorBody = await response.json();
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
-        // An unreadable error body still has the original HTTP status.
-      }
-    }
+    const errorBody: unknown = response.headers.get('content-type')?.includes('json') ? await response.json() : null;
     if (isAdminErrorEnvelope(errorBody)) throw new ApiError(response.status, errorBody.detail.code, errorBody.detail.message);
     if (response.status === 409 && isSessionBusyBody(errorBody)) {
       throw new ApiError(409, RUNTIME_SESSION_BUSY_CODE, 'The previous message is still being handled.');
     }
     const reason = response.status === 422 ? memoryInputReason(errorBody) : null;
     if (reason !== null) throw new ApiError(422, MEMORY_INPUT_INVALID_CODE, 'Memory input was rejected.', reason);
-    const runtimeCode = runtimeCodeOnlyError(response.status, errorBody);
+    const isRuntimeHandle = method.toUpperCase() === 'POST' && url === '/api/v1/runtime/handle';
+    const runtimeCode = isRuntimeHandle ? runtimeHandleCodeOnlyError(response.status, errorBody) : null;
     if (runtimeCode !== null) {
       throw new ApiError(response.status, runtimeCode, `HTTP ${response.status}: ${response.statusText}`);
     }

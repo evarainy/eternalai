@@ -11,7 +11,7 @@ import { Desk, HomeCustomizeBar } from '../features/desk/Desk';
 import { useHomeLayoutStore } from '../features/desk/homeLayout';
 import { DeliveryComposerButton } from '../features/messages/DeliveryComposer';
 import { Icon } from '../shared/ui/Icon';
-import { ApiError } from '../api/mutator';
+import { ApiError, isDFormCollectionError } from '../api/mutator';
 import {
   incompatibleResponse,
   projectHistoryReply,
@@ -1053,7 +1053,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           return notice;
         }
         if (submission.collection !== null && error instanceof ApiError
-            && (error.status === 404 || error.status === 409)) {
+            && isDFormCollectionError(error.status, error.code)) {
           // The backend refused the reference itself (gone/expired or a newer version):
           // stop continuing it; never resend the reply as a new request.
           if (submission.owner !== null && submissionIsCurrent(submission)) {
