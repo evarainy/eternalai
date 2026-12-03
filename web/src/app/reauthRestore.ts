@@ -80,6 +80,7 @@ let knownScope: { generation: number; scope: string } | null = null;
 const formReaders = new Map<string, FormReader>();
 let readSkillSelection: ((generation: number) => SkillSelection | null) | null = null;
 const usePendingSkillSelection = create<{ pending: {
+  scope: string;
   generation: number;
   conversationGeneration: number;
   sessionId: string | null;
@@ -153,13 +154,24 @@ function captureForReauth(
   if (previous.status !== 'authenticated' || (reason !== 'auth' && reason !== 'pagehide')) return;
   if (reason === 'auth' && notice === null) notice = 'expired';
   const forms = captureForms();
+  const pendingSelection = usePendingSkillSelection.getState().pending;
   if (reason === 'auth') {
     usePendingForms.setState({ forms: {} });
     usePendingSkillSelection.setState({ pending: null });
   }
   if (knownScope === null || knownScope.generation !== previous.generation) return;
   const dock = useAIDockStore.getState();
-  const skillSelection = storedSkillSelection(readSkillSelection?.(previous.generation), dock.draft);
+  const rawSelection = readSkillSelection !== null
+    ? readSkillSelection(previous.generation)
+    : pendingSelection !== null
+      && pendingSelection.scope === knownScope.scope
+      && pendingSelection.generation === previous.generation
+      && pendingSelection.conversationGeneration === dock.conversationGeneration
+      && pendingSelection.sessionId === dock.sessionId
+      && pendingSelection.draft === dock.draft
+      ? pendingSelection.selection
+      : null;
+  const skillSelection = storedSkillSelection(rawSelection, dock.draft);
   writeStored({
     v: 1,
     scope: knownScope.scope,
@@ -356,10 +368,15 @@ function endsOnCollectionCard(transcript: TranscriptEntry[]): boolean {
 function consumeSnapshot(scope: string | null, generation: number): void {
   const snapshot = readStored();
   removeStored();
+  const previousScope = knownScope;
   knownScope = scope === null ? null : { generation, scope };
   // Generations restart on a full reload, so only the account scope decides here.
   if (snapshot === null || scope === null || snapshot.scope !== scope) {
-    usePendingSkillSelection.setState({ pending: null });
+    const pending = usePendingSkillSelection.getState().pending;
+    const sameActiveSession = snapshot === null && scope !== null && pending !== null
+      && pending.scope === scope && pending.generation === generation
+      && (previousScope === null || previousScope.generation !== generation || previousScope.scope === scope);
+    if (!sameActiveSession) usePendingSkillSelection.setState({ pending: null });
     return;
   }
   const current = useAIDockStore.getState();
@@ -387,7 +404,7 @@ function consumeSnapshot(scope: string | null, generation: number): void {
     ? storedSkillSelection(snapshot.dock.skillSelection, snapshot.dock.draft)
     : null;
   usePendingSkillSelection.setState({ pending: selection === null ? null : {
-    generation, conversationGeneration: restored.conversationGeneration,
+    scope, generation, conversationGeneration: restored.conversationGeneration,
     sessionId: restored.sessionId, draft: snapshot.dock.draft, selection,
   } });
   useAIDockStore.setState({
@@ -435,6 +452,7 @@ export function useReauthSkillSelection(
     const auth = useAuthStore.getState();
     const dock = useAIDockStore.getState();
     if (auth.status === 'authenticated' && auth.generation === generation
+        && knownScope !== null && knownScope.generation === generation && knownScope.scope === pending.scope
         && pending.generation === generation
         && dock.conversationGeneration === pending.conversationGeneration
         && dock.sessionId === pending.sessionId
