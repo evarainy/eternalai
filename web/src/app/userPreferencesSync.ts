@@ -2,7 +2,14 @@ import message from 'antd/es/message';
 import { getUserPreferences, putUserPreferences } from '../api/userPreferences';
 import type { UserPreferencesDocument } from '../api/userPreferences';
 import { readMeApiV1MeGet } from '../generated/me/me';
+import type { AppearanceChoices } from '../stores/appearanceStore';
 import { useAuthStore } from '../stores/authStore';
+import {
+  beginHomeLayoutSync,
+  endHomeLayoutSync,
+  requestCloseHomeCustomizing,
+  subscribeAppearanceEdits,
+} from './preferencesSyncBridge';
 
 /** 连续操作（拖动、连点皮肤）合并成一次保存。 */
 const SAVE_DELAY_MS = 600;
@@ -84,15 +91,34 @@ function startSession(generation: number): () => void {
     timer = setTimeout(() => void flush(), SAVE_DELAY_MS);
   };
 
-  void Promise.all([loadStores(), readMeApiV1MeGet(), getUserPreferences()]).then(
-    ([modules, identity, document]) => {
+  // Lock home-layout edits synchronously while this generation's own server layout is loading
+  // so shared browser localStorage cache from an earlier account can never be written back.
+  beginHomeLayoutSync(generation);
+  const initialAppearanceEdits: Partial<AppearanceChoices> = {};
+  const offInitialAppearance = subscribeAppearanceEdits((patch) => {
+    if (!current()) return;
+    Object.assign(initialAppearanceEdits, patch);
+  });
+  unsubscribe = offInitialAppearance;
+
+  void Promise.all([loadStores(), readMeApiV1MeGet(), getUserPreferences()])
+    .then(([modules, identity, document]) => {
+      offInitialAppearance();
       if (!current()) return;
       const [appearance, layout] = modules;
       loaded = modules;
       owner = identity.restore_scope ?? null;
-      appearance.adoptAppearance(document.appearance);
+      const serverAppearance = appearance.parseAppearance(document.appearance);
+      const mergedAppearance = Object.keys(initialAppearanceEdits).length > 0
+        ? { ...serverAppearance, ...initialAppearanceEdits }
+        : serverAppearance;
+      appearance.useAppearanceStore.setState(mergedAppearance);
       layout.adoptHomeLayout(document.home_layout);
-      saved = JSON.stringify(snapshot(modules));
+      endHomeLayoutSync(generation);
+      saved = JSON.stringify({
+        appearance: { ...appearance.appearanceChoices(serverAppearance) },
+        home_layout: { columns: layout.useHomeLayoutStore.getState().columns },
+      });
       const { appearanceChoices } = appearance;
       const offAppearance = appearance.useAppearanceStore.subscribe((state, previous) => {
         if (JSON.stringify(appearanceChoices(state)) !== JSON.stringify(appearanceChoices(previous))) {
@@ -106,17 +132,22 @@ function startSession(generation: number): () => void {
         offAppearance();
         offLayout();
       };
-    },
-    () => {
+      if (JSON.stringify(snapshot(modules)) !== saved) schedule();
+    })
+    .catch(() => {
+      offInitialAppearance();
       if (!current()) return;
+      endHomeLayoutSync(generation);
       void message.warning('外观和首页摆法暂时没能从服务器读取，这次的修改不会保存。');
-    },
-  );
+    });
 
   return () => {
     live = false;
     clearTimeout(timer);
     unsubscribe?.();
+    unsubscribe = undefined;
+    endHomeLayoutSync(generation);
+    requestCloseHomeCustomizing();
   };
 }
 
@@ -128,9 +159,10 @@ export function startUserPreferencesSync(): void {
     const { status, generation } = useAuthStore.getState();
     const next = status === 'authenticated' ? generation : undefined;
     if (next === active) return;
-    stop?.();
+    const stopPrevious = stop;
     stop = undefined;
     active = next;
+    stopPrevious?.();
     if (next !== undefined) stop = startSession(next);
   };
   follow();
