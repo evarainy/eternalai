@@ -416,15 +416,22 @@ class UserSkillTool:
 
 
 def with_user_skill_tools(
-    catalog: ToolCatalog, skills: Sequence[UserSkillTool]
+    catalog: ToolCatalog,
+    skills: Sequence[UserSkillTool],
+    *,
+    invalid_count: int = 0,
 ) -> tuple[ToolCatalog, dict[str, UserSkillTool]]:
     """Add the caller's usable saved flows as groups of at most G_MAX tools.
 
-    A flow whose text or schema cannot be projected is left out and counted;
+    A flow whose definition or schema cannot be projected is left out and counted;
     nothing is truncated. Returns the catalog and tool name -> flow.
     """
 
     excluded = dict(catalog.excluded)
+    if invalid_count > 0:
+        excluded["user_skill_definition_invalid"] = (
+            excluded.get("user_skill_definition_invalid", 0) + invalid_count
+        )
     tools: list[CatalogTool] = []
     named: dict[str, UserSkillTool] = {}
     taken = {tool.name for tool in catalog.tools}
@@ -479,7 +486,7 @@ def with_user_skill_tools(
         catalog,
         tools=(*catalog.tools, *tools),
         groups=(*catalog.groups, *groups),
-        visible_count=catalog.visible_count + len(skills),
+        visible_count=catalog.visible_count + len(skills) + max(0, invalid_count),
         excluded=tuple(sorted(excluded.items())),
     ), named
 
