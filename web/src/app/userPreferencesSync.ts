@@ -108,13 +108,17 @@ function startSession(generation: number): () => void {
       const [appearance, layout] = modules;
       loaded = modules;
       owner = identity.restore_scope ?? null;
-      appearance.adoptAppearance(document.appearance);
+      const serverAppearance = appearance.parseAppearance(document.appearance);
+      const mergedAppearance = Object.keys(initialAppearanceEdits).length > 0
+        ? { ...serverAppearance, ...initialAppearanceEdits }
+        : serverAppearance;
+      appearance.useAppearanceStore.setState(mergedAppearance);
       layout.adoptHomeLayout(document.home_layout);
       endHomeLayoutSync(generation);
-      saved = JSON.stringify(snapshot(modules));
-      if (Object.keys(initialAppearanceEdits).length > 0) {
-        appearance.useAppearanceStore.setState(initialAppearanceEdits);
-      }
+      saved = JSON.stringify({
+        appearance: { ...appearance.appearanceChoices(serverAppearance) },
+        home_layout: { columns: layout.useHomeLayoutStore.getState().columns },
+      });
       const { appearanceChoices } = appearance;
       const offAppearance = appearance.useAppearanceStore.subscribe((state, previous) => {
         if (JSON.stringify(appearanceChoices(state)) !== JSON.stringify(appearanceChoices(previous))) {

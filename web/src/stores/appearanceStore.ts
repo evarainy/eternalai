@@ -44,7 +44,7 @@ function pick<T extends string>(allowed: readonly T[], value: unknown, fallback:
 }
 
 /** 存储里出现未知取值时逐项退回默认，不让坏值把界面弄成没有样式的状态。 */
-function parseAppearance(value: unknown): AppearanceChoices {
+export function parseAppearance(value: unknown): AppearanceChoices {
   const stored = (value !== null && typeof value === 'object' ? value : {}) as Partial<
     Record<keyof AppearanceChoices, unknown>
   >;
@@ -62,30 +62,28 @@ function parseAppearance(value: unknown): AppearanceChoices {
  */
 export const useAppearanceStore = create<AppearanceState>()(
   persist(
-    (set, get) => ({
-      ...DEFAULTS,
-      setSkin: (skin) => {
-        set({ skin });
-        notifyAppearanceEdit({ skin });
-      },
-      setSize: (size) => {
-        set({ size });
-        notifyAppearanceEdit({ size });
-      },
-      setClock: (clock) => {
-        set({ clock });
-        notifyAppearanceEdit({ clock });
-      },
-      toggleClock: () => {
-        const clock: ClockStyle = get().clock === 'digit' ? 'dial' : 'digit';
-        set({ clock });
-        notifyAppearanceEdit({ clock });
-      },
-      setFx: (fx) => {
-        set({ fx });
-        notifyAppearanceEdit({ fx });
-      },
-    }),
+    (set, get) => {
+      const update = (patch: Partial<AppearanceChoices>) => {
+        try {
+          set(patch);
+        } finally {
+          const current = get();
+          if (Object.entries(patch).every(
+            ([key, value]) => current[key as keyof AppearanceChoices] === value,
+          )) {
+            notifyAppearanceEdit(patch);
+          }
+        }
+      };
+      return {
+        ...DEFAULTS,
+        setSkin: (skin) => update({ skin }),
+        setSize: (size) => update({ size }),
+        setClock: (clock) => update({ clock }),
+        toggleClock: () => update({ clock: get().clock === 'digit' ? 'dial' : 'digit' }),
+        setFx: (fx) => update({ fx }),
+      };
+    },
     {
       name: APPEARANCE_STORAGE_KEY,
       partialize: ({ skin, size, clock, fx }) => ({ skin, size, clock, fx }),

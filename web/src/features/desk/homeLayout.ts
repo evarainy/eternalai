@@ -150,9 +150,18 @@ export function adoptHomeLayout(value: unknown): void {
   useHomeLayoutStore.setState({ columns: columns ?? DEFAULT_COLUMNS });
 }
 
+function isQuotaExceededError(error: unknown): boolean {
+  return (error instanceof DOMException || error instanceof Error)
+    && (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+}
+
 /** 给外壳的设置菜单用：进入自定义首页；首读尚未完成时返回 false。 */
 export function startCustomizingHome(): boolean {
   if (isHomeLayoutSyncPending()) return false;
-  useHomeLayoutStore.getState().startCustomizing();
+  try {
+    useHomeLayoutStore.getState().startCustomizing();
+  } catch (error) {
+    if (!isQuotaExceededError(error) || !useHomeLayoutStore.getState().customizing) throw error;
+  }
   return true;
 }
