@@ -20,6 +20,7 @@ import type { IconName } from '../shared/ui/Icon';
 import { useImLifecycle } from '../features/messages/zulip/useImLifecycle';
 import { useImStore } from '../features/messages/zulip/imStore';
 import { unreadTotal } from '../features/messages/im/viewModel';
+import { oldUnreadTotal, useEMobile } from '../features/messages/emobile/store';
 import { Clock } from './Clock';
 import { useCurrentIdentity } from './identity';
 import { useLogout } from './logout';
@@ -256,7 +257,7 @@ export function AppShell() {
   const isMessagesPage = location.pathname === MESSAGES_PATH;
   // IM 接收器挂在登录生命周期上：切到其他页面也继续接收、更新窄栏角标（FE_PLAN §4.2）。
   useImLifecycle();
-  const messagesUnread = useImStore(unreadTotal);
+  const messagesUnread = useImStore(unreadTotal) + useEMobile(oldUnreadTotal);
   const skin = useAppearanceStore((state) => state.skin);
   const size = useAppearanceStore((state) => state.size);
   const clock = useAppearanceStore((state) => state.clock);

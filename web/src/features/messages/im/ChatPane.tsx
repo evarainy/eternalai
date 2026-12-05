@@ -4,7 +4,7 @@ import { Drawer, Select } from 'antd';
 import { PersonalAgentPanel } from '../PersonalAgentPanel';
 import { Icon } from '../../../shared/ui/Icon';
 import { loadStreamTopics, setTopicFilter, useImStore } from '../zulip/imStore';
-import { loadOldHistory, resolveOldPeer, targetKey, useEMobile } from '../emobile/store';
+import { loadOldHistory, markOldRead, resolveOldPeer, targetKey, useEMobile } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { ChatSearch } from './ChatSearch';
 import { useComposerBridge } from './composerStore';
@@ -34,11 +34,28 @@ export function ChatPane() {
   const key = oldState.selected ? null : state.selected;
   const old = oldState.selected ? oldState.targets[oldState.selected] : pairedOld(key, oldState.targets, state);
   const oldKey = old ? targetKey(old) : null;
+  const activeOldUnread = oldKey ? oldState.unread[oldKey] ?? 0 : 0;
+  const oldReady = oldState.status.phase === 'ready';
+  const oldHistoryLoaded = oldKey ? oldState.histories[oldKey]?.loaded === true : false;
+  const oldSequence = oldState.status.sequence;
   useEffect(() => {
     useEMobile.setState({ activeTarget: oldKey });
     if (oldKey && !useEMobile.getState().histories[oldKey]?.loaded) void loadOldHistory(oldKey, false);
     return () => useEMobile.setState({ activeTarget: null });
   }, [oldKey, oldState.status.phase]);
+  useEffect(() => {
+    if (!oldKey || !oldReady || !oldHistoryLoaded || activeOldUnread <= 0) return;
+    const markIfForeground = () => {
+      if (document.visibilityState === 'visible' && document.hasFocus()) void markOldRead(oldKey, oldSequence);
+    };
+    markIfForeground();
+    window.addEventListener('focus', markIfForeground);
+    document.addEventListener('visibilitychange', markIfForeground);
+    return () => {
+      window.removeEventListener('focus', markIfForeground);
+      document.removeEventListener('visibilitychange', markIfForeground);
+    };
+  }, [oldKey, oldReady, oldHistoryLoaded, activeOldUnread, oldSequence]);
   const [searching, setSearching] = useState(false);
   const [panel, setPanel] = useState<'group' | 'agent' | null>(null);
   const ownAgents = useOwnAgentBots();

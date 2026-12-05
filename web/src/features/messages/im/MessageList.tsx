@@ -21,6 +21,38 @@ const BOTTOM_SLACK = 80;
 
 const MENTION_FLAGS = ['mentioned', 'stream_wildcard_mentioned', 'topic_wildcard_mentioned', 'wildcard_mentioned'];
 
+type OldUnreadEnd = { key: string } | { time: number };
+type OldUnreadJump = {
+  scope: string;
+  count: number;
+  end: OldUnreadEnd | null;
+  phase: 'ready' | 'seeking' | 'missing' | 'failed' | 'shown';
+  messageKey?: string;
+};
+
+function firstOldUnread(items: OldMessage[], end: OldUnreadEnd, count: number): { key: string } | 'earlier' | 'missing' {
+  let index: number;
+  if ('key' in end) {
+    index = items.findIndex((item) => item.key === end.key || item.mergedKeys.includes(end.key));
+  } else {
+    const confirmed = items.filter((item) => !item.pending);
+    const matches = confirmed.filter((item) => item.timestamp === end.time);
+    if (matches.length !== 1) {
+      const newer = confirmed.length > 0 && confirmed.every((item) => item.timestamp !== null && item.timestamp > end.time);
+      return newer ? 'earlier' : 'missing';
+    }
+    index = items.indexOf(matches[0]!);
+  }
+  for (; index >= 0; index -= 1) {
+    const item = items[index]!;
+    if (item.outgoing) continue;
+    if ('time' in end && item.timestamp === null) return 'missing';
+    count -= 1;
+    if (count === 0) return { key: item.key };
+  }
+  return 'earlier';
+}
+
 /** 页面在前台：标签页可见且窗口有焦点（FE_PLAN §5.2 自动标读的前提）。 */
 function foreground(): boolean {
   return document.visibilityState === 'visible' && document.hasFocus();
@@ -41,8 +73,10 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   const oldKey = old ? targetKey(old) : '';
   const oldPage = useEMobile((legacy) => legacy.histories[oldKey]);
   const oldReady = useEMobile((legacy) => legacy.status.phase === 'ready');
+  const generation = useEMobile((legacy) => legacy.status.generation);
   const oldAnchor = useEMobile((legacy) => legacy.sourceAnchor?.targetKey === oldKey ? legacy.sourceAnchor : null);
   const viewKey = conversationKey ?? (old ? `old:${oldKey}` : '');
+  const unreadScope = oldKey && generation ? JSON.stringify([viewKey, oldKey, generation]) : null;
   const scroller = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
@@ -55,6 +89,8 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   const [hiddenMention, setHiddenMention] = useState<number | null>(null);
   // 「以下为新消息」分隔线在打开会话时定下，标读后不立刻消失。
   const [unreadLine, setUnreadLine] = useState<number | null>(null);
+  const [oldUnreadJump, setOldUnreadJump] = useState<OldUnreadJump | null>(null);
+  const requestedUnreadCursor = useRef<string | null | undefined>(undefined);
   const visible = useRef(new Set<number>());
   const [dismissed, setDismissed] = useState<Record<number, true>>({});
   // 多话题群按话题看时，窗口里可能混进事件带来的其他话题消息，只显示这个话题的。
@@ -74,6 +110,34 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   const anchorSelector = oldAnchorKey !== null ? `[data-timeline-key="${oldAnchorKey}"]`
     : anchorId !== null ? `[data-message-id="${anchorId}"]` : null;
   const zulipAnchorLastId = oldAnchorKey === null && anchorId !== null ? lastId : undefined;
+  const unreadJump = oldUnreadJump?.scope === unreadScope ? oldUnreadJump : null;
+  const unreadLocation = unreadJump?.phase === 'seeking' && unreadJump.end
+    && oldPage?.loaded && !oldPage.loading && !oldPage.failed && oldPage.omitted === 0
+    ? firstOldUnread(oldPage.messages, unreadJump.end, unreadJump.count) : null;
+  const unreadDestination = unreadLocation && typeof unreadLocation === 'object' ? unreadLocation.key : null;
+  const unreadEndMissing = unreadLocation === 'missing';
+
+  // 固定进入时的未读边界，先于 ChatPane 的自动标读 effect。
+  useLayoutEffect(() => {
+    requestedUnreadCursor.current = undefined;
+    const legacy = useEMobile.getState();
+    const count = legacy.unread[oldKey] ?? 0;
+    if (!unreadScope || !count || legacy.status.phase !== 'ready') {
+      setOldUnreadJump(null);
+      return;
+    }
+    const history = legacy.histories[oldKey];
+    const items = history?.messages ?? [];
+    let index = items.length - 1;
+    while (index >= 0 && items[index]?.pending) index -= 1;
+    const latest = items[index];
+    const time = legacy.targets[oldKey]?.timestamp ?? null;
+    // 首批历史前，已确认的消息来自实时事件，列表可能使用其接收时间。
+    const end = latest && (time === null || (latest.timestamp !== null && latest.timestamp >= time)
+      || (history?.loaded === false && latest.receivedAt === time))
+      ? { key: latest.key } : time !== null && Number.isFinite(time) ? { time } : null;
+    setOldUnreadJump({ scope: unreadScope, count, end, phase: end ? 'ready' : 'missing' });
+  }, [oldKey, unreadScope]);
 
   const stickToBottom = (element: HTMLDivElement) => {
     element.scrollTop = element.scrollHeight;
@@ -149,6 +213,45 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     autoTop.current = element.scrollTop;
     nearBottom.current = false;
   }, [anchorSelector, oldAnchor, viewKey, zulipAnchorLastId]);
+
+  useLayoutEffect(() => {
+    if (!unreadJump || !unreadDestination || !oldReady) return;
+    const element = scroller.current;
+    const node = element?.querySelector(`[data-timeline-key="${unreadDestination}"]`);
+    if (!element || !node) {
+      setOldUnreadJump({ ...unreadJump, phase: 'missing' });
+      return;
+    }
+    clearAnchor();
+    if (oldAnchor) useEMobile.setState({ sourceAnchor: null });
+    node.scrollIntoView({ block: 'center' });
+    autoTop.current = element.scrollTop;
+    nearBottom.current = false;
+    setOldUnreadJump({ ...unreadJump, phase: 'shown', messageKey: unreadDestination });
+  }, [oldAnchor, oldReady, unreadDestination, unreadJump]);
+
+  useEffect(() => {
+    if (unreadJump?.phase !== 'seeking' || unreadDestination || !oldReady) return;
+    const legacy = useEMobile.getState();
+    if (legacy.status.generation !== generation) return;
+    const page = legacy.histories[oldKey];
+    const cursor = page?.cursor == null ? null : String(page.cursor);
+    if (page?.loading) {
+      requestedUnreadCursor.current = cursor;
+      return;
+    }
+    if (page?.failed && requestedUnreadCursor.current !== undefined) {
+      setOldUnreadJump({ ...unreadJump, phase: 'failed' });
+      return;
+    }
+    if (unreadEndMissing || page?.omitted || (page?.loaded && cursor === null) || requestedUnreadCursor.current === cursor) {
+      setOldUnreadJump({ ...unreadJump, phase: 'missing' });
+      return;
+    }
+    requestedUnreadCursor.current = cursor;
+    void loadOldHistory(oldKey, page?.loaded === true);
+    // 页面加载状态或游标变化时，继续确认已加载的范围。
+  }, [generation, oldKey, oldPage, oldReady, unreadDestination, unreadEndMissing, unreadJump]);
 
   // 新消息、标读、编辑后重算视口外的 @，并把仍在可见区的未读再报一次。
   useEffect(() => {
@@ -320,8 +423,12 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
           </p> : null}
           {timeline.map((entry) => {
             if (entry.source === 'old') return old ? (
-              <MessageItem key={'old:' + entry.item.key} highlighted={entry.item.key === oldAnchorKey}
-                item={entry.item} target={old} ownAvatarPath={ownAvatarPath} state={state} />
+              <Fragment key={'old:' + entry.item.key}>
+                {entry.item.key === unreadJump?.messageKey
+                  ? <div className={styles.unreadLine}>以下为新消息</div> : null}
+                <MessageItem highlighted={entry.item.key === oldAnchorKey}
+                  item={entry.item} target={old} ownAvatarPath={ownAvatarPath} state={state} />
+              </Fragment>
             ) : null;
             const { message, index } = entry;
             if (!conversationKey) return null;
@@ -346,6 +453,22 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
       {hiddenMention !== null ? (
         <button className={`${styles.pill} ${styles.pillMention}`} onClick={jumpToMention} type="button">
           <Icon name="atsign" size={15} />有人@你
+        </button>
+      ) : null}
+      {unreadJump?.phase === 'missing' ? (
+        <span className={`${styles.pill} ${styles.pillUnread}`} role="status">未找到上次未读位置</span>
+      ) : unreadJump && unreadJump.phase !== 'shown' ? (
+        <button
+          className={`${styles.pill} ${styles.pillUnread}`}
+          disabled={!oldReady || unreadJump.phase === 'seeking'}
+          onClick={() => {
+            requestedUnreadCursor.current = undefined;
+            setOldUnreadJump({ ...unreadJump, phase: 'seeking' });
+          }}
+          type="button"
+        >
+          {unreadJump.phase === 'failed' ? '未读定位失败，重试'
+            : unreadJump.phase === 'seeking' ? '正在定位未读…' : `${unreadJump.count} 条未读消息`}
         </button>
       ) : null}
       {pendingNew > 0 ? (

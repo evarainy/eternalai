@@ -220,6 +220,16 @@
   color: #d6452f;
 }
 
+.pillUnread {
+  top: 12px;
+  left: 16px;
+}
+
+.pillUnread:disabled,
+.pillUnread[role='status'] {
+  cursor: default;
+}
+
 .pillNew {
   right: 62px;
   bottom: 14px;

@@ -91,6 +91,12 @@ class _EMobileResolve(_EMobileTarget):
     op: Literal["resolve"]
 
 
+class _EMobileMarkRead(_EMobileTarget):
+    op: Literal["markRead"]
+    generation: str = Field(min_length=1, max_length=64)
+    sequence: int = Field(strict=True, ge=0)
+
+
 class _EMobileSend(_EMobileTarget):
     op: Literal["send"]
     generation: str = Field(min_length=1, max_length=64)
@@ -151,6 +157,7 @@ class _EMobileEvents(BaseModel):
     connection: str = Field(min_length=1, max_length=64)
     generation: str = Field(min_length=1, max_length=64)
     sequence: int = Field(ge=0)
+    unreadVersion: int | None = Field(default=None, strict=True, ge=0)
 
 
 class _EMobileSearch(BaseModel):
@@ -170,11 +177,11 @@ class _EMobilePeer(BaseModel):
 _EMOBILE_INPUT: TypeAdapter[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
     | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
-    | _EMobilePrepareMedia | _EMobileMediaText
+    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead
 ] = TypeAdapter(Annotated[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
     | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
-    | _EMobilePrepareMedia | _EMobileMediaText,
+    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead,
     Field(discriminator="op"),
 ])
 

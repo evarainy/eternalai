@@ -91,11 +91,18 @@ export interface MediaSend {
   warning?: string;
 }
 
+interface UnreadSnapshot {
+  unread?: Record<string, number>;
+  unreadVersion?: number;
+}
+
 interface State {
   status: Status;
   probed: boolean;
   draftSends: Record<string, DraftSend>;
   targets: Record<string, OldTarget>;
+  unread: Record<string, number>;
+  unreadVersion: number;
   histories: Record<string, History>;
   cursor: Cursor | null;
   selected: string | null;
@@ -111,8 +118,8 @@ const CONNECTION_LOST = new Set([
   'XMPP_CONNECTION_FAILED', 'XMPP_CONNECTION_CLOSED', 'XMPP_CONNECT_TIMEOUT', 'XMPP_HEARTBEAT_FAILED',
 ]);
 const EMPTY = {
-  status: DISABLED, probed: false, targets: {}, histories: {}, cursor: null, selected: null, activeTarget: null,
-  sourceAnchor: null, listFailed: false, listLoading: false, draftSends: {},
+  status: DISABLED, probed: false, targets: {}, unread: {}, unreadVersion: 0, histories: {}, cursor: null,
+  selected: null, activeTarget: null, sourceAnchor: null, listFailed: false, listLoading: false, draftSends: {},
 };
 const WINDOW: History = {
   messages: [], cursor: null, loaded: false, loading: false, failed: false,
@@ -134,6 +141,12 @@ export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['p
 }
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
 
+export function oldUnreadTotal(state: State): number {
+  let total = 0;
+  for (const count of Object.values(state.unread)) total += count;
+  return total;
+}
+
 export function oldAvatarUrl(target: OldTarget | NonNullable<OldMessage['senderAvatar']>, generation: string | null): string | null {
   if (generation === null) return null;
   if ('isGroup' in target) {
@@ -146,6 +159,7 @@ let identity: AbortController | null = null;
 let receiver: AbortController | null = null;
 let automaticStart: string | undefined;
 let mediaAfterBindingCheck: { epoch: string; drafts: State['draftSends'] } | undefined;
+const markReadInFlight = new Map<string, { sequence: number }>();
 
 async function call<T>(data?: object, signal = identity?.signal): Promise<T> {
   if (!signal || signal.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -172,6 +186,7 @@ function clear(draftSends = EMPTY.draftSends) {
   receiver?.abort();
   receiver = null;
   mediaAfterBindingCheck = undefined;
+  markReadInFlight.clear();
   useEMobile.setState((state) => ({ ...EMPTY, draftSends, clearEpoch: state.clearEpoch + 1 }));
 }
 
@@ -225,7 +240,11 @@ function applyStatus(status: Status) {
   if (connectionChanged || (previous.bindingEpoch && !sameBinding)) {
     clear(sameBinding ? lostMediaSends(draftSends) : undefined);
   } else if (sameBinding && previous.generation && status.generation !== previous.generation) {
-    useEMobile.setState({ draftSends: { ...draftSends, ...lostMediaSends(draftSends) } });
+    markReadInFlight.clear();
+    useEMobile.setState({
+      draftSends: { ...draftSends, ...lostMediaSends(draftSends) },
+      unread: {}, unreadVersion: 0,
+    });
   }
   if (status.phase === 'ready') automaticStart = undefined;
   mediaAfterBindingCheck = undefined;
@@ -318,6 +337,11 @@ function merge(messages: OldMessage[], items: OldMessage[]): OldMessage[] {
     (a.timestamp ?? a.receivedAt) - (b.timestamp ?? b.receivedAt));
 }
 
+function applyUnread(unread?: Record<string, number>, version?: number) {
+  if (!unread || version === undefined) return;
+  useEMobile.setState((state) => (version >= state.unreadVersion ? { unread, unreadVersion: version } : {}));
+}
+
 function applyEvents(events: OldMessage[]) {
   const { targets, histories } = useEMobile.getState();
   const nextTargets = { ...targets };
@@ -341,6 +365,30 @@ function applyEvents(events: OldMessage[]) {
   }
   useEMobile.setState({ targets: nextTargets, histories: nextHistories });
   for (const item of unknown.values()) void resolveTarget(item);
+}
+
+export async function markOldRead(key: string, sequence: number): Promise<void> {
+  const state = useEMobile.getState();
+  const target = state.targets[key];
+  const current = identity;
+  const { phase, generation } = state.status;
+  if (!target || !current || phase !== 'ready' || !generation) return;
+  const active = markReadInFlight.get(key);
+  if (active && active.sequence >= sequence) return;
+  const inFlight = { sequence };
+  markReadInFlight.set(key, inFlight);
+  try {
+    const result = await call<UnreadSnapshot & { generation: string }>({
+      op: 'markRead', targetId: target.targetId, isGroup: target.isGroup, generation, sequence,
+    }, current.signal);
+    if (useEMobile.getState().status.generation === result.generation) {
+      applyUnread(result.unread, result.unreadVersion);
+    }
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
+  } finally {
+    if (markReadInFlight.get(key) === inFlight) markReadInFlight.delete(key);
+  }
 }
 
 async function resolveTarget(item: OldMessage) {
@@ -380,14 +428,16 @@ async function listen(start: Status, current: AbortController, stream: AbortCont
       if (active) await loadOldHistory(active, false, stream.signal);
       let gap = false;
       while (!gap && status.phase === 'ready') {
-        const page: Status & { gap: boolean; events: OldMessage[] } = await call({
+        const page: Status & UnreadSnapshot & { gap: boolean; events: OldMessage[] } = await call({
           op: 'events', connection: status.connection,
           generation: status.generation, sequence: status.sequence,
+          unreadVersion: useEMobile.getState().unreadVersion,
         }, stream.signal);
         status = page;
-        applyStatus(status);
         gap = page.gap;
-        if (!gap) applyEvents(page.events);
+        if (!gap && page.events.length) applyEvents(page.events);
+        applyStatus(status);
+        if (!gap) applyUnread(page.unread, page.unreadVersion);
       }
     }
   } catch (error) {
@@ -407,11 +457,12 @@ export async function loadOldConversations(more: boolean, signal = identity?.sig
   if (state.status.phase !== 'ready' || state.listLoading || (more && state.cursor === null)) return;
   useEMobile.setState({ listLoading: true, listFailed: false });
   try {
-    const result = await call<{ items: OldTarget[]; nextCursor: Cursor | null; generation: string }>({
+    const result = await call<UnreadSnapshot & { items: OldTarget[]; nextCursor: Cursor | null; generation: string }>({
       op: 'conversations', cursor: more ? state.cursor : undefined,
     }, signal);
     if (useEMobile.getState().status.generation !== result.generation) return;
     remember(result.items, true);
+    applyUnread(result.unread, result.unreadVersion);
     useEMobile.setState({ cursor: result.nextCursor });
   } catch {
     if (signal && !signal.aborted) useEMobile.setState({ listFailed: true });

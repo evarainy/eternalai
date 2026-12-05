@@ -73,6 +73,12 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 |---|---|---|---|---|---|
 | 私聊媒体发送与实收 | 站点私聊文件分享判据待核实，独立原厂客户端的双向样件未验收 | 无 | 站点判据与独立原厂试点就绪后续接本棒 | 双向图片、文件与已支持表情各实收一次，核对预览和原件，组合发送与中断重试无重复 | [内网试点连接进程](../../scripts/emobile/README.md)，脱敏验收摘要随 PR |
 
+### 旧 IM 未读 `P3-EMOBILE-IM-CLOSEOUT-001`
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 首次会话列表与实时来信重叠 | 旧端用总数返回未读统计，取样期间已计入总数的实时来信可能再次计入角标 | 无 | 上游提供可与实时消息对齐的未读位置时续接本棒 | 首次加载期间收到来信，每条可见来信只计一次 | [连接器未读基线说明](../../scripts/emobile/README.md) |
+
 ### 聊天总览绑定提示 `P2-OA-OVERVIEW-BINDING-HINT-001`（2026-11-20，PR #303）
 
 | 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
