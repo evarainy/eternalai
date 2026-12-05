@@ -12,8 +12,8 @@ export interface Channels {
 
 export function pairedUser(target: OldTarget, targets: Record<string, OldTarget>, state: ImState): number | null {
   const id = target.zulipUserId;
-  if (target.isGroup || id === undefined || id === state.selfId || !state.users[id]?.is_active || state.users[id]?.is_bot) return null;
-  return Object.values(targets).filter((item) => !item.isGroup && item.zulipUserId === id).length === 1 ? id : null;
+  if (target.isGroup || target.isNotification || id === undefined || id === state.selfId || !state.users[id]?.is_active || state.users[id]?.is_bot) return null;
+  return Object.values(targets).filter((item) => !item.isGroup && !item.isNotification && item.zulipUserId === id).length === 1 ? id : null;
 }
 
 export function pairedOld(key: ConversationKey | null, targets: Record<string, OldTarget>, state: ImState) {
@@ -50,7 +50,7 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
     const legacyTime = legacy?.timestamp ?? 0;
     const conversation = state.conversations[row.key];
     return {
-      ...row, origin: 'new' as const, legacy, timestamp: Math.max(timestamp, legacyTime),
+      ...row, origin: 'new' as const, isNotification: false, legacy, timestamp: Math.max(timestamp, legacyTime),
       pinned: conversation?.kind === 'stream' && state.subscriptions[conversation.streamId]?.pin_to_top === true,
       time: legacyTime > timestamp ? listTime(legacyTime / 1000) : row.time,
       summary: legacyTime > timestamp && !row.draft && recent ? recent.text ?? '[消息]' : row.summary,
@@ -62,11 +62,14 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
     const key = targetKey(target);
     const messages = old.histories[key]?.messages;
     const latest = messages?.[messages.length - 1];
+    const snapshotSummary = target.isNotification && target.summary
+      && (!latest || (target.timestamp ?? 0) > (latest.timestamp ?? latest.receivedAt)) ? target.summary : '';
     return {
       key, origin: 'old' as const, target, title: target.title, timestamp: target.timestamp ?? 0, pinned: false,
       time: target.timestamp ? listTime(target.timestamp / 1000) : '',
-      summary: latest ? latest.text ?? '[消息]' : '',
+      summary: snapshotSummary || (latest ? latest.card?.title ?? latest.text ?? '[消息]' : ''),
       unread: old.unread[key] ?? 0, mentioned: false, draft: false, muted: false, isGroup: target.isGroup,
+      isNotification: target.isNotification === true,
     };
   });
   const visible = [...newRows, ...legacyRows];

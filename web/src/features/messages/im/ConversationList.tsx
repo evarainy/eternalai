@@ -7,20 +7,20 @@ import { NewChatButton } from './NewChatButton';
 import { SearchResults } from './SearchResults';
 import { selectWorkspaceRow, workspaceRows } from './interop';
 import { avatarText, conversationAvatar, imFailureText, oldAvatar, personAvatar, userPresence } from './viewModel';
-import type { ConversationRow } from './viewModel';
 import styles from './ConversationList.module.css';
 
-type Filter = 'all' | 'unread' | 'mentions' | 'dm' | 'group';
+type Filter = 'all' | 'unread' | 'mentions' | 'dm' | 'group' | 'notifications';
 const FILTERS: { key: Filter; label: string }[] = [
   { key: 'all', label: '全部' }, { key: 'unread', label: '未读' }, { key: 'mentions', label: '@我' },
-  { key: 'dm', label: '单聊' }, { key: 'group', label: '群聊' },
+  { key: 'dm', label: '单聊' }, { key: 'group', label: '群聊' }, { key: 'notifications', label: '通知' },
 ];
 
-function matches(row: Pick<ConversationRow, 'unread' | 'mentioned' | 'isGroup'>, filter: Filter): boolean {
+function matches(row: ReturnType<typeof workspaceRows>[number], filter: Filter): boolean {
   if (filter === 'unread') return row.unread > 0;
   if (filter === 'mentions') return row.mentioned;
-  if (filter === 'dm') return !row.isGroup;
-  if (filter === 'group') return row.isGroup;
+  if (filter === 'notifications') return row.isNotification;
+  if (filter === 'dm') return !row.isGroup && !row.isNotification && !(row.origin === 'old' && row.target.unresolved);
+  if (filter === 'group') return row.isGroup && !row.isNotification;
   return true;
 }
 
@@ -34,15 +34,21 @@ export function ConversationList() {
   const visible = rows.filter((row) => matches(row, filter));
   // 输入框有字时整列换成搜索页（v3-5）；Esc 清空回到会话列表。
   const words = query.trim();
+  const restoringSelection = old.selected !== null && !old.targets[old.selected];
 
   useEffect(() => {
     const list = listRef.current;
-    if (!words && filter === 'all' && old.cursor !== null && !old.listLoading && !old.listFailed
-      && (!list || list.scrollHeight <= list.clientHeight)) void loadOldConversations(true);
-  }, [filter, old.cursor, old.listFailed, old.listLoading, words]);
+    const needsRows = (filter === 'all' || filter === 'notifications') && (!list || list.scrollHeight <= list.clientHeight);
+    if (!words && (needsRows || restoringSelection) && old.cursor !== null && !old.listLoading && !old.listFailed) {
+      void loadOldConversations(true);
+    }
+  }, [filter, old.cursor, old.listFailed, old.listLoading, restoringSelection, words]);
 
   let body;
-  if (visible.length === 0 && (state.phase === 'loading' || state.phase === 'idle')) {
+  if (visible.length === 0 && filter === 'notifications' && old.status.phase === 'ready') {
+    body = <p className={styles.state} role="status">{old.listFailed ? '通知会话读取失败。'
+      : old.listLoading || old.cursor !== null ? '正在读取通知会话…' : '还没有通知会话。'}</p>;
+  } else if (visible.length === 0 && (state.phase === 'loading' || state.phase === 'idle')) {
     body = <p className={styles.state} role="status">正在读取会话…</p>;
   } else if (visible.length === 0 && state.phase === 'disabled') {
     body = <p className={styles.state}>单位消息尚未启用，请联系维护人员核对连接配置。</p>;
@@ -66,13 +72,14 @@ export function ConversationList() {
         {visible.map((row) => {
           const legacy = row.origin === 'old' ? row : null;
           const target = legacy?.target ?? (row.origin === 'new' ? row.legacy : undefined);
-          const peer = target?.isGroup ? undefined : target?.zulipUserId;
+          const peer = target?.isGroup || row.isNotification ? undefined : target?.zulipUserId;
           const conversation = row.origin === 'new' ? state.conversations[row.key] : undefined;
           const face = conversation ? conversationAvatar(state, conversation)
             : peer !== undefined ? personAvatar(state, peer) : oldAvatar(row.title, row.isGroup);
           const avatar = face.kind === 'person' && !face.url && peer !== undefined
             ? { ...face, text: avatarText(row.title), url: `/avatar/${peer}` } : face;
-          const presence = avatar.kind === 'person' && !avatar.bot ? userPresence(state, avatar.userId) : null;
+          const presence = !row.isNotification && !target?.unresolved && avatar.kind === 'person' && !avatar.bot
+            ? userPresence(state, avatar.userId) : null;
           return (
             <li key={row.key}>
               <button
@@ -151,6 +158,9 @@ export function ConversationList() {
         ))}
       </div>
       {body}
+      {filter === 'notifications' && old.listFailed && old.status.phase === 'ready' ? (
+        <button className={styles.retry} onClick={() => void loadOldConversations(old.cursor !== null)} type="button">重新读取通知会话</button>
+      ) : null}
       </>
       )}
     </>

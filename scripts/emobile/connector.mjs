@@ -12,7 +12,12 @@ const MEDIA_SEND_LIMIT = 32;
 const MEDIA_SEND_LIFETIME_MS = 15 * 60 * 1000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_THUMBNAIL_BYTES = 128 * 1024;
+const PEER_RECEIPT_LIMIT = 10_000;
+const PEER_RECEIPT_BATCH_SIZE = 20;
+const PEER_RECEIPT_TIMEOUT_MS = 4_000;
+const NOTIFICATION_TARGET_TYPES = new Set([101, 102, 103, 111, 112]);
 const packageEntry = import.meta.resolve('emobile-interop');
+const defaultWireProfile = new URL('../wire-profile.local.json', packageEntry);
 const { messageTypes } = JSON.parse(await readFile(new URL('../message-types.local.json', packageEntry), 'utf8'));
 const MESSAGE_LABELS = new Map([
   [messageTypes.voice, '语音消息'],
@@ -35,7 +40,6 @@ const MESSAGE_LABELS = new Map([
   [messageTypes.custom, '自定义消息'],
   [messageTypes.shake, '窗口抖动'],
   [messageTypes.voip, '音视频通话消息'],
-  [messageTypes.system, '系统通知'],
   [messageTypes.conop, '会话操作通知'],
   [messageTypes.groupop, '群操作通知'],
   [messageTypes.cmd, '系统通知'],
@@ -56,6 +60,58 @@ const HISTORY_ROW_ERRORS = new Set([
   'INVALID_HISTORY_EXTRA', 'INVALID_HISTORY_SENDER',
 ]);
 const HISTORY_ENTITIES = { lt: '<', gt: '>', nbsp: ' ', amp: '&', quot: '"', apos: "'" };
+const RECEIPT_MESSAGE_TYPES = new Set([messageTypes.img, messageTypes.file]);
+const CARD_MARKUP = /<!--[\s\S]*?-->|<(?:[^<>"']|"[^"]*"|'[^']*')*>/gu;
+const CARD_LINK = /(?:[a-z][a-z\d+.-]*:)?\/\/[^\s<>"']+|\/[a-z\d._~%/-]+\?[^\s<>"']+/giu;
+const CARD_LINK_SUFFIX = /^[/?&#;=][^\s<>"']*/u;
+
+function receiptId(value) {
+  if (Number.isSafeInteger(value)) value = String(value);
+  return typeof value === 'string' && /^[^,\s]{1,128}$/u.test(value) ? value : null;
+}
+
+function receiptMessageIds(message) {
+  return [...new Set([receiptId(message.payload?.msgid), receiptId(message.extra?.msg_id)].filter(Boolean))];
+}
+
+function decodeCardEntities(value) {
+  return value.replace(/&(lt|gt|nbsp|amp|quot|apos|colon|sol|#\d{1,7}|#x[0-9a-f]{1,6});/giu, (entity, body) => {
+    const key = body.toLowerCase();
+    if (key === 'colon') return ':';
+    if (key === 'sol') return '/';
+    if (!key.startsWith('#')) return HISTORY_ENTITIES[key];
+    const point = key.startsWith('#x') ? Number.parseInt(key.slice(2), 16) : Number(key.slice(1));
+    return point <= 0x10ffff ? String.fromCodePoint(point) : entity;
+  });
+}
+
+function notificationText(value, maximum, navigation = []) {
+  if (typeof value !== 'string') return '';
+  let text = decodeCardEntities(value.replace(CARD_MARKUP, ' ')).replace(CARD_MARKUP, ' ');
+  for (const url of navigation) {
+    const [before, ...after] = text.split(url);
+    // Keep query parameters out even when the supplied navigation field is a base path.
+    text = [before, ...after.map(part => part.replace(CARD_LINK_SUFFIX, ''))].join(' ');
+  }
+  return text.replace(CARD_LINK, ' ').trim().slice(0, maximum);
+}
+
+function projectCard(message) {
+  if (message.kind !== 'business' || message.objectName !== messageTypes.share) return null;
+  const navigation = [message.extra.linkurl_pc, message.extra.linkurl]
+    .filter(url => typeof url === 'string' && url.trim())
+    .map(url => decodeCardEntities(url.trim()))
+    .sort((left, right) => right.length - left.length);
+  const title = notificationText(message.content, 1024, navigation) || '协同通知';
+  const description = notificationText(message.extra.desc, 2048, navigation);
+  const label = notificationText(message.extra.sharetypename, 80, navigation);
+  return { title, ...(description && { description }), ...(label && { label }) };
+}
+
+function nativeTargetType(value) {
+  if (typeof value === 'string' && /^\d+$/u.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
 
 function messageText(message, attachment) {
   if (message.kind === 'text') return typeof message.content === 'string' ? message.content : '文本消息';
@@ -120,6 +176,7 @@ class Connection {
   targets = new Map();
   unread = new Map();
   unreadVersion = 0;
+  peerReads = new Map();
   senderNames = new Map();
   groupSenderAvatars = new Map();
   avatarRequests = new Map();
@@ -171,6 +228,7 @@ class Connection {
     this.events = [];
     this.unread.clear();
     this.unreadVersion = 0;
+    this.peerReads.clear();
     this.senderNames.clear();
     this.groupSenderAvatars.clear();
     this.avatarRequests.clear();
@@ -231,8 +289,14 @@ class Connection {
   start() {
     return this.job('starting', async () => {
       const { sdk, runtime } = this.config;
+      let wireProfile = sdk.wireProfile;
+      if (!wireProfile) {
+        try { wireProfile = JSON.parse(await readFile(defaultWireProfile, 'utf8')); }
+        catch { throw new InteropError('WIRE_PROFILE_REQUIRED'); }
+      }
+      this.wireProfile = wireProfile;
       const base = new URL(sdk.baseUrl).href.replace(/\/$/, '');
-      const prefix = (sdk.apiPrefix ?? sdk.wireProfile?.apiPrefix ?? '/emp').replace(/\/$/, '');
+      const prefix = (sdk.apiPrefix ?? wireProfile.apiPrefix ?? '/emp').replace(/\/$/, '');
       const initEndpoint = base + prefix + '/api/passport/getinit';
       const fetch = async (url, options) => {
         const response = await (runtime?.fetch ?? globalThis.fetch)(url, options);
@@ -246,7 +310,7 @@ class Connection {
         }
         return response;
       };
-      this.client = await createNodeClient(sdk, { ...runtime, fetch });
+      this.client = await createNodeClient({ ...sdk, wireProfile }, { ...runtime, fetch });
       const policy = await this.client.bootstrap();
       if (this.disposed) return this.state();
       if (policy.customLoginRequired) throw new InteropError('CUSTOM_LOGIN_REQUIRED');
@@ -313,25 +377,12 @@ class Connection {
         this.logMediaMatch(message, message.kind);
         return;
       }
-      const sentPair = message.direction === 'outgoing' && !message.isGroup
-        ? message.idAliases.map((id) => this.pairedSends.get(JSON.stringify([message.conversationId, id]))).find(Boolean)
-        : undefined;
-      const incomingDirect = message.direction === 'incoming' && !message.isGroup;
-      const pair = sentPair ?? (incomingDirect ? this.visiblePair(message.conversationId) : undefined);
-      const item = this.project(pair ? { ...message, conversationId: pair } : message);
-      if (!item) return;
-      const key = this.targetKey(item.targetId, item.isGroup);
-      if (!this.targets.has(key)) {
-        this.targets.set(key, {
-          targetId: item.targetId, isGroup: item.isGroup, title: item.isGroup ? '旧群聊' : '旧联系人',
-          personKey: null, timestamp: null, unresolved: true,
-        });
+      if (message.objectName === messageTypes.status) {
+        this.recordPeerReceipt(message);
+        return;
       }
-      const sequence = ++this.sequence;
-      if (message.direction === 'incoming' && !message.offline) this.recordUnread(key, item, sequence);
-      this.events.push({ sequence, item });
-      if (this.events.length > BUFFER_SIZE) this.events.shift();
-      this.wake();
+      if (message.objectName === messageTypes.system || message.objectName === messageTypes.clear) return;
+      this.receiveMessage(message);
     });
     this.unstatus = this.client.messages.onStatus(({ state, code }) => {
       if (!['ready', 'verified'].includes(this.phase) || !['closed', 'failed'].includes(state)) return;
@@ -369,6 +420,131 @@ class Connection {
     return JSON.stringify([isGroup, targetId]);
   }
 
+  appendEvent(event) {
+    this.events.push(event);
+    if (this.events.length > BUFFER_SIZE) this.events.shift();
+    this.wake();
+  }
+
+  receiveMessage(message) {
+    if (!message.conversationId) return;
+    const incomingDirect = message.direction === 'incoming' && !message.isGroup;
+    const notification = !message.isGroup && this.targets.get(this.targetKey(message.conversationId, false))?.isNotification;
+    const notificationRoute = incomingDirect && !message.isSync && message.legacy?.to === this.proof.messageUserId
+      && message.senderId === message.conversationId;
+    if ((incomingDirect || notification) && !notificationRoute) return;
+    const sentPair = message.direction === 'outgoing' && !message.isGroup
+      ? message.idAliases.map((id) => this.pairedSends.get(JSON.stringify([message.conversationId, id]))).find(Boolean)
+      : undefined;
+    const pair = sentPair ?? (incomingDirect && !notification ? this.visiblePair(message.conversationId) : undefined);
+    const item = this.project(pair ? { ...message, conversationId: pair } : message);
+    if (!item) return;
+    const key = this.targetKey(item.targetId, item.isGroup);
+    if (!this.targets.has(key)) {
+      this.targets.set(key, {
+        targetId: item.targetId, isGroup: item.isGroup, title: item.isGroup ? '旧群聊' : '旧联系人',
+        personKey: null, timestamp: null, unresolved: true,
+      });
+    }
+    const sequence = ++this.sequence;
+    if (message.direction === 'incoming' && !message.offline) this.recordUnread(key, item, sequence);
+    this.appendEvent({ sequence, item, notificationRoute });
+  }
+
+  peerReadEntry(peer, id) {
+    const key = JSON.stringify([peer, id]);
+    const entry = this.peerReads.get(key) ?? { read: false, targets: new Set() };
+    this.peerReads.delete(key);
+    this.peerReads.set(key, entry);
+    if (this.peerReads.size > PEER_RECEIPT_LIMIT) this.peerReads.delete(this.peerReads.keys().next().value);
+    return entry;
+  }
+
+  rememberPeerReadTargets(peer, targetId, ids) {
+    let read = false;
+    for (const id of ids) {
+      const entry = this.peerReadEntry(peer, id);
+      entry.targets.add(targetId);
+      read ||= entry.read;
+    }
+    return read;
+  }
+
+  recordPeerReceipt(message) {
+    const peer = message.senderId;
+    if (this.config.readReceipts?.enabled !== true || message.kind !== 'business' || message.type !== 'chat'
+      || message.isGroup || message.isSync || message.direction !== 'incoming'
+      || !peer || peer !== message.conversationId || message.legacy?.to !== this.proof.messageUserId
+      || typeof message.content !== 'string' || message.content.length > 64 * 1024) return;
+    const ids = new Set(message.content.split(',').map(id => receiptId(id.trim())).filter(Boolean));
+    const targets = new Map();
+    for (const id of ids) {
+      const entry = this.peerReadEntry(peer, id);
+      if (entry.read) continue;
+      entry.read = true;
+      for (const targetId of entry.targets) {
+        const target = this.targets.get(this.targetKey(targetId, false));
+        if (!target || target.isNotification || this.directPeerId(targetId) !== peer) continue;
+        const aliases = targets.get(targetId) ?? [];
+        aliases.push(id);
+        targets.set(targetId, aliases);
+      }
+    }
+    if (!targets.size) return;
+    const peerReceipts = [...targets].map(([targetId, aliases]) => ({ targetId, aliases }));
+    this.appendEvent({ sequence: ++this.sequence, peerReceipts });
+    console.info('im stage=peer_receipt source=emobile result=matched conversations=%d', targets.size);
+  }
+
+  readReceiptPeer(message) {
+    if (this.config.readReceipts?.enabled !== true || message.isGroup || message.direction !== 'outgoing'
+      || message.senderId !== this.proof.messageUserId
+      || !(message.kind === 'text' || (message.kind === 'business' && RECEIPT_MESSAGE_TYPES.has(message.objectName)))
+      || this.targets.get(this.targetKey(message.conversationId, false))?.isNotification) return null;
+    const peer = this.directPeerId(message.conversationId);
+    return peer === this.proof.messageUserId ? null : peer;
+  }
+
+  async queryPeerReadStates(target, messages, generation, signal) {
+    const { enabled, namespace } = this.config.readReceipts ?? {};
+    if (enabled !== true || typeof namespace !== 'string' || !namespace || signal.aborted) return null;
+    this.requireReady();
+    if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+    const peer = this.directPeerId(target.targetId);
+    if (!peer) return null;
+    const ids = new Set();
+    for (const message of messages) {
+      if (this.readReceiptPeer(message) !== peer) continue;
+      for (const id of receiptMessageIds(message)) ids.add(id);
+    }
+    if (!ids.size) return null;
+    const aliases = [...ids];
+    const states = new Map();
+    for (let start = 0; start < aliases.length; start += PEER_RECEIPT_BATCH_SIZE) {
+      const batch = aliases.slice(start, start + PEER_RECEIPT_BATCH_SIZE);
+      let reply;
+      try {
+        reply = await this.client.messages.query(namespace, { msgids: batch.join(',') },
+          { timeoutMs: PEER_RECEIPT_TIMEOUT_MS });
+      } catch (error) {
+        if (!(error instanceof InteropError)) throw error;
+        console.info('im stage=peer_read_query source=emobile result=unavailable code=%s', error.code);
+      }
+      this.requireReady();
+      if (generation !== this.generation || signal.aborted) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+      if (!reply || typeof reply !== 'object' || Array.isArray(reply)) continue;
+      for (const id of batch) {
+        const record = Object.hasOwn(reply, id) ? reply[id] : null;
+        if (!Array.isArray(record?.read) || !Array.isArray(record?.unread)) continue;
+        const read = record.read.some(value => receiptId(value) === peer);
+        const unread = record.unread.some(value => receiptId(value) === peer);
+        if (read || unread) states.set(id, read && unread ? 'conflict' : read ? 'read' : 'unread');
+      }
+    }
+    console.info('im stage=peer_read_query source=emobile result=projected records=%d', states.size);
+    return states;
+  }
+
   unreadEntry(key) {
     let entry = this.unread.get(key);
     if (!entry) {
@@ -396,7 +572,7 @@ class Connection {
       entry.keys.delete(mergedKey);
     }
     const seenEarlier = this.events.some(({ sequence: earlier, item: previous }) => earlier < arrival
-      && !previous.outgoing && (previous.key === item.key || item.mergedKeys.includes(previous.key)));
+      && previous && !previous.outgoing && (previous.key === item.key || item.mergedKeys.includes(previous.key)));
     if (seenEarlier) entry.keys.delete(item.key);
     else entry.keys.set(item.key, arrival);
     if (entry.keys.size !== before) this.unreadVersion += 1;
@@ -431,38 +607,51 @@ class Connection {
   visiblePair(peer) {
     if (!peer) return undefined;
     let pair;
-    for (const { targetId, isGroup } of this.targets.values()) {
-      if (isGroup || !targetId.includes(',') || this.directPeerId(targetId) !== peer) continue;
+    for (const { targetId, isGroup, isNotification } of this.targets.values()) {
+      if (isGroup || isNotification || !targetId.includes(',') || this.directPeerId(targetId) !== peer) continue;
       if (pair) return undefined;
       pair = targetId;
     }
     return pair;
   }
 
-  conversationUnread({ conversations }) {
-    const counts = new Map();
+  nativeConversations({ conversations }) {
+    const rows = new Map();
     for (const row of Array.isArray(conversations) ? conversations : []) {
-      if (!row || ![0, 1, '0', '1'].includes(row.targettype) || String(row.isdel) === '1') continue;
+      const targetType = nativeTargetType(row?.targettype);
+      if (targetType === null || String(row.isdel) === '1') continue;
       const { targetid, unreadcount } = row;
       if (typeof targetid !== 'string' && !Number.isSafeInteger(targetid)) continue;
       const count = typeof unreadcount === 'string' && /^\d+$/.test(unreadcount) ? Number(unreadcount) : unreadcount;
-      if (Number.isSafeInteger(count) && count >= 0) {
-        counts.set(this.targetKey(String(targetid), Number(row.targettype) === 1), count);
-      }
+      rows.set(this.targetKey(String(targetid), targetType === 1), {
+        targetType, unread: Number.isSafeInteger(count) && count >= 0 ? count : undefined,
+        summary: notificationText(row.sharetypename, 80),
+      });
     }
-    return counts;
+    return rows;
   }
 
-  remember(items, snapshotSequence, sdkUnread) {
+  remember(items, snapshotSequence, nativeRows) {
     let projected = 0;
     let changed = false;
-    const remembered = items.map(({ targetId, isGroup, title, personKey, timestamp, unread }) => {
-      const item = { targetId, isGroup, title, personKey, timestamp };
+    const remembered = items.map(({ targetId, isGroup, title, personKey, timestamp, unread, isNotification, targetType, summary }) => {
       const key = this.targetKey(targetId, isGroup);
-      const avatarContactId = isGroup ? null : this.directPeerId(targetId);
+      const native = nativeRows?.get(key);
+      const previous = this.targets.get(key);
+      const notification = !isGroup && (isNotification === true || previous?.isNotification
+        || NOTIFICATION_TARGET_TYPES.has(native?.targetType));
+      const nativeType = native?.targetType ?? previous?.nativeType;
+      const declaredType = nativeTargetType(targetType);
+      const item = notification ? {
+        targetId, isGroup, title: previous?.isNotification && isNotification !== true && !native ? previous.title : title,
+        timestamp, isNotification: true, summary: notificationText(summary, 160) || native?.summary || previous?.summary || '',
+        targetType: nativeType ?? (declaredType === 1 ? null : declaredType) ?? previous?.targetType ?? 0,
+      } : { targetId, isGroup, title, personKey, timestamp };
+      const avatarContactId = isGroup || notification ? null : this.directPeerId(targetId);
       if (avatarContactId) item.avatarGeneration = this.generation;
-      this.targets.set(key, { ...item, avatarContactId });
-      const count = Number.isSafeInteger(unread) && unread >= 0 ? unread : sdkUnread?.get(key);
+      this.targets.set(key, { ...item, avatarContactId, ...(notification && { nativeType }) });
+      const nativeCount = notification || native?.targetType === Number(isGroup) ? native?.unread : undefined;
+      const count = Number.isSafeInteger(unread) && unread >= 0 ? unread : nativeCount;
       if (snapshotSequence !== undefined && count !== undefined) {
         projected += 1;
         const entry = this.unreadEntry(key);
@@ -489,16 +678,19 @@ class Connection {
     return remembered;
   }
 
-  project(message, history) {
+  project(message, history, readStates) {
     if (!message.conversationId || !['text', 'business', 'unsupported-private'].includes(message.kind)) return null;
-    if (message.objectName === messageTypes.status || message.objectName === messageTypes.clear) return null;
+    if ([messageTypes.status, messageTypes.clear, messageTypes.system].includes(message.objectName)
+      || (message.objectName === messageTypes.share && String(message.extra?.show_in_pc) === '0')) return null;
+    const { conversationId: targetId, isGroup, senderId } = message;
+    const isNotification = this.targets.get(this.targetKey(targetId, isGroup))?.isNotification === true;
+    if (isNotification && (message.direction !== 'incoming' || senderId !== targetId)) return null;
     const item = this.merge.observe(message);
     const opaque = (key) => createHash('sha256').update(this.generation).update(key).digest('hex');
     const time = message.sendTime == null ? null : this.site.messageTime(message.sendTime);
     const key = item.key ? opaque(item.key) : 'unkeyed:' + ++this.anonymous;
-    const { conversationId: targetId, isGroup, senderId } = message;
     const outgoing = message.direction === 'outgoing';
-    const sourceKey = message.kind === 'text' && item.key
+    const sourceKey = !isNotification && message.kind === 'text' && item.key
       && typeof message.content === 'string' && message.content.trim() && senderId
       && this.rememberSourceMessage(key, message, history);
     this.replyTargets.set(key, this.targetKey(targetId, isGroup));
@@ -506,19 +698,29 @@ class Connection {
     const senderAvatar = isGroup && senderId && message.kind !== 'unsupported-private'
       ? this.rememberGroupSenderAvatar(targetId, senderId) : null;
     const attachment = this.projectAttachment(message, opaque(key));
+    const card = projectCard(message);
+    const peer = this.readReceiptPeer(message);
+    const ids = peer ? receiptMessageIds(message) : [];
+    const queried = new Set(ids.map(id => readStates?.get(id)).filter(Boolean));
+    const queriedState = queried.size === 1 && !queried.has('conflict') ? queried.values().next().value : undefined;
+    const peerReadState = peer && this.rememberPeerReadTargets(peer, targetId, ids) ? 'read' : queriedState;
+    const aliases = message.idAliases ?? [];
     return {
       key,
       originalId: message.logicalId ?? message.id,
-      aliases: message.idAliases ?? [],
+      aliases: ids.length ? [...new Set([...aliases, ...ids])] : aliases,
       mergedKeys: item.mergedKeys.map(opaque),
       targetId, isGroup, senderId, outgoing,
-      senderIsPeer: !isGroup && !outgoing && senderId === this.directPeerId(targetId),
+      senderIsPeer: !isNotification && !isGroup && !outgoing && senderId === this.directPeerId(targetId),
       timestamp: time ?? null, receivedAt: Date.now(),
-      text: messageText(message, attachment),
+      text: card?.title ?? messageText(message, attachment),
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
       ...(sourceKey && { sourceKey }),
       ...(senderAvatar && { senderAvatar }),
       ...(attachment && { attachment }),
+      ...(isNotification && { isNotification }),
+      ...(card && { card }),
+      ...(peerReadState && { peerReadState }),
     };
   }
 
@@ -544,24 +746,33 @@ class Connection {
   async readSource({ messageKey, generation }, signal) {
     const source = this.sourceMessages.get(messageKey);
     const target = source && this.targets.get(source.target);
-    if (generation !== this.generation || !target) {
+    if (generation !== this.generation || !target || target.isNotification) {
       throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
     }
     const { targetId, isGroup } = target;
     const historyTargetId = isGroup ? targetId : this.directPeerId(targetId);
     if (!historyTargetId) throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
+    const sourceVisible = () => {
+      const current = this.targets.get(source.target);
+      return generation === this.generation && !signal.aborted && current && !current.isNotification;
+    };
+    if (target.unresolved && !isGroup) {
+      const person = await this.site.target(this.client, { targetId: historyTargetId, isGroup }, this.owner.tenantId);
+      this.requireReady();
+      if (!sourceVisible() || person?.targetId !== historyTargetId || person.isGroup || person.isNotification) {
+        throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
+      }
+    }
     const options = { targetId: historyTargetId, isGroup, pageSize: 20 };
     let cursor = source.history?.cursor;
     for (let pageNumber = 0; pageNumber < SOURCE_LOOKUP_PAGES; pageNumber += 1) {
       if (cursor !== undefined) options.lastTime = cursor;
       const raw = await this.client.history(options);
       this.requireReady();
-      if (generation !== this.generation || signal.aborted || !this.targets.has(source.target)) {
-        throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
-      }
+      if (!sourceVisible()) throw new InteropError('EMOBILE_SOURCE_NOT_FOUND');
       const page = projectHistory(raw, {
         ...options, selfUserId: this.proof.messageUserId,
-        profile: { textType: messageTypes.text, ...this.config.sdk.wireProfile },
+        profile: { textType: messageTypes.text, ...this.wireProfile },
       });
       const matches = page.items.filter(item => item.idAliases?.some(alias => source.aliases.includes(alias)));
       if (matches.length > 0) {
@@ -697,7 +908,9 @@ class Connection {
 
   sendTarget({ targetId, isGroup, generation, replyKey }) {
     const key = this.targetKey(targetId, isGroup);
-    if (!this.targets.has(key)) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+    const target = this.targets.get(key);
+    if (!target) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+    if (target.isNotification) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
     if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
     if (replyKey && this.replyTargets.get(replyKey) !== key) {
       throw new InteropError('EMOBILE_REPLY_UNVERIFIED');
@@ -707,7 +920,10 @@ class Connection {
     return peer;
   }
 
-  rememberSend(targetId, peer, messageId) {
+  rememberSend(targetId, peer, messageId, isGroup) {
+    if (!isGroup && this.config.readReceipts?.enabled === true && receiptId(messageId)) {
+      this.rememberPeerReadTargets(peer, targetId, [messageId]);
+    }
     if (peer === targetId) return;
     this.pairedSends.set(JSON.stringify([peer, messageId]), targetId);
     if (this.pairedSends.size > 10_000) this.pairedSends.delete(this.pairedSends.keys().next().value);
@@ -778,7 +994,9 @@ class Connection {
       return [...new Set(ids)].sort().join(',');
     }
     const person = await this.site.target(this.client, { targetId: peer, isGroup: false }, this.owner.tenantId);
-    if (person?.targetId !== peer || person.isGroup) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+    if (person?.targetId !== peer || person.isGroup || person.isNotification) {
+      throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+    }
     if (this.site.canShareDirectFiles && await this.site.canShareDirectFiles(this.client, this.owner, peer, files) !== true) {
       throw new InteropError('EMOBILE_FILE_SHARE_UNVERIFIED');
     }
@@ -832,7 +1050,7 @@ class Connection {
     } catch {
       throw new InteropError('EMOBILE_MEDIA_UNCONFIRMED');
     }
-    this.rememberSend(action.targetId, action.peer, messageId);
+    this.rememberSend(action.targetId, action.peer, messageId, action.isGroup);
     part.phase = 'queued';
     console.info('im stage=%s source=emobile result=queued', part === action.text ? 'media_caption' : 'media_submit');
     return { messageId };
@@ -980,13 +1198,20 @@ class Connection {
       const hasGap = gap();
       const sequence = this.sequence;
       const unread = this.unreadState();
-      const items = hasGap || this.phase !== 'ready' ? [] : this.events
-        .filter(event => event.sequence > request.sequence).map(event => event.item);
-      const events = await this.nameGroupSenders(items);
+      const batch = hasGap || this.phase !== 'ready' ? [] : this.events
+        .filter(event => event.sequence > request.sequence);
+      const messages = batch.filter(event => event.item);
+      const items = await this.nameGroupSenders(messages.map(event => event.item));
       if (generation !== this.generation || this.phase !== 'ready') {
         return { ...this.state(), gap: true, events: [], unread: {}, unreadVersion: 0 };
       }
-      return { ...this.state(), sequence, gap: hasGap, events, ...unread };
+      const events = items.flatMap((item, index) => {
+        if (!this.targets.get(this.targetKey(item.targetId, item.isGroup))?.isNotification) return [item];
+        return messages[index].notificationRoute
+          ? [{ ...item, isNotification: true, sourceKey: undefined, senderIsPeer: false }] : [];
+      });
+      const peerReceipts = batch.flatMap(event => event.peerReceipts ?? []);
+      return { ...this.state(), sequence, gap: hasGap, events, peerReceipts, ...unread };
     }
     if (op === 'prepareMedia') {
       result = await this.prepareMedia(request, signal);
@@ -1032,12 +1257,12 @@ class Connection {
         : await this.client.conversationPage({ lasttime: request.cursor });
       this.requireReady();
       if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
-      const sdkUnread = this.conversationUnread(raw);
+      const nativeRows = this.nativeConversations(raw);
       const page = await this.site.conversations(this.client, raw, this.owner.tenantId);
       this.requireReady();
       if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
       result = {
-        items: this.remember(page.items, snapshotSequence, sdkUnread),
+        items: this.remember(page.items, snapshotSequence, nativeRows),
         nextCursor: advancing(page.nextCursor, request.cursor),
         ...this.unreadState(),
       };
@@ -1049,7 +1274,8 @@ class Connection {
       result = { items: this.remember(items) };
     } else if (op === 'peer') {
       const { personKey } = request;
-      const known = [...this.targets.values()].filter(target => !target.isGroup && target.personKey === personKey);
+      const known = [...this.targets.values()].filter(target => !target.isGroup && !target.isNotification
+        && target.personKey === personKey);
       const peer = known.length === 1 ? known[0] : null;
       const lookup = !known.length && this.site.resolvePerson
         ? await this.site.resolvePerson(this.client, personKey, this.owner.tenantId) : null;
@@ -1057,18 +1283,20 @@ class Connection {
         ? await this.site.target(this.client, { targetId: personKey, isGroup: false }, this.owner.tenantId) : null);
       this.requireReady();
       if (generation !== this.generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
-      result = resolved && !resolved.isGroup && resolved.personKey === personKey
+      const application = resolved && this.targets.get(this.targetKey(resolved.targetId, false))?.isNotification;
+      result = resolved && !resolved.isGroup && !resolved.isNotification && !application && resolved.personKey === personKey
         ? { items: this.remember([resolved]) } : { items: [], newOnly: lookup?.newOnly === true };
     } else if (op === 'history' || op === 'routeHistory' || op === 'send' || op === 'authorizeSend' || op === 'resolve') {
       const { targetId, isGroup } = request;
-      const target = this.targets.get(this.targetKey(targetId, isGroup));
+      const key = this.targetKey(targetId, isGroup);
+      const target = this.targets.get(key);
       if (!target) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
       if (op === 'send' || op === 'authorizeSend') {
         const sendTargetId = this.sendTarget(request);
         if (op === 'send') {
           const { text, messageId } = request;
           result = { ...this.sendText({ targetId: sendTargetId, isGroup, text, messageId }), text };
-          this.rememberSend(targetId, sendTargetId, result.messageId);
+          this.rememberSend(targetId, sendTargetId, result.messageId, isGroup);
           console.info('im stage=send source=emobile result=queued code=-');
         } else {
           if (isGroup) {
@@ -1077,7 +1305,9 @@ class Connection {
             }
           } else {
             const peer = await this.site.target(this.client, { targetId: sendTargetId, isGroup }, this.owner.tenantId);
-            if (peer?.targetId !== sendTargetId || peer.isGroup) throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+            if (peer?.targetId !== sendTargetId || peer.isGroup || peer.isNotification) {
+              throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+            }
             const nativeTextAllowed = this.site.nativeDirectTextAllowed?.(this.owner, sendTargetId) === true;
             if (!nativeTextAllowed) await this.client.directory('chatRight', { id: sendTargetId });
           }
@@ -1092,38 +1322,55 @@ class Connection {
           ? await this.site.target(this.client, { targetId, isGroup }, this.owner.tenantId) : target;
         this.requireReady();
         if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        if (projected?.isNotification && (projected.targetId !== targetId || projected.isGroup !== isGroup)) {
+          throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+        }
         result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
-        const historyTargetId = op === 'history' && !isGroup ? this.directPeerId(targetId) : targetId;
+        if (target.isNotification && op !== 'history') throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
+        const historyTargetId = op === 'history' && !isGroup && !target.isNotification ? this.directPeerId(targetId) : targetId;
         if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+        const requireHistoryRoute = () => {
+          this.requireReady();
+          if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+          const current = this.targets.get(key);
+          if (!current || current.isNotification !== target.isNotification || current.targetType !== target.targetType) {
+            throw new InteropError('EMOBILE_TARGET_ROUTE_CHANGED');
+          }
+        };
         const options = { targetId: historyTargetId, isGroup, pageSize: 20 };
         if (request.cursor !== undefined) options.lastTime = request.cursor;
-        const history = await this.client.history(options);
-        this.requireReady();
-        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        const history = target.isNotification && target.targetType !== 0
+          ? await this.client.messages.query(this.wireProfile.historyNamespace, {
+            targetId: historyTargetId, targetType: target.targetType, fromUserId: this.proof.messageUserId,
+            lastTime: options.lastTime ?? 2 * Date.now(), pageSize: options.pageSize, isEM7: true,
+          })
+          : await this.client.history(options);
+        requireHistoryRoute();
         const nativePage = projectHistory(history, {
           ...options, selfUserId: this.proof.messageUserId,
-          profile: { textType: messageTypes.text, ...this.config.sdk.wireProfile },
+          profile: { textType: messageTypes.text, ...this.wireProfile },
         });
         for (const message of nativePage.items) {
           if (message.kind === 'text' && message.direction === 'outgoing') this.logMediaMatch(message, 'archived');
         }
         const page = historyTargetId === targetId ? nativePage
           : { ...nativePage, items: nativePage.items.map(item => ({ ...item, conversationId: targetId })) };
-        const facts = request.cursor === undefined && page.omitted === 0
+        const facts = !target.isNotification && request.cursor === undefined && page.omitted === 0
           ? await this.site.historyFacts(this.client, { targetId, isGroup }, page) : null;
-        this.requireReady();
-        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
-        const projected = page.items.map(item => this.project(item, { cursor: request.cursor })).filter(Boolean);
+        const readStates = op === 'history' && !isGroup && !target.isNotification
+          ? await this.queryPeerReadStates(target, page.items, generation, signal) : null;
+        requireHistoryRoute();
+        const projected = page.items.map(item => this.project(item, { cursor: request.cursor }, readStates)).filter(Boolean);
         const items = op === 'routeHistory'
-          ? projected.concat(this.events.map(event => event.item).filter(item => !item.isGroup && item.targetId === targetId))
+          ? projected.concat(this.events.flatMap(({ item }) => item && !item.isGroup && item.targetId === targetId ? [item] : []))
           : await this.nameGroupSenders(projected);
-        this.requireReady();
-        if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+        requireHistoryRoute();
         console.info('im stage=%s source=emobile result=read items=%d empty_extra=%d omitted=%d target=%s',
           op, items.length, page.emptyExtras, page.omitted, isGroup ? 'group' : historyTargetId === targetId ? 'direct' : 'pair');
         result = {
           items,
+          ...(target.isNotification && { targetType: target.targetType }),
           omitted: page.omitted,
           nextCursor: op === 'history' ? historyCursor(page.nextCursor, request.cursor) : advancing(page.nextCursor, request.cursor),
           emptyConfirmed: page.items.length === 0 && facts?.emptyConfirmed === true,

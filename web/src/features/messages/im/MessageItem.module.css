@@ -62,6 +62,17 @@
   white-space: pre-wrap;
 }
 
+.card {
+  display: grid;
+  gap: 4px;
+  white-space: pre-wrap;
+}
+
+.cardLabel {
+  color: var(--ink3);
+  font-size: 12px;
+}
+
 .source {
   color: var(--ink3);
   font-size: 11px;

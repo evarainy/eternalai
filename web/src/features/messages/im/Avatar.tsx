@@ -29,7 +29,9 @@ export function Avatar({ avatar, presence, size = 40, own = false, legacy, sende
   const oldGeneration = useEMobile((state) =>
     senderAvatar && state.status.phase !== 'ready' ? null : state.status.generation);
   let face;
-  if (avatar.kind === 'group') {
+  if (legacy?.isNotification) {
+    face = <div className={`${styles.av} ${styles.c1} ${SIZE_CLASS[size]}`}><Icon name="bell" size={20} /></div>;
+  } else if (avatar.kind === 'group') {
     face = (
       <div className={styles.group}>
         {avatar.cells.map((cell, index) => <i className={styles[cell.tone]} key={index}>{cell.text}</i>)}
@@ -50,7 +52,7 @@ export function Avatar({ avatar, presence, size = 40, own = false, legacy, sende
   return (
     <div aria-hidden="true" className={styles.wrap}>
       {face}
-      {presence ? <span className={styles.dot} data-presence={presence} /> : null}
+      {presence && !legacy?.isNotification ? <span className={styles.dot} data-presence={presence} /> : null}
     </div>
   );
 }

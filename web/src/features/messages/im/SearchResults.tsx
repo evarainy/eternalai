@@ -201,9 +201,12 @@ export function SearchResults({ query }: { query: string }) {
     && words.every((word) => item.title.toLowerCase().includes(word))) : [];
   const searchedOld = old.status.phase === 'ready' && remoteOld?.generation === old.status.generation
     ? remoteOld.items : [];
-  const legacyHits = new Map([...visibleOld, ...searchedOld].map((item) => [targetKey(item), item]));
+  const legacyHits = new Map([...visibleOld, ...searchedOld].map((item) => {
+    const key = targetKey(item);
+    return [key, old.targets[key] ?? item] as const;
+  }));
   const legacyGroups = [...legacyHits.values()].filter((item) => item.isGroup);
-  const legacyContacts = [...legacyHits.values()].filter((item) => !item.isGroup
+  const legacyContacts = [...legacyHits.values()].filter((item) => !item.isGroup && !item.isNotification && !item.unresolved
     && !contacts.includes(pairedUser(item, old.targets, state) ?? -1));
   const groupHits = [...groups, ...legacyGroups];
   const contactHits = [...contacts, ...legacyContacts];
@@ -219,6 +222,12 @@ export function SearchResults({ query }: { query: string }) {
   const more = (items: unknown[], next: Tab) => (all && items.length > PREVIEW ? () => setTab(next) : null);
 
   const sections: ReactNode[] = [];
+  const notifications = [...legacyHits.values()].filter((item) => item.isNotification);
+  if (all && notifications.length > 0) {
+    sections.push(<Section key="notifications" title={`通知 · ${notifications.length} 个`}>
+      {notifications.map(legacyHit)}
+    </Section>);
+  }
   if (all || tab === 'messages') {
     const found = messages.status === 'ready' ? messages.messages : [];
     sections.push(messages.status !== 'ready' ? <RemoteState key="m" status={messages.status} what="聊天记录" /> : found.length > 0 ? (
