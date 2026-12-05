@@ -27,13 +27,13 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 
 - `matchesOwner(client, messageUserId, { username, tenantId, directoryUserId })` 返回布尔值。消息 ID 与查询键已证实一致的站点，用同一 SDK 实例的 `directory('user', { id: messageUserId })` 核对。编号体系不一致的站点用单位已有的权威对应。缺少唯一证明时返回 `false`。
 - `conversations(client, raw, tenantId)` 返回 `{ items, nextCursor }`，`contacts(client, raw, tenantId)` 返回 `items`。每项提供 `targetId`、`isGroup`、`title`、`timestamp`、`personKey`。时间为毫秒或 `null`。单聊的 `personKey` 是与工作台已验证绑定一致的目录人员键，缺少对应时为 `null`。群使用原 ID。会话游标按已经核实的服务端日期规则生成。
+- 会话首次未读基线优先用站点投影的非负整数 `unread`，其次用 SDK `conversations` 或 `conversationPage` 回包中同原生路由、未删除的 `conversations[].unreadcount`。实际站点的字段和路由匹配仍需现场确认。连接器保留列表请求开始后的来信，原端聚合数与实时事件重叠时可能多计。
 - `messageTime(value)` 按站点证实的单位返回毫秒或 `null`。
 - `target(client, { targetId, isGroup }, tenantId)` 为首次来信中的原生路由读取当前人有权访问的联系人或群，返回同样的窄字段。收到可见旧群的消息时，同一入口也按消息的发件人 ID 查询姓名，使用返回的 `title`。试点人员详情的 `base_user_id` 和 `userlist[].userid` 均匹配原 ID 时，使用 `userlist[].name`。资料不足时返回 `null`。
 - `historyFacts(client, target, page)` 返回 `{ emptyConfirmed, coversFrom }`。有对应的服务端证据时，分别确认指定会话无可见消息，或确认最新历史覆盖到某个毫秒时间。可证覆盖全部可见历史时填 `coversFrom: 0`。未确认时用 `false` / `null`。
 - `resolvePerson(client, personKey, tenantId)` 可接站点权威人员目录。明确有旧账号时返回 `{ target }`，明确只有新版时返回 `{ newOnly: true }`。查询失败或无结论时保留未知状态。
 - `nativeDirectTextAllowed(owner, targetId)` 只在站点已确认该本人和原生目标可由原生文字提交裁决时返回 `true`。单聊文字需要预查时调用 `directory('chatRight', { id: targetId })`，SDK 成功返回即满足数字 `errcode === 0`。单独发送群文字沿用站点的 `canSendGroup(client, targetId, tenantId)`。
 - 文件和图片上传由旧端服务裁决。单聊使用已经核实的原生对端，已配置的 `canShareDirectFiles(client, owner, targetId, files)` 须允许本次附件。群聊按原群 ID 读取当前账号的 `directory('group', { groupid })`。连接器核对返回的 `groupid`、有效状态 `status === 1` 和本人仍在 `memberlist[].base_user_id` 内，用这份成员名单设置上传收件人。上传与消息提交之间名单变化会保留草稿。
-- `groupAttachmentVariants(owner, { groupId, kind, messageId, originalFingerprint, thumbnailFingerprint })` 同步返回本站允许的变体，如 `{ original: true, thumbnail: true }`。启用原端群图片显示时，可按已获准的本人、原群和 `kind: 'image'` 配置，远端取件由原服务裁决。旧图片可能没有 `messageId`。只允许个别消息时，用原消息和变体指纹匹配。原件指纹是 `[kind, fileid, imgUrl, imgUri]` 的 JSON SHA-256，缩略图指纹是 `[thumbnailId, content]` 的 JSON SHA-256。缺失变体的指纹为 `null`。只有元数据许可时返回空值。
 
 旧端普通文件和图片沿原发送按钮进入传输，每次 POST 一件，工作台上限为每件原件 20 MiB、每次 10 件。图片默认使用内嵌缩略图。浏览器生成一张小缩略图，与原件在同一二进制请求中送入宿主。宿主使用 SDK 构造普通文件或图片封套，按原顺序先排队文字，再逐件上传和提交。回包中断后，同一草稿在当前连接内可以续接，结果未知的部分保留提示，继续处理其余可证尚未提交的部分。连接变化或 15 分钟后无法续查时，原操作保持待确认。
 
@@ -43,7 +43,7 @@ EMOBILE_CONNECTOR_CONFIG=/srv/eternalai/private/emobile-connector.json node /srv
 
 连接器优先采用站点的 `canSendGroup` 确认群发权。未提供时，群草稿可发送文件和图片，带文字的草稿会保留并提示。连接器从 SDK 已认证的 `getinit` 成功响应读取 `msg_info.group_chat_disabled`，按原端约定将有效 `msg_info` 里的缺省值视作 0。只有确认本站未启用群禁言时才继续。同一 HTTP 登录会话刷新消息令牌后沿用该结论，重新登录或会话结束时清除。重连后仍须重新核实本人和目标群。群详情、收件人和禁言开关的字段来自泛微 20260909 公开发行包。试点的群发权及双端实收须在获准会话验证。[泛微发行页](https://emobile.weaver.com.cn/emp/download/download.html?v=20240229)
 
-实时消息与历史用 SDK 的 `getChatAttachment` 取指定变体。群聊按站点许可展示，取件时由连接器传入原群 ID。按随包 `MEDIA.md` 配置本站确需的 `attachmentRedirectOrigin` 和 `attachmentRedirectUserAgent`，配置与头像读取分别管理。工作台消息行可展示原生内嵌或远端缩略图，点开原图或 PDF 预览，文件卡提供原件下载。
+工作台为当前账号可见的实时及历史消息提供附件入口。连接器用 SDK 的 `getChatAttachment` 取指定变体，群聊传入原群 ID，远端读取权限由 E-Mobile 裁决。按随包 `MEDIA.md` 配置本站确需的 `attachmentRedirectOrigin` 和 `attachmentRedirectUserAgent`，配置与头像读取分别管理。工作台消息行可展示原生内嵌或远端缩略图，点开原图或 PDF 预览，文件卡提供原件下载。
 
 工作台在原消息入口启动已装配的插槽。后端根据同一人在两端的来信和历史覆盖范围确定普通草稿去向。用户从旧消息点回复时，连接进程核对该代可见的原消息和原目标。SDK 入队后，仍需通过真实收件证据确认送达。
 

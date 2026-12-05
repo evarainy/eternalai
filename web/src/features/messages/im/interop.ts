@@ -54,6 +54,7 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
       pinned: conversation?.kind === 'stream' && state.subscriptions[conversation.streamId]?.pin_to_top === true,
       time: legacyTime > timestamp ? listTime(legacyTime / 1000) : row.time,
       summary: legacyTime > timestamp && !row.draft && recent ? recent.text ?? '[消息]' : row.summary,
+      unread: row.unread + (legacyKey ? old.unread[legacyKey] ?? 0 : 0),
     };
   });
   const newPairs = new Set(newRows.flatMap(({ legacy }) => legacy ? [targetKey(legacy)] : []));
@@ -65,7 +66,7 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
       key, origin: 'old' as const, target, title: target.title, timestamp: target.timestamp ?? 0, pinned: false,
       time: target.timestamp ? listTime(target.timestamp / 1000) : '',
       summary: latest ? latest.text ?? '[消息]' : '',
-      unread: 0, mentioned: false, draft: false, muted: false, isGroup: target.isGroup,
+      unread: old.unread[key] ?? 0, mentioned: false, draft: false, muted: false, isGroup: target.isGroup,
     };
   });
   const visible = [...newRows, ...legacyRows];

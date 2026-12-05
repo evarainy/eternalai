@@ -118,6 +118,8 @@ class Connection {
   events = [];
   waiters = new Set();
   targets = new Map();
+  unread = new Map();
+  unreadVersion = 0;
   senderNames = new Map();
   groupSenderAvatars = new Map();
   avatarRequests = new Map();
@@ -167,6 +169,8 @@ class Connection {
     this.unlisten = this.unstatus = null;
     this.proof = null;
     this.events = [];
+    this.unread.clear();
+    this.unreadVersion = 0;
     this.senderNames.clear();
     this.groupSenderAvatars.clear();
     this.avatarRequests.clear();
@@ -324,6 +328,7 @@ class Connection {
         });
       }
       const sequence = ++this.sequence;
+      if (message.direction === 'incoming' && !message.offline) this.recordUnread(key, item, sequence);
       this.events.push({ sequence, item });
       if (this.events.length > BUFFER_SIZE) this.events.shift();
       this.wake();
@@ -364,6 +369,56 @@ class Connection {
     return JSON.stringify([isGroup, targetId]);
   }
 
+  unreadEntry(key) {
+    let entry = this.unread.get(key);
+    if (!entry) {
+      entry = { base: 0, baseLoaded: false, keys: new Map() };
+      this.unread.set(key, entry);
+    }
+    return entry;
+  }
+
+  unreadState() {
+    const unread = {};
+    for (const [key, entry] of this.unread) {
+      const count = entry.base + entry.keys.size;
+      if (count > 0) unread[key] = count;
+    }
+    return { unread, unreadVersion: this.unreadVersion };
+  }
+
+  recordUnread(key, item, sequence) {
+    const entry = this.unreadEntry(key);
+    const before = entry.keys.size;
+    let arrival = entry.keys.get(item.key) ?? sequence;
+    for (const mergedKey of item.mergedKeys) {
+      arrival = Math.min(arrival, entry.keys.get(mergedKey) ?? sequence);
+      entry.keys.delete(mergedKey);
+    }
+    const seenEarlier = this.events.some(({ sequence: earlier, item: previous }) => earlier < arrival
+      && !previous.outgoing && (previous.key === item.key || item.mergedKeys.includes(previous.key)));
+    if (seenEarlier) entry.keys.delete(item.key);
+    else entry.keys.set(item.key, arrival);
+    if (entry.keys.size !== before) this.unreadVersion += 1;
+  }
+
+  markRead(key, sequence) {
+    const entry = this.unreadEntry(key);
+    const before = entry.base + entry.keys.size;
+    entry.base = 0;
+    entry.baseLoaded = true;
+    for (const [messageKey, arrival] of entry.keys) {
+      if (arrival <= sequence) entry.keys.delete(messageKey);
+    }
+    const cleared = before - entry.keys.size;
+    if (cleared > 0) {
+      this.unreadVersion += 1;
+      this.wake();
+      console.info('im stage=mark_read source=emobile result=read cleared=%d', cleared);
+    }
+    return this.unreadState();
+  }
+
   directPeerId(targetId) {
     if (!targetId.includes(',')) return targetId;
     const pair = /^(\d+),(\d+)$/u.exec(targetId);
@@ -384,14 +439,54 @@ class Connection {
     return pair;
   }
 
-  remember(items) {
-    return items.map(({ targetId, isGroup, title, personKey, timestamp }) => {
+  conversationUnread({ conversations }) {
+    const counts = new Map();
+    for (const row of Array.isArray(conversations) ? conversations : []) {
+      if (!row || ![0, 1, '0', '1'].includes(row.targettype) || String(row.isdel) === '1') continue;
+      const { targetid, unreadcount } = row;
+      if (typeof targetid !== 'string' && !Number.isSafeInteger(targetid)) continue;
+      const count = typeof unreadcount === 'string' && /^\d+$/.test(unreadcount) ? Number(unreadcount) : unreadcount;
+      if (Number.isSafeInteger(count) && count >= 0) {
+        counts.set(this.targetKey(String(targetid), Number(row.targettype) === 1), count);
+      }
+    }
+    return counts;
+  }
+
+  remember(items, snapshotSequence, sdkUnread) {
+    let projected = 0;
+    let changed = false;
+    const remembered = items.map(({ targetId, isGroup, title, personKey, timestamp, unread }) => {
       const item = { targetId, isGroup, title, personKey, timestamp };
+      const key = this.targetKey(targetId, isGroup);
       const avatarContactId = isGroup ? null : this.directPeerId(targetId);
       if (avatarContactId) item.avatarGeneration = this.generation;
-      this.targets.set(this.targetKey(targetId, isGroup), { ...item, avatarContactId });
+      this.targets.set(key, { ...item, avatarContactId });
+      const count = Number.isSafeInteger(unread) && unread >= 0 ? unread : sdkUnread?.get(key);
+      if (snapshotSequence !== undefined && count !== undefined) {
+        projected += 1;
+        const entry = this.unreadEntry(key);
+        if (!entry.baseLoaded) {
+          // Preserve arrivals after the request started. The count has no upstream cursor.
+          let beforeSnapshot = 0;
+          for (const arrival of entry.keys.values()) {
+            if (arrival <= snapshotSequence) beforeSnapshot += 1;
+          }
+          entry.base = Math.max(0, count - beforeSnapshot);
+          entry.baseLoaded = true;
+          changed ||= entry.base > 0;
+        }
+      }
       return item;
     });
+    if (snapshotSequence !== undefined) {
+      console.info('im stage=unread_baseline source=emobile result=read projected=%d', projected);
+    }
+    if (changed) {
+      this.unreadVersion += 1;
+      this.wake();
+    }
+    return remembered;
   }
 
   project(message, history) {
@@ -497,11 +592,7 @@ class Connection {
 
   projectAttachment(message, reference) {
     if (message.kind !== 'business') return null;
-    const group = message.isGroup ? {
-      groupId: message.conversationId,
-      messageId: message.logicalId ?? message.id,
-    } : null;
-    const { extra, payload } = message;
+    const { conversationId, isGroup, extra, payload } = message;
     let attachment, body;
     if (message.objectName === messageTypes.img) {
       const { imgUrl, thumbnailId } = extra;
@@ -521,29 +612,18 @@ class Connection {
     const variants = attachment.kind === 'image'
       ? { thumbnail: attachment.hasThumbnail, original: attachment.hasOriginal }
       : { thumbnail: false, original: Boolean(body.extra.fileid) };
-    if (group) {
-      const digest = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
-      group.kind = attachment.kind;
-      group.originalFingerprint = variants.original
-        ? digest([attachment.kind, body.extra.fileid, body.extra.imgUrl, body.imgUri]) : null;
-      group.thumbnailFingerprint = variants.thumbnail
-        ? digest([body.extra.thumbnailId, body.content]) : null;
-      const permission = (group.kind === 'image' || group.messageId)
-        && this.site.groupAttachmentVariants?.(this.owner, group);
-      variants.thumbnail = variants.thumbnail && permission?.thumbnail === true;
-      variants.original = variants.original && permission?.original === true;
-      if (attachment.kind === 'image') {
-        attachment.hasThumbnail = variants.thumbnail;
-        attachment.hasOriginal = variants.original;
-      }
-      reference = digest([reference, group]);
-    }
     if (!variants.thumbnail && !variants.original) return attachment;
+    if (isGroup) {
+      // Messages with the same merge key can carry different group media.
+      const original = variants.original ? [body.extra.fileid, body.extra.imgUrl, body.imgUri] : null;
+      const thumbnail = variants.thumbnail ? [body.extra.thumbnailId, body.content] : null;
+      reference = createHash('sha256').update(JSON.stringify([reference, original, thumbnail])).digest('hex');
+    }
     attachment.reference = reference;
-    this.attachments.delete(attachment.reference);
-    this.attachments.set(attachment.reference, {
-      targetId: message.conversationId, group, kind: attachment.kind,
-      message: group ? { ...body, isGroup: true, conversationId: group.groupId } : body,
+    this.attachments.delete(reference);
+    this.attachments.set(reference, {
+      kind: attachment.kind,
+      message: { ...body, isGroup, conversationId },
       variants,
     });
     if (this.attachments.size > BUFFER_SIZE) this.attachments.delete(this.attachments.keys().next().value);
@@ -553,14 +633,11 @@ class Connection {
   readableAttachment({ reference, variant }) {
     this.requireReady();
     const attachment = this.attachments.get(reference);
-    if (!attachment || !this.targets.has(this.targetKey(attachment.targetId, Boolean(attachment.group)))) {
+    if (!attachment || !this.targets.has(this.targetKey(attachment.message.conversationId, attachment.message.isGroup))) {
       throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
     }
     if ((variant !== 'thumbnail' && variant !== 'original') || !attachment.variants[variant]) {
       throw new InteropError('ATTACHMENT_VARIANT_UNAVAILABLE');
-    }
-    if (attachment.group && this.site.groupAttachmentVariants(this.owner, attachment.group)?.[variant] !== true) {
-      throw new InteropError('EMOBILE_ATTACHMENT_NOT_VISIBLE');
     }
     return attachment;
   }
@@ -576,7 +653,7 @@ class Connection {
     };
     const file = await this.client.getChatAttachment({
       message: attachment.message, kind: attachment.kind, variant,
-      ...(attachment.group && { groupId: attachment.group.groupId }),
+      ...(attachment.message.isGroup && { groupId: attachment.message.conversationId }),
       ...(variant === 'thumbnail' && { maxBytes: MAX_THUMBNAIL_BYTES }),
     });
     allowed();
@@ -886,7 +963,8 @@ class Connection {
       const gap = () => request.generation !== this.generation
         || request.sequence > this.sequence
         || request.sequence < this.sequence - this.events.length;
-      if (!gap() && request.sequence === this.sequence) {
+      if (!gap() && request.sequence === this.sequence
+        && (request.unreadVersion === undefined || request.unreadVersion === this.unreadVersion)) {
         await new Promise(resolve => {
           const finish = () => {
             clearTimeout(timer);
@@ -899,12 +977,16 @@ class Connection {
           signal.addEventListener('abort', finish, { once: true });
         });
       }
+      const hasGap = gap();
       const sequence = this.sequence;
-      const items = gap() || this.phase !== 'ready' ? [] : this.events
+      const unread = this.unreadState();
+      const items = hasGap || this.phase !== 'ready' ? [] : this.events
         .filter(event => event.sequence > request.sequence).map(event => event.item);
       const events = await this.nameGroupSenders(items);
-      if (generation !== this.generation || this.phase !== 'ready') return { ...this.state(), gap: true, events: [] };
-      return { ...this.state(), sequence, gap: gap(), events: gap() ? [] : events };
+      if (generation !== this.generation || this.phase !== 'ready') {
+        return { ...this.state(), gap: true, events: [], unread: {}, unreadVersion: 0 };
+      }
+      return { ...this.state(), sequence, gap: hasGap, events, ...unread };
     }
     if (op === 'prepareMedia') {
       result = await this.prepareMedia(request, signal);
@@ -938,15 +1020,27 @@ class Connection {
       console.info('im stage=avatar source=emobile result=%s target=%s',
         image ? 'read' : 'absent', directContactId ? 'direct' : 'group_sender');
       result = { avatar: image && { mimeType: image.mimeType, data: Buffer.from(image.bytes).toString('base64') } };
+    } else if (op === 'markRead') {
+      if (request.generation !== generation) throw new InteropError('EMOBILE_CONNECTION_CHANGED');
+      const key = this.targetKey(request.targetId, request.isGroup);
+      if (!this.targets.has(key)) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
+      if (request.sequence > this.sequence) throw new InteropError('EMOBILE_INPUT_INVALID');
+      result = this.markRead(key, request.sequence);
     } else if (op === 'conversations') {
+      const snapshotSequence = this.sequence;
       const raw = request.cursor === undefined ? await this.client.conversations()
         : await this.client.conversationPage({ lasttime: request.cursor });
       this.requireReady();
       if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
+      const sdkUnread = this.conversationUnread(raw);
       const page = await this.site.conversations(this.client, raw, this.owner.tenantId);
       this.requireReady();
       if (generation !== this.generation) throw new InteropError('EMOBILE_NOT_CONNECTED');
-      result = { items: this.remember(page.items), nextCursor: advancing(page.nextCursor, request.cursor) };
+      result = {
+        items: this.remember(page.items, snapshotSequence, sdkUnread),
+        nextCursor: advancing(page.nextCursor, request.cursor),
+        ...this.unreadState(),
+      };
     } else if (op === 'search') {
       const raw = await this.client.directory('searchUsersAndGroups', { keyword: request.query });
       const items = await this.site.contacts(this.client, raw, this.owner.tenantId);
