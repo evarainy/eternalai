@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from '../../../shared/ui/Icon';
 import { retryIm, useImStore } from '../zulip/imStore';
-import { canRetryOld, loadOldConversations, oldAction, useEMobile } from '../emobile/store';
+import { SYSTEM_NOTIFICATIONS_KEY, canRetryOld, loadOldConversations, oldAction, useEMobile } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { NewChatButton } from './NewChatButton';
 import { SearchResults } from './SearchResults';
-import { selectWorkspaceRow, workspaceRows } from './interop';
+import { notificationSources, selectWorkspaceRow, workspaceRows } from './interop';
 import { avatarText, conversationAvatar, imFailureText, oldAvatar, personAvatar, userPresence } from './viewModel';
 import styles from './ConversationList.module.css';
 
@@ -34,15 +34,18 @@ export function ConversationList() {
   const visible = rows.filter((row) => matches(row, filter));
   // 输入框有字时整列换成搜索页（v3-5）；Esc 清空回到会话列表。
   const words = query.trim();
-  const restoringSelection = old.selected !== null && !old.targets[old.selected];
+  const hasNotifications = notificationSources(old.targets).length > 0;
+  const restoringSelection = old.selected !== null
+    && (old.selected === SYSTEM_NOTIFICATIONS_KEY ? !hasNotifications : !old.targets[old.selected]);
 
   useEffect(() => {
     const list = listRef.current;
-    const needsRows = (filter === 'all' || filter === 'notifications') && (!list || list.scrollHeight <= list.clientHeight);
+    const needsRows = (filter === 'all' && (!list || list.scrollHeight <= list.clientHeight))
+      || (filter === 'notifications' && !hasNotifications);
     if (!words && (needsRows || restoringSelection) && old.cursor !== null && !old.listLoading && !old.listFailed) {
       void loadOldConversations(true);
     }
-  }, [filter, old.cursor, old.listFailed, old.listLoading, restoringSelection, words]);
+  }, [filter, hasNotifications, old.cursor, old.listFailed, old.listLoading, restoringSelection, words]);
 
   let body;
   if (visible.length === 0 && filter === 'notifications' && old.status.phase === 'ready') {
@@ -88,7 +91,7 @@ export function ConversationList() {
                 onClick={() => selectWorkspaceRow(row)}
                 type="button"
               >
-                <Avatar avatar={avatar} legacy={target} presence={presence} />
+                <Avatar avatar={avatar} legacy={target} notification={row.isNotification} presence={presence} />
                 <span className={styles.main}>
                   <span className={styles.line1}>
                     <span className={styles.name}>{row.title}</span>

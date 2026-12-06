@@ -25,9 +25,10 @@ function highlight(text: string, query: string) {
  * 会话内搜索（Ctrl+F 或输入框工具栏的「聊天记录」）：在本会话 narrow 上加 search 词，点命中后按锚点
  * 定位（FE_PLAN §2.1 第 1 条）。Esc 关闭。
  */
-export function ChatSearch({ conversationKey, oldKey, onClose }: {
+export function ChatSearch({ conversationKey, oldKey, oldKeys, onClose }: {
   conversationKey: ConversationKey | null;
   oldKey: string | null;
+  oldKeys?: string[];
   onClose: () => void;
 }) {
   const [query, setQuery] = useState('');
@@ -46,18 +47,29 @@ export function ChatSearch({ conversationKey, oldKey, onClose }: {
     const current = ++sequence.current;
     setSearch({ phase: 'loading', query: words });
     const old = useEMobile.getState();
-    const target = oldKey ? old.targets[oldKey] : undefined;
-    const oldHits = (oldKey ? old.histories[oldKey]?.messages ?? [] : []).flatMap((message): Hit[] => {
-      const media = message.attachment;
-      const summary = message.text ?? (media?.kind === 'file' ? media.name ?? '文件' : media ? '图片' : null);
-      if (!summary?.toLowerCase().includes(words.toLowerCase())) return [];
-      return [{
-        key: message.key,
-        sender: message.outgoing ? '我' : message.senderName ?? (target?.isGroup ? '群成员' : target?.title ?? ''),
-        timestamp: (message.timestamp ?? message.receivedAt) / 1000,
-        summary,
-        open: () => document.querySelector(`[data-timeline-key="${CSS.escape(message.key)}"]`)?.scrollIntoView({ block: 'center' }),
-      }];
+    const lowerWords = words.toLowerCase();
+    const sources = oldKeys ?? (oldKey ? [oldKey] : []);
+    const oldHits = sources.flatMap((sourceKey): Hit[] => {
+      const target = old.targets[sourceKey];
+      const scoped = oldKeys !== undefined;
+      return (old.histories[sourceKey]?.messages ?? []).flatMap((message): Hit[] => {
+        const media = message.attachment;
+        const cardParts = [message.card?.title, message.card?.description, message.card?.label].filter(Boolean);
+        const summary = cardParts.length > 0
+          ? cardParts.join(' · ')
+          : message.text ?? (media?.kind === 'file' ? media.name ?? '文件' : media ? '图片' : null);
+        const sender = message.outgoing ? '我' : message.senderName ?? (target?.isGroup ? '群成员' : target?.title ?? '');
+        const searchable = scoped ? `${sender} ${summary ?? ''}` : (summary ?? '');
+        if (!summary || !searchable.toLowerCase().includes(lowerWords)) return [];
+        const timelineKey = scoped ? `${sourceKey}:${message.key}` : message.key;
+        return [{
+          key: timelineKey,
+          sender,
+          timestamp: (message.timestamp ?? message.receivedAt) / 1000,
+          summary,
+          open: () => document.querySelector(`[data-timeline-key="${CSS.escape(timelineKey)}"]`)?.scrollIntoView({ block: 'center' }),
+        }];
+      });
     });
     const native = conversationKey ? searchConversation(conversationKey, words) : Promise.resolve([]);
     void native.then(

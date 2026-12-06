@@ -155,6 +155,7 @@ export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['p
   });
 }
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
+export const SYSTEM_NOTIFICATIONS_KEY = 'old:notifications';
 
 export function notificationHistoryType(target?: OldTarget): number | null {
   return target?.isNotification ? target.targetType ?? 0 : null;
@@ -455,10 +456,12 @@ function applyUnread(unread?: Record<string, number>, version?: number) {
 }
 
 function applyEvents(events: OldMessage[]) {
-  const { targets, histories } = useEMobile.getState();
+  const { targets, histories, selected, sourceAnchor } = useEMobile.getState();
   const nextTargets = { ...targets };
   const nextHistories = { ...histories };
   const unknown = new Map<string, OldMessage>();
+  let nextSelected = selected;
+  let nextSourceAnchor = sourceAnchor;
   for (const item of events) {
     const key = targetKey(item);
     const old = nextTargets[key];
@@ -475,17 +478,25 @@ function applyEvents(events: OldMessage[]) {
       unresolved: unresolved || undefined,
       ...(notification && {
         isNotification: true, zulipUserId: undefined, avatarGeneration: undefined,
-        summary: timestamp >= (old?.timestamp ?? 0) ? item.card?.title ?? item.text ?? old?.summary : old?.summary,
+        summary: timestamp >= (old?.timestamp ?? 0)
+          ? item.card?.title || item.text || item.card?.description || old?.summary : old?.summary,
       }),
       listed: true,
       timestamp: Math.max(old?.timestamp ?? 0, timestamp),
     };
     nextTargets[key] = target;
+    if (notification && nextSelected === key) {
+      nextSelected = SYSTEM_NOTIFICATIONS_KEY;
+      nextSourceAnchor = null;
+    }
     let page = nextHistories[key] ?? WINDOW;
     if (notification && !old?.isNotification) page = resetNotificationHistory(page, item.targetId);
     nextHistories[key] = { ...page, messages: merge(target, page.messages, [item], true), emptyConfirmed: false };
   }
-  useEMobile.setState({ targets: nextTargets, histories: nextHistories });
+  useEMobile.setState({
+    targets: nextTargets, histories: nextHistories,
+    ...(nextSelected !== selected ? { selected: nextSelected, sourceAnchor: nextSourceAnchor } : {}),
+  });
   for (const item of unknown.values()) void resolveTarget(item);
 }
 
@@ -494,7 +505,7 @@ export async function markOldRead(key: string, sequence: number): Promise<void> 
   const target = state.targets[key];
   const current = identity;
   const { phase, generation } = state.status;
-  if (!target || !current || phase !== 'ready' || !generation) return;
+  if (key === SYSTEM_NOTIFICATIONS_KEY || !target || !current || phase !== 'ready' || !generation) return;
   const active = markReadInFlight.get(key);
   if (active && active.sequence >= sequence) return;
   const inFlight = { sequence };
@@ -537,6 +548,8 @@ function remember(items: OldTarget[], listed: boolean) {
   useEMobile.setState((state) => {
     const targets = { ...state.targets };
     const histories = { ...state.histories };
+    let selected = state.selected;
+    let sourceAnchor = state.sourceAnchor;
     for (const target of items) {
       const key = targetKey(target);
       const previous = targets[key];
@@ -553,12 +566,19 @@ function remember(items: OldTarget[], listed: boolean) {
         listed: listed || previous?.listed,
         timestamp: Math.max(previous?.timestamp ?? 0, target.timestamp ?? 0) || null,
       };
+      if (selected === key && targets[key].isNotification) {
+        selected = SYSTEM_NOTIFICATIONS_KEY;
+        sourceAnchor = null;
+      }
       const page = histories[key];
       if (page && notificationHistoryType(targets[key]) !== notificationHistoryType(previous)) {
         histories[key] = resetNotificationHistory(page, target.targetId);
       }
     }
-    return { targets, histories };
+    return {
+      targets, histories,
+      ...(selected !== state.selected ? { selected, sourceAnchor } : {}),
+    };
   });
 }
 
@@ -623,7 +643,7 @@ export async function loadOldHistory(key: string, more: boolean, signal = identi
   const state = useEMobile.getState();
   const target = state.targets[key];
   const page = state.histories[key] ?? WINDOW;
-  if (!target || state.status.phase !== 'ready' || page.loading || (more && page.cursor === null)) return;
+  if (key === SYSTEM_NOTIFICATIONS_KEY || !target || state.status.phase !== 'ready' || page.loading || (more && page.cursor === null)) return;
   const requestedType = notificationHistoryType(target);
   const currentTarget = () => {
     const live = useEMobile.getState();
@@ -653,12 +673,16 @@ export async function loadOldHistory(key: string, more: boolean, signal = identi
       if (!latest.isNotification) void resolveTarget(latest);
       return;
     }
-    const messages = merge(latest, current().messages, result.items);
+    const existing = current();
+    const refreshing = !more && existing.loaded;
+    const messages = merge(latest, existing.messages, result.items);
     setPage({
-      messages, cursor: result.nextCursor, loaded: true, loading: false, failed: false,
+      messages,
+      cursor: refreshing && existing.messages.length > 0 ? existing.cursor : result.nextCursor,
+      loaded: true, loading: false, failed: false,
       emptyConfirmed: !more && messages.length === 0 && result.emptyConfirmed,
-      coversFrom: more ? page.coversFrom : result.coversFrom,
-      omitted: (more ? page.omitted : 0) + (result.omitted ?? 0),
+      coversFrom: more || refreshing ? existing.coversFrom ?? result.coversFrom : result.coversFrom,
+      omitted: refreshing ? Math.max(existing.omitted, result.omitted ?? 0) : (more ? existing.omitted : 0) + (result.omitted ?? 0),
     });
   } catch (error) {
     if (signal && !signal.aborted && currentTarget()) {

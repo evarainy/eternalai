@@ -30,6 +30,8 @@ export function MessageItem(props: {
   target: OldTarget;
   state: ImState;
   ownAvatarPath?: string | null;
+  timelineKey?: string;
+  latestSourceKey?: string;
 }) {
   const { message: toast } = AntApp.useApp();
   const native = 'message' in props ? props : null;
@@ -70,7 +72,8 @@ export function MessageItem(props: {
     useSelection.getState().toggle(message.id, event.shiftKey, ordered);
   };
 
-  const attachment = item?.attachment;
+  const rawAttachment = item?.attachment;
+  const attachment = notification ? undefined : rawAttachment;
   let media: Exclude<MessageShape, { kind: 'html' }> | undefined;
   if (attachment?.kind === 'file') {
     const href = attachment.reference ? oldAttachmentUrl(attachment.reference, 'original') : '';
@@ -81,18 +84,19 @@ export function MessageItem(props: {
     const src = attachment.hasThumbnail ? oldAttachmentUrl(attachment.reference, 'thumbnail') : href;
     media = { kind: 'image', src, href, title: '图片' };
   }
-  const oldText = item ? item.card?.title ?? item.text ?? (attachment
-    ? attachment.kind === 'image' ? '[图片]' : attachment.name ?? '[文件]'
+  const oldText = item ? item.card?.title || item.text || item.card?.description || (rawAttachment
+    ? rawAttachment.kind === 'image' ? '[图片]' : rawAttachment.name ?? '[文件]'
     : item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
   const unavailableImage = attachment?.kind === 'image' && !attachment.reference;
   const imageLabel = item?.pending ? '图片' : '图片（暂不可查看）';
   const readState = mine && !item?.isGroup && !readOnly ? item?.peerReadState : undefined;
   const card = item?.card;
+  const hasCard = Boolean(card && (card.title || card.description || card.label));
   const oldBody = oldText === null ? null : <div className={styles.target}>
-    {card ? (
+    {hasCard && card ? (
       <div className={`${styles.bubble} ${styles.card}`}>
         {card.label ? <span className={styles.cardLabel}>{card.label}</span> : null}
-        <strong>{card.title}</strong>
+        {card.title ? <strong>{card.title}</strong> : null}
         {card.description ? <p>{card.description}</p> : null}
       </div>
     ) : <MessageBody media={media} mine={mine} plain={media ? undefined : unavailableImage ? imageLabel : oldText} />}
@@ -104,7 +108,9 @@ export function MessageItem(props: {
       aria-selected={selecting ? selected : undefined}
       className={styles.message}
       data-message-id={message?.id}
-      data-timeline-key={message?.id ?? item?.key}
+      data-timeline-key={message?.id ?? legacy?.timelineKey ?? item?.key}
+      data-source-latest={legacy?.latestSourceKey}
+      data-source-latest-key={legacy?.latestSourceKey ? item?.key : undefined}
       data-selecting={selecting ? 'true' : 'false'}
       onClickCapture={onPick}
       data-highlighted={props.highlighted ? 'true' : 'false'}
@@ -139,7 +145,7 @@ export function MessageItem(props: {
           <MessageMenu oldText={oldText} oldMessage={item}>{oldBody}</MessageMenu>
         ) : oldBody}
         {slotEnabled ? <span className={styles.source}>
-          {item ? '旧端' : '新端'}{readState ? <> · <span>{readState === 'read' ? '已读' : '未读'}</span></> : null}
+          {item ? '旧端' : '新端'}{readState ? <> · <span>{readState === 'read' ? '对方已读' : '对方未读'}</span></> : null}
         </span> : null}
         {item?.pending && !readState ? <div className={styles.marks}>待确认</div> : null}
         {message && (message.last_edit_timestamp || message.flags.includes('starred')) ? (

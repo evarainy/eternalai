@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { searchOld, targetKey, useEMobile } from '../emobile/store';
 import type { OldTarget } from '../emobile/store';
-import { pairedUser, selectOld } from './interop';
+import { pairedUser, selectOld, selectSystemNotifications } from './interop';
 import type { ReactNode } from 'react';
 import { SEARCH_LIMIT, openConversation, openMessage, searchMessages, useImStore } from '../zulip/imStore';
 import { messageConversation, streamConversation } from '../zulip/narrow';
@@ -66,14 +66,15 @@ function Section({ title, children, onMore }: { title: string; children: ReactNo
   );
 }
 
-function DirectoryHit({ avatar, legacy, name, meta, presence, onClick }: {
+function DirectoryHit({ avatar, legacy, notification, name, meta, presence, onClick }: {
   avatar: ConversationAvatar; name: ReactNode; meta?: ReactNode;
   legacy?: OldTarget;
+  notification?: boolean;
   presence?: PresenceState | null; onClick: () => void;
 }) {
   return <li>
     <button className={styles.hit} onClick={onClick} type="button">
-      <Avatar avatar={avatar} legacy={legacy} presence={presence} size={36} />
+      <Avatar avatar={avatar} legacy={legacy} notification={notification} presence={presence} size={36} />
       <span className={styles.main}>
         <span className={styles.name}>{name}</span>
         {meta ? <span className={styles.meta}>{meta}</span> : null}
@@ -198,7 +199,7 @@ export function SearchResults({ query }: { query: string }) {
   const groups = matchGroups(state, words);
   const contacts = matchContacts(state, words);
   const visibleOld = old.status.phase === 'ready' ? Object.values(old.targets).filter((item) => item.listed
-    && words.every((word) => item.title.toLowerCase().includes(word))) : [];
+    && !item.isNotification && words.every((word) => item.title.toLowerCase().includes(word))) : [];
   const searchedOld = old.status.phase === 'ready' && remoteOld?.generation === old.status.generation
     ? remoteOld.items : [];
   const legacyHits = new Map([...visibleOld, ...searchedOld].map((item) => {
@@ -222,10 +223,40 @@ export function SearchResults({ query }: { query: string }) {
   const more = (items: unknown[], next: Tab) => (all && items.length > PREVIEW ? () => setTab(next) : null);
 
   const sections: ReactNode[] = [];
-  const notifications = [...legacyHits.values()].filter((item) => item.isNotification);
-  if (all && notifications.length > 0) {
-    sections.push(<Section key="notifications" title={`通知 · ${notifications.length} 个`}>
-      {notifications.map(legacyHit)}
+  const listedNotifications = old.status.phase === 'ready'
+    ? Object.values(old.targets).filter((item) => item.isNotification && item.listed) : [];
+  const searchedNotifications = searchedOld.filter((item) => item.isNotification);
+  const searchedNotificationKeys = new Set(searchedNotifications.map(targetKey));
+  const allNotifications = new Map([...listedNotifications, ...searchedNotifications].map((item) => {
+    const key = targetKey(item);
+    return [key, old.targets[key] ?? item] as const;
+  }));
+  const systemTitleMatch = listedNotifications.length > 0 && words.every((word) => '系统消息'.includes(word));
+  const matchedNotificationSources = [...allNotifications.values()].filter((target) => {
+    const key = targetKey(target);
+    if (searchedNotificationKeys.has(key)) return true;
+    const haystack = [
+      target.title,
+      target.summary ?? '',
+      ...(old.histories[key]?.messages ?? []).flatMap((message) => [
+        message.text ?? '', message.card?.title ?? '', message.card?.description ?? '', message.card?.label ?? '',
+      ]),
+    ].join(' ').toLowerCase();
+    return words.every((word) => haystack.includes(word));
+  });
+  if (all && (systemTitleMatch || matchedNotificationSources.length > 0)) {
+    const matchedTitles = [...new Set(matchedNotificationSources.map((target) => target.title.trim()).filter(Boolean))];
+    const metaText = matchedTitles.length > 0
+      ? `来源：${matchedTitles.slice(0, 3).join('、')}${matchedTitles.length > 3 ? ` 等 ${matchedTitles.length} 个` : ''}`
+      : undefined;
+    sections.push(<Section key="notifications" title="通知 · 1 个">
+      <DirectoryHit
+        avatar={oldAvatar('系统消息')}
+        meta={metaText ? <Highlight text={metaText} words={words} /> : undefined}
+        name={<Highlight text="系统消息" words={words} />}
+        notification
+        onClick={() => selectSystemNotifications(searchedNotifications)}
+      />
     </Section>);
   }
   if (all || tab === 'messages') {

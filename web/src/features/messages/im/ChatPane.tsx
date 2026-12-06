@@ -38,13 +38,18 @@ export function ChatPane() {
   const oldKey = old ? targetKey(old) : null;
   const activeOldUnread = oldKey ? oldState.unread[oldKey] ?? 0 : 0;
   const oldReady = oldState.status.phase === 'ready';
+  const oldGeneration = oldState.status.generation;
+  const oldBindingEpoch = oldState.status.bindingEpoch;
+  const directOld = Boolean(old && !old.isGroup && !old.isNotification);
   const oldHistoryLoaded = oldKey ? oldState.histories[oldKey]?.loaded === true : false;
   const oldSequence = oldState.status.sequence;
   useEffect(() => {
     useEMobile.setState({ activeTarget: oldKey });
-    if (oldKey && !useEMobile.getState().histories[oldKey]?.loaded) void loadOldHistory(oldKey, false);
+    if (oldKey && oldReady && (!useEMobile.getState().histories[oldKey]?.loaded || directOld)) {
+      void loadOldHistory(oldKey, false);
+    }
     return () => useEMobile.setState({ activeTarget: null });
-  }, [oldKey, oldState.status.phase, applicationType]);
+  }, [oldKey, oldReady, oldGeneration, oldBindingEpoch, applicationType, directOld]);
   useEffect(() => {
     if (!oldKey || !oldReady || !oldHistoryLoaded || activeOldUnread <= 0) return;
     const markIfForeground = () => {
