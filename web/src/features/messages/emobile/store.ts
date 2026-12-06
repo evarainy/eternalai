@@ -12,6 +12,7 @@ export interface OldTarget {
   title: string;
   summary?: string;
   notificationPreview?: string;
+  notificationLink?: string;
   timestamp: number | null;
   zulipUserId?: number;
   avatarGeneration?: string;
@@ -40,6 +41,8 @@ export interface OldMessage {
   text: string | null;
   kind: string;
   peerReadState?: 'read' | 'unread';
+  recipientReadState?: 'read' | 'unread';
+  notificationLink?: string;
   card?: { title: string; description?: string; label?: string };
   attachment?:
     | { kind: 'image'; reference?: string; hasOriginal: boolean; hasThumbnail: boolean }
@@ -158,6 +161,18 @@ export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['p
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
 export const SYSTEM_NOTIFICATIONS_KEY = 'old:notifications';
 
+export function safeNotificationLink(link: string | null | undefined): string | null {
+  const trimmed = link?.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password
+      ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export function notificationHistoryType(target?: OldTarget): number | null {
   return target?.isNotification ? target.targetType ?? 0 : null;
 }
@@ -184,8 +199,12 @@ const markReadInFlight = new Map<string, { sequence: number }>();
 const resolvingTargets = new Set<string>();
 const peerReadAliases = new Set<string>();
 const PEER_READ_ALIAS_LIMIT = 10_000;
+const recipientReadStates = new Map<string, 'read' | 'unread'>();
+const RECIPIENT_READ_TOKEN_LIMIT = 10_000;
 
-function sameSession(left: Status, right: Status): boolean {
+export type OldSessionScope = Pick<Status, 'bindingEpoch' | 'connection' | 'generation'>;
+
+function sameSession(left: OldSessionScope, right: OldSessionScope): boolean {
   return left.generation === right.generation && left.connection === right.connection && left.bindingEpoch === right.bindingEpoch;
 }
 
@@ -217,6 +236,7 @@ function clear(draftSends = EMPTY.draftSends) {
   markReadInFlight.clear();
   resolvingTargets.clear();
   peerReadAliases.clear();
+  recipientReadStates.clear();
   useEMobile.setState((state) => ({ ...EMPTY, draftSends, clearEpoch: state.clearEpoch + 1 }));
 }
 
@@ -273,11 +293,14 @@ function applyStatus(status: Status) {
     markReadInFlight.clear();
     resolvingTargets.clear();
     peerReadAliases.clear();
+    recipientReadStates.clear();
     useEMobile.setState({
       draftSends: { ...draftSends, ...lostMediaSends(draftSends) },
       targets: Object.fromEntries(Object.entries(targets).filter(([, target]) => !target.isNotification && !target.unresolved)),
       unread: {}, unreadVersion: 0, histories: {},
     });
+  } else if (!sameSession(previous, status)) {
+    recipientReadStates.clear();
   }
   if (status.phase === 'ready') automaticStart = undefined;
   mediaAfterBindingCheck = undefined;
@@ -356,10 +379,23 @@ function messageIds(message: OldMessage): string[] {
   return message.originalId ? [message.originalId, ...message.aliases] : message.aliases;
 }
 
+function tracksDirectReadBase(message: OldMessage): boolean {
+  return !message.isGroup && !message.isNotification && !message.card && message.kind !== 'private';
+}
+
+function isOrdinaryReadMessage(message: OldMessage): boolean {
+  return message.kind === 'text' || message.kind === 'RC:TxtMsg'
+    || message.sourceKey !== undefined || message.attachment !== undefined;
+}
+
 export function tracksPeerRead(message: OldMessage): boolean {
-  return message.outgoing && !message.isGroup && !message.isNotification && !message.card
-    && (message.kind === 'text' || message.kind === 'RC:TxtMsg' || message.sourceKey !== undefined
-      || message.attachment !== undefined || message.peerReadState !== undefined);
+  return message.outgoing && tracksDirectReadBase(message)
+    && (isOrdinaryReadMessage(message) || message.peerReadState !== undefined);
+}
+
+export function tracksRecipientRead(message: OldMessage): boolean {
+  return !message.outgoing && tracksDirectReadBase(message)
+    && (isOrdinaryReadMessage(message) || message.recipientReadState !== undefined);
 }
 
 function rememberRead(key: string, ids: Iterable<string>) {
@@ -371,10 +407,75 @@ function rememberRead(key: string, ids: Iterable<string>) {
   }
 }
 
+function recipientReadToken(scope: string, senderId: string | null, kind: 'k' | 'i', value: string): string {
+  return JSON.stringify([scope, senderId ?? '', kind, value]);
+}
+
+function rememberRecipientState(
+  scope: string,
+  senderId: string | null,
+  keys: Iterable<string>,
+  ids: Iterable<string>,
+  state: 'read' | 'unread',
+) {
+  const record = (kind: 'k' | 'i', value: string) => {
+    if (!value) return;
+    const token = recipientReadToken(scope, senderId, kind, value);
+    if (state === 'unread' && recipientReadStates.get(token) === 'read') return;
+    recipientReadStates.delete(token);
+    recipientReadStates.set(token, state);
+    if (recipientReadStates.size > RECIPIENT_READ_TOKEN_LIMIT) {
+      recipientReadStates.delete(recipientReadStates.keys().next().value!);
+    }
+  };
+  for (const key of keys) record('k', key);
+  for (const id of ids) record('i', id);
+}
+
+function knownRecipientState(
+  scope: string,
+  senderId: string | null,
+  keys: Iterable<string>,
+  ids: Iterable<string>,
+): 'read' | 'unread' | undefined {
+  let unread = false;
+  const check = (kind: 'k' | 'i', value: string) => {
+    if (!value) return false;
+    const state = recipientReadStates.get(recipientReadToken(scope, senderId, kind, value));
+    if (state === 'read') return true;
+    if (state === 'unread') unread = true;
+    return false;
+  };
+  for (const key of keys) if (check('k', key)) return 'read';
+  for (const id of ids) if (check('i', id)) return 'read';
+  return unread ? 'unread' : undefined;
+}
+
+export function markOldIncomingRead(key: string, messageKeys: Iterable<string>, session: OldSessionScope) {
+  const { status, targets, histories } = useEMobile.getState();
+  if (status.phase !== 'ready' || !status.generation || !sameSession(status, session)) return;
+  const target = targets[key];
+  if (!target || target.isGroup || target.isNotification || target.unresolved) return;
+  const page = histories[key];
+  if (!page) return;
+  const seenKeys = new Set(messageKeys);
+  if (seenKeys.size === 0) return;
+  let changed = false;
+  const messages = page.messages.map((message) => {
+    if (!seenKeys.has(message.key) || !tracksRecipientRead(message)) return message;
+    rememberRecipientState(key, message.senderId, [message.key, ...message.mergedKeys], messageIds(message), 'read');
+    if (message.recipientReadState === 'read') return message;
+    changed = true;
+    return { ...message, recipientReadState: 'read' as const };
+  });
+  if (changed) useEMobile.setState({ histories: { ...histories, [key]: { ...page, messages } } });
+}
+
 function notificationMessage(item: OldMessage): OldMessage {
   return {
     ...item, isNotification: true, senderIsPeer: false, senderName: undefined, senderZulipId: undefined,
-    senderAvatar: undefined, sourceKey: undefined, peerReadState: undefined,
+    senderAvatar: undefined, sourceKey: undefined, peerReadState: undefined, recipientReadState: undefined,
+    notificationLink: item.notificationLink?.trim() || undefined,
   };
 }
 
@@ -391,7 +492,14 @@ function merge(target: OldTarget, messages: OldMessage[], items: OldMessage[], f
       timestamp: item.timestamp ?? previous?.timestamp ?? null,
       receivedAt: previous?.receivedAt ?? pending?.receivedAt ?? item.receivedAt,
     };
-    if (!target.isNotification && tracksPeerRead(item)) {
+    if (target.isNotification) {
+      if (item.notificationLink !== undefined) {
+        message.notificationLink = item.notificationLink.trim() || undefined;
+      } else {
+        const preservedLink = [previous, ...merged].find((match) => match?.isNotification && match.notificationLink)?.notificationLink;
+        message.notificationLink = preservedLink;
+      }
+    } else if (tracksPeerRead(item)) {
       const ids = new Set(messageIds(item));
       let state = item.peerReadState;
       for (const match of [previous, pending, ...merged]) {
@@ -405,6 +513,36 @@ function merge(target: OldTarget, messages: OldMessage[], items: OldMessage[], f
       }
       message.aliases = [...ids];
       message.peerReadState = state;
+    } else if (!target.unresolved && tracksRecipientRead(item)) {
+      const keys = new Set([item.key, ...item.mergedKeys]);
+      const ids = new Set(messageIds(item));
+      let state = item.recipientReadState;
+      for (const match of [previous, ...merged]) {
+        if (!match || !tracksRecipientRead(match) || match.senderId !== item.senderId) continue;
+        keys.add(match.key);
+        for (const mergedKey of match.mergedKeys) keys.add(mergedKey);
+        for (const id of messageIds(match)) ids.add(id);
+        if (match.recipientReadState === 'read') state = 'read';
+        else if (state === undefined && match.recipientReadState === 'unread') state = 'unread';
+      }
+      if (state !== 'read' && ids.size > 0) {
+        for (const match of result.values()) {
+          if (!tracksRecipientRead(match) || match.senderId !== item.senderId) continue;
+          if (!messageIds(match).some((id) => ids.has(id))) continue;
+          if (match.recipientReadState === 'read') {
+            state = 'read';
+            break;
+          }
+          if (state === undefined && match.recipientReadState === 'unread') state = 'unread';
+        }
+      }
+      const remembered = knownRecipientState(scope, item.senderId, keys, ids);
+      if (state === 'read' || remembered === 'read') state = 'read';
+      else if (state === undefined && remembered === 'unread') state = 'unread';
+      if (state !== undefined) rememberRecipientState(scope, item.senderId, keys, ids, state);
+      message.mergedKeys = [...keys].filter((mergedKey) => mergedKey !== item.key);
+      message.aliases = [...ids];
+      message.recipientReadState = state;
     }
     if (pending && pending.key !== item.key) result.delete(pending.key);
     for (const key of item.mergedKeys) result.delete(key);
@@ -417,7 +555,7 @@ function merge(target: OldTarget, messages: OldMessage[], items: OldMessage[], f
 function resetNotificationHistory(page: History, targetId: string): History {
   return {
     ...WINDOW,
-    messages: page.messages.filter((item) => item.receivedLive && !item.outgoing && item.senderId === targetId)
+    messages: page.messages.filter((item) => item.receivedLive && !item.outgoing && (item.isNotification || item.senderId === targetId))
       .map(notificationMessage),
   };
 }
@@ -467,21 +605,26 @@ function applyEvents(events: OldMessage[]) {
     const key = targetKey(item);
     const old = nextTargets[key];
     const notification = item.isNotification || old?.isNotification;
-    if (notification && (item.outgoing || item.senderId !== item.targetId)) continue;
+    if (notification && (item.outgoing || (!item.isNotification && item.senderId !== item.targetId))) continue;
     if ((!old || old.unresolved || (item.isNotification && !old.isNotification)) && !item.pending) unknown.set(key, item);
     const timestamp = item.timestamp ?? item.receivedAt;
     const unresolved = !notification && !item.isGroup && (old?.unresolved || (!old && !item.pending));
     const fallbackTitle = item.isGroup ? '旧群聊' : unresolved ? '旧端会话' : '旧联系人';
+    const previousNotification = old?.isNotification ? old : undefined;
+    const prevTs = previousNotification ? (previousNotification.timestamp ?? 0) : 0;
     const target: OldTarget = {
       ...old,
       targetId: item.targetId, isGroup: item.isGroup,
-      title: notification ? (old?.isNotification ? old.title : '应用通知') : old?.title ?? fallbackTitle,
+      title: notification ? (previousNotification ? previousNotification.title : '应用通知') : old?.title ?? fallbackTitle,
       unresolved: unresolved || undefined,
-      ...(notification && {
-        isNotification: true, zulipUserId: undefined, avatarGeneration: undefined,
-        summary: timestamp >= (old?.timestamp ?? 0)
-          ? item.card?.title || item.text || item.card?.description || old?.summary : old?.summary,
-      }),
+      ...(notification ? {
+        isNotification: true as const, zulipUserId: undefined, avatarGeneration: undefined,
+        summary: !previousNotification || timestamp >= prevTs
+          ? item.card?.title || item.text || item.card?.description || previousNotification?.summary
+          : previousNotification.summary,
+        notificationPreview: previousNotification?.notificationPreview,
+        notificationLink: previousNotification && timestamp <= prevTs ? previousNotification.notificationLink : undefined,
+      } : { notificationLink: undefined }),
       listed: true,
       timestamp: Math.max(old?.timestamp ?? 0, timestamp),
     };
@@ -554,18 +697,34 @@ function remember(items: OldTarget[], listed: boolean) {
     for (const target of items) {
       const key = targetKey(target);
       const previous = targets[key];
-      const keepApplication = previous?.isNotification && !target.isNotification;
-      const incomingPreview = target.isNotification ? target.notificationPreview?.trim() : undefined;
+      const previousNotification = previous?.isNotification ? previous : undefined;
+      const keepApplication = Boolean(previousNotification && !target.isNotification);
+      const notification = Boolean(previousNotification || target.isNotification === true);
+      const prevTs = previousNotification ? (previousNotification.timestamp ?? 0) : 0;
+      const nextTs = target.timestamp ?? 0;
+      const incomingPreview = target.isNotification && target.notificationPreview !== undefined
+        ? target.notificationPreview.trim() : undefined;
+      const incomingLink = target.isNotification && target.notificationLink !== undefined
+        ? target.notificationLink.trim() : undefined;
+      const keepOlderSummary = keepApplication || (prevTs > nextTs && Boolean(previousNotification?.summary));
+      const keepOlderPreview = keepApplication || (prevTs > nextTs && Boolean(previousNotification?.notificationPreview));
+      const samePreview = incomingPreview === undefined || incomingPreview === (previousNotification?.notificationPreview ?? '');
+      const nextLink = !notification ? undefined
+        : keepApplication || (previousNotification && prevTs > nextTs) ? previousNotification?.notificationLink
+          : !previousNotification || nextTs > prevTs ? incomingLink || undefined
+            : incomingLink !== undefined ? incomingLink || undefined
+              : samePreview ? previousNotification.notificationLink : undefined;
       targets[key] = {
-        ...(keepApplication ? previous : target),
-        ...((previous?.isNotification || target.isNotification) && {
-          isNotification: true, zulipUserId: undefined, avatarGeneration: undefined,
-          targetType: target.isNotification ? target.targetType ?? previous?.targetType : previous?.targetType,
-          summary: keepApplication || ((previous?.timestamp ?? 0) > (target.timestamp ?? 0) && previous?.summary)
-            ? previous?.summary : target.summary || previous?.summary,
-          notificationPreview: keepApplication || ((previous?.timestamp ?? 0) > (target.timestamp ?? 0) && previous?.notificationPreview)
-            ? previous?.notificationPreview : incomingPreview ?? previous?.notificationPreview,
-        }),
+        ...(keepApplication && previousNotification ? previousNotification : target),
+        ...(notification ? {
+          isNotification: true as const, zulipUserId: undefined, avatarGeneration: undefined,
+          targetType: target.isNotification ? target.targetType ?? previousNotification?.targetType : previousNotification?.targetType,
+          summary: keepOlderSummary ? previousNotification?.summary
+            : target.summary || previousNotification?.summary,
+          notificationPreview: keepOlderPreview ? previousNotification?.notificationPreview
+            : incomingPreview ?? previousNotification?.notificationPreview,
+          notificationLink: nextLink,
+        } : { notificationLink: undefined }),
         unresolved: undefined,
         listed: listed || previous?.listed,
         timestamp: Math.max(previous?.timestamp ?? 0, target.timestamp ?? 0) || null,

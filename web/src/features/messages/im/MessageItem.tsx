@@ -5,7 +5,7 @@ import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import type { ZulipMessage } from '../zulip/types';
 import { oldAttachmentUrl } from '../zulip/links';
-import { tracksPeerRead, useEMobile } from '../emobile/store';
+import { safeNotificationLink, tracksPeerRead, tracksRecipientRead, useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageMenu } from './MessageMenu';
 import { Avatar } from './Avatar';
@@ -89,11 +89,15 @@ export function MessageItem(props: {
     : item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
   const unavailableImage = attachment?.kind === 'image' && !attachment.reference;
   const imageLabel = item?.pending ? '图片' : '图片（暂不可查看）';
-  const canTrackRead = Boolean(item && legacy && !legacy.target.isGroup && !readOnly && tracksPeerRead(item));
-  const readState = canTrackRead ? item?.peerReadState : undefined;
-  const readLabel = readState === 'read' ? '对方已读'
-    : readState === 'unread' ? '对方未读'
+  const canTrackOutgoingRead = Boolean(item && legacy && !legacy.target.isGroup && !readOnly && tracksPeerRead(item));
+  const canTrackIncomingRead = Boolean(item && legacy && !legacy.target.isGroup && !readOnly && tracksRecipientRead(item));
+  const canTrackRead = canTrackOutgoingRead || canTrackIncomingRead;
+  const readState = canTrackOutgoingRead ? item?.peerReadState
+    : canTrackIncomingRead ? item?.recipientReadState : undefined;
+  const readLabel = readState === 'read' ? '已读'
+    : readState === 'unread' ? '未读'
       : canTrackRead && !item?.pending ? '阅读状态待确认' : null;
+  const notificationHref = notification ? safeNotificationLink(item?.notificationLink) : null;
   const card = item?.card;
   const hasCard = Boolean(card && (card.title || card.description || card.label));
   const oldBody = oldText === null ? null : <div className={styles.target}>
@@ -102,6 +106,14 @@ export function MessageItem(props: {
         {card.label ? <span className={styles.cardLabel}>{card.label}</span> : null}
         {card.title ? <strong>{card.title}</strong> : null}
         {card.description ? <p>{card.description}</p> : null}
+        {notificationHref ? (
+          <a className={styles.cardLink} href={notificationHref} rel="noopener noreferrer" target="_blank">查看详情</a>
+        ) : null}
+      </div>
+    ) : notification && notificationHref ? (
+      <div className={`${styles.bubble} ${styles.card}`}>
+        <span>{oldText}</span>
+        <a className={styles.cardLink} href={notificationHref} rel="noopener noreferrer" target="_blank">查看详情</a>
       </div>
     ) : <MessageBody media={media} mine={mine} plain={media ? undefined : unavailableImage ? imageLabel : oldText} />}
   </div>;
@@ -112,6 +124,7 @@ export function MessageItem(props: {
       aria-selected={selecting ? selected : undefined}
       className={styles.message}
       data-message-id={message?.id}
+      data-old-incoming-key={canTrackIncomingRead && item?.recipientReadState !== 'read' ? item?.key : undefined}
       data-timeline-key={message?.id ?? legacy?.timelineKey ?? item?.key}
       data-source-latest={legacy?.latestSourceKey}
       data-source-latest-key={legacy?.latestSourceKey ? item?.key : undefined}

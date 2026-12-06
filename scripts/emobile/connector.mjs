@@ -110,6 +110,50 @@ function notificationLinks(extra) {
     .sort((left, right) => right.length - left.length);
 }
 
+const NOTICE_RECORD_ID = /^\d{1,20}$/u;
+const WORKFLOW_DETAIL = /^\/workflow\/request\/ViewRequest(?:ForwardSPA)?\.jsp$/iu;
+const DOCUMENT_DETAIL = /^\/docs\/docs\/DocDsp\.jsp$/iu;
+const WORKFLOW_VIEW = /^\/sp\/workflow\/flowpage\/view\/\d{1,20}$/u;
+
+function noticeRecordParams(params, allowed, required) {
+  const keys = new Set();
+  for (const [name, value] of params) {
+    const key = name.toLowerCase();
+    if (!allowed.includes(key) || keys.has(key) || !NOTICE_RECORD_ID.test(value)) return false;
+    keys.add(key);
+  }
+  return required === undefined || keys.has(required);
+}
+
+function isNoticeRecordLink(url) {
+  if (!url.hash) {
+    if (WORKFLOW_DETAIL.test(url.pathname)) return noticeRecordParams(url.searchParams, ['requestid', 'isovertime'], 'requestid');
+    if (DOCUMENT_DETAIL.test(url.pathname)) return noticeRecordParams(url.searchParams, ['docid'], 'docid');
+    return WORKFLOW_VIEW.test(url.pathname) && url.search === '';
+  }
+  if (url.pathname !== '/' && url.pathname !== '/spa/workflow/static4form/index.html') return false;
+  const [view, query, ...trailing] = url.hash.slice(1).split('?');
+  return view === '/main/workflow/req' && trailing.length === 0
+    && noticeRecordParams(url.searchParams, ['_rdm'])
+    && noticeRecordParams(new URLSearchParams(query), ['requestid', 'isovertime'], 'requestid');
+}
+
+function notificationLink(extras, origin) {
+  if (!origin) return '';
+  for (const field of ['linkurl_pc', 'linkurl']) {
+    for (const extra of extras) {
+      if (typeof extra?.[field] !== 'string' || extra[field].length > 1024) continue;
+      const value = decodeCardEntities(extra[field].trim());
+      if (!/^(?:https?:\/\/[^/?#]+|\/(?!\/))/iu.test(value) || /[\u0000-\u0020\u007f\\]/u.test(value)) continue;
+      let url;
+      try { url = new URL(value, origin); }
+      catch { continue; }
+      if (url.origin === origin && !url.username && !url.password && isNoticeRecordLink(url)) return url.href;
+    }
+  }
+  return '';
+}
+
 function projectCard(message, isNotification) {
   const share = message.kind === 'business' && message.objectName === messageTypes.share;
   const notificationTextType = message.kind === 'text'
@@ -125,38 +169,40 @@ function projectCard(message, isNotification) {
   return { title, ...(description && { description }), ...(label && { label }) };
 }
 
-function nativeNotificationPreview(row) {
+function nativeNotificationPreview(row, origin) {
   const { objectName, content, msgcontent } = row;
   const textType = objectName === messageTypes.text;
-  if (row.isPrivate) return '';
+  if (row.isPrivate || String(row.show_in_pc) === '0') return {};
   // The native chat list uses the envelope content, with msgcontent as its older preview field.
   let body = content;
   if (!textType && typeof body === 'string' && /^\s*[\[{]/u.test(body)) {
     try { body = JSON.parse(body); }
-    catch { return ''; }
+    catch { return {}; }
   }
   const types = [objectName, body?.objectName].filter(Boolean);
   if (body?.isPrivate || types.some(type => type !== messageTypes.text && type !== messageTypes.share && !NOTIFICATION_TEXT_TYPES.has(type))) {
-    return '';
+    return {};
   }
   const extras = [];
   for (let extra of [body?.extra, row.extra]) {
     if (typeof extra === 'string' && extra) {
       try { extra = JSON.parse(extra); }
-      catch { return ''; }
+      catch { return {}; }
     }
-    if (extra?.isPrivate || String(extra?.show_in_pc) === '0') return '';
+    if (extra?.isPrivate || String(extra?.show_in_pc) === '0') return {};
     if (extra) extras.push(extra);
   }
+  extras.push(row);
   const nav = extras.flatMap(notificationLinks).sort((left, right) => right.length - left.length);
+  const link = notificationLink(extras, origin);
   if (!row.fromServer || textType) {
     const main = typeof body === 'string' ? body : body?.content;
     const preview = notificationText(main, 512, nav)
       || extras.map(extra => notificationText(extra.desc, 512, nav)).find(Boolean);
-    if (preview) return preview;
+    if (preview) return { preview, link };
   }
   const legacy = typeof msgcontent === 'string' && !/^\s*[\[{]/u.test(msgcontent) ? msgcontent : '';
-  return notificationText(legacy, 512, nav);
+  return { preview: notificationText(legacy, 512, nav), link };
 }
 
 function nativeTargetType(value) {
@@ -186,14 +232,15 @@ function messageText(message, attachment) {
   return MESSAGE_LABELS.get(objectName) ?? '旧端消息';
 }
 
-function projectContent(message, attachment, isNotification) {
+function projectContent(message, attachment, isNotification, origin) {
   const card = projectCard(message, isNotification);
   const text = card?.title ?? (isNotification && message.kind === 'text' ? '系统消息' : messageText(message, attachment));
-  return { text, ...(card && { card }) };
+  const link = isNotification && card ? notificationLink([message.extra], origin) : '';
+  return { text, ...(card && { card }), ...(isNotification && { notificationLink: link }) };
 }
 
 function notificationEvent({ item, notificationContent }) {
-  return { ...item, ...notificationContent, isNotification: true, sourceKey: undefined, senderIsPeer: false };
+  return { ...item, ...notificationContent, isNotification: true, sourceKey: undefined, senderIsPeer: false, recipientReadState: undefined };
 }
 
 function historyRecord(record) {
@@ -264,6 +311,7 @@ class Connection {
 
   constructor(config, site, expiresAt, onExpire, connection) {
     this.config = config;
+    this.notificationOrigin = config.sdk?.baseUrl ? new URL(config.sdk.baseUrl).origin : '';
     this.site = site;
     this.onExpire = onExpire;
     this.connection = connection ?? randomUUID();
@@ -498,14 +546,16 @@ class Connection {
   receiveMessage(message) {
     if (!message.conversationId) return;
     const incomingDirect = message.direction === 'incoming' && !message.isGroup;
-    const notification = !message.isGroup && this.targets.get(this.targetKey(message.conversationId, false))?.isNotification;
+    const directNotification = !message.isGroup && this.targets.get(this.targetKey(message.conversationId, false))?.isNotification;
+    const notificationPair = !message.isGroup && !directNotification ? this.visiblePair(message.conversationId, true) : undefined;
+    const notification = directNotification || notificationPair !== undefined;
     const notificationRoute = incomingDirect && !message.isSync && message.legacy?.to === this.proof.messageUserId
       && message.senderId === message.conversationId;
     if ((incomingDirect || notification) && !notificationRoute) return;
     const sentPair = message.direction === 'outgoing' && !message.isGroup
       ? message.idAliases.map((id) => this.pairedSends.get(JSON.stringify([message.conversationId, id]))).find(Boolean)
       : undefined;
-    const pair = sentPair ?? (incomingDirect && !notification ? this.visiblePair(message.conversationId) : undefined);
+    const pair = sentPair ?? notificationPair ?? (incomingDirect && !notification ? this.visiblePair(message.conversationId) : undefined);
     const item = this.project(pair ? { ...message, conversationId: pair } : message);
     if (!item) return;
     const key = this.targetKey(item.targetId, item.isGroup);
@@ -517,9 +567,10 @@ class Connection {
     }
     const sequence = ++this.sequence;
     if (message.direction === 'incoming' && !message.offline) this.recordUnread(key, item, sequence);
-    const applicationRoute = notificationRoute && item.targetId === message.senderId;
+    const applicationRoute = notificationRoute && (notification || item.targetId === message.senderId)
+      && String(message.extra?.show_in_pc) !== '0';
     const notificationContent = applicationRoute && !notification
-      ? projectContent(message, item.attachment, true) : undefined;
+      ? projectContent(message, item.attachment, true, this.notificationOrigin) : undefined;
     this.appendEvent({ sequence, item, notificationRoute: applicationRoute, notificationContent });
   }
 
@@ -685,12 +736,22 @@ class Connection {
     return pair[2] === self ? pair[1] : null;
   }
 
-  visiblePair(peer) {
+  notificationSourceId(targetId) {
+    if (!targetId.includes(',')) return targetId;
+    const pair = /^([^,\s]+),([^,\s]+)$/u.exec(targetId);
+    const self = this.proof.messageUserId;
+    if (!pair || pair[1] === pair[2]) return null;
+    return pair[1] === self ? pair[2] : pair[2] === self ? pair[1] : null;
+  }
+
+  visiblePair(peer, application = false) {
     if (!peer) return undefined;
     let pair;
     for (const { targetId, isGroup, isNotification } of this.targets.values()) {
-      if (isGroup || isNotification || !targetId.includes(',') || this.directPeerId(targetId) !== peer) continue;
-      if (pair) return undefined;
+      if (isGroup || (isNotification === true) !== application || !targetId.includes(',')) continue;
+      const source = application ? this.notificationSourceId(targetId) : this.directPeerId(targetId);
+      if (source !== peer) continue;
+      if (pair) return application ? pair : undefined;
       pair = targetId;
     }
     return pair;
@@ -715,21 +776,39 @@ class Connection {
   remember(items, snapshotSequence, nativeRows) {
     let projected = 0;
     let changed = false;
-    const remembered = items.map(({ targetId, isGroup, title, personKey, timestamp, unread, isNotification, targetType, summary }) => {
+    const remembered = [];
+    for (const { targetId: rawTargetId, isGroup, title, personKey, timestamp, unread, isNotification, targetType, summary } of items) {
+      const rawKey = this.targetKey(rawTargetId, isGroup);
+      const native = nativeRows?.get(rawKey);
+      const rawPrevious = this.targets.get(rawKey);
+      const sourceId = isGroup ? null : this.notificationSourceId(rawTargetId);
+      const canonical = sourceId ? this.targets.get(this.targetKey(sourceId, false)) : undefined;
+      const knownPair = sourceId && !rawPrevious?.isNotification && !canonical?.isNotification && this.visiblePair(sourceId, true);
+      const notification = !isGroup && (isNotification === true || rawPrevious?.isNotification
+        || canonical?.isNotification || knownPair || NOTIFICATION_TARGET_TYPES.has(native?.targetType));
+      if (notification && !sourceId) continue;
+      if (!notification && !isGroup && !this.directPeerId(rawTargetId)) continue;
+      // Keep one workspace route for an app, including any live items buffered before it was recognized.
+      let targetId = rawTargetId;
+      if (notification && !rawPrevious?.isNotification) {
+        const buffered = canonical && sourceId !== rawTargetId && this.events.some(({ item, notificationRoute }) =>
+          notificationRoute && item.targetId === sourceId && item.senderId === sourceId);
+        if (knownPair) targetId = knownPair;
+        else if (canonical?.isNotification || canonical?.unresolved || buffered) targetId = sourceId;
+      }
       const key = this.targetKey(targetId, isGroup);
-      const native = nativeRows?.get(key);
       const previous = this.targets.get(key);
-      const notification = !isGroup && (isNotification === true || previous?.isNotification
-        || NOTIFICATION_TARGET_TYPES.has(native?.targetType));
       const nativeType = native?.targetType ?? previous?.nativeType;
       const declaredType = nativeTargetType(targetType);
       const historyType = nativeType === 111 && previous?.nativeType === 111 && previous.targetType === 0 ? 0 : nativeType;
-      const notificationPreview = notification && native && (timestamp ?? 0) >= (previous?.timestamp ?? 0)
-        ? nativeNotificationPreview(native.row) : previous?.notificationPreview ?? '';
+      const preview = notification && native && (timestamp ?? 0) >= (previous?.timestamp ?? 0)
+        ? nativeNotificationPreview(native.row, this.notificationOrigin)
+        : { preview: previous?.notificationPreview, link: previous?.notificationLink };
       const item = notification ? {
         targetId, isGroup, title: previous?.isNotification && isNotification !== true && !native ? previous.title : title,
         timestamp: Math.max(timestamp ?? 0, previous?.timestamp ?? 0) || null,
-        isNotification: true, summary: notificationText(summary, 160) || native?.summary || previous?.summary || '', notificationPreview,
+        isNotification: true, summary: notificationText(summary, 160) || native?.summary || previous?.summary || '',
+        notificationPreview: preview.preview ?? '', notificationLink: preview.link ?? '',
         targetType: historyType ?? (declaredType === 1 ? null : declaredType) ?? previous?.targetType ?? 0,
       } : { targetId, isGroup, title, personKey, timestamp };
       const avatarContactId = isGroup || notification ? null : this.directPeerId(targetId);
@@ -751,8 +830,8 @@ class Connection {
           changed ||= entry.base > 0;
         }
       }
-      return item;
-    });
+      remembered.push(item);
+    }
     if (snapshotSequence !== undefined) {
       console.info('im stage=unread_baseline source=emobile result=read projected=%d', projected);
     }
@@ -786,7 +865,8 @@ class Connection {
     const { conversationId: targetId, isGroup, senderId } = message;
     const target = this.targets.get(this.targetKey(targetId, isGroup));
     const isNotification = target?.isNotification === true;
-    if (isNotification && (message.direction !== 'incoming' || senderId !== targetId)) return null;
+    if (isNotification && (message.direction !== 'incoming' || senderId !== this.notificationSourceId(targetId)
+      || String(message.extra?.show_in_pc) === '0')) return null;
     // A direct sender may resolve to an application. Keep its raw text in the connector until the route is known.
     const unresolvedIncoming = !isGroup && message.direction === 'incoming' && (!target || target.unresolved);
     const item = this.merge.observe(message);
@@ -804,23 +884,25 @@ class Connection {
       ? this.rememberGroupSenderAvatar(targetId, senderId) : null;
     const attachment = this.projectAttachment(message, opaque(key));
     const peer = this.readReceiptPeer(message);
+    const senderIsPeer = !isNotification && !isGroup && !outgoing && senderId === this.directPeerId(targetId);
+    const ownReadState = senderIsPeer && message.offline === false && receiptMessage(message) ? 'unread' : undefined;
     const ids = peer ? receiptMessageIds(message) : [];
     const queried = new Set(ids.map(id => readStates?.get(id)).filter(Boolean));
     const queriedState = queried.size === 1 && !queried.has('conflict') ? queried.values().next().value : undefined;
     const knownRead = peer && this.rememberPeerReadTargets(peer, targetId, ids);
     const peerReadState = knownRead ? 'read' : queriedState;
     if (peer && peerReadState === 'read') this.applyPeerReadIds(peer, ids);
-    const content = projectContent(message, attachment, isNotification);
+    const content = projectContent(message, attachment, isNotification, this.notificationOrigin);
     if (unresolvedIncoming && message.kind === 'text') content.text = projectCard(message, true)?.title ?? '旧端消息';
     const aliases = message.idAliases ?? [];
     return {
       key,
       originalId: message.logicalId ?? message.id,
       aliases: ids.length ? [...new Set([...aliases, ...ids])] : aliases,
-      mergedKeys: (isNotification || unresolvedIncoming) && senderId === targetId
+      mergedKeys: isNotification || (unresolvedIncoming && senderId === targetId)
         ? this.notificationMergedKeys(key, mergedKeys) : mergedKeys,
       targetId, isGroup, senderId, outgoing,
-      senderIsPeer: !isNotification && !isGroup && !outgoing && senderId === this.directPeerId(targetId),
+      senderIsPeer,
       timestamp: time ?? null, receivedAt: Date.now(),
       ...content,
       kind: message.kind === 'unsupported-private' ? 'private' : message.objectName ?? message.kind,
@@ -829,6 +911,7 @@ class Connection {
       ...(attachment && { attachment }),
       ...(isNotification && { isNotification }),
       ...(peerReadState && { peerReadState }),
+      ...(ownReadState && { recipientReadState: ownReadState }),
     };
   }
 
@@ -1436,7 +1519,8 @@ class Connection {
         result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
         if (target.isNotification && op !== 'history') throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
-        const historyTargetId = op === 'history' && !isGroup && !target.isNotification ? this.directPeerId(targetId) : targetId;
+        const historyTargetId = op === 'history' && !isGroup
+          ? target.isNotification ? this.notificationSourceId(targetId) : this.directPeerId(targetId) : targetId;
         if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
         const requireHistoryRoute = () => {
           this.requireReady();
@@ -1473,7 +1557,7 @@ class Connection {
           if (Array.isArray(ordinary?.history) && ordinary.history.length > 0) {
             const candidate = projectHistory(ordinary, historyContext);
             if (candidate.items.some(item => item.senderId === historyTargetId && item.direction === 'incoming'
-              && item.kind !== 'unsupported-private' && displayableMessage(item))) {
+              && item.kind !== 'unsupported-private' && String(item.extra?.show_in_pc) !== '0' && displayableMessage(item))) {
               target = { ...this.targets.get(key), targetType: 0 };
               this.targets.set(key, target);
               nativePage = candidate;

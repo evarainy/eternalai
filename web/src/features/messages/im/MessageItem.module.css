@@ -73,6 +73,19 @@
   font-size: 12px;
 }
 
+.cardLink {
+  justify-self: start;
+  margin-top: 2px;
+  color: var(--blue);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.cardLink:hover {
+  text-decoration: underline;
+}
+
 .readState {
   align-self: flex-end;
   margin-top: 3px;

@@ -356,3 +356,16 @@
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+
+.previewLink {
+  display: inline-block;
+  margin-top: 6px;
+  color: var(--blue);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.previewLink:hover {
+  text-decoration: underline;
+}

@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { Icon } from '../../../shared/ui/Icon';
 import { useImStore } from '../zulip/imStore';
 import {
-  loadOldConversations, loadOldHistory, markOldRead, targetKey, useEMobile,
+  loadOldConversations, loadOldHistory, markOldRead, safeNotificationLink, targetKey, useEMobile,
 } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { Avatar } from './Avatar';
@@ -117,16 +117,20 @@ export function NotificationPane() {
   }, [allSources, oldState.histories]);
 
   const sourcePreviews = useMemo(() => {
-    const items: { sourceKey: string; title: string; preview: string }[] = [];
+    const items: { sourceKey: string; title: string; preview: string; href: string | null }[] = [];
     for (const source of allSources) {
       const sourceKey = targetKey(source);
-      const preview = source.notificationPreview?.trim();
-      if (!preview) continue;
       if ((oldState.histories[sourceKey]?.messages.length ?? 0) > 0) continue;
+      const preview = source.notificationPreview?.trim() ?? '';
+      const href = safeNotificationLink(source.notificationLink);
+      if (!preview && !href) continue;
+      const title = source.title.trim() || '应用通知';
+      const summary = source.summary?.trim() ?? '';
       items.push({
         sourceKey,
-        title: source.title.trim() || '应用通知',
-        preview,
+        title,
+        preview: preview || (summary && summary !== title ? summary : ''),
+        href,
       });
     }
     return items;
@@ -508,7 +512,17 @@ export function NotificationPane() {
                       <div className={styles.previewSource}>
                         <strong className={styles.previewTitle}>{entry.title}</strong>
                       </div>
-                      <p className={styles.previewBody}>{entry.preview}</p>
+                      {entry.preview ? <p className={styles.previewBody}>{entry.preview}</p> : null}
+                      {entry.href ? (
+                        <a
+                          className={styles.previewLink}
+                          href={entry.href}
+                          rel="noopener noreferrer"
+                          target="_blank"
+                        >
+                          查看详情
+                        </a>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
