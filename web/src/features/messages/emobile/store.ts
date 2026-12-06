@@ -7,11 +7,18 @@ export type Channel = 'new' | 'old';
 export interface OldTarget {
   targetId: string;
   isGroup: boolean;
+  isNotification?: true;
+  targetType?: number;
   title: string;
+  summary?: string;
+  notificationPreview?: string;
+  notificationLink?: string;
   timestamp: number | null;
   zulipUserId?: number;
   avatarGeneration?: string;
   listed?: boolean;
+  /** 实时首条直接消息先到，目标资料尚未确认个人或应用。 */
+  unresolved?: true;
 }
 
 export interface OldMessage {
@@ -21,6 +28,7 @@ export interface OldMessage {
   mergedKeys: string[];
   targetId: string;
   isGroup: boolean;
+  isNotification?: true;
   senderId: string | null;
   senderIsPeer?: boolean;
   senderName?: string;
@@ -32,10 +40,16 @@ export interface OldMessage {
   receivedAt: number;
   text: string | null;
   kind: string;
+  peerReadState?: 'read' | 'unread';
+  recipientReadState?: 'read' | 'unread';
+  notificationLink?: string;
+  card?: { title: string; description?: string; label?: string };
   attachment?:
     | { kind: 'image'; reference?: string; hasOriginal: boolean; hasThumbnail: boolean }
     | { kind: 'file'; reference?: string; name?: string; size: number | null };
   pending?: boolean;
+  /** 转为应用时间线时，只保留实时到达的直接消息，按正确会话类型重新加载历史。 */
+  receivedLive?: true;
 }
 
 type Phase = 'disabled' | 'unavailable' | 'unbound' | 'idle' | 'starting' | 'password'
@@ -96,6 +110,11 @@ interface UnreadSnapshot {
   unreadVersion?: number;
 }
 
+interface PeerReceipt {
+  targetId: string;
+  aliases: string[];
+}
+
 interface State {
   status: Status;
   probed: boolean;
@@ -140,6 +159,23 @@ export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['p
   });
 }
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
+export const SYSTEM_NOTIFICATIONS_KEY = 'old:notifications';
+
+export function safeNotificationLink(link: string | null | undefined): string | null {
+  const trimmed = link?.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password
+      ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export function notificationHistoryType(target?: OldTarget): number | null {
+  return target?.isNotification ? target.targetType ?? 0 : null;
+}
 
 export function oldUnreadTotal(state: State): number {
   let total = 0;
@@ -150,7 +186,7 @@ export function oldUnreadTotal(state: State): number {
 export function oldAvatarUrl(target: OldTarget | NonNullable<OldMessage['senderAvatar']>, generation: string | null): string | null {
   if (generation === null) return null;
   if ('isGroup' in target) {
-    if (target.isGroup || target.zulipUserId !== undefined || target.avatarGeneration !== generation) return null;
+    if (target.isGroup || target.isNotification || target.zulipUserId !== undefined || target.avatarGeneration !== generation) return null;
   } else if (target.generation !== generation) return null;
   const query = new URLSearchParams({ target_id: target.targetId, generation });
   return `${IM_CLIENT_PREFIX}/emobile/avatar?${query}`;
@@ -160,6 +196,17 @@ let receiver: AbortController | null = null;
 let automaticStart: string | undefined;
 let mediaAfterBindingCheck: { epoch: string; drafts: State['draftSends'] } | undefined;
 const markReadInFlight = new Map<string, { sequence: number }>();
+const resolvingTargets = new Set<string>();
+const peerReadAliases = new Set<string>();
+const PEER_READ_ALIAS_LIMIT = 10_000;
+const recipientReadStates = new Map<string, 'read' | 'unread'>();
+const RECIPIENT_READ_TOKEN_LIMIT = 10_000;
+
+export type OldSessionScope = Pick<Status, 'bindingEpoch' | 'connection' | 'generation'>;
+
+function sameSession(left: OldSessionScope, right: OldSessionScope): boolean {
+  return left.generation === right.generation && left.connection === right.connection && left.bindingEpoch === right.bindingEpoch;
+}
 
 async function call<T>(data?: object, signal = identity?.signal): Promise<T> {
   if (!signal || signal.aborted) throw new DOMException('Cancelled', 'AbortError');
@@ -187,6 +234,9 @@ function clear(draftSends = EMPTY.draftSends) {
   receiver = null;
   mediaAfterBindingCheck = undefined;
   markReadInFlight.clear();
+  resolvingTargets.clear();
+  peerReadAliases.clear();
+  recipientReadStates.clear();
   useEMobile.setState((state) => ({ ...EMPTY, draftSends, clearEpoch: state.clearEpoch + 1 }));
 }
 
@@ -233,18 +283,24 @@ export function startEMobileLifecycle(): () => void {
 }
 
 function applyStatus(status: Status) {
-  const { status: previous, draftSends } = useEMobile.getState();
+  const { status: previous, draftSends, targets } = useEMobile.getState();
   const saved = mediaAfterBindingCheck;
   const sameBinding = Boolean(previous.bindingEpoch && previous.bindingEpoch === status.bindingEpoch);
   const connectionChanged = previous.connection && status.connection !== previous.connection;
   if (connectionChanged || (previous.bindingEpoch && !sameBinding)) {
     clear(sameBinding ? lostMediaSends(draftSends) : undefined);
-  } else if (sameBinding && previous.generation && status.generation !== previous.generation) {
+  } else if (previous.generation && status.generation !== previous.generation) {
     markReadInFlight.clear();
+    resolvingTargets.clear();
+    peerReadAliases.clear();
+    recipientReadStates.clear();
     useEMobile.setState({
       draftSends: { ...draftSends, ...lostMediaSends(draftSends) },
-      unread: {}, unreadVersion: 0,
+      targets: Object.fromEntries(Object.entries(targets).filter(([, target]) => !target.isNotification && !target.unresolved)),
+      unread: {}, unreadVersion: 0, histories: {},
     });
+  } else if (!sameSession(previous, status)) {
+    recipientReadStates.clear();
   }
   if (status.phase === 'ready') automaticStart = undefined;
   mediaAfterBindingCheck = undefined;
@@ -319,22 +375,218 @@ export async function oldAction(op: 'start' | 'restart' | 'reconnect', payload?:
   }
 }
 
-function merge(messages: OldMessage[], items: OldMessage[]): OldMessage[] {
+function messageIds(message: OldMessage): string[] {
+  return message.originalId ? [message.originalId, ...message.aliases] : message.aliases;
+}
+
+function tracksDirectReadBase(message: OldMessage): boolean {
+  return !message.isGroup && !message.isNotification && !message.card && message.kind !== 'private';
+}
+
+function isOrdinaryReadMessage(message: OldMessage): boolean {
+  return message.kind === 'text' || message.kind === 'RC:TxtMsg'
+    || message.sourceKey !== undefined || message.attachment !== undefined;
+}
+
+export function tracksPeerRead(message: OldMessage): boolean {
+  return message.outgoing && tracksDirectReadBase(message)
+    && (isOrdinaryReadMessage(message) || message.peerReadState !== undefined);
+}
+
+export function tracksRecipientRead(message: OldMessage): boolean {
+  return !message.outgoing && tracksDirectReadBase(message)
+    && (isOrdinaryReadMessage(message) || message.recipientReadState !== undefined);
+}
+
+function rememberRead(key: string, ids: Iterable<string>) {
+  for (const id of ids) {
+    const scoped = JSON.stringify([key, id]);
+    peerReadAliases.delete(scoped);
+    peerReadAliases.add(scoped);
+    if (peerReadAliases.size > PEER_READ_ALIAS_LIMIT) peerReadAliases.delete(peerReadAliases.values().next().value!);
+  }
+}
+
+function recipientReadToken(scope: string, senderId: string | null, kind: 'k' | 'i', value: string): string {
+  return JSON.stringify([scope, senderId ?? '', kind, value]);
+}
+
+function rememberRecipientState(
+  scope: string,
+  senderId: string | null,
+  keys: Iterable<string>,
+  ids: Iterable<string>,
+  state: 'read' | 'unread',
+) {
+  const record = (kind: 'k' | 'i', value: string) => {
+    if (!value) return;
+    const token = recipientReadToken(scope, senderId, kind, value);
+    if (state === 'unread' && recipientReadStates.get(token) === 'read') return;
+    recipientReadStates.delete(token);
+    recipientReadStates.set(token, state);
+    if (recipientReadStates.size > RECIPIENT_READ_TOKEN_LIMIT) {
+      recipientReadStates.delete(recipientReadStates.keys().next().value!);
+    }
+  };
+  for (const key of keys) record('k', key);
+  for (const id of ids) record('i', id);
+}
+
+function knownRecipientState(
+  scope: string,
+  senderId: string | null,
+  keys: Iterable<string>,
+  ids: Iterable<string>,
+): 'read' | 'unread' | undefined {
+  let unread = false;
+  const check = (kind: 'k' | 'i', value: string) => {
+    if (!value) return false;
+    const state = recipientReadStates.get(recipientReadToken(scope, senderId, kind, value));
+    if (state === 'read') return true;
+    if (state === 'unread') unread = true;
+    return false;
+  };
+  for (const key of keys) if (check('k', key)) return 'read';
+  for (const id of ids) if (check('i', id)) return 'read';
+  return unread ? 'unread' : undefined;
+}
+
+export function markOldIncomingRead(key: string, messageKeys: Iterable<string>, session: OldSessionScope) {
+  const { status, targets, histories } = useEMobile.getState();
+  if (status.phase !== 'ready' || !status.generation || !sameSession(status, session)) return;
+  const target = targets[key];
+  if (!target || target.isGroup || target.isNotification || target.unresolved) return;
+  const page = histories[key];
+  if (!page) return;
+  const seenKeys = new Set(messageKeys);
+  if (seenKeys.size === 0) return;
+  let changed = false;
+  const messages = page.messages.map((message) => {
+    if (!seenKeys.has(message.key) || !tracksRecipientRead(message)) return message;
+    rememberRecipientState(key, message.senderId, [message.key, ...message.mergedKeys], messageIds(message), 'read');
+    if (message.recipientReadState === 'read') return message;
+    changed = true;
+    return { ...message, recipientReadState: 'read' as const };
+  });
+  if (changed) useEMobile.setState({ histories: { ...histories, [key]: { ...page, messages } } });
+}
+
+function notificationMessage(item: OldMessage): OldMessage {
+  return {
+    ...item, isNotification: true, senderIsPeer: false, senderName: undefined, senderZulipId: undefined,
+    senderAvatar: undefined, sourceKey: undefined, peerReadState: undefined, recipientReadState: undefined,
+    notificationLink: item.notificationLink?.trim() || undefined,
+  };
+}
+
+function merge(target: OldTarget, messages: OldMessage[], items: OldMessage[], fromEvents = false): OldMessage[] {
+  const scope = targetKey(target);
   const result = new Map(messages.map((message) => [message.key, message]));
   for (const item of items) {
-    const pending = result.get('pending:' + item.originalId)
-      ?? item.aliases.map((alias) => result.get('pending:' + alias)).find(Boolean);
-    if (pending && pending.key !== item.key) result.delete(pending.key);
-    for (const key of item.mergedKeys) result.delete(key);
     const previous = result.get(item.key);
-    result.set(item.key, {
-      ...item, pending: item.pending && !previous,
+    const merged = item.mergedKeys.map((key) => result.get(key));
+    const pending = item.outgoing ? messageIds(item).map((id) => result.get('pending:' + id)).find(Boolean) : undefined;
+    const message: OldMessage = {
+      ...(target.isNotification ? notificationMessage(item) : item), pending: item.pending && !previous,
+      receivedLive: !item.isGroup && !item.outgoing && (fromEvents || previous?.receivedLive || merged.some((row) => row?.receivedLive)) || undefined,
       timestamp: item.timestamp ?? previous?.timestamp ?? null,
       receivedAt: previous?.receivedAt ?? pending?.receivedAt ?? item.receivedAt,
-    });
+    };
+    if (target.isNotification) {
+      if (item.notificationLink !== undefined) {
+        message.notificationLink = item.notificationLink.trim() || undefined;
+      } else {
+        const preservedLink = [previous, ...merged].find((match) => match?.isNotification && match.notificationLink)?.notificationLink;
+        message.notificationLink = preservedLink;
+      }
+    } else if (tracksPeerRead(item)) {
+      const ids = new Set(messageIds(item));
+      let state = item.peerReadState;
+      for (const match of [previous, pending, ...merged]) {
+        if (!match || !tracksPeerRead(match)) continue;
+        for (const id of messageIds(match)) ids.add(id);
+        if (match.peerReadState === 'read') state = 'read';
+      }
+      if (state === 'read' || [...ids].some((id) => peerReadAliases.has(JSON.stringify([scope, id])))) {
+        state = 'read';
+        rememberRead(scope, ids);
+      }
+      message.aliases = [...ids];
+      message.peerReadState = state;
+    } else if (!target.unresolved && tracksRecipientRead(item)) {
+      const keys = new Set([item.key, ...item.mergedKeys]);
+      const ids = new Set(messageIds(item));
+      let state = item.recipientReadState;
+      for (const match of [previous, ...merged]) {
+        if (!match || !tracksRecipientRead(match) || match.senderId !== item.senderId) continue;
+        keys.add(match.key);
+        for (const mergedKey of match.mergedKeys) keys.add(mergedKey);
+        for (const id of messageIds(match)) ids.add(id);
+        if (match.recipientReadState === 'read') state = 'read';
+        else if (state === undefined && match.recipientReadState === 'unread') state = 'unread';
+      }
+      if (state !== 'read' && ids.size > 0) {
+        for (const match of result.values()) {
+          if (!tracksRecipientRead(match) || match.senderId !== item.senderId) continue;
+          if (!messageIds(match).some((id) => ids.has(id))) continue;
+          if (match.recipientReadState === 'read') {
+            state = 'read';
+            break;
+          }
+          if (state === undefined && match.recipientReadState === 'unread') state = 'unread';
+        }
+      }
+      const remembered = knownRecipientState(scope, item.senderId, keys, ids);
+      if (state === 'read' || remembered === 'read') state = 'read';
+      else if (state === undefined && remembered === 'unread') state = 'unread';
+      if (state !== undefined) rememberRecipientState(scope, item.senderId, keys, ids, state);
+      message.mergedKeys = [...keys].filter((mergedKey) => mergedKey !== item.key);
+      message.aliases = [...ids];
+      message.recipientReadState = state;
+    }
+    if (pending && pending.key !== item.key) result.delete(pending.key);
+    for (const key of item.mergedKeys) result.delete(key);
+    result.set(item.key, message);
   }
   return [...result.values()].sort((a, b) =>
     (a.timestamp ?? a.receivedAt) - (b.timestamp ?? b.receivedAt));
+}
+
+function resetNotificationHistory(page: History, targetId: string): History {
+  return {
+    ...WINDOW,
+    messages: page.messages.filter((item) => item.receivedLive && !item.outgoing && (item.isNotification || item.senderId === targetId))
+      .map(notificationMessage),
+  };
+}
+
+function applyPeerReceipts(receipts: PeerReceipt[]) {
+  const { histories, targets } = useEMobile.getState();
+  const byTarget = new Map<string, Set<string>>();
+  for (const receipt of receipts) {
+    const key = targetKey({ targetId: receipt.targetId, isGroup: false });
+    if (targets[key]?.isNotification) continue;
+    const ids = byTarget.get(key) ?? new Set<string>();
+    for (const id of receipt.aliases) ids.add(id);
+    byTarget.set(key, ids);
+  }
+  const updates: Record<string, History> = {};
+  for (const [key, ids] of byTarget) {
+    rememberRead(key, ids);
+    const page = histories[key];
+    if (!page) continue;
+    let changed = false;
+    const messages = page.messages.map((message) => {
+      if (message.peerReadState === 'read' || !tracksPeerRead(message)) return message;
+      const aliases = messageIds(message);
+      if (!aliases.some((id) => ids.has(id))) return message;
+      rememberRead(key, aliases);
+      changed = true;
+      return { ...message, peerReadState: 'read' as const };
+    });
+    if (changed) updates[key] = { ...page, messages };
+  }
+  if (Object.keys(updates).length) useEMobile.setState({ histories: { ...histories, ...updates } });
 }
 
 function applyUnread(unread?: Record<string, number>, version?: number) {
@@ -343,27 +595,52 @@ function applyUnread(unread?: Record<string, number>, version?: number) {
 }
 
 function applyEvents(events: OldMessage[]) {
-  const { targets, histories } = useEMobile.getState();
+  const { targets, histories, selected, sourceAnchor } = useEMobile.getState();
   const nextTargets = { ...targets };
   const nextHistories = { ...histories };
   const unknown = new Map<string, OldMessage>();
+  let nextSelected = selected;
+  let nextSourceAnchor = sourceAnchor;
   for (const item of events) {
     const key = targetKey(item);
     const old = nextTargets[key];
-    if (!old && !item.pending) unknown.set(key, item);
+    const notification = item.isNotification || old?.isNotification;
+    if (notification && (item.outgoing || (!item.isNotification && item.senderId !== item.targetId))) continue;
+    if ((!old || old.unresolved || (item.isNotification && !old.isNotification)) && !item.pending) unknown.set(key, item);
     const timestamp = item.timestamp ?? item.receivedAt;
-    nextTargets[key] = {
+    const unresolved = !notification && !item.isGroup && (old?.unresolved || (!old && !item.pending));
+    const fallbackTitle = item.isGroup ? '旧群聊' : unresolved ? '旧端会话' : '旧联系人';
+    const previousNotification = old?.isNotification ? old : undefined;
+    const prevTs = previousNotification ? (previousNotification.timestamp ?? 0) : 0;
+    const target: OldTarget = {
+      ...old,
       targetId: item.targetId, isGroup: item.isGroup,
-      title: old?.title ?? (item.isGroup ? '旧群聊' : '旧联系人'),
-      zulipUserId: old?.zulipUserId,
-      avatarGeneration: old?.avatarGeneration,
+      title: notification ? (previousNotification ? previousNotification.title : '应用通知') : old?.title ?? fallbackTitle,
+      unresolved: unresolved || undefined,
+      ...(notification ? {
+        isNotification: true as const, zulipUserId: undefined, avatarGeneration: undefined,
+        summary: !previousNotification || timestamp >= prevTs
+          ? item.card?.title || item.text || item.card?.description || previousNotification?.summary
+          : previousNotification.summary,
+        notificationPreview: previousNotification?.notificationPreview,
+        notificationLink: previousNotification && timestamp <= prevTs ? previousNotification.notificationLink : undefined,
+      } : { notificationLink: undefined }),
       listed: true,
       timestamp: Math.max(old?.timestamp ?? 0, timestamp),
     };
-    const page = nextHistories[key] ?? WINDOW;
-    nextHistories[key] = { ...page, messages: merge(page.messages, [item]), emptyConfirmed: false };
+    nextTargets[key] = target;
+    if (notification && nextSelected === key) {
+      nextSelected = SYSTEM_NOTIFICATIONS_KEY;
+      nextSourceAnchor = null;
+    }
+    let page = nextHistories[key] ?? WINDOW;
+    if (notification && !old?.isNotification) page = resetNotificationHistory(page, item.targetId);
+    nextHistories[key] = { ...page, messages: merge(target, page.messages, [item], true), emptyConfirmed: false };
   }
-  useEMobile.setState({ targets: nextTargets, histories: nextHistories });
+  useEMobile.setState({
+    targets: nextTargets, histories: nextHistories,
+    ...(nextSelected !== selected ? { selected: nextSelected, sourceAnchor: nextSourceAnchor } : {}),
+  });
   for (const item of unknown.values()) void resolveTarget(item);
 }
 
@@ -372,7 +649,7 @@ export async function markOldRead(key: string, sequence: number): Promise<void> 
   const target = state.targets[key];
   const current = identity;
   const { phase, generation } = state.status;
-  if (!target || !current || phase !== 'ready' || !generation) return;
+  if (key === SYSTEM_NOTIFICATIONS_KEY || !target || !current || phase !== 'ready' || !generation) return;
   const active = markReadInFlight.get(key);
   if (active && active.sequence >= sequence) return;
   const inFlight = { sequence };
@@ -391,30 +668,80 @@ export async function markOldRead(key: string, sequence: number): Promise<void> 
   }
 }
 
-async function resolveTarget(item: OldMessage) {
+async function resolveTarget(item: Pick<OldTarget, 'targetId' | 'isGroup'>) {
   const current = identity;
-  if (!current) return;
+  const { status } = useEMobile.getState();
+  const lookup = JSON.stringify([status.bindingEpoch, status.connection, status.generation, targetKey(item)]);
+  if (!current || resolvingTargets.has(lookup)) return;
+  resolvingTargets.add(lookup);
   try {
     const result = await call<{ items: OldTarget[]; generation: string }>({
       op: 'resolve', targetId: item.targetId, isGroup: item.isGroup,
     }, current.signal);
-    if (useEMobile.getState().status.generation === result.generation) remember(result.items, true);
+    if (status.generation === result.generation && sameSession(status, useEMobile.getState().status)) remember(result.items, true);
   } catch (error) {
-    if (error instanceof ApiError && error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
+    if (sameSession(status, useEMobile.getState().status) && error instanceof ApiError && error.code === 'EMOBILE_BINDING_CHANGED') {
+      report(error, current);
+    }
+  } finally {
+    resolvingTargets.delete(lookup);
   }
 }
 
 function remember(items: OldTarget[], listed: boolean) {
   useEMobile.setState((state) => {
     const targets = { ...state.targets };
+    const histories = { ...state.histories };
+    let selected = state.selected;
+    let sourceAnchor = state.sourceAnchor;
     for (const target of items) {
       const key = targetKey(target);
+      const previous = targets[key];
+      const previousNotification = previous?.isNotification ? previous : undefined;
+      const keepApplication = Boolean(previousNotification && !target.isNotification);
+      const notification = Boolean(previousNotification || target.isNotification === true);
+      const prevTs = previousNotification ? (previousNotification.timestamp ?? 0) : 0;
+      const nextTs = target.timestamp ?? 0;
+      const incomingPreview = target.isNotification && target.notificationPreview !== undefined
+        ? target.notificationPreview.trim() : undefined;
+      const incomingLink = target.isNotification && target.notificationLink !== undefined
+        ? target.notificationLink.trim() : undefined;
+      const keepOlderSummary = keepApplication || (prevTs > nextTs && Boolean(previousNotification?.summary));
+      const keepOlderPreview = keepApplication || (prevTs > nextTs && Boolean(previousNotification?.notificationPreview));
+      const samePreview = incomingPreview === undefined || incomingPreview === (previousNotification?.notificationPreview ?? '');
+      const nextLink = !notification ? undefined
+        : keepApplication || (previousNotification && prevTs > nextTs) ? previousNotification?.notificationLink
+          : !previousNotification || nextTs > prevTs ? incomingLink || undefined
+            : incomingLink !== undefined ? incomingLink || undefined
+              : samePreview ? previousNotification.notificationLink : undefined;
       targets[key] = {
-        ...target, listed: listed || targets[key]?.listed,
-        timestamp: Math.max(targets[key]?.timestamp ?? 0, target.timestamp ?? 0) || null,
+        ...(keepApplication && previousNotification ? previousNotification : target),
+        ...(notification ? {
+          isNotification: true as const, zulipUserId: undefined, avatarGeneration: undefined,
+          targetType: target.isNotification ? target.targetType ?? previousNotification?.targetType : previousNotification?.targetType,
+          summary: keepOlderSummary ? previousNotification?.summary
+            : target.summary || previousNotification?.summary,
+          notificationPreview: keepOlderPreview ? previousNotification?.notificationPreview
+            : incomingPreview ?? previousNotification?.notificationPreview,
+          notificationLink: nextLink,
+        } : { notificationLink: undefined }),
+        unresolved: undefined,
+        listed: listed || previous?.listed,
+        timestamp: Math.max(previous?.timestamp ?? 0, target.timestamp ?? 0) || null,
       };
+      if (selected === key && targets[key].isNotification) {
+        selected = SYSTEM_NOTIFICATIONS_KEY;
+        sourceAnchor = null;
+      }
+      const page = histories[key];
+      if (page && notificationHistoryType(targets[key]) !== notificationHistoryType(previous)) {
+        histories[key] = resetNotificationHistory(page, target.targetId);
+      }
     }
-    return { targets };
+    return {
+      targets, histories,
+      ...(selected !== state.selected ? { selected, sourceAnchor } : {}),
+    };
   });
 }
 
@@ -428,14 +755,18 @@ async function listen(start: Status, current: AbortController, stream: AbortCont
       if (active) await loadOldHistory(active, false, stream.signal);
       let gap = false;
       while (!gap && status.phase === 'ready') {
-        const page: Status & UnreadSnapshot & { gap: boolean; events: OldMessage[] } = await call({
+        const page: Status & UnreadSnapshot & { gap: boolean; events: OldMessage[]; peerReceipts?: PeerReceipt[] } = await call({
           op: 'events', connection: status.connection,
           generation: status.generation, sequence: status.sequence,
           unreadVersion: useEMobile.getState().unreadVersion,
         }, stream.signal);
+        if (!sameSession(status, useEMobile.getState().status) || identity !== current) return;
+        gap = page.gap || !sameSession(status, page);
         status = page;
-        gap = page.gap;
-        if (!gap && page.events.length) applyEvents(page.events);
+        if (!gap && page.phase === 'ready') {
+          if (page.peerReceipts?.length) applyPeerReceipts(page.peerReceipts);
+          if (page.events.length) applyEvents(page.events);
+        }
         applyStatus(status);
         if (!gap) applyUnread(page.unread, page.unreadVersion);
       }
@@ -460,14 +791,14 @@ export async function loadOldConversations(more: boolean, signal = identity?.sig
     const result = await call<UnreadSnapshot & { items: OldTarget[]; nextCursor: Cursor | null; generation: string }>({
       op: 'conversations', cursor: more ? state.cursor : undefined,
     }, signal);
-    if (useEMobile.getState().status.generation !== result.generation) return;
+    if (state.status.generation !== result.generation || !sameSession(state.status, useEMobile.getState().status)) return;
     remember(result.items, true);
     applyUnread(result.unread, result.unreadVersion);
     useEMobile.setState({ cursor: result.nextCursor });
   } catch {
-    if (signal && !signal.aborted) useEMobile.setState({ listFailed: true });
+    if (signal && !signal.aborted && sameSession(state.status, useEMobile.getState().status)) useEMobile.setState({ listFailed: true });
   } finally {
-    if (signal && !signal.aborted) useEMobile.setState({ listLoading: false });
+    if (signal && !signal.aborted && sameSession(state.status, useEMobile.getState().status)) useEMobile.setState({ listLoading: false });
   }
 }
 
@@ -475,7 +806,13 @@ export async function loadOldHistory(key: string, more: boolean, signal = identi
   const state = useEMobile.getState();
   const target = state.targets[key];
   const page = state.histories[key] ?? WINDOW;
-  if (!target || state.status.phase !== 'ready' || page.loading || (more && page.cursor === null)) return;
+  if (key === SYSTEM_NOTIFICATIONS_KEY || !target || state.status.phase !== 'ready' || page.loading || (more && page.cursor === null)) return;
+  const requestedType = notificationHistoryType(target);
+  const currentTarget = () => {
+    const live = useEMobile.getState();
+    const latest = live.targets[key];
+    return sameSession(state.status, live.status) && notificationHistoryType(latest) === requestedType ? latest : undefined;
+  };
   const setPage = (history: History) => useEMobile.setState((current) => ({
     histories: { ...current.histories, [key]: history },
   }));
@@ -484,21 +821,36 @@ export async function loadOldHistory(key: string, more: boolean, signal = identi
   try {
     const result = await call<{
       items: OldMessage[]; nextCursor: Cursor | null; emptyConfirmed: boolean;
-      coversFrom: number | null; generation: string; omitted?: number;
+      coversFrom: number | null; generation: string; omitted?: number; targetType?: number;
     }>({
       op: 'history', targetId: target.targetId, isGroup: target.isGroup, cursor: more ? page.cursor : undefined,
     }, signal);
-    if (useEMobile.getState().status.generation !== result.generation) return;
-    const messages = merge(current().messages, result.items);
+    const latest = currentTarget();
+    if (state.status.generation !== result.generation || !latest) return;
+    const applicationRow = !latest.isNotification && result.items.some((item) => item.isNotification && targetKey(item) === key);
+    const returnedType = result.targetType ?? (applicationRow ? 0 : requestedType);
+    if (returnedType !== null && returnedType !== requestedType) {
+      remember([{
+        ...latest, isNotification: true, targetType: returnedType, title: latest.isNotification ? latest.title : '应用通知',
+      }], latest.listed === true);
+      if (!latest.isNotification) void resolveTarget(latest);
+      return;
+    }
+    const existing = current();
+    const refreshing = !more && existing.loaded;
+    const messages = merge(latest, existing.messages, result.items);
     setPage({
-      messages, cursor: result.nextCursor, loaded: true, loading: false, failed: false,
+      messages,
+      cursor: refreshing && existing.messages.length > 0 ? existing.cursor : result.nextCursor,
+      loaded: true, loading: false, failed: false,
       emptyConfirmed: !more && messages.length === 0 && result.emptyConfirmed,
-      coversFrom: more ? page.coversFrom : result.coversFrom,
-      omitted: (more ? page.omitted : 0) + (result.omitted ?? 0),
+      coversFrom: more || refreshing ? existing.coversFrom ?? result.coversFrom : result.coversFrom,
+      omitted: refreshing ? Math.max(existing.omitted, result.omitted ?? 0) : (more ? existing.omitted : 0) + (result.omitted ?? 0),
     });
-  } catch {
-    if (signal && !signal.aborted && useEMobile.getState().status.generation === state.status.generation) {
+  } catch (error) {
+    if (signal && !signal.aborted && currentTarget()) {
       setPage({ ...current(), loading: false, failed: true });
+      if (error instanceof ApiError && error.code === 'EMOBILE_TARGET_ROUTE_CHANGED') void resolveTarget(target);
     }
   }
 }
@@ -509,7 +861,9 @@ export async function resolveOldPeer(zulipUserId: number): Promise<{ target?: Ol
   try {
     const result = await call<{ items: OldTarget[]; generation: string; channel: Channel | null }>({ op: 'peer', zulipUserId });
     if (useEMobile.getState().status.generation !== result.generation) return { channel: null };
-    const target = result.items.find((item) => !item.isGroup && item.zulipUserId === zulipUserId);
+    const targets = useEMobile.getState().targets;
+    const target = result.items.find((item) => !item.isGroup && !item.isNotification
+      && !targets[targetKey(item)]?.isNotification && item.zulipUserId === zulipUserId);
     if (target) remember([target], false);
     return { target, channel: result.channel };
   } catch (error) {
@@ -551,7 +905,7 @@ export async function sendOld(target: OldTarget, text: string, messageId: string
 function pendingMessage(target: OldTarget, messageId: string, content: string | NonNullable<OldMessage['attachment']>) {
   const key = targetKey(target);
   const messages = useEMobile.getState().histories[key]?.messages ?? [];
-  if (messages.some((message) => message.originalId === messageId || message.aliases.includes(messageId))) return;
+  if (messages.some((message) => message.outgoing && (message.originalId === messageId || message.aliases.includes(messageId)))) return;
   applyEvents([{
     key: 'pending:' + messageId, originalId: messageId, aliases: [], mergedKeys: [],
     targetId: target.targetId, isGroup: target.isGroup, senderId: null, outgoing: true, timestamp: null,

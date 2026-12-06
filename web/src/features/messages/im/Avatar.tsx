@@ -18,18 +18,22 @@ function Photo({ src, children }: { src: string; children: ReactNode }) {
 /**
  * 头像只是装饰：名字由旁边的文字承担。群成员的旧端头像找不到时继续尝试原来的头像。
  */
-export function Avatar({ avatar, presence, size = 40, own = false, legacy, senderAvatar }: {
+export function Avatar({ avatar, presence, size = 40, own = false, legacy, senderAvatar, notification = false }: {
   avatar: ConversationAvatar;
   presence?: PresenceState | null;
   size?: AvatarSize;
   own?: boolean;
   legacy?: OldTarget;
   senderAvatar?: OldMessage['senderAvatar'];
+  notification?: boolean;
 }) {
   const oldGeneration = useEMobile((state) =>
     senderAvatar && state.status.phase !== 'ready' ? null : state.status.generation);
+  const isNotification = notification || legacy?.isNotification === true;
   let face;
-  if (avatar.kind === 'group') {
+  if (isNotification) {
+    face = <div className={`${styles.av} ${styles.c1} ${SIZE_CLASS[size]}`}><Icon name="bell" size={20} /></div>;
+  } else if (avatar.kind === 'group') {
     face = (
       <div className={styles.group}>
         {avatar.cells.map((cell, index) => <i className={styles[cell.tone]} key={index}>{cell.text}</i>)}
@@ -50,7 +54,7 @@ export function Avatar({ avatar, presence, size = 40, own = false, legacy, sende
   return (
     <div aria-hidden="true" className={styles.wrap}>
       {face}
-      {presence ? <span className={styles.dot} data-presence={presence} /> : null}
+      {presence && !isNotification ? <span className={styles.dot} data-presence={presence} /> : null}
     </div>
   );
 }

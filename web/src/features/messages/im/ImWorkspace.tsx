@@ -5,7 +5,7 @@ import type { KeyboardEvent } from 'react';
 import { currentOldSourceKey } from '../hostBridge';
 import { oldMessageKeyFromLink } from '../zulip/links';
 import { locateMessage, useImStore } from '../zulip/imStore';
-import { loadOldConversations, refreshOldOnEntry, startOldOnce, useEMobile } from '../emobile/store';
+import { SYSTEM_NOTIFICATIONS_KEY, loadOldConversations, refreshOldOnEntry, startOldOnce, useEMobile } from '../emobile/store';
 import { ChatPane } from './ChatPane';
 import { ContactDetail } from './ContactDetail';
 import { ContactList } from './ContactList';
@@ -13,6 +13,7 @@ import { ConversationList } from './ConversationList';
 import { ImLayout } from './ImLayout';
 import { pairedUser, selectOld, selectWorkspaceRow, workspaceRows } from './interop';
 import { ListTabs } from './ListTabs';
+import { NotificationPane } from './NotificationPane';
 import { useImView } from './viewStore';
 import styles from './ImLayout.module.css';
 
@@ -41,7 +42,7 @@ export function ImWorkspace() {
     }
   }, [phase]);
   useEffect(() => {
-    const old = oldSelected ? oldTargets[oldSelected] : undefined;
+    const old = oldSelected && oldSelected !== SYSTEM_NOTIFICATIONS_KEY ? oldTargets[oldSelected] : undefined;
     if (!old || phase !== 'ready') return;
     const peer = pairedUser(old, oldTargets, useImStore.getState());
     if (peer !== null) selectOld(old, peer, useEMobile.getState().sourceAnchor);
@@ -129,11 +130,14 @@ export function ImWorkspace() {
     }
   };
 
+  const showNotifications = oldSelected === SYSTEM_NOTIFICATIONS_KEY
+    || (oldSelected !== null && oldTargets[oldSelected]?.isNotification === true);
+
   return (
     <div className={styles.page} onKeyDown={onKeyDown}>
       <h1 className={styles.srOnly}>消息</h1>
       <ImLayout
-        chat={tab === 'contacts' ? <ContactDetail /> : <ChatPane />}
+        chat={tab === 'contacts' ? <ContactDetail /> : showNotifications ? <NotificationPane /> : <ChatPane />}
         list={<><ListTabs />{tab === 'contacts' ? <ContactList /> : <ConversationList />}</>}
       />
     </div>

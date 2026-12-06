@@ -4,7 +4,7 @@ import { Drawer, Select } from 'antd';
 import { PersonalAgentPanel } from '../PersonalAgentPanel';
 import { Icon } from '../../../shared/ui/Icon';
 import { loadStreamTopics, setTopicFilter, useImStore } from '../zulip/imStore';
-import { loadOldHistory, markOldRead, resolveOldPeer, targetKey, useEMobile } from '../emobile/store';
+import { loadOldHistory, markOldRead, notificationHistoryType, resolveOldPeer, targetKey, useEMobile } from '../emobile/store';
 import { Avatar } from './Avatar';
 import { ChatSearch } from './ChatSearch';
 import { useComposerBridge } from './composerStore';
@@ -33,16 +33,23 @@ export function ChatPane() {
   const oldState = useEMobile();
   const key = oldState.selected ? null : state.selected;
   const old = oldState.selected ? oldState.targets[oldState.selected] : pairedOld(key, oldState.targets, state);
+  const applicationType = notificationHistoryType(old);
+  const readOnly = applicationType !== null || old?.unresolved === true;
   const oldKey = old ? targetKey(old) : null;
   const activeOldUnread = oldKey ? oldState.unread[oldKey] ?? 0 : 0;
   const oldReady = oldState.status.phase === 'ready';
+  const oldGeneration = oldState.status.generation;
+  const oldBindingEpoch = oldState.status.bindingEpoch;
+  const directOld = Boolean(old && !old.isGroup && !old.isNotification);
   const oldHistoryLoaded = oldKey ? oldState.histories[oldKey]?.loaded === true : false;
   const oldSequence = oldState.status.sequence;
   useEffect(() => {
     useEMobile.setState({ activeTarget: oldKey });
-    if (oldKey && !useEMobile.getState().histories[oldKey]?.loaded) void loadOldHistory(oldKey, false);
+    if (oldKey && oldReady && (!useEMobile.getState().histories[oldKey]?.loaded || directOld)) {
+      void loadOldHistory(oldKey, false);
+    }
     return () => useEMobile.setState({ activeTarget: null });
-  }, [oldKey, oldState.status.phase]);
+  }, [oldKey, oldReady, oldGeneration, oldBindingEpoch, applicationType, directOld]);
   useEffect(() => {
     if (!oldKey || !oldReady || !oldHistoryLoaded || activeOldUnread <= 0) return;
     const markIfForeground = () => {
@@ -134,7 +141,7 @@ export function ChatPane() {
 
   const title = conversation ? conversationTitle(state, conversation) : old?.title ?? '';
   const avatar = conversation ? conversationAvatar(state, conversation) : oldAvatar(title, old?.isGroup);
-  const single = avatar.kind === 'person' ? avatar : null;
+  const single = !readOnly && avatar.kind === 'person' ? avatar : null;
   let sub;
   if (single && !single.bot) {
     const presence = userPresence(state, single.userId);
@@ -190,36 +197,40 @@ export function ChatPane() {
           <button aria-label="在会话内搜索" className={styles.iconButton} onClick={() => setSearching(true)} title="在会话内搜索（Ctrl+F）" type="button">
             <Icon name="search" size={19} />
           </button>
-          <button
-            aria-label="添加成员"
-            className={styles.iconButton}
-            disabled={streamId === null}
-            onClick={() => setPanel('group')}
-            title={streamId === null ? '单聊不能直接加人，可新建群' : '添加成员'}
-            type="button"
-          >
-            <Icon name="useradd" size={19} />
-          </button>
-          <button
-            aria-label={streamId !== null ? '群设置' : agentChat ? '个人助手设置' : '更多'}
-            className={styles.iconButton}
-            disabled={streamId === null && !agentChat && !agentRetry}
-            onClick={() => {
-              if (streamId === null && agentRetry) ownAgents.retry();
-              else setPanel(streamId !== null ? 'group' : 'agent');
-            }}
-            title={streamId !== null ? '群设置' : agentChat ? '个人助手资料与授权' : agentRetry ? '本人助手列表读取失败，点此重试' : '更多'}
-            type="button"
-          >
-            <Icon name="more" size={20} strokeWidth={2.2} />
-          </button>
+          {!readOnly && (
+            <>
+              <button
+                aria-label="添加成员"
+                className={styles.iconButton}
+                disabled={streamId === null}
+                onClick={() => setPanel('group')}
+                title={streamId === null ? '单聊不能直接加人，可新建群' : '添加成员'}
+                type="button"
+              >
+                <Icon name="useradd" size={19} />
+              </button>
+              <button
+                aria-label={streamId !== null ? '群设置' : agentChat ? '个人助手设置' : '更多'}
+                className={styles.iconButton}
+                disabled={streamId === null && !agentChat && !agentRetry}
+                onClick={() => {
+                  if (streamId === null && agentRetry) ownAgents.retry();
+                  else setPanel(streamId !== null ? 'group' : 'agent');
+                }}
+                title={streamId !== null ? '群设置' : agentChat ? '个人助手资料与授权' : agentRetry ? '本人助手列表读取失败，点此重试' : '更多'}
+                type="button"
+              >
+                <Icon name="more" size={20} strokeWidth={2.2} />
+              </button>
+            </>
+          )}
         </div>
       </header>
       <div className={styles.messageArea}>
         {searching ? <ChatSearch conversationKey={key} oldKey={oldKey} onClose={() => setSearching(false)} /> : null}
         <MessageList conversationKey={key} messageWindow={key ? state.windows[key] : undefined} old={old} ownAvatarPath={ownAvatarPath} state={state} />
       </div>
-      {selecting && key
+      {!readOnly && (selecting && key
         ? <SelectionBar conversationKey={key} />
         : (
           <Composer
@@ -234,11 +245,11 @@ export function ChatPane() {
               resolveRoute,
             } : undefined}
           />
-        )}
+        ))}
       {panel === 'group' && streamId !== null && key
         ? <GroupDrawer conversationKey={key} onClose={() => setPanel(null)} streamId={streamId} />
         : null}
-      <Drawer destroyOnHidden onClose={() => setPanel(null)} open={panel === 'agent'} size="large" title="个人助手">
+      <Drawer destroyOnHidden onClose={() => setPanel(null)} open={!readOnly && panel === 'agent'} size="large" title="个人助手">
         <PersonalAgentPanel />
       </Drawer>
     </>

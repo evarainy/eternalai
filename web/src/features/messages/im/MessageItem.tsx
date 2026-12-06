@@ -5,7 +5,7 @@ import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import type { ZulipMessage } from '../zulip/types';
 import { oldAttachmentUrl } from '../zulip/links';
-import { useEMobile } from '../emobile/store';
+import { safeNotificationLink, tracksPeerRead, tracksRecipientRead, useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageMenu } from './MessageMenu';
 import { Avatar } from './Avatar';
@@ -30,6 +30,8 @@ export function MessageItem(props: {
   target: OldTarget;
   state: ImState;
   ownAvatarPath?: string | null;
+  timelineKey?: string;
+  latestSourceKey?: string;
 }) {
   const { message: toast } = AntApp.useApp();
   const native = 'message' in props ? props : null;
@@ -39,9 +41,12 @@ export function MessageItem(props: {
   const slotEnabled = useEMobile((value) => value.probed && value.status.phase !== 'disabled');
   const message = native?.message;
   const item = legacy?.item;
+  const notification = legacy?.target.isNotification || item?.isNotification;
+  const readOnly = notification || legacy?.target.unresolved;
   const mine = item ? item.outgoing : message?.sender_id === state.selfId;
+  const legacySender = notification ? undefined : item?.senderName;
   const sender = message ? userName(state, message.sender_id)
-    : item?.senderName ?? (legacy?.target.isGroup ? '群成员' : legacy?.target.title ?? '');
+    : legacySender ?? (legacy?.target.isGroup ? '群成员' : legacy?.target.title ?? '');
   const timestamp = message?.timestamp ?? (item ? (item.timestamp ?? item.receivedAt) / 1000 : 0);
   const senderId = message?.sender_id ?? (mine ? state.selfId : item?.senderZulipId
     ?? (!legacy?.target.isGroup ? legacy?.target.zulipUserId : undefined));
@@ -50,7 +55,7 @@ export function MessageItem(props: {
     : mine && item && avatarPath === '/api/v1/me/avatar'
       ? { kind: 'person' as const, userId: state.selfId, bot: false, text: '我', tone: 'c2' as const, url: avatarPath }
       : mapped ?? oldAvatar(mine ? '我' : sender);
-  const legacyContact = item?.senderIsPeer ? legacy?.target : undefined;
+  const legacyContact = notification || item?.senderIsPeer ? legacy?.target : undefined;
   const senderAvatar = item?.isGroup && !item.pending ? item.senderAvatar : undefined;
   const topic = native?.topic ?? null;
   const dept = message && !mine ? userDept(state, message.sender_id) : null;
@@ -67,7 +72,8 @@ export function MessageItem(props: {
     useSelection.getState().toggle(message.id, event.shiftKey, ordered);
   };
 
-  const attachment = item?.attachment;
+  const rawAttachment = item?.attachment;
+  const attachment = notification ? undefined : rawAttachment;
   let media: Exclude<MessageShape, { kind: 'html' }> | undefined;
   if (attachment?.kind === 'file') {
     const href = attachment.reference ? oldAttachmentUrl(attachment.reference, 'original') : '';
@@ -78,13 +84,38 @@ export function MessageItem(props: {
     const src = attachment.hasThumbnail ? oldAttachmentUrl(attachment.reference, 'thumbnail') : href;
     media = { kind: 'image', src, href, title: '图片' };
   }
-  const oldText = item ? item.text ?? (attachment
-    ? attachment.kind === 'image' ? '[图片]' : attachment.name ?? '[文件]'
+  const oldText = item ? item.card?.title || item.text || item.card?.description || (rawAttachment
+    ? rawAttachment.kind === 'image' ? '[图片]' : rawAttachment.name ?? '[文件]'
     : item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
   const unavailableImage = attachment?.kind === 'image' && !attachment.reference;
   const imageLabel = item?.pending ? '图片' : '图片（暂不可查看）';
+  const canTrackOutgoingRead = Boolean(item && legacy && !legacy.target.isGroup && !readOnly && tracksPeerRead(item));
+  const canTrackIncomingRead = Boolean(item && legacy && !legacy.target.isGroup && !readOnly && tracksRecipientRead(item));
+  const canTrackRead = canTrackOutgoingRead || canTrackIncomingRead;
+  const readState = canTrackOutgoingRead ? item?.peerReadState
+    : canTrackIncomingRead ? item?.recipientReadState : undefined;
+  const readLabel = readState === 'read' ? '已读'
+    : readState === 'unread' ? '未读'
+      : canTrackRead && !item?.pending ? '阅读状态待确认' : null;
+  const notificationHref = notification ? safeNotificationLink(item?.notificationLink) : null;
+  const card = item?.card;
+  const hasCard = Boolean(card && (card.title || card.description || card.label));
   const oldBody = oldText === null ? null : <div className={styles.target}>
-    <MessageBody media={media} mine={mine} plain={media ? undefined : unavailableImage ? imageLabel : oldText} />
+    {hasCard && card ? (
+      <div className={`${styles.bubble} ${styles.card}`}>
+        {card.label ? <span className={styles.cardLabel}>{card.label}</span> : null}
+        {card.title ? <strong>{card.title}</strong> : null}
+        {card.description ? <p>{card.description}</p> : null}
+        {notificationHref ? (
+          <a className={styles.cardLink} href={notificationHref} rel="noopener noreferrer" target="_blank">查看详情</a>
+        ) : null}
+      </div>
+    ) : notification && notificationHref ? (
+      <div className={`${styles.bubble} ${styles.card}`}>
+        <span>{oldText}</span>
+        <a className={styles.cardLink} href={notificationHref} rel="noopener noreferrer" target="_blank">查看详情</a>
+      </div>
+    ) : <MessageBody media={media} mine={mine} plain={media ? undefined : unavailableImage ? imageLabel : oldText} />}
   </div>;
 
   return (
@@ -93,7 +124,10 @@ export function MessageItem(props: {
       aria-selected={selecting ? selected : undefined}
       className={styles.message}
       data-message-id={message?.id}
-      data-timeline-key={message?.id ?? item?.key}
+      data-old-incoming-key={canTrackIncomingRead && item?.recipientReadState !== 'read' ? item?.key : undefined}
+      data-timeline-key={message?.id ?? legacy?.timelineKey ?? item?.key}
+      data-source-latest={legacy?.latestSourceKey}
+      data-source-latest-key={legacy?.latestSourceKey ? item?.key : undefined}
       data-selecting={selecting ? 'true' : 'false'}
       onClickCapture={onPick}
       data-highlighted={props.highlighted ? 'true' : 'false'}
@@ -124,11 +158,16 @@ export function MessageItem(props: {
           <div className={styles.target}>
             <MessageBody html={message.content} mine={mine} />
           </div>
-        </MessageMenu> : item && oldText !== null && item.kind !== 'private' && !item.pending ? (
+        </MessageMenu> : item && oldText !== null && !readOnly && item.kind !== 'private' && !item.pending ? (
           <MessageMenu oldText={oldText} oldMessage={item}>{oldBody}</MessageMenu>
         ) : oldBody}
+        {readLabel ? (
+          <div className={styles.readState} data-read-state={readState ?? 'pending'}>
+            {readLabel}
+          </div>
+        ) : null}
         {slotEnabled ? <span className={styles.source}>{item ? '旧端' : '新端'}</span> : null}
-        {item?.pending ? <div className={styles.marks}>待确认</div> : null}
+        {item?.pending && !readState ? <div className={styles.marks}>待确认</div> : null}
         {message && (message.last_edit_timestamp || message.flags.includes('starred')) ? (
           <div className={styles.marks}>
             {message.last_edit_timestamp ? <span>已编辑</span> : null}

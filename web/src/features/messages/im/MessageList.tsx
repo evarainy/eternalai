@@ -3,7 +3,7 @@ import { Icon } from '../../../shared/ui/Icon';
 import { clearAnchor, loadOlderMessages, markVisibleRead, openConversation, retryConversation, returnToLatest } from '../zulip/imStore';
 import type { ImState, MessageWindow } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
-import { loadOldHistory, targetKey, useEMobile } from '../emobile/store';
+import { loadOldHistory, markOldIncomingRead, targetKey, useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageItem } from './MessageItem';
 import { needsSeparator, separatorTime, streamTopicNames } from './viewModel';
@@ -74,7 +74,10 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   const oldPage = useEMobile((legacy) => legacy.histories[oldKey]);
   const oldReady = useEMobile((legacy) => legacy.status.phase === 'ready');
   const generation = useEMobile((legacy) => legacy.status.generation);
+  const connection = useEMobile((legacy) => legacy.status.connection);
+  const bindingEpoch = useEMobile((legacy) => legacy.status.bindingEpoch);
   const oldAnchor = useEMobile((legacy) => legacy.sourceAnchor?.targetKey === oldKey ? legacy.sourceAnchor : null);
+  const trackOldIncoming = Boolean(old && !old.isGroup && !old.isNotification && !old.unresolved && oldReady && generation);
   const viewKey = conversationKey ?? (old ? `old:${oldKey}` : '');
   const unreadScope = oldKey && generation ? JSON.stringify([viewKey, oldKey, generation]) : null;
   const scroller = useRef<HTMLDivElement>(null);
@@ -92,6 +95,8 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   const [oldUnreadJump, setOldUnreadJump] = useState<OldUnreadJump | null>(null);
   const requestedUnreadCursor = useRef<string | null | undefined>(undefined);
   const visible = useRef(new Set<number>());
+  const visibleOld = useRef(new Set<string>());
+  const activeOld = useRef(new Map<string, HTMLElement>());
   const [dismissed, setDismissed] = useState<Record<number, true>>({});
   // 多话题群按话题看时，窗口里可能混进事件带来的其他话题消息，只显示这个话题的。
   const topicFilter = state.topicFilter?.key === conversationKey ? state.topicFilter.topic : null;
@@ -162,7 +167,35 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   };
 
   const reportVisible = () => {
-    if (conversationKey && visible.current.size > 0 && foreground()) markVisibleRead(conversationKey, [...visible.current]);
+    if (!foreground()) return;
+    if (conversationKey && visible.current.size > 0) markVisibleRead(conversationKey, [...visible.current]);
+    if (trackOldIncoming && visibleOld.current.size > 0) {
+      markOldIncomingRead(oldKey, [...visibleOld.current], { bindingEpoch, connection, generation });
+    }
+  };
+
+  const measureIntersectingOld = (element: HTMLDivElement) => {
+    if (!trackOldIncoming || activeOld.current.size === 0 || element.clientHeight <= 0) return;
+    const box = element.getBoundingClientRect();
+    let added = false;
+    for (const [incomingKey, node] of activeOld.current) {
+      if (!node.isConnected) {
+        activeOld.current.delete(incomingKey);
+        visibleOld.current.delete(incomingKey);
+        continue;
+      }
+      const rect = node.getBoundingClientRect();
+      const overlap = Math.min(rect.bottom, box.bottom) - Math.max(rect.top, box.top);
+      const enough = overlap > 0
+        && ((rect.height > 0 && overlap / rect.height >= 0.5) || overlap >= element.clientHeight / 2);
+      if (enough) {
+        if (!visibleOld.current.has(incomingKey)) added = true;
+        visibleOld.current.add(incomingKey);
+      } else {
+        visibleOld.current.delete(incomingKey);
+      }
+    }
+    if (added) reportVisible();
   };
 
   // 打开会话或窗口换批时定位；同一会话里追加消息时只在贴底状态下跟随。
@@ -265,24 +298,54 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     const element = scroller.current;
     if (!element || !track.current) return;
     const seen = visible.current;
+    const seenOld = visibleOld.current;
+    const intersectingOld = activeOld.current;
     seen.clear();
+    seenOld.clear();
+    intersectingOld.clear();
     const observer = new IntersectionObserver((entries) => {
       for (const entry of entries) {
-        const id = Number((entry.target as HTMLElement).dataset.messageId);
-        const enough = entry.intersectionRatio >= 0.5 || entry.intersectionRect.height >= element.clientHeight / 2;
-        if (entry.isIntersecting && enough) seen.add(id);
-        else seen.delete(id);
+        const dataset = (entry.target as HTMLElement).dataset;
+        const enough = entry.intersectionRatio >= 0.5
+          || (element.clientHeight > 0 && entry.intersectionRect.height >= element.clientHeight / 2);
+        if (dataset.messageId !== undefined) {
+          const id = Number(dataset.messageId);
+          if (entry.isIntersecting && enough) seen.add(id);
+          else seen.delete(id);
+        }
+        const incomingKey = dataset.oldIncomingKey;
+        if (incomingKey) {
+          if (entry.isIntersecting) intersectingOld.set(incomingKey, entry.target as HTMLElement);
+          else intersectingOld.delete(incomingKey);
+          if (entry.isIntersecting && enough) seenOld.add(incomingKey);
+          else seenOld.delete(incomingKey);
+        }
       }
       reportVisible();
     }, { root: element, threshold: [0, 0.5, 1] });
-    for (const node of track.current.querySelectorAll('[data-message-id]')) observer.observe(node);
-    return () => observer.disconnect();
+    const selector = trackOldIncoming ? '[data-message-id], [data-old-incoming-key]' : '[data-message-id]';
+    for (const node of track.current.querySelectorAll(selector)) observer.observe(node);
+    let resizeObserver: ResizeObserver | null = null;
+    if (trackOldIncoming) {
+      resizeObserver = new ResizeObserver(() => measureIntersectingOld(element));
+      resizeObserver.observe(element);
+      resizeObserver.observe(track.current);
+    }
+    return () => {
+      observer.disconnect();
+      resizeObserver?.disconnect();
+      seenOld.clear();
+      intersectingOld.clear();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationKey, messageWindow?.messages, oldPage?.messages]);
+  }, [conversationKey, messageWindow?.messages, oldKey, oldPage?.messages, trackOldIncoming, bindingEpoch, connection, generation]);
 
   // 页面回到前台时补报。
   useEffect(() => {
-    const onFront = () => reportVisible();
+    const onFront = () => {
+      if (scroller.current) measureIntersectingOld(scroller.current);
+      reportVisible();
+    };
     window.addEventListener('focus', onFront);
     document.addEventListener('visibilitychange', onFront);
     return () => {
@@ -290,7 +353,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
       document.removeEventListener('visibilitychange', onFront);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationKey]);
+  }, [conversationKey, oldKey, trackOldIncoming, bindingEpoch, connection, generation]);
 
   // 图片等内容加载后高度会变；停在底部附近时继续贴底。
   useEffect(() => {
@@ -332,6 +395,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     if (!element) return;
     positions.set(viewKey, element.scrollTop);
     findHiddenMention(element);
+    measureIntersectingOld(element);
     if (Math.abs(element.scrollTop - autoTop.current) < 2) return;
     if (oldAnchor) useEMobile.setState({ sourceAnchor: null });
     nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < BOTTOM_SLACK;
@@ -394,6 +458,8 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     })),
   ].sort((a, b) => a.time - b.time);
 
+  const hasUnreadJump = unreadJump !== null && unreadJump.phase !== 'shown';
+
   return (
     <>
       {(messageWindow && !messageWindow.foundNewest) || (state.anchor?.key === conversationKey && state.anchor.fromSearch) ? (
@@ -455,26 +521,31 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
           <Icon name="atsign" size={15} />有人@你
         </button>
       ) : null}
-      {unreadJump?.phase === 'missing' ? (
-        <span className={`${styles.pill} ${styles.pillUnread}`} role="status">未找到上次未读位置</span>
-      ) : unreadJump && unreadJump.phase !== 'shown' ? (
-        <button
-          className={`${styles.pill} ${styles.pillUnread}`}
-          disabled={!oldReady || unreadJump.phase === 'seeking'}
-          onClick={() => {
-            requestedUnreadCursor.current = undefined;
-            setOldUnreadJump({ ...unreadJump, phase: 'seeking' });
-          }}
-          type="button"
-        >
-          {unreadJump.phase === 'failed' ? '未读定位失败，重试'
-            : unreadJump.phase === 'seeking' ? '正在定位未读…' : `${unreadJump.count} 条未读消息`}
-        </button>
-      ) : null}
-      {pendingNew > 0 ? (
-        <button className={`${styles.pill} ${styles.pillNew}`} onClick={jumpToLatest} type="button">
-          {pendingNew} 条新消息<Icon name="chevron" size={15} />
-        </button>
+      {hasUnreadJump || pendingNew > 0 ? (
+        <div className={styles.bottomPills}>
+          {unreadJump?.phase === 'missing' ? (
+            <span className={`${styles.pill} ${styles.pillUnread}`} role="status">{unreadJump.count} 条未读 · 未找到上次未读位置</span>
+          ) : unreadJump && unreadJump.phase !== 'shown' ? (
+            <button
+              className={`${styles.pill} ${styles.pillUnread}`}
+              disabled={!oldReady || unreadJump.phase === 'seeking'}
+              onClick={() => {
+                requestedUnreadCursor.current = undefined;
+                setOldUnreadJump({ ...unreadJump, phase: 'seeking' });
+              }}
+              type="button"
+            >
+              {unreadJump.phase === 'failed' ? `${unreadJump.count} 条未读 · 未读定位失败，重试`
+                : unreadJump.phase === 'seeking' ? `${unreadJump.count} 条未读 · 正在定位未读…`
+                  : <>{unreadJump.count} 条未读<Icon className={styles.pillUnreadIcon} name="chevron" size={15} /></>}
+            </button>
+          ) : null}
+          {pendingNew > 0 ? (
+            <button className={`${styles.pill} ${styles.pillNew}`} onClick={jumpToLatest} type="button">
+              {pendingNew} 条新消息<Icon name="chevron" size={15} />
+            </button>
+          ) : null}
+        </div>
       ) : null}
     </>
   );
