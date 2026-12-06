@@ -5,7 +5,7 @@ import type { ImState } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import type { ZulipMessage } from '../zulip/types';
 import { oldAttachmentUrl } from '../zulip/links';
-import { useEMobile } from '../emobile/store';
+import { tracksPeerRead, useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
 import { MessageMenu } from './MessageMenu';
 import { Avatar } from './Avatar';
@@ -89,7 +89,11 @@ export function MessageItem(props: {
     : item.kind === 'private' ? '私密消息' : `[${item.kind}]`) : null;
   const unavailableImage = attachment?.kind === 'image' && !attachment.reference;
   const imageLabel = item?.pending ? '图片' : '图片（暂不可查看）';
-  const readState = mine && !item?.isGroup && !readOnly ? item?.peerReadState : undefined;
+  const canTrackRead = Boolean(item && legacy && !legacy.target.isGroup && !readOnly && tracksPeerRead(item));
+  const readState = canTrackRead ? item?.peerReadState : undefined;
+  const readLabel = readState === 'read' ? '对方已读'
+    : readState === 'unread' ? '对方未读'
+      : canTrackRead && !item?.pending ? '阅读状态待确认' : null;
   const card = item?.card;
   const hasCard = Boolean(card && (card.title || card.description || card.label));
   const oldBody = oldText === null ? null : <div className={styles.target}>
@@ -144,9 +148,12 @@ export function MessageItem(props: {
         </MessageMenu> : item && oldText !== null && !readOnly && item.kind !== 'private' && !item.pending ? (
           <MessageMenu oldText={oldText} oldMessage={item}>{oldBody}</MessageMenu>
         ) : oldBody}
-        {slotEnabled ? <span className={styles.source}>
-          {item ? '旧端' : '新端'}{readState ? <> · <span>{readState === 'read' ? '对方已读' : '对方未读'}</span></> : null}
-        </span> : null}
+        {readLabel ? (
+          <div className={styles.readState} data-read-state={readState ?? 'pending'}>
+            {readLabel}
+          </div>
+        ) : null}
+        {slotEnabled ? <span className={styles.source}>{item ? '旧端' : '新端'}</span> : null}
         {item?.pending && !readState ? <div className={styles.marks}>待确认</div> : null}
         {message && (message.last_edit_timestamp || message.flags.includes('starred')) ? (
           <div className={styles.marks}>

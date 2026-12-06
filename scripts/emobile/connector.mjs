@@ -103,16 +103,20 @@ function receiptMessage(message) {
   return message.kind === 'text' || (message.kind === 'business' && RECEIPT_MESSAGE_TYPES.has(message.objectName));
 }
 
+function notificationLinks(extra) {
+  return [extra?.linkurl_pc, extra?.linkurl]
+    .filter(url => typeof url === 'string' && url.trim())
+    .map(url => decodeCardEntities(url.trim()))
+    .sort((left, right) => right.length - left.length);
+}
+
 function projectCard(message, isNotification) {
   const share = message.kind === 'business' && message.objectName === messageTypes.share;
   const notificationTextType = message.kind === 'text'
     || (message.kind === 'business' && NOTIFICATION_TEXT_TYPES.has(message.objectName));
   if (!share && !(isNotification && notificationTextType)) return null;
   const { content, extra } = message;
-  const navigation = [extra?.linkurl_pc, extra?.linkurl]
-    .filter(url => typeof url === 'string' && url.trim())
-    .map(url => decodeCardEntities(url.trim()))
-    .sort((left, right) => right.length - left.length);
+  const navigation = notificationLinks(extra);
   const text = notificationText(content, 2048, navigation);
   const description = notificationText(extra?.desc, 2048, navigation);
   if (!share && !text && !description) return null;
@@ -121,9 +125,49 @@ function projectCard(message, isNotification) {
   return { title, ...(description && { description }), ...(label && { label }) };
 }
 
+function nativeNotificationPreview(row) {
+  const { objectName, content, msgcontent } = row;
+  const textType = objectName === messageTypes.text;
+  if (row.isPrivate) return '';
+  // The native chat list uses the envelope content, with msgcontent as its older preview field.
+  let body = content;
+  if (!textType && typeof body === 'string' && /^\s*[\[{]/u.test(body)) {
+    try { body = JSON.parse(body); }
+    catch { return ''; }
+  }
+  const types = [objectName, body?.objectName].filter(Boolean);
+  if (body?.isPrivate || types.some(type => type !== messageTypes.text && type !== messageTypes.share && !NOTIFICATION_TEXT_TYPES.has(type))) {
+    return '';
+  }
+  const extras = [];
+  for (let extra of [body?.extra, row.extra]) {
+    if (typeof extra === 'string' && extra) {
+      try { extra = JSON.parse(extra); }
+      catch { return ''; }
+    }
+    if (extra?.isPrivate || String(extra?.show_in_pc) === '0') return '';
+    if (extra) extras.push(extra);
+  }
+  const nav = extras.flatMap(notificationLinks).sort((left, right) => right.length - left.length);
+  if (!row.fromServer || textType) {
+    const main = typeof body === 'string' ? body : body?.content;
+    const preview = notificationText(main, 512, nav)
+      || extras.map(extra => notificationText(extra.desc, 512, nav)).find(Boolean);
+    if (preview) return preview;
+  }
+  const legacy = typeof msgcontent === 'string' && !/^\s*[\[{]/u.test(msgcontent) ? msgcontent : '';
+  return notificationText(legacy, 512, nav);
+}
+
 function nativeTargetType(value) {
   if (typeof value === 'string' && /^\d+$/u.test(value)) value = Number(value);
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function displayableMessage(message) {
+  return message.conversationId && ['text', 'business', 'unsupported-private'].includes(message.kind)
+    && ![messageTypes.status, messageTypes.clear, messageTypes.system].includes(message.objectName)
+    && !(message.objectName === messageTypes.share && String(message.extra?.show_in_pc) === '0');
 }
 
 function messageText(message, attachment) {
@@ -661,7 +705,7 @@ class Connection {
       if (typeof targetid !== 'string' && !Number.isSafeInteger(targetid)) continue;
       const count = typeof unreadcount === 'string' && /^\d+$/.test(unreadcount) ? Number(unreadcount) : unreadcount;
       rows.set(this.targetKey(String(targetid), targetType === 1), {
-        targetType, unread: Number.isSafeInteger(count) && count >= 0 ? count : undefined,
+        row, targetType, unread: Number.isSafeInteger(count) && count >= 0 ? count : undefined,
         summary: notificationText(row.sharetypename, 80),
       });
     }
@@ -679,10 +723,14 @@ class Connection {
         || NOTIFICATION_TARGET_TYPES.has(native?.targetType));
       const nativeType = native?.targetType ?? previous?.nativeType;
       const declaredType = nativeTargetType(targetType);
+      const historyType = nativeType === 111 && previous?.nativeType === 111 && previous.targetType === 0 ? 0 : nativeType;
+      const notificationPreview = notification && native && (timestamp ?? 0) >= (previous?.timestamp ?? 0)
+        ? nativeNotificationPreview(native.row) : previous?.notificationPreview ?? '';
       const item = notification ? {
         targetId, isGroup, title: previous?.isNotification && isNotification !== true && !native ? previous.title : title,
-        timestamp, isNotification: true, summary: notificationText(summary, 160) || native?.summary || previous?.summary || '',
-        targetType: nativeType ?? (declaredType === 1 ? null : declaredType) ?? previous?.targetType ?? 0,
+        timestamp: Math.max(timestamp ?? 0, previous?.timestamp ?? 0) || null,
+        isNotification: true, summary: notificationText(summary, 160) || native?.summary || previous?.summary || '', notificationPreview,
+        targetType: historyType ?? (declaredType === 1 ? null : declaredType) ?? previous?.targetType ?? 0,
       } : { targetId, isGroup, title, personKey, timestamp };
       const avatarContactId = isGroup || notification ? null : this.directPeerId(targetId);
       if (avatarContactId) item.avatarGeneration = this.generation;
@@ -734,9 +782,7 @@ class Connection {
   }
 
   project(message, history, readStates) {
-    if (!message.conversationId || !['text', 'business', 'unsupported-private'].includes(message.kind)) return null;
-    if ([messageTypes.status, messageTypes.clear, messageTypes.system].includes(message.objectName)
-      || (message.objectName === messageTypes.share && String(message.extra?.show_in_pc) === '0')) return null;
+    if (!displayableMessage(message)) return null;
     const { conversationId: targetId, isGroup, senderId } = message;
     const target = this.targets.get(this.targetKey(targetId, isGroup));
     const isNotification = target?.isNotification === true;
@@ -1351,7 +1397,7 @@ class Connection {
     } else if (op === 'history' || op === 'routeHistory' || op === 'send' || op === 'authorizeSend' || op === 'resolve') {
       const { targetId, isGroup } = request;
       const key = this.targetKey(targetId, isGroup);
-      const target = this.targets.get(key);
+      let target = this.targets.get(key);
       if (!target) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
       if (op === 'send' || op === 'authorizeSend') {
         const sendTargetId = this.sendTarget(request);
@@ -1409,10 +1455,31 @@ class Connection {
           })
           : await this.client.history(options);
         requireHistoryRoute();
-        const nativePage = projectHistory(history, {
+        const historyContext = {
           ...options, selfUserId: this.proof.messageUserId,
           profile: { textType: messageTypes.text, ...this.wireProfile },
-        });
+        };
+        let nativePage = projectHistory(history, historyContext);
+        // Native app rows can use either historical route. Keep the chosen type with its continuation cursor.
+        if (target.isNotification && target.nativeType === 111 && target.targetType === 111 && historyTargetId.startsWith('a_')
+          && request.cursor === undefined && history.history.length === 0) {
+          let ordinary;
+          try { ordinary = await this.client.history(options); }
+          catch (error) {
+            if (!(error instanceof InteropError)) throw error;
+            console.info('im stage=notification_history_route source=emobile result=unavailable code=%s', error.code);
+          }
+          requireHistoryRoute();
+          if (Array.isArray(ordinary?.history) && ordinary.history.length > 0) {
+            const candidate = projectHistory(ordinary, historyContext);
+            if (candidate.items.some(item => item.senderId === historyTargetId && item.direction === 'incoming'
+              && item.kind !== 'unsupported-private' && displayableMessage(item))) {
+              target = { ...this.targets.get(key), targetType: 0 };
+              this.targets.set(key, target);
+              nativePage = candidate;
+            }
+          }
+        }
         for (const message of nativePage.items) {
           if (message.kind === 'text' && message.direction === 'outgoing') this.logMediaMatch(message, 'archived');
         }

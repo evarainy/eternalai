@@ -212,6 +212,7 @@
   font: inherit;
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .pillMention {
@@ -220,9 +221,26 @@
   color: #d6452f;
 }
 
-.pillUnread {
-  top: 12px;
-  left: 16px;
+.bottomPills {
+  position: absolute;
+  z-index: 3;
+  right: 62px;
+  bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.bottomPills .pill {
+  position: static;
+  pointer-events: auto;
+}
+
+.pillUnread,
+.pillNew {
+  flex: none;
 }
 
 .pillUnread:disabled,
@@ -230,9 +248,8 @@
   cursor: default;
 }
 
-.pillNew {
-  right: 62px;
-  bottom: 14px;
+.pillUnreadIcon {
+  transform: rotate(180deg);
 }
 
 /* 单聊头部：头像与姓名整块可点，弹出资料卡（v3-4） */
@@ -267,4 +284,75 @@
   min-width: 120px;
   max-width: 200px;
   margin-right: 6px;
+}
+
+/* 通知历史为空时的来源最近通知摘要（非时间线消息） */
+.messages > .track[data-top='true'] {
+  margin-top: 0;
+}
+
+.previewSection {
+  display: flex;
+  width: 100%;
+  max-width: 680px;
+  align-self: center;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.previewHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 0 2px;
+}
+
+.previewHeading {
+  color: var(--ink2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.previewList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.previewItem {
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bubble);
+}
+
+.previewSource {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.previewTitle {
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.previewBody {
+  margin: 0;
+  color: var(--ink2);
+  font-size: 13.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }

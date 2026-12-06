@@ -11,6 +11,7 @@ export interface OldTarget {
   targetType?: number;
   title: string;
   summary?: string;
+  notificationPreview?: string;
   timestamp: number | null;
   zulipUserId?: number;
   avatarGeneration?: string;
@@ -355,7 +356,7 @@ function messageIds(message: OldMessage): string[] {
   return message.originalId ? [message.originalId, ...message.aliases] : message.aliases;
 }
 
-function tracksPeerRead(message: OldMessage): boolean {
+export function tracksPeerRead(message: OldMessage): boolean {
   return message.outgoing && !message.isGroup && !message.isNotification && !message.card
     && (message.kind === 'text' || message.kind === 'RC:TxtMsg' || message.sourceKey !== undefined
       || message.attachment !== undefined || message.peerReadState !== undefined);
@@ -554,6 +555,7 @@ function remember(items: OldTarget[], listed: boolean) {
       const key = targetKey(target);
       const previous = targets[key];
       const keepApplication = previous?.isNotification && !target.isNotification;
+      const incomingPreview = target.isNotification ? target.notificationPreview?.trim() : undefined;
       targets[key] = {
         ...(keepApplication ? previous : target),
         ...((previous?.isNotification || target.isNotification) && {
@@ -561,6 +563,8 @@ function remember(items: OldTarget[], listed: boolean) {
           targetType: target.isNotification ? target.targetType ?? previous?.targetType : previous?.targetType,
           summary: keepApplication || ((previous?.timestamp ?? 0) > (target.timestamp ?? 0) && previous?.summary)
             ? previous?.summary : target.summary || previous?.summary,
+          notificationPreview: keepApplication || ((previous?.timestamp ?? 0) > (target.timestamp ?? 0) && previous?.notificationPreview)
+            ? previous?.notificationPreview : incomingPreview ?? previous?.notificationPreview,
         }),
         unresolved: undefined,
         listed: listed || previous?.listed,

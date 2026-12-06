@@ -394,6 +394,8 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     })),
   ].sort((a, b) => a.time - b.time);
 
+  const hasUnreadJump = unreadJump !== null && unreadJump.phase !== 'shown';
+
   return (
     <>
       {(messageWindow && !messageWindow.foundNewest) || (state.anchor?.key === conversationKey && state.anchor.fromSearch) ? (
@@ -455,26 +457,31 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
           <Icon name="atsign" size={15} />有人@你
         </button>
       ) : null}
-      {unreadJump?.phase === 'missing' ? (
-        <span className={`${styles.pill} ${styles.pillUnread}`} role="status">未找到上次未读位置</span>
-      ) : unreadJump && unreadJump.phase !== 'shown' ? (
-        <button
-          className={`${styles.pill} ${styles.pillUnread}`}
-          disabled={!oldReady || unreadJump.phase === 'seeking'}
-          onClick={() => {
-            requestedUnreadCursor.current = undefined;
-            setOldUnreadJump({ ...unreadJump, phase: 'seeking' });
-          }}
-          type="button"
-        >
-          {unreadJump.phase === 'failed' ? '未读定位失败，重试'
-            : unreadJump.phase === 'seeking' ? '正在定位未读…' : `${unreadJump.count} 条未读消息`}
-        </button>
-      ) : null}
-      {pendingNew > 0 ? (
-        <button className={`${styles.pill} ${styles.pillNew}`} onClick={jumpToLatest} type="button">
-          {pendingNew} 条新消息<Icon name="chevron" size={15} />
-        </button>
+      {hasUnreadJump || pendingNew > 0 ? (
+        <div className={styles.bottomPills}>
+          {unreadJump?.phase === 'missing' ? (
+            <span className={`${styles.pill} ${styles.pillUnread}`} role="status">{unreadJump.count} 条未读 · 未找到上次未读位置</span>
+          ) : unreadJump && unreadJump.phase !== 'shown' ? (
+            <button
+              className={`${styles.pill} ${styles.pillUnread}`}
+              disabled={!oldReady || unreadJump.phase === 'seeking'}
+              onClick={() => {
+                requestedUnreadCursor.current = undefined;
+                setOldUnreadJump({ ...unreadJump, phase: 'seeking' });
+              }}
+              type="button"
+            >
+              {unreadJump.phase === 'failed' ? `${unreadJump.count} 条未读 · 未读定位失败，重试`
+                : unreadJump.phase === 'seeking' ? `${unreadJump.count} 条未读 · 正在定位未读…`
+                  : <>{unreadJump.count} 条未读<Icon className={styles.pillUnreadIcon} name="chevron" size={15} /></>}
+            </button>
+          ) : null}
+          {pendingNew > 0 ? (
+            <button className={`${styles.pill} ${styles.pillNew}`} onClick={jumpToLatest} type="button">
+              {pendingNew} 条新消息<Icon name="chevron" size={15} />
+            </button>
+          ) : null}
+        </div>
       ) : null}
     </>
   );

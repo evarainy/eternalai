@@ -116,6 +116,23 @@ export function NotificationPane() {
     return rows;
   }, [allSources, oldState.histories]);
 
+  const sourcePreviews = useMemo(() => {
+    const items: { sourceKey: string; title: string; preview: string }[] = [];
+    for (const source of allSources) {
+      const sourceKey = targetKey(source);
+      const preview = source.notificationPreview?.trim();
+      if (!preview) continue;
+      if ((oldState.histories[sourceKey]?.messages.length ?? 0) > 0) continue;
+      items.push({
+        sourceKey,
+        title: source.title.trim() || '应用通知',
+        preview,
+      });
+    }
+    return items;
+  }, [allSources, oldState.histories]);
+  const hasPreviews = sourcePreviews.length > 0;
+
   // 有界并发拉取可见底层通知来源的首屏或待重试页，避免渲染循环与无界扇出。
   useEffect(() => {
     if (retryQueueRef.current.session !== sessionKey) {
@@ -353,13 +370,19 @@ export function NotificationPane() {
         </p>
       );
     } else if (loadingSources.length > 0 || pendingSources.length > 0 || oldState.listLoading) {
-      emptyStatus = <p className={styles.state} role="status">正在读取系统消息…</p>;
+      emptyStatus = (
+        <p className={styles.state} role="status">
+          {hasPreviews ? '正在读取系统消息历史记录…' : '正在读取系统消息…'}
+        </p>
+      );
     } else if (failedSources.length > 0) {
       emptyStatus = (
         <p className={styles.state} role="alert">
           {failedSources.length === activeSources.length
-            ? '系统消息读取失败。'
-            : `有 ${failedSources.length} 个通知来源读取失败，其余来源暂无消息。`}
+            ? (hasPreviews ? '系统消息历史记录读取失败。' : '系统消息读取失败。')
+            : hasPreviews
+              ? `有 ${failedSources.length} 个通知来源的历史记录读取失败，其余来源暂无历史记录。`
+              : `有 ${failedSources.length} 个通知来源读取失败，其余来源暂无消息。`}
           <button onClick={retryFailed} type="button">重试</button>
         </p>
       );
@@ -375,12 +398,12 @@ export function NotificationPane() {
     } else if (hasMoreOlder) {
       emptyStatus = (
         <p className={styles.state} role="status">
-          当前范围暂无系统消息。
+          {hasPreviews ? '当前范围暂无系统消息历史记录。' : '当前范围暂无系统消息。'}
           <button onClick={() => void loadEarlier()} type="button">加载更早的通知</button>
         </p>
       );
     } else {
-      emptyStatus = <p className={styles.state}>暂无系统消息。</p>;
+      emptyStatus = <p className={styles.state}>{hasPreviews ? '暂无系统消息历史记录。' : '暂无系统消息。'}</p>;
     }
   }
 
@@ -423,7 +446,11 @@ export function NotificationPane() {
           ref={scroller}
           role="log"
         >
-          <div className={styles.track} ref={track}>
+          <div
+            className={styles.track}
+            data-top={timeline.length === 0 && hasPreviews ? 'true' : undefined}
+            ref={track}
+          >
             {emptyStatus}
             {timeline.length > 0 && !oldReady ? (
               <p className={styles.state} role="status">
@@ -466,6 +493,27 @@ export function NotificationPane() {
                 />
               </Fragment>
             ))}
+            {hasPreviews ? (
+              <section
+                aria-label="最近通知摘要"
+                className={styles.previewSection}
+                data-testid="im-notification-previews"
+              >
+                <div className={styles.previewHead}>
+                  <span className={styles.previewHeading}>最近通知摘要</span>
+                </div>
+                <ul className={styles.previewList}>
+                  {sourcePreviews.map((entry) => (
+                    <li className={styles.previewItem} key={entry.sourceKey}>
+                      <div className={styles.previewSource}>
+                        <strong className={styles.previewTitle}>{entry.title}</strong>
+                      </div>
+                      <p className={styles.previewBody}>{entry.preview}</p>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
           </div>
         </div>
       </div>
