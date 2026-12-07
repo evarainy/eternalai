@@ -43,7 +43,32 @@ vi.mock('../../generated/me/me', () => ({
 }));
 
 // 首页独立取数，不能消耗下面各业务用例专用的 fetch 响应。
-const deskMock = vi.hoisted(() => ({ listWorkObjects: vi.fn(), readWorkQueue: vi.fn(), getBinding: vi.fn() }));
+const deskMock = vi.hoisted(() => ({
+  listWorkObjects: vi.fn(),
+  readWorkQueue: vi.fn(),
+  getBinding: vi.fn(),
+  getDeskOaPendingDocuments: vi.fn(),
+  getDeskOaSystemMessages: vi.fn(),
+  getDeskZhywSummary: vi.fn(),
+  getDeskZhywTodos: vi.fn(),
+  searchDeskZhywInmates: vi.fn(),
+  drilldownDeskZhyw: vi.fn(),
+  getDeskU8Budget: vi.fn(),
+  createDeskU8Session: vi.fn(),
+  listDeskMemos: vi.fn(),
+}));
+vi.mock('../../api/desk', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/desk')>(),
+  getDeskOaPendingDocuments: deskMock.getDeskOaPendingDocuments,
+  getDeskOaSystemMessages: deskMock.getDeskOaSystemMessages,
+  getDeskZhywSummary: deskMock.getDeskZhywSummary,
+  getDeskZhywTodos: deskMock.getDeskZhywTodos,
+  searchDeskZhywInmates: deskMock.searchDeskZhywInmates,
+  drilldownDeskZhyw: deskMock.drilldownDeskZhyw,
+  getDeskU8Budget: deskMock.getDeskU8Budget,
+  createDeskU8Session: deskMock.createDeskU8Session,
+  listDeskMemos: deskMock.listDeskMemos,
+}));
 vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../generated/work-objects/work-objects')>(),
   listWorkObjectsApiV1WorkObjectsGet: deskMock.listWorkObjects,
@@ -309,6 +334,29 @@ beforeEach(() => {
   deskMock.getBinding.mockResolvedValue({
     bound: false, poll_failure_count: 0, poll_status: 'active', target_system: 'oa', updated_at: null,
   });
+  deskMock.getDeskOaPendingDocuments.mockResolvedValue({
+    status: 'unbound', items: [], total: 0, page: 1, page_size: 10, page_count: 0, synced_at: null, message: null,
+  });
+  deskMock.getDeskOaSystemMessages.mockResolvedValue({
+    status: 'unbound', items: [], has_more: false, synced_at: null, message: null,
+  });
+  deskMock.getDeskZhywSummary.mockResolvedValue({
+    status: 'unbound', scope_label: null, counts: null, synced_at: null, message: null,
+  });
+  deskMock.getDeskZhywTodos.mockResolvedValue({
+    status: 'unbound', items: [], total: 0, page: 1, page_size: 20, page_count: 0, synced_at: null, message: null,
+  });
+  deskMock.searchDeskZhywInmates.mockResolvedValue({
+    status: 'unbound', items: [], total: null, page: 1, page_size: 20, has_more: false, scope_label: null, synced_at: null, message: null,
+  });
+  deskMock.drilldownDeskZhyw.mockResolvedValue({
+    status: 'unbound', items: [], total: null, page: 1, page_size: 20, has_more: false, scope_label: null, synced_at: null, message: null,
+  });
+  deskMock.getDeskU8Budget.mockResolvedValue({
+    status: 'unbound', data: null, synced_at: null, message: null,
+  });
+  deskMock.createDeskU8Session.mockResolvedValue({ status: 'ready' });
+  deskMock.listDeskMemos.mockResolvedValue({ items: [] });
   identityMock.readMe.mockReset();
   identityMock.readMe.mockResolvedValue({
     authenticated: true,

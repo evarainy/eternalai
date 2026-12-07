@@ -129,7 +129,7 @@ export function useIdentityUnconfirmed(): boolean {
 }
 
 /** 只给本人看、按代次分键的查询；进入待确认时立即取消，已安排的重试不得以别人的 cookie 落地。 */
-const PRIVATE_QUERY_PREFIXES = [['memories'], ['conversations'], ['my-skills']] as const;
+const PRIVATE_QUERY_PREFIXES = [['memories'], ['conversations'], ['my-skills'], ['desk']] as const;
 /** 锁内的身份读取最多等这么久：悬挂的请求不能一直占着锁，挡住别的标签页登录或退出。 */
 const LOCKED_READ_TIMEOUT_MS = 8_000;
 /** 启动期等锁超时后隔这么久再排队，不在锁外读取。 */

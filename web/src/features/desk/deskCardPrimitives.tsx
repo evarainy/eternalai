@@ -1,0 +1,141 @@
+import type { CSSProperties, ReactNode } from 'react';
+import type { UseQueryResult } from '@tanstack/react-query';
+import type { ZhywMetricKey } from '../../api/desk';
+import { useIdentityUnconfirmed } from '../../app/identity';
+import { Icon } from '../../shared/ui/Icon';
+import type { IconName } from '../../shared/ui/Icon';
+import type { OldNotificationsSnapshot } from './deskData';
+import type { CardSize } from './homeLayout';
+import styles from './Desk.module.css';
+
+export type Ask = (question: string) => void;
+
+export interface ZhywDrilldownTarget {
+  metricKey: ZhywMetricKey;
+  label: string;
+  count: number | null;
+  scopeLabel: string | null;
+}
+
+export interface CardProps {
+  onAsk: Ask;
+  size: CardSize | 'auto';
+  oldNotifications?: OldNotificationsSnapshot;
+  onDrilldown?: (target: ZhywDrilldownTarget) => void;
+}
+
+/** 取数的三种非正常状态都画在卡片里，卡片位置和大小不变。 */
+export function CardState({
+  action,
+  icon,
+  note,
+  text,
+}: {
+  action?: ReactNode;
+  icon: IconName;
+  note?: string;
+  text: string;
+}) {
+  return (
+    <div className={styles.state}>
+      <Icon name={icon} size={22} />
+      <span>{text}</span>
+      {note === undefined ? null : <small>{note}</small>}
+      {action}
+    </div>
+  );
+}
+
+export function CardSkeleton() {
+  return (
+    <div aria-label="正在读取" className={styles.skeleton} role="status">
+      <i /><i /><i /><i />
+    </div>
+  );
+}
+
+export function QueryBody<T>({
+  query,
+  render,
+}: {
+  query: UseQueryResult<T>;
+  render: (data: T) => ReactNode;
+}): ReactNode {
+  const unconfirmed = useIdentityUnconfirmed();
+  if (unconfirmed) {
+    return <CardState icon="lock" text="正在核对当前账号身份…" />;
+  }
+  if (query.data !== undefined) return render(query.data);
+  if (query.isError) {
+    return (
+      <CardState
+        action={(
+          <button className="wb-btn wb-btn-sm" onClick={() => { void query.refetch(); }} type="button">
+            重试
+          </button>
+        )}
+        icon="alert"
+        text="暂时取不到数据"
+      />
+    );
+  }
+  return <CardSkeleton />;
+}
+
+export function DeskCard({
+  ask,
+  children,
+  className,
+  foot,
+  mono,
+  onAsk,
+  size,
+  sub,
+  title,
+}: {
+  ask: string;
+  children: ReactNode;
+  className?: string;
+  foot?: ReactNode;
+  mono?: readonly [string, string];
+  onAsk: Ask;
+  size: CardSize | 'auto';
+  sub?: string;
+  title: string;
+}) {
+  const unconfirmed = useIdentityUnconfirmed();
+  return (
+    <article
+      aria-label={title}
+      className={className ? `${styles.card} ${className}` : styles.card}
+      data-size={size}
+    >
+      <header className={styles.cardHead}>
+        {mono === undefined ? null : (
+          <span
+            aria-hidden="true"
+            className={styles.cardMono}
+            style={{ '--c': mono[1] } as CSSProperties}
+          >
+            {mono[0]}
+          </span>
+        )}
+        <h2>{title}</h2>
+        {!unconfirmed && sub !== undefined ? <small>{sub}</small> : null}
+        {!unconfirmed ? (
+          <button
+            aria-label={`就「${title}」问 AI`}
+            className={styles.ask}
+            onClick={() => onAsk(ask)}
+            title="就这张卡片问 AI"
+            type="button"
+          >
+            <Icon name="sparkle" size={17} />
+          </button>
+        ) : null}
+      </header>
+      <div className={styles.cardBody}>{children}</div>
+      {!unconfirmed && foot !== undefined ? <footer className={styles.cardFoot}>{foot}</footer> : null}
+    </article>
+  );
+}

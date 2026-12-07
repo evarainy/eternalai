@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn, TypeVar
 
 import httpx2
 from cryptography.exceptions import InvalidSignature
@@ -21,6 +23,32 @@ from app.ports.credential_binding import PasswordBindingCredential
 from app.ports.system_entry import SystemEntryError, U8CaptchaAnswer, U8CaptchaView
 
 _log = logging.getLogger(__name__)
+_IN_CARD_TRANSPORT = ContextVar("in_u8_card_transport", default=False)
+_CardData = TypeVar("_CardData", dict[str, Any], list[Any], str)
+_CardErrorKind = Literal["captcha_required", "timeout", "upstream_error", "protocol_error"]
+_CONTENT_TYPE = "application/json;charset=UTF-8"
+
+
+class _CardTransportLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _IN_CARD_TRANSPORT.get()
+
+
+# HTTPX2's request-completion log includes the full URL.
+logging.getLogger("httpx2").addFilter(_CardTransportLogFilter())
+
+
+@dataclass(frozen=True)
+class U8Context:
+    gsdm: str
+    ztbh: str
+    kjnd: str
+
+
+class U8CardApiError(RuntimeError):
+    def __init__(self, kind: _CardErrorKind) -> None:
+        super().__init__(kind)
+        self.kind = kind
 
 
 class U8Login:
@@ -52,6 +80,12 @@ class U8Login:
     async def login(
         self, credential: PasswordBindingCredential, *, captcha: U8CaptchaAnswer | None = None,
     ) -> SecretStr:
+        token, _ = await self.login_with_session(credential, captcha=captcha)
+        return token
+
+    async def login_with_session(
+        self, credential: PasswordBindingCredential, *, captcha: U8CaptchaAnswer | None = None,
+    ) -> tuple[SecretStr, int]:
         if captcha is None:
             raise SystemEntryError("entry_captcha_required")
         stage = "key"
@@ -87,23 +121,134 @@ class U8Login:
                 stage = "login"
                 response = await client.post(
                     self._base + "/pub/user/login", content=_encrypt(key, body),
-                    headers={"Content-Type": "application/json;charset=UTF-8"},
+                    headers={"Content-Type": _CONTENT_TYPE},
                 )
                 response.raise_for_status()
                 result = json.loads(_decrypt(key, response.json()))
             # The native client accepts 300 as a warning with a completed login.
             if result["status"] not in (200, 300):
                 _reject(result)
-            token = result["data"]["token"]
+            data = result["data"]
+            token = data["token"]
             if not isinstance(token, str) or not token:
                 raise ValueError("U8 token missing")
             _log.info("system_entry target=u8 stage=login result=accepted")
-            return SecretStr(token)
+            return SecretStr(token), _expire_seconds(data.get("expireTime"))
         except Exception as exc:
             failure = _failure(exc)
             _log.warning("system_entry target=u8 stage=%s result=failed code=%s status=%s",
                          stage, failure.code, failure.upstream_status)
             raise failure from None
+
+    async def get_context(self, token: SecretStr) -> U8Context:
+        data = await self._card_post(token, "/pub/user/getContext", dict)
+        gsdm, ztbh, ywrq = (_context_field(data.get(key)) for key in ("gsdm", "ZTBH", "ywrq"))
+        try:
+            business_date = date.fromisoformat(ywrq)
+        except ValueError:
+            raise U8CardApiError("protocol_error") from None
+        return U8Context(gsdm, ztbh, business_date.isoformat()[:4])
+
+    async def list_budget_schemes(self, token: SecretStr, ctx: U8Context) -> list[str]:
+        data = await self._card_post(token, "/pubys/basic/basicinfodata", list, body={
+            "GSDM": ctx.gsdm, "KJND": ctx.kjnd, "ZTH": ctx.ztbh,
+            "LBDM": "YSFA", "ISCHANGE": "1", "MODCODE": "GBI",
+        })
+        schemes = []
+        for item in data:
+            if not isinstance(item, dict):
+                raise U8CardApiError("protocol_error")
+            name = item.get("DMMC")
+            if not isinstance(name, str) or not name.strip():
+                raise U8CardApiError("protocol_error")
+            schemes.append(name)
+        return schemes
+
+    async def get_budget_component(
+        self, token: SecretStr, ctx: U8Context, *,
+        bcname: Literal["YSZXJD", "YSZXQKB"], ysfa: str,
+    ) -> dict[str, Any]:
+        data = await self._card_post(token, "/pubys/api/getZBBusinessComponentData", dict, body={
+            "GSDM": ctx.gsdm, "KJND": ctx.kjnd, "ZTH": ctx.ztbh, "BCNAME": bcname,
+            "CONDITION": {"YSFA": ysfa, "SHOWWY": "1"},
+        })
+        if bcname == "YSZXJD":
+            if not isinstance(data.get("TOTAL"), dict) or not isinstance(
+                data.get("MONTHLIST"), list,
+            ):
+                raise U8CardApiError("protocol_error")
+        elif not isinstance(data.get("YSZXQKLIST"), list):
+            raise U8CardApiError("protocol_error")
+        return data
+
+    async def request_refresh_token(self, token: SecretStr) -> SecretStr:
+        data = await self._card_post(
+            token, "/pub/user/refreshToken", str, body={"Authorization": token.get_secret_value()},
+        )
+        return SecretStr(data)
+
+    async def _card_post(
+        self, token: SecretStr, path: str, expected: type[_CardData], *,
+        body: dict[str, Any] | None = None,
+    ) -> _CardData:
+        marker = _IN_CARD_TRANSPORT.set(True)
+        try:
+            async with httpx2.AsyncClient(
+                timeout=self._timeout, trust_env=False, follow_redirects=False,
+            ) as client:
+                response = await client.post(self._base + path, headers={
+                    "Authorization": token.get_secret_value(), "Content-Type": _CONTENT_TYPE,
+                }, json=body)
+        except httpx2.TimeoutException:
+            raise U8CardApiError("timeout") from None
+        except (httpx2.RemoteProtocolError, httpx2.DecodingError, UnicodeError):
+            raise U8CardApiError("protocol_error") from None
+        except (httpx2.RequestError, httpx2.InvalidURL):
+            raise U8CardApiError("upstream_error") from None
+        finally:
+            _IN_CARD_TRANSPORT.reset(marker)
+
+        if response.status_code == 401:
+            raise U8CardApiError("captcha_required")
+        if response.status_code != 200:
+            raise U8CardApiError("upstream_error")
+        try:
+            payload = response.json()
+        except ValueError:
+            raise U8CardApiError("protocol_error") from None
+        if not isinstance(payload, dict) or type(payload.get("status")) is not int:
+            raise U8CardApiError("protocol_error")
+        if payload["status"] != 200:
+            message = " ".join(value for key in ("msg", "message", "errorMsg")
+                               if isinstance(value := payload.get(key), str)).casefold()
+            if any(word in message for word in (
+                "授权失效", "授权无效", "认证失效", "过期", "未登录", "重新登录", "token",
+                "unauthorized", "not logged in", "expired", "login again",
+            )):
+                raise U8CardApiError("captcha_required")
+            raise U8CardApiError("upstream_error")
+        data = payload.get("data")
+        if not isinstance(data, expected) or (isinstance(data, str) and not data.strip()):
+            detail = payload.get("message")
+            if isinstance(detail, str) and detail.strip():
+                raise U8CardApiError("captcha_required")
+            raise U8CardApiError("protocol_error")
+        return data
+
+
+def _context_field(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise U8CardApiError("protocol_error")
+    return value.strip()
+
+
+def _expire_seconds(value: object) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        value = 86400 if len(digits) > 5 else int(digits or "0")
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        return 3600
+    return min(max(value, 300), 86400)
 
 
 def _reject(result: dict[str, Any]) -> NoReturn:

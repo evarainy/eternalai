@@ -36,8 +36,14 @@ app/infra/adapters/*
 app/infra/adapters/browser/*
 !app/infra/adapters/business_mcp/
 app/infra/adapters/business_mcp/*
+!app/infra/adapters/menjin/
+app/infra/adapters/menjin/*
 !app/infra/adapters/oa/
 app/infra/adapters/oa/*
+!app/infra/adapters/zhyw/
+app/infra/adapters/zhyw/*
+!app/infra/adapters/u8/
+app/infra/adapters/u8/*
 !app/infra/auth/
 app/infra/auth/*
 !app/infra/communication/
@@ -143,6 +149,7 @@ services/decision/*
 !app/api/v1/browser_screen.py
 !app/api/v1/credential_bindings.py
 !app/api/v1/csrf.py
+!app/api/v1/desk.py
 !app/api/v1/health.py
 !app/api/v1/im_context.py
 !app/api/v1/mcp.py
@@ -204,13 +211,20 @@ services/decision/*
 !app/infra/adapters/business_mcp/fixed_read_profile.py
 !app/infra/adapters/business_mcp/reads.py
 !app/infra/adapters/business_mcp/writes.py
+!app/infra/adapters/menjin/__init__.py
+!app/infra/adapters/menjin/desk_menjin.py
 !app/infra/adapters/oa/adapter.py
 !app/infra/adapters/oa/capabilities.py
 !app/infra/adapters/oa/contracts.py
+!app/infra/adapters/oa/desk_oa.py
 !app/infra/adapters/oa/factory.py
 !app/infra/adapters/oa/orginfo.py
 !app/infra/adapters/oa/profile.py
 !app/infra/adapters/oa/provider.py
+!app/infra/adapters/zhyw/__init__.py
+!app/infra/adapters/zhyw/desk_zhyw.py
+!app/infra/adapters/u8/__init__.py
+!app/infra/adapters/u8/desk_u8.py
 !app/infra/auth/__init__.py
 !app/infra/auth/background.py
 !app/infra/auth/crypto.py
@@ -379,6 +393,7 @@ services/decision/*
 !app/ports/capability_registry.py
 !app/ports/credential_binding.py
 !app/ports/credential_vault.py
+!app/ports/desk.py
 !app/ports/dispatch_leader_roster.py
 !app/ports/error_codes.py
 !app/ports/evaluation.py
@@ -472,6 +487,9 @@ services/decision/*
 !app/api/v1/user_preferences.py
 !app/ports/user_preferences.py
 !app/infra/persistence/user_preferences.py
+!app/ports/desk_memos.py
+!app/ports/desk_menjin.py
+!app/infra/persistence/desk_memos.py
 
 # System entry APIs and the optional OA bridge runtime: exact source files only.
 !app/api/v1/system_entry.py
@@ -489,6 +507,7 @@ app/infra/system_entry/*
 !app/infra/system_entry/oa_bridge.py
 !app/infra/system_entry/tickets.py
 !app/infra/system_entry/zhyw.py
+!app/infra/system_entry/u8_session.py
 
 # Personal saved read flows (我的功能): exact source files only.
 !app/api/v1/my_skills.py

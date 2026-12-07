@@ -17,7 +17,28 @@ export const CARD_SIZES: readonly CardSize[] = ['S', 'M', 'L'];
 
 export const CARD_SIZE_LABELS: Record<CardSize, string> = { S: '小', M: '中', L: '大' };
 
-export const CARD_IDS = ['todo', 'types', 'tasks', 'week', 'oa', 'done'] as const;
+export const CARD_IDS = [
+  'todo',
+  'types',
+  'tasks',
+  'week',
+  'oa',
+  'done',
+  'oa_read',
+  'notices',
+  'apps',
+  'zhyw_custody',
+  'zhyw_release',
+  'zhyw_key',
+  'zhyw_todo',
+  'zhyw_search',
+  'u8_exec',
+  'u8_table',
+  'memo',
+  'mj_stats',
+  'mj_in',
+  'mj_search',
+] as const;
 
 export type CardId = (typeof CARD_IDS)[number];
 
@@ -32,8 +53,60 @@ export type HomeColumns = readonly (readonly CardSlot[])[];
 export const DEFAULT_COLUMNS: HomeColumns = [
   [{ id: 'todo', size: 'L' }, { id: 'types', size: 'S' }],
   [{ id: 'tasks', size: 'M' }, { id: 'week', size: 'M' }],
-  [{ id: 'oa', size: 'M' }, { id: 'done', size: 'M' }],
+  [{ id: 'oa', size: 'M' }, { id: 'memo', size: 'M' }],
 ];
+
+export type HomePresetId = 'leader' | 'ward' | 'general' | 'menjin';
+
+export interface HomePreset {
+  id: HomePresetId;
+  label: string;
+  columns: HomeColumns;
+}
+
+/** 一键岗位预设：仍沿用 3 列存储格式，每列合计 6 个高度单位，兼容服务端偏好同步。 */
+export const HOME_PRESETS: readonly HomePreset[] = [
+  {
+    id: 'leader',
+    label: '领导总览',
+    columns: [
+      [{ id: 'todo', size: 'M' }, { id: 'tasks', size: 'M' }],
+      [{ id: 'zhyw_custody', size: 'M' }, { id: 'zhyw_release', size: 'M' }],
+      [{ id: 'u8_exec', size: 'M' }, { id: 'oa', size: 'M' }],
+    ],
+  },
+  {
+    id: 'ward',
+    label: '监区狱政',
+    columns: [
+      [{ id: 'zhyw_custody', size: 'M' }, { id: 'zhyw_release', size: 'M' }],
+      [{ id: 'zhyw_key', size: 'M' }, { id: 'zhyw_search', size: 'M' }],
+      [{ id: 'zhyw_todo', size: 'M' }, { id: 'todo', size: 'M' }],
+    ],
+  },
+  {
+    id: 'general',
+    label: '综合办公',
+    columns: [
+      [{ id: 'todo', size: 'L' }, { id: 'apps', size: 'S' }],
+      [{ id: 'oa', size: 'M' }, { id: 'oa_read', size: 'M' }],
+      [{ id: 'notices', size: 'M' }, { id: 'memo', size: 'M' }],
+    ],
+  },
+  {
+    id: 'menjin',
+    label: '门禁总览',
+    columns: [
+      [{ id: 'mj_stats', size: 'M' }, { id: 'todo', size: 'M' }],
+      [{ id: 'mj_in', size: 'M' }, { id: 'memo', size: 'M' }],
+      [{ id: 'mj_search', size: 'M' }, { id: 'oa', size: 'M' }],
+    ],
+  },
+];
+
+function cloneColumns(columns: HomeColumns): CardSlot[][] {
+  return columns.map((column) => column.map((slot) => ({ ...slot })));
+}
 
 export const HOME_LAYOUT_STORAGE_KEY = 'eternalai-home-layout';
 
@@ -72,6 +145,7 @@ interface HomeLayoutState {
   place: (id: CardId, column: number, index: number, size?: CardSize) => void;
   resize: (id: CardId, size: CardSize) => void;
   remove: (id: CardId) => void;
+  applyPreset: (presetId: HomePresetId) => void;
   reset: () => void;
 }
 
@@ -113,6 +187,12 @@ export const useHomeLayoutStore = create<HomeLayoutState>()(
       remove: (id) => {
         if (isHomeLayoutSyncPending()) return;
         set((state) => ({ columns: without(state.columns, id) }));
+      },
+      applyPreset: (presetId) => {
+        if (isHomeLayoutSyncPending()) return;
+        const preset = HOME_PRESETS.find((item) => item.id === presetId);
+        if (preset === undefined) return;
+        set({ columns: cloneColumns(preset.columns) });
       },
       reset: () => {
         if (isHomeLayoutSyncPending()) return;

@@ -6,7 +6,13 @@ import type { ZhywBinding } from '../../api/systemEntry';
 import { identityQueryKey } from '../../app/identity';
 import type { MeResponse } from '../../generated/me/me.schemas';
 import { useAuthStore } from '../../stores/authStore';
-import { useZhywBinding, zhywBindingKey } from './zhywBindingState';
+import {
+  deskZhywSummaryQueryKey,
+  deskZhywTodosQueryPrefix,
+  notifyZhywBindingChanged,
+  useZhywBinding,
+  zhywBindingKey,
+} from './zhywBindingState';
 import styles from './Systems.module.css';
 
 export function ZhywAccountSettings() {
@@ -51,6 +57,11 @@ function BindingForm({ binding, generation }: { binding: ZhywBinding; generation
       await queryClient.cancelQueries({ queryKey: zhywBindingKey(generation) });
       if (!current()) return;
       queryClient.setQueryData(zhywBindingKey(generation), updated);
+      await queryClient.cancelQueries({ queryKey: deskZhywSummaryQueryKey(generation) });
+      await queryClient.cancelQueries({ queryKey: deskZhywTodosQueryPrefix(generation) });
+      void queryClient.resetQueries({ queryKey: deskZhywSummaryQueryKey(generation) });
+      void queryClient.resetQueries({ queryKey: deskZhywTodosQueryPrefix(generation) });
+      notifyZhywBindingChanged();
       form.reset();
       setMessage({ tone: 'ok', text: binding.bound ? '绑定已更新。' : '已绑定，可以点击卡片登录。' });
     } catch (error) {

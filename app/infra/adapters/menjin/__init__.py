@@ -1,0 +1,1 @@
+"""Intelligent access-control adapters."""

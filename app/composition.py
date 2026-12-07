@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import re
 import ssl
@@ -79,12 +81,20 @@ from app.infra.adapters.business_mcp.fixed_read_profile import (
     load_fixed_read_profile,
     prepare_fixed_read_definition,
 )
-from app.infra.adapters.oa.factory import build_oa_read_provider_adapter
+from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
+from app.infra.adapters.oa.adapter import OAReadAdapter
+from app.infra.adapters.oa.desk_oa import DeskOAReader
+from app.infra.adapters.oa.factory import (
+    build_live_oa_read_provider,
+    build_oa_read_provider_adapter,
+)
 from app.infra.adapters.oa.profile import (
     LiveOAProfileTransport,
     OAUserProfileAdapter,
 )
 from app.infra.adapters.oa.provider import OASessionHeartbeat
+from app.infra.adapters.u8.desk_u8 import DeskU8Reader
+from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
 from app.infra.auth.background import OAPasswordCredentialAcquirer
 from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder
 from app.infra.auth.oa import (
@@ -129,6 +139,7 @@ from app.infra.persistence.capability_registry.repository import (
     PostgreSQLCapabilityRegistry,
 )
 from app.infra.persistence.chat_history import PostgreSQLConversationHistory
+from app.infra.persistence.desk_memos import PostgreSQLDeskMemoStore
 from app.infra.persistence.file_artifacts import build_file_artifact_service
 from app.infra.persistence.im_context import PostgreSQLIMAccountBindingStore
 from app.infra.persistence.mcp.repository import PostgreSQLMcpStore
@@ -151,6 +162,7 @@ from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.infra.system_entry.oa_login import OAEntryVerifier
 from app.infra.system_entry.tickets import RedisOAEntryTickets, make_entry_redis
+from app.infra.system_entry.u8_session import U8CardSessionStore
 from app.infra.system_entry.zhyw import ZhywEntry
 from app.infra.user_skills.closing import UserSkillTaskCloser
 from app.infra.workflow.catalog import OVERVIEW_ID, production_workflow_capabilities
@@ -194,6 +206,9 @@ from app.ports.capability_gateway import CapabilityGatewayPort
 from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.credential_binding import CredentialBindingVerifierPort, OASessionRenewalPort
+from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
+from app.ports.desk_memos import DeskMemoStorePort
+from app.ports.desk_menjin import DeskMenjinReaderPort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
@@ -289,6 +304,11 @@ class ProductionComponents:
     close_system_entry: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
     user_preferences: UserPreferencesPort | None = None
     user_skills: UserSkillService | None = None
+    desk_oa: DeskOAReaderPort | None = None
+    desk_zhyw: DeskZhywReaderPort | None = None
+    desk_u8: DeskU8ReaderPort | None = None
+    desk_memos: DeskMemoStorePort | None = None
+    desk_menjin: DeskMenjinReaderPort | None = None
 
 
 def build_user_skill_service(
@@ -945,17 +965,35 @@ def build_production_components(
         )
         return result in {"alive", "recovered", "refreshed_by_other"}
 
-    resolved_adapters = (
-        {
+    resolved_adapters: dict[str, AdapterPort]
+    desk_oa: DeskOAReaderPort | None = None
+    if settings.oa_read_adapter_mode == "live":
+        live_provider = build_live_oa_read_provider(settings.oa_read_settings())
+        secret_provider = CredentialStoreSecretProvider(
+            credential_store=credential_store, tenant_id=settings.source_tenant_id,
+        )
+        resolved_adapters = {
+            "oa": OAReadAdapter(
+                live_provider, secret_provider=secret_provider, session_renewal=oa_session_keeper,
+            )
+        }
+        desk_oa = DeskOAReader(
+            tenant_id=settings.source_tenant_id,
+            identity_mapping=resolved_identity_mapping,
+            secret_provider=secret_provider,
+            provider=live_provider,
+            session_renewal=oa_session_keeper,
+        )
+    elif adapters is None:
+        resolved_adapters = {
             "oa": build_oa_read_adapter(
                 settings=settings,
                 credential_store=credential_store,
                 session_renewal=oa_session_keeper,
             )
         }
-        if adapters is None
-        else dict(adapters)
-    )
+    else:
+        resolved_adapters = dict(adapters)
     mcp_profiles = {p.service_config_id: p for p in settings.mcp_services}
     mcp_tls_contexts: dict[tuple[str, int, str], ssl.SSLContext] = {}
     oauth_tls_contexts: dict[str, ssl.SSLContext] = {}
@@ -1463,6 +1501,18 @@ def build_production_components(
             timeout=settings.oa_timeout_seconds,
         ) if settings.u8_rsa_public_key_path is not None else None
     )
+    u8_redis = None
+    u8_session_store = None
+    desk_u8: DeskU8ReaderPort | None = None
+    if u8_login is not None:
+        u8_redis = make_entry_redis(settings.redis_url)
+        u8_session_store = U8CardSessionStore(
+            redis=u8_redis, encryption_key=settings.credential_encryption_key,
+            binding_store=credential_store, u8_login=u8_login,
+        )
+        desk_u8 = DeskU8Reader(
+            sessions=u8_session_store, password_reader=credential_store, u8_login=u8_login,
+        )
     oa_tickets = None
     if settings.oa_bridge_public_base is not None:
         oa_tickets = RedisOAEntryTickets(
@@ -1470,6 +1520,7 @@ def build_production_components(
         )
     zhyw_redis = None
     zhyw_entry = None
+    desk_zhyw: DeskZhywReaderPort | None = None
     if settings.zhyw_base_url is not None and settings.zhyw_sso_key is not None:
         zhyw_redis = make_entry_redis(settings.redis_url)
         zhyw_entry = ZhywEntry(
@@ -1477,14 +1528,27 @@ def build_production_components(
             identity_key=settings.identity_hmac_key,
             encryption_key=settings.credential_encryption_key,
         )
+        desk_zhyw = DeskZhywReader(entry=zhyw_entry, timeout_seconds=settings.oa_timeout_seconds)
+
+    desk_menjin = (
+        DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
+    )
 
     async def close_system_entry() -> None:
         try:
             if oa_tickets is not None:
                 await oa_tickets.aclose()
         finally:
-            if zhyw_redis is not None:
-                await zhyw_redis.aclose()
+            try:
+                if zhyw_redis is not None:
+                    await zhyw_redis.aclose()
+            finally:
+                try:
+                    if u8_redis is not None:
+                        await u8_redis.aclose()
+                finally:
+                    if desk_menjin is not None:
+                        await desk_menjin.close()
 
     oa_entry_verifier = OAEntryVerifier(resolved_binding_verifier)
     system_entry_service = SystemEntryService(
@@ -1522,6 +1586,7 @@ def build_production_components(
         verifier=resolved_binding_verifier,
         oa_session_keeper=oa_session_keeper,
         u8_login=u8_login,
+        u8_session_lifecycle=u8_session_store,
     )
     user_profile = build_user_profile_port(
         settings=settings,
@@ -1548,7 +1613,23 @@ def build_production_components(
     async def run_credential_polling_job(payload: dict[str, Any]) -> int:
         if payload:
             raise ValueError("credential polling job payload must be empty")
-        return await credential_polling_service.run_due()
+        if u8_session_store is None:
+            return await credential_polling_service.run_due()
+        oa_result, u8_result = await asyncio.gather(
+            credential_polling_service.run_due(), u8_session_store.keepalive_due_sessions(),
+            return_exceptions=True,
+        )
+        if isinstance(u8_result, BaseException):
+            logging.getLogger("uvicorn.error.desk_u8").warning(
+                "op=keepalive status=unavailable stage=scan",
+            )
+            if not isinstance(u8_result, Exception):
+                raise u8_result
+        if isinstance(oa_result, BaseException):
+            raise oa_result
+        if isinstance(u8_result, Exception):
+            raise RuntimeError("U8 keepalive scan failed") from None
+        return oa_result + u8_result
 
     credential_polling_job_queue: JobQueuePort = InMemoryJobQueue(
         handlers={CREDENTIAL_POLLING_TASK_TYPE: run_credential_polling_job},
@@ -1671,8 +1752,14 @@ def build_production_components(
         leader_roster_admin_service=leader_roster_admin_service,
         credential_binding_service=credential_binding_service,
         system_entry_service=system_entry_service,
+        desk_oa=desk_oa,
+        desk_zhyw=desk_zhyw,
+        desk_u8=desk_u8,
+        desk_menjin=desk_menjin,
         close_system_entry=(
-            close_system_entry if oa_tickets is not None or zhyw_redis is not None else None
+            close_system_entry
+            if any(item is not None for item in (oa_tickets, zhyw_redis, u8_redis, desk_menjin))
+            else None
         ),
         credential_polling_job_queue=credential_polling_job_queue,
         credential_polling_scheduler=credential_polling_scheduler,
@@ -1688,6 +1775,7 @@ def build_production_components(
         diagnostic_checks=dict(readonly_checks.diagnostics),
         user_profile=user_profile,
         user_preferences=PostgreSQLUserPreferencesStore(session_factory),
+        desk_memos=PostgreSQLDeskMemoStore(session_factory),
         user_skills=user_skills,
         chat_history=chat_history,
         user_memories=user_memories,

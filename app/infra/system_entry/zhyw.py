@@ -104,6 +104,10 @@ class ZhywEntry:
             _log.warning("system_entry target=zhyw stage=binding_save result=unavailable")
             raise SystemEntryError("entry_unavailable") from None
 
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
     def _read_account(self, principal: Principal, key: bytes, binding: bytes) -> str:
         proof = self._require_oa_proof(principal)
         nonce, encrypted = binding[:12], binding[12:]
@@ -117,21 +121,31 @@ class ZhywEntry:
             raise SystemEntryError("entry_account_mismatch")
         return account
 
-    async def enter(self, principal: Principal) -> str:
+    async def verify_and_digest_binding(self, principal: Principal) -> tuple[str, str]:
         key = self._binding_key(principal)
-        try:
-            binding = await self._redis.get(key)
-            if binding is None:
-                raise SystemEntryError("entry_zhyw_not_bound")
-            account = self._read_account(principal, key, binding)
-        except (RedisError, InvalidTag, ValueError):
-            _log.warning("system_entry target=zhyw stage=binding_read result=unavailable")
-            raise SystemEntryError("entry_unavailable") from None
+        binding = await self._redis.get(key)
+        if binding is None:
+            raise SystemEntryError("entry_zhyw_not_bound")
+        account = self._read_account(principal, key, binding)
+        return account, sha256(binding).hexdigest()
+
+    def _issue_sso_jwt_for_account(self, account: str) -> str:
         claims = json.dumps({
             "LoginId": account, "iss": "OA", "aud": "Zhyw",
             "exp": int(time.time()) + _JWT_TTL_SECONDS,
         }).encode()
         signed = _b64url(b'{"typ":"JWT","alg":"HS256"}') + b"." + _b64url(claims)
         signature = _b64url(hmac.digest(self._signing_key, signed, "sha256"))
-        token = (signed + b"." + signature).decode("ascii")
+        return (signed + b"." + signature).decode("ascii")
+
+    async def issue_sso_jwt(self, principal: Principal) -> tuple[str, str]:
+        account, binding_digest = await self.verify_and_digest_binding(principal)
+        return self._issue_sso_jwt_for_account(account), binding_digest
+
+    async def enter(self, principal: Principal) -> str:
+        try:
+            token, _ = await self.issue_sso_jwt(principal)
+        except (RedisError, InvalidTag, ValueError):
+            _log.warning("system_entry target=zhyw stage=binding_read result=unavailable")
+            raise SystemEntryError("entry_unavailable") from None
         return self._base_url + "/login?" + urlencode({"arg0": token})

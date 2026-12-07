@@ -452,6 +452,58 @@ class PersonalAgentSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class MenjinSettings:
+    base_url: str
+    username: str = field(repr=False)
+    password_md5: str = field(repr=False)
+    tls_cert_sha256: str | None = None
+    tls_ca_file: Path | None = None
+    timeout_seconds: float = 30.0
+
+    @classmethod
+    def from_env(cls, source: Mapping[str, str]) -> MenjinSettings | None:
+        raw_pin = source.get("MENJIN_TLS_CERT_SHA256", "").strip()
+        pin = re.sub(r"[\s:]", "", raw_pin).lower()
+        if raw_pin and re.fullmatch(r"[0-9a-f]{64}", pin) is None:
+            raise ValueError("menjin_tls_cert_sha256_invalid")
+
+        host = (
+            source.get("menjin_service_ip", "").strip()
+            or source.get("MENJIN_SERVICE_IP", "").strip()
+        )
+        username = source.get("menjin_service_user") or source.get("MENJIN_SERVICE_USER")
+        password_md5_raw = source.get("MENJIN_SERVICE_PSD_MD5", "").strip().lower()
+        if password_md5_raw and (
+            len(password_md5_raw) != 32
+            or any(ch not in "0123456789abcdef" for ch in password_md5_raw)
+        ):
+            raise ValueError("menjin_password_md5_invalid")
+        password = source.get("menjin_service_psd") or source.get("MENJIN_SERVICE_PSD")
+        if not host or not username:
+            return None
+        if password_md5_raw:
+            password_md5 = password_md5_raw
+        elif password:
+            password_md5 = hashlib.md5(password.encode("utf-8")).hexdigest()
+        else:
+            return None
+
+        if host.startswith("[") and host.endswith("]") and ":" in host:
+            host = host[1:-1]
+        host = _canonical_origin_host(host.lower().removesuffix("."), "menjin_service_ip")
+        host_for_url = f"[{host}]" if ":" in host else host
+        ca_file = source.get("MENJIN_TLS_CA_FILE", "").strip()
+        return cls(
+            base_url=f"https://{host_for_url}:9010/InOutManageService/v1.0",
+            username=username,
+            password_md5=password_md5,
+            tls_cert_sha256=pin or None,
+            tls_ca_file=Path(ca_file) if ca_file else None,
+            timeout_seconds=_positive_float(source, "MENJIN_TIMEOUT_S", 30.0),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ProductionSettings:
     """Validated values needed to construct the production application."""
 
@@ -544,6 +596,7 @@ class ProductionSettings:
     file_artifacts: FileArtifactSettings | None = field(default=None, repr=False)
     zulip: ZulipSettings | None = field(default=None, repr=False)
     emobile_socket_path: str | None = None
+    menjin: MenjinSettings | None = None
 
     def __post_init__(self) -> None:
         if self.zulip is not None and (
@@ -668,6 +721,7 @@ class ProductionSettings:
             if source.get("ZHYW_BASE_URL") else None,
             zhyw_sso_key=_base64_key(source, "ZHYW_SSO_KEY_B64", minimum_bytes=32)
             if source.get("ZHYW_SSO_KEY_B64") else None,
+            menjin=MenjinSettings.from_env(source),
             oa_base_url=_http_base_url(source, "OA_BASE_URL"),
             oa_timeout_seconds=_positive_float(
                 source,

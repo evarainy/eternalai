@@ -10,7 +10,12 @@ import {
 } from '../../generated/credential-bindings/credential-bindings';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
-import { passwordBindingQueryKey, usePasswordBinding } from './passwordAccounts';
+import {
+  deskU8BudgetQueryKey,
+  notifyU8BindingChanged,
+  passwordBindingQueryKey,
+  usePasswordBinding,
+} from './passwordAccounts';
 import type { PasswordTarget } from './systems';
 import { U8CaptchaFields } from './U8Captcha';
 import styles from './Systems.module.css';
@@ -107,10 +112,20 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
       if (!current()) return;
       queryClient.setQueryData(queryKey, updated);
       if (target === 'oa') await queryClient.resetQueries({ queryKey: browserQueryKey });
+      if (target === 'u8') {
+        const u8DeskKey = deskU8BudgetQueryKey(generation);
+        await queryClient.cancelQueries({ queryKey: u8DeskKey });
+        await queryClient.resetQueries({ queryKey: u8DeskKey });
+        notifyU8BindingChanged();
+      }
       if (!current()) return;
+      const u8SessionUnavailable = target === 'u8'
+        && updated.card_session_status === 'unavailable';
       setMessage({
         tone: 'ok',
-        text: bound ? '密码已更新。' : '已绑定。',
+        text: u8SessionUnavailable
+          ? `${bound ? '密码已更新' : '已绑定'}，但预算卡片会话暂未建立，请在首页卡片填写验证码刷新。`
+          : bound ? '密码已更新。' : '已绑定。',
       });
     } catch (error) {
       if (!current()) return;
@@ -135,6 +150,12 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
       if (!current()) return;
       queryClient.setQueryData(queryKey, updated);
       if (target === 'oa') await queryClient.resetQueries({ queryKey: browserQueryKey });
+      if (target === 'u8') {
+        const u8DeskKey = deskU8BudgetQueryKey(generation);
+        await queryClient.cancelQueries({ queryKey: u8DeskKey });
+        await queryClient.resetQueries({ queryKey: u8DeskKey });
+        notifyU8BindingChanged();
+      }
       if (!current()) return;
       setMessage({ tone: 'ok', text: '已解除绑定。' });
     } catch {

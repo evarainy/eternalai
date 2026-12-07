@@ -28,6 +28,18 @@ import { RouteLoadBoundary } from './app/RouteLoadingFallback';
 import { useAppSessionRenewal, useSessionKeepalive } from './app/sessionKeepalive';
 import { WORKBENCH_BUTTON_CONFIG, buildWorkbenchTheme } from './app/theme';
 import { getReturnPath } from './pages/loginNavigation';
+import {
+  deskU8BudgetQueryKey,
+  passwordBindingQueryKey,
+  subscribeU8BindingChanged,
+} from './shared/systems/passwordAccounts';
+import {
+  deskZhywDrilldownQueryPrefix,
+  deskZhywSummaryQueryKey,
+  deskZhywTodosQueryPrefix,
+  subscribeZhywBindingChanged,
+  zhywBindingKey,
+} from './shared/systems/zhywBindingState';
 import { useAIDockStore } from './stores/aiDockStore';
 import { applyAppearance, resolveFxMode, useAppearanceStore } from './stores/appearanceStore';
 import { useAuthStore } from './stores/authStore';
@@ -68,6 +80,40 @@ export function AuthenticationEffects() {
         clearIdentityState();
       }
     });
+  }, [activeQueryClient]);
+
+  // 贯穿登录会话监听同源标签页的 U8 / 综合业务绑定变更：即使当前标签页暂时离开首页也不会漏接广播。
+  useEffect(() => {
+    const offU8 = subscribeU8BindingChanged(() => {
+      const gen = useAuthStore.getState().generation;
+      const budgetKey = deskU8BudgetQueryKey(gen);
+      const bindKey = passwordBindingQueryKey(gen, 'u8');
+      void activeQueryClient.cancelQueries({ queryKey: budgetKey }).then(() => Promise.all([
+        activeQueryClient.invalidateQueries({ queryKey: bindKey }),
+        activeQueryClient.resetQueries({ queryKey: budgetKey }),
+      ]));
+    });
+    const offZhyw = subscribeZhywBindingChanged(() => {
+      const gen = useAuthStore.getState().generation;
+      const summaryKey = deskZhywSummaryQueryKey(gen);
+      const todosKey = deskZhywTodosQueryPrefix(gen);
+      const drilldownKey = deskZhywDrilldownQueryPrefix(gen);
+      const bindKey = zhywBindingKey(gen);
+      void Promise.all([
+        activeQueryClient.cancelQueries({ queryKey: summaryKey }),
+        activeQueryClient.cancelQueries({ queryKey: todosKey }),
+        activeQueryClient.cancelQueries({ queryKey: drilldownKey }),
+      ]).then(() => Promise.all([
+        activeQueryClient.invalidateQueries({ queryKey: bindKey }),
+        activeQueryClient.resetQueries({ queryKey: summaryKey }),
+        activeQueryClient.resetQueries({ queryKey: todosKey }),
+        activeQueryClient.resetQueries({ queryKey: drilldownKey }),
+      ]));
+    });
+    return () => {
+      offU8();
+      offZhyw();
+    };
   }, [activeQueryClient]);
 
   return (
