@@ -842,7 +842,7 @@ export function ZhywSearchCard({ onAsk, size }: CardProps) {
       title="罪犯快查"
     >
       <form className={styles.v8SearchForm} onSubmit={handleSubmit}>
-        <label className={styles.v8SearchField}>
+        <label className={styles.v8SearchField} data-focus-ring="host">
           <Icon name="search" size={16} />
           <input
             aria-label="罪犯编号、证件号、姓名或首字母"

@@ -850,54 +850,6 @@
   border-color: rgb(36 80 200 / 45%);
 }
 
-.library {
-  position: absolute;
-  z-index: 4;
-  right: 0;
-  bottom: calc(100% + 8px);
-  left: 0;
-  display: grid;
-  gap: 2px;
-  padding: 6px;
-  background: var(--paper);
-  border-radius: var(--r-card);
-  box-shadow: var(--float), 0 0 0 1px rgb(16 26 46 / 12%);
-  animation: tools-in 0.2s var(--ease) both;
-}
-
-.library > p {
-  margin: 0;
-  padding: 0.6rem 0.7rem;
-  color: var(--text-3);
-  font-size: 0.933rem;
-}
-
-.library > button {
-  display: grid;
-  gap: 1px;
-  padding: 0.55rem 0.7rem;
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-  background: none;
-  border: 0;
-  border-radius: 10px;
-}
-
-.library > button:hover {
-  background: var(--paper-2);
-}
-
-.library > button > b {
-  font-weight: 600;
-}
-
-.library > button > small {
-  color: var(--text-3);
-  font-size: 0.867rem;
-}
-
 .customizeBar {
   display: flex;
   max-width: 100%;
@@ -1500,6 +1452,7 @@
 .v8SearchField:focus-within {
   background: #fff;
   border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-ring);
 }
 
 .v8SearchField input {
@@ -1974,4 +1927,211 @@
 .v8Btbl tfoot td:last-child {
   padding-right: 0.35rem;
   border-radius: 0 7px 7px 0;
+}
+
+/* ── 阶段 4 增补：顶部重点数字分组、预设按钮组与 v8 分类卡片库弹窗（无背景模糊） ── */
+.stat[data-group-start='true'] {
+  margin-left: 0.55rem;
+  padding-left: 1.9rem;
+  border-left: 2px solid var(--line-3);
+}
+
+.presetGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.presetGroup > :global(.wb-btn) {
+  color: #fff;
+  background: rgb(255 255 255 / 12%);
+  border-color: transparent;
+}
+
+.presetGroup > :global(.wb-btn):hover {
+  background: rgb(255 255 255 / 22%);
+  border-color: transparent;
+}
+
+.libScrim {
+  position: fixed;
+  z-index: 1040;
+  inset: 0;
+  background: rgb(10 16 29 / 40%);
+}
+
+.libDialog {
+  position: fixed;
+  z-index: 1041;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  width: min(1040px, calc(100vw - 64px));
+  height: min(720px, calc(100vh - 64px));
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--paper);
+  border-radius: var(--r-sheet);
+  box-shadow: var(--float), 0 0 0 1px rgb(16 26 46 / 12%);
+  transform: translate(-50%, -50%);
+}
+
+.libHead {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.95rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.libHead h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 1.05rem;
+  font-weight: 800;
+}
+
+.libHead small {
+  color: var(--text-3);
+  font-size: 0.8rem;
+}
+
+.libBody {
+  display: grid;
+  min-height: 0;
+  flex: 1;
+  grid-template-columns: 168px minmax(0, 1fr);
+}
+
+.libNav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0.85rem 0.65rem;
+  border-right: 1px solid var(--line);
+}
+
+.libNav > button {
+  display: flex;
+  height: 2.3rem;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 0.75rem;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.92rem;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 9px;
+}
+
+.libNav > button:hover {
+  background: var(--paper-2);
+}
+
+.libNav > button[data-on='true'] {
+  color: var(--text);
+  font-weight: 700;
+  background: var(--paper-2);
+}
+
+.libNav i {
+  color: var(--text-3);
+  font-size: 0.8rem;
+  font-style: normal;
+  font-weight: 500;
+}
+
+.libGrid {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  padding: 1.1rem 1.2rem;
+  overflow: auto;
+  background: var(--paper-2);
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+}
+
+.libItem {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.85rem 0.95rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+}
+
+.libItemHead {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.libItemHead b {
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
+.libSizeTag {
+  margin-left: auto;
+  padding: 0.06rem 0.4rem;
+  color: var(--text-3);
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--paper-2);
+  border-radius: 6px;
+}
+
+.libItemDesc {
+  min-height: 2.3rem;
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.libItemFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: auto;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--line);
+}
+
+.libSource {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.76rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.libSource::before {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  content: '';
+  background: var(--ok);
+  border-radius: 50%;
+}
+
+.libBtnAdd {
+  color: var(--primary);
+  border-color: rgb(36 80 200 / 40%);
+}
+
+.libBtnPlaced {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: transparent;
 }

@@ -10,6 +10,7 @@ import {
   summarizeCompleted,
   summarizeSent,
   useCompletedWork,
+  useDeskZhywSummary,
   useMinuteNow,
   useOpenWork,
   useSentWork,
@@ -27,7 +28,13 @@ import {
   ZhywTodoCard,
 } from './DeskStage2Cards';
 import { U8ExecCard, U8TableCard } from './DeskStage3Cards';
-import { CARD_IDS, CARD_SIZES, CARD_SIZE_LABELS, useHomeLayoutStore } from './homeLayout';
+import {
+  CARD_IDS,
+  CARD_SIZES,
+  CARD_SIZE_LABELS,
+  HOME_PRESETS,
+  useHomeLayoutStore,
+} from './homeLayout';
 import type { CardId, CardSize } from './homeLayout';
 import styles from './Desk.module.css';
 
@@ -95,6 +102,35 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   zhyw_search: 'M',
   u8_exec: 'M',
   u8_table: 'L',
+};
+
+type CardCategory = '办公' | '业务系统' | '监管业务' | '财务';
+
+const CARD_LIBRARY_CATEGORIES: readonly ('全部' | CardCategory)[] = [
+  '全部',
+  '办公',
+  '业务系统',
+  '监管业务',
+  '财务',
+];
+
+const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?: readonly [string, string] }> = {
+  todo: { category: '办公', source: 'OA 待办与工作事项' },
+  types: { category: '办公', source: '工作台待办' },
+  tasks: { category: '办公', source: '任务交办' },
+  week: { category: '办公', source: '工作台待办' },
+  done: { category: '办公', source: '工作台内部事项' },
+  oa_read: { category: '办公', source: 'OA 待阅公文', mono: ['文', '#2450c8'] },
+  notices: { category: '办公', source: 'OA 消息与旧 IM' },
+  apps: { category: '办公', source: '软件中心' },
+  oa: { category: '业务系统', source: 'OA 待办与待阅', mono: ['文', '#2450c8'] },
+  zhyw_todo: { category: '业务系统', source: '综合业务平台', mono: ['综', '#0f7b7b'] },
+  zhyw_custody: { category: '监管业务', source: '综合业务 · 今日关注', mono: ['综', '#0f7b7b'] },
+  zhyw_release: { category: '监管业务', source: '综合业务 · 预计释放', mono: ['综', '#0f7b7b'] },
+  zhyw_key: { category: '监管业务', source: '综合业务 · 今日关注', mono: ['综', '#0f7b7b'] },
+  zhyw_search: { category: '监管业务', source: '综合业务 · 快捷查询', mono: ['综', '#0f7b7b'] },
+  u8_exec: { category: '财务', source: 'U8 财务 · 预算执行图', mono: ['财', '#b06a12'] },
+  u8_table: { category: '财务', source: 'U8 财务 · 预算执行表', mono: ['财', '#b06a12'] },
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -362,24 +398,64 @@ interface Stat {
   value: number | null;
   hot: boolean;
   ask: string;
+  group: 'personal' | 'custody';
 }
 
 function useStats(): Stat[] {
   const open = useOpenWork();
   const completed = useCompletedWork();
+  const zhyw = useDeskZhywSummary();
   const now = useMinuteNow();
   return useMemo(() => {
     const groups = open.data === undefined ? null : groupByDue(open.data.items, now);
-    const stats: Stat[] = [
-      { label: '今日到期', value: groups?.today.length ?? null, hot: false, ask: '今天到期的事分别是什么？' },
-      { label: '明天到期', value: groups?.tomorrow.length ?? null, hot: false, ask: '明天到期的有哪些？' },
-      { label: '近 30 天办结', value: completed.data?.items.length ?? null, hot: false, ask: '最近 30 天我办结了哪些事？' },
-    ];
-    if (groups !== null && groups.overdue.length > 0) {
-      stats.unshift({ label: '已超期', value: groups.overdue.length, hot: true, ask: '已经超期的事有哪些？先处理哪件？' });
+    const zhywCounts = zhyw.data?.status === 'ok' ? zhyw.data.counts : null;
+    const custodyStats: Stat[] = [];
+    if (zhywCounts !== null) {
+      if (zhywCounts.zy !== null) {
+        custodyStats.push({
+          label: '在押',
+          value: zhywCounts.zy,
+          hot: false,
+          ask: '今天在押、寄押和不在押人员情况怎么样？',
+          group: 'custody',
+        });
+      }
+      if (zhywCounts.sf_0 !== null) {
+        custodyStats.push({
+          label: '今日释放',
+          value: zhywCounts.sf_0,
+          hot: zhywCounts.sf_0 > 0,
+          ask: '今天和未来 7 天预计释放多少人？',
+          group: 'custody',
+        });
+      }
     }
-    return stats;
-  }, [open.data, completed.data, now]);
+
+    const personalStats: Stat[] = [];
+    if (groups !== null && groups.overdue.length > 0) {
+      personalStats.push({
+        label: '已超期',
+        value: groups.overdue.length,
+        hot: true,
+        ask: '已经超期的事有哪些？先处理哪件？',
+        group: 'personal',
+      });
+    }
+    personalStats.push(
+      { label: '今日到期', value: groups?.today.length ?? null, hot: false, ask: '今天到期的事分别是什么？', group: 'personal' },
+      { label: '明天到期', value: groups?.tomorrow.length ?? null, hot: false, ask: '明天到期的有哪些？', group: 'personal' },
+    );
+    if (personalStats.length + custodyStats.length < 5) {
+      personalStats.push({
+        label: '近 30 天办结',
+        value: completed.data?.items.length ?? null,
+        hot: false,
+        ask: '最近 30 天我办结了哪些事？',
+        group: 'personal',
+      });
+    }
+    return [...personalStats, ...custodyStats].slice(0, 5);
+  }, [open.data, completed.data, zhyw.data, now]);
 }
 
 /** 数字从旧值滚到新值。精简动效或系统要求减少动效时直接显示。 */
@@ -414,19 +490,150 @@ function Stats({ onAsk }: { onAsk: Ask }) {
   const stats = useStats();
   return (
     <div className={styles.stats}>
-      {stats.map((stat) => (
-        <button
-          className={styles.stat}
-          data-hot={stat.hot ? 'true' : 'false'}
-          key={stat.label}
-          onClick={() => onAsk(stat.ask)}
-          type="button"
-        >
-          <b className="wb-num">{stat.value === null ? '–' : <AnimatedNumber value={stat.value} />}</b>
-          <span>{stat.label}</span>
-        </button>
-      ))}
+      {stats.map((stat, index) => {
+        const groupStart = index > 0 && stat.group !== stats[index - 1]?.group;
+        return (
+          <button
+            className={styles.stat}
+            data-group-start={groupStart ? 'true' : 'false'}
+            data-hot={stat.hot ? 'true' : 'false'}
+            key={stat.label}
+            onClick={() => onAsk(stat.ask)}
+            type="button"
+          >
+            <b className="wb-num">{stat.value === null ? '–' : <AnimatedNumber value={stat.value} />}</b>
+            <span>{stat.label}</span>
+          </button>
+        );
+      })}
     </div>
+  );
+}
+
+/** 分类卡片库弹窗（对齐 v8 样板，无背景模糊）。 */
+function CardLibraryModal({
+  targetColumn,
+  placed,
+  onAdd,
+  onRemove,
+  onClose,
+}: {
+  targetColumn: number;
+  placed: ReadonlySet<CardId>;
+  onAdd: (id: CardId) => void;
+  onRemove: (id: CardId) => void;
+  onClose: () => void;
+}) {
+  const [category, setCategory] = useState<'全部' | CardCategory>('全部');
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  const shown = CARD_IDS.filter(
+    (id) => category === '全部' || CARD_META[id].category === category,
+  );
+
+  return (
+    <>
+      <div aria-hidden="true" className={styles.libScrim} onClick={onClose} />
+      <div
+        aria-label="卡片库"
+        aria-modal="true"
+        className={styles.libDialog}
+        role="dialog"
+      >
+        <header className={styles.libHead}>
+          <div>
+            <h3>卡片库</h3>
+            <small>
+              共 {CARD_IDS.length} 张真实数据卡片 · 当前添加至第 {targetColumn + 1} 列
+            </small>
+          </div>
+          <button
+            aria-label="关闭卡片库"
+            className="wb-btn wb-btn-sm wb-btn-quiet"
+            onClick={onClose}
+            type="button"
+          >
+            <Icon name="close" size={16} />
+            关闭
+          </button>
+        </header>
+        <div className={styles.libBody}>
+          <nav aria-label="卡片分类" className={styles.libNav}>
+            {CARD_LIBRARY_CATEGORIES.map((cat) => {
+              const count = cat === '全部'
+                ? CARD_IDS.length
+                : CARD_IDS.filter((id) => CARD_META[id].category === cat).length;
+              return (
+                <button
+                  aria-current={category === cat ? 'true' : undefined}
+                  data-on={category === cat ? 'true' : 'false'}
+                  key={cat}
+                  onClick={() => setCategory(cat)}
+                  type="button"
+                >
+                  <span>{cat}</span>
+                  <i className="wb-num">{count}</i>
+                </button>
+              );
+            })}
+          </nav>
+          <div className={styles.libGrid}>
+            {shown.map((id) => {
+              const meta = CARD_META[id];
+              const isPlaced = placed.has(id);
+              return (
+                <article className={styles.libItem} key={id}>
+                  <div className={styles.libItemHead}>
+                    {meta.mono !== undefined ? (
+                      <span
+                        aria-hidden="true"
+                        className={styles.cardMono}
+                        style={{ '--c': meta.mono[1] } as CSSProperties}
+                      >
+                        {meta.mono[0]}
+                      </span>
+                    ) : null}
+                    <b>{CARD_TITLES[id]}</b>
+                    <span className={styles.libSizeTag}>{CARD_SIZE_LABELS[DEFAULT_SIZES[id]]}卡</span>
+                  </div>
+                  <p className={styles.libItemDesc}>{CARD_NOTES[id]}</p>
+                  <div className={styles.libItemFoot}>
+                    <span className={styles.libSource}>{meta.source}</span>
+                    {isPlaced ? (
+                      <button
+                        className={`wb-btn wb-btn-sm ${styles.libBtnPlaced}`}
+                        onClick={() => onRemove(id)}
+                        title="点击移出首页"
+                        type="button"
+                      >
+                        <Icon name="check" size={14} strokeWidth={2.3} />
+                        已在首页
+                      </button>
+                    ) : (
+                      <button
+                        className={`wb-btn wb-btn-sm ${styles.libBtnAdd}`}
+                        onClick={() => onAdd(id)}
+                        type="button"
+                      >
+                        <Icon name="plus" size={14} strokeWidth={2.3} />
+                        添加
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -451,8 +658,7 @@ export const Desk = memo(function Desk({
   const [drop, setDrop] = useState<{ column: number; index: number } | null>(null);
   const [libraryColumn, setLibraryColumn] = useState<number | null>(null);
   const [drilldown, setDrilldown] = useState<ZhywDrilldownTarget | null>(null);
-  const placed = new Set(columns.flat().map((slot) => slot.id));
-  const spare = CARD_IDS.filter((id) => !placed.has(id));
+  const placed = useMemo(() => new Set(columns.flat().map((slot) => slot.id)), [columns]);
 
   // 退出自定义时把拖放和卡片库的临时状态清掉。
   useEffect(() => {
@@ -555,34 +761,29 @@ export const Desk = memo(function Desk({
                 <button
                   aria-expanded={libraryColumn === columnIndex}
                   className={styles.add}
-                  onClick={() => setLibraryColumn((open) => (open === columnIndex ? null : columnIndex))}
+                  onClick={() => setLibraryColumn(columnIndex)}
                   type="button"
                 >
                   <Icon name="plus" size={17} />
                   添加卡片
                 </button>
-                {libraryColumn === columnIndex ? (
-                  <div aria-label="卡片库" className={styles.library} role="group">
-                    {spare.length === 0 ? <p>卡片都已经在首页上了。</p> : spare.map((id) => (
-                      <button
-                        key={id}
-                        onClick={() => {
-                          place(id, columnIndex, column.length, DEFAULT_SIZES[id]);
-                          setLibraryColumn(null);
-                        }}
-                        type="button"
-                      >
-                        <b>{CARD_TITLES[id]}</b>
-                        <small>{CARD_NOTES[id]}</small>
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
               </div>
             ) : null}
           </div>
         ))}
       </div>
+      {customizing && libraryColumn !== null ? (
+        <CardLibraryModal
+          onAdd={(id) => {
+            const targetSlots = columns[libraryColumn] ?? [];
+            place(id, libraryColumn, targetSlots.length, DEFAULT_SIZES[id]);
+          }}
+          onClose={() => setLibraryColumn(null)}
+          onRemove={(id) => remove(id)}
+          placed={placed}
+          targetColumn={libraryColumn}
+        />
+      ) : null}
       <ZhywDrilldownDrawer
         onAsk={onAsk}
         onClose={() => setDrilldown(null)}
@@ -594,12 +795,25 @@ export const Desk = memo(function Desk({
 
 /** 自定义首页时放在输入框位置上的操作条。 */
 export function HomeCustomizeBar() {
+  const applyPreset = useHomeLayoutStore((state) => state.applyPreset);
   const reset = useHomeLayoutStore((state) => state.reset);
   const finish = useHomeLayoutStore((state) => state.finishCustomizing);
   return (
     <div aria-label="自定义首页" className={styles.customizeBar} role="toolbar">
       <Icon name="grid" size={18} />
-      <span>拖动卡片换位置，卡片右上角改大小或移出</span>
+      <span>拖动换位置，或套用预设：</span>
+      <div aria-label="岗位预设" className={styles.presetGroup} role="group">
+        {HOME_PRESETS.map((preset) => (
+          <button
+            className="wb-btn wb-btn-sm"
+            key={preset.id}
+            onClick={() => applyPreset(preset.id)}
+            type="button"
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
       <button className="wb-btn wb-btn-sm" onClick={reset} type="button">恢复默认</button>
       <button className="wb-btn wb-btn-primary wb-btn-sm" onClick={finish} type="button">
         <Icon name="check" size={16} strokeWidth={2.2} />

@@ -52,6 +52,49 @@ export const DEFAULT_COLUMNS: HomeColumns = [
   [{ id: 'oa', size: 'M' }, { id: 'done', size: 'M' }],
 ];
 
+export type HomePresetId = 'leader' | 'ward' | 'general';
+
+export interface HomePreset {
+  id: HomePresetId;
+  label: string;
+  columns: HomeColumns;
+}
+
+/** 一键岗位预设：仍沿用 3 列存储格式，每列合计 6 个高度单位，兼容服务端偏好同步。 */
+export const HOME_PRESETS: readonly HomePreset[] = [
+  {
+    id: 'leader',
+    label: '领导总览',
+    columns: [
+      [{ id: 'todo', size: 'M' }, { id: 'tasks', size: 'M' }],
+      [{ id: 'zhyw_custody', size: 'M' }, { id: 'zhyw_release', size: 'M' }],
+      [{ id: 'u8_exec', size: 'M' }, { id: 'oa', size: 'M' }],
+    ],
+  },
+  {
+    id: 'ward',
+    label: '监区狱政',
+    columns: [
+      [{ id: 'zhyw_custody', size: 'M' }, { id: 'zhyw_release', size: 'M' }],
+      [{ id: 'zhyw_key', size: 'M' }, { id: 'zhyw_search', size: 'M' }],
+      [{ id: 'zhyw_todo', size: 'M' }, { id: 'todo', size: 'M' }],
+    ],
+  },
+  {
+    id: 'general',
+    label: '综合办公',
+    columns: [
+      [{ id: 'todo', size: 'L' }, { id: 'apps', size: 'S' }],
+      [{ id: 'oa', size: 'M' }, { id: 'oa_read', size: 'M' }],
+      [{ id: 'notices', size: 'M' }, { id: 'tasks', size: 'M' }],
+    ],
+  },
+];
+
+function cloneColumns(columns: HomeColumns): CardSlot[][] {
+  return columns.map((column) => column.map((slot) => ({ ...slot })));
+}
+
 export const HOME_LAYOUT_STORAGE_KEY = 'eternalai-home-layout';
 
 function parseColumns(value: unknown): HomeColumns | null {
@@ -89,6 +132,7 @@ interface HomeLayoutState {
   place: (id: CardId, column: number, index: number, size?: CardSize) => void;
   resize: (id: CardId, size: CardSize) => void;
   remove: (id: CardId) => void;
+  applyPreset: (presetId: HomePresetId) => void;
   reset: () => void;
 }
 
@@ -130,6 +174,12 @@ export const useHomeLayoutStore = create<HomeLayoutState>()(
       remove: (id) => {
         if (isHomeLayoutSyncPending()) return;
         set((state) => ({ columns: without(state.columns, id) }));
+      },
+      applyPreset: (presetId) => {
+        if (isHomeLayoutSyncPending()) return;
+        const preset = HOME_PRESETS.find((item) => item.id === presetId);
+        if (preset === undefined) return;
+        set({ columns: cloneColumns(preset.columns) });
       },
       reset: () => {
         if (isHomeLayoutSyncPending()) return;
