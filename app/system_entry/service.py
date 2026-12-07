@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from urllib.parse import urlencode
 
+from pydantic import SecretStr
+
 from app.ports.auth import LoginCredential, OASessionCredential, Principal
 from app.ports.credential_binding import CredentialBindingVerifierPort, PasswordBindingCredential
 from app.ports.system_entry import (
@@ -59,14 +61,32 @@ class SystemEntryService:
     async def zhyw_binding(self, principal: Principal) -> ZhywBindingView:
         if self._zhyw is None:
             return ZhywBindingView(configured=False, bound=False)
-        return ZhywBindingView(configured=True, bound=await self._zhyw.is_bound(principal))
+        return ZhywBindingView(
+            configured=True,
+            bound=await self._zhyw.is_bound(principal),
+            binding_scope=self._zhyw.binding_scope(principal),
+        )
 
-    async def bind_zhyw(self, principal: Principal, login_id: str) -> ZhywBindingView:
+    async def bind_zhyw(
+        self, principal: Principal, login_id: str, *, oa_password: SecretStr | None = None,
+        expected_binding_scope: str | None = None,
+    ) -> ZhywBindingView:
         if self._zhyw is None:
             raise SystemEntryError("entry_not_configured")
-        await self._zhyw.bind(principal, login_id)
+        binding_scope = self._zhyw.binding_scope(principal)
+        verified_target = None
+        if oa_password is not None:
+            if binding_scope is None or binding_scope != expected_binding_scope:
+                raise SystemEntryError("entry_identity_changed")
+            login_id = login_id.strip()
+            if not login_id:
+                raise SystemEntryError("entry_account_required")
+            verified_target = (await self._oa_verifier.verify_for_binding(LoginCredential(
+                loginid=SecretStr(login_id), userpassword=oa_password,
+            ))).principal
+        await self._zhyw.bind(principal, login_id, verified_target=verified_target)
         _log.info("system_entry target=zhyw stage=binding result=saved")
-        return ZhywBindingView(configured=True, bound=True)
+        return ZhywBindingView(configured=True, bound=True, binding_scope=binding_scope)
 
     async def u8_captcha(self) -> U8CaptchaView:
         if self._u8_login is None:

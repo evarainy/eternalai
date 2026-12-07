@@ -1,4 +1,4 @@
-"""Account-only browser SSO for the authenticated user's corresponding OA account."""
+"""Account-only browser SSO using an authenticated user's verified OA binding."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import time
 from hashlib import sha256
 from urllib.parse import urlencode
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -46,12 +47,30 @@ class ZhywEntry:
         ]).encode()
         return b"eternalai:system-entry:zhyw:v1:" + sha256(owner).hexdigest().encode()
 
-    def _require_owner(self, principal: Principal, account: str) -> None:
+    @staticmethod
+    def _require_oa_proof(principal: Principal) -> str:
         proof = principal.org_ctx.oa_login_id_proof
         if proof is None:
             raise SystemEntryError("entry_oa_login_required")
-        if not hmac.compare_digest(proof, exact_oa_login_proof(account, key=self._identity_key)):
-            raise SystemEntryError("entry_account_mismatch")
+        return proof
+
+    def _matches_oa_account(self, proof: str | None, account: str) -> bool:
+        return proof is not None and hmac.compare_digest(
+            proof, exact_oa_login_proof(account, key=self._identity_key),
+        )
+
+    @staticmethod
+    def _verified_binding_aad(key: bytes, owner_proof: str) -> bytes:
+        return b"eternalai-zhyw-verified-binding-v1\0" + key + b"\0" + owner_proof.encode()
+
+    def binding_scope(self, principal: Principal) -> str | None:
+        proof = principal.org_ctx.oa_login_id_proof
+        if proof is None:
+            return None
+        owner_context = self._verified_binding_aad(self._binding_key(principal), proof)
+        return hmac.digest(
+            self._identity_key, b"eternalai-zhyw-binding-scope-v1\0" + owner_context, "sha256",
+        ).hex()
 
     async def is_bound(self, principal: Principal) -> bool:
         try:
@@ -60,26 +79,54 @@ class ZhywEntry:
             _log.warning("system_entry target=zhyw stage=binding_read result=unavailable")
             raise SystemEntryError("entry_unavailable") from None
 
-    async def bind(self, principal: Principal, login_id: str) -> None:
+    async def bind(
+        self, principal: Principal, login_id: str, *, verified_target: Principal | None = None,
+    ) -> None:
         account = login_id.strip()
         if not account:
             raise SystemEntryError("entry_account_required")
-        self._require_owner(principal, account)
+        owner_proof = self._require_oa_proof(principal)
         key = self._binding_key(principal)
+        aad = key
+        if verified_target is None:
+            if not self._matches_oa_account(owner_proof, account):
+                raise SystemEntryError("entry_account_mismatch")
+        else:
+            target = verified_target.org_ctx
+            if (target.tenant_id != principal.org_ctx.tenant_id
+                    or not self._matches_oa_account(target.oa_login_id_proof, account)):
+                raise SystemEntryError("entry_credentials_rejected")
+            aad = self._verified_binding_aad(key, owner_proof)
         nonce = secrets.token_bytes(12)
         try:
-            await self._redis.set(key, nonce + self._cipher.encrypt(nonce, account.encode(), key))
+            await self._redis.set(key, nonce + self._cipher.encrypt(nonce, account.encode(), aad))
         except RedisError:
             _log.warning("system_entry target=zhyw stage=binding_save result=unavailable")
             raise SystemEntryError("entry_unavailable") from None
 
+    def _read_account(self, principal: Principal, key: bytes, binding: bytes) -> str:
+        proof = self._require_oa_proof(principal)
+        nonce, encrypted = binding[:12], binding[12:]
+        try:
+            aad = self._verified_binding_aad(key, proof)
+            return self._cipher.decrypt(nonce, encrypted, aad).decode()
+        except InvalidTag:
+            # A historical binding needs both its own authentication tag and the exact OA proof.
+            account = self._cipher.decrypt(nonce, encrypted, key).decode()
+        if not self._matches_oa_account(proof, account):
+            raise SystemEntryError("entry_account_mismatch")
+        return account
+
     async def enter(self, principal: Principal) -> str:
         key = self._binding_key(principal)
-        binding = await self._redis.get(key)
-        if binding is None:
-            raise SystemEntryError("entry_zhyw_not_bound")
-        account = self._cipher.decrypt(binding[:12], binding[12:], key).decode()
-        self._require_owner(principal, account)
+        try:
+            binding = await self._redis.get(key)
+            if binding is None:
+                raise SystemEntryError("entry_zhyw_not_bound")
+            account = self._read_account(principal, key, binding)
+        except (RedisError, InvalidTag, ValueError):
+            _log.warning("system_entry target=zhyw stage=binding_read result=unavailable")
+            raise SystemEntryError("entry_unavailable") from None
         claims = json.dumps({
             "LoginId": account, "iss": "OA", "aud": "Zhyw",
             "exp": int(time.time()) + _JWT_TTL_SECONDS,
