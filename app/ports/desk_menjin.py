@@ -19,6 +19,8 @@ class MenjinGateItem(BaseModel):
     id: str
     name: str
     status: str = ""
+    is_primary: bool = False
+    app_type_name: str | None = None
 
 
 class MenjinGatesResult(BaseModel):
@@ -35,7 +37,7 @@ class MenjinCategoryFlowItem(BaseModel):
 
     code: str
     name: str
-    group: Literal["person", "vehicle"]
+    group: Literal["person", "vehicle", "item"]
     in_count: int
     out_count: int
     in_prison: int
@@ -54,6 +56,10 @@ class MenjinStatsResult(BaseModel):
     vehicle_in_total: int = 0
     vehicle_out_total: int = 0
     vehicle_in_prison_total: int = 0
+    inmate_in_prison: int = 0
+    item_in_total: int = 0
+    item_out_total: int = 0
+    item_in_prison_total: int = 0
     categories: list[MenjinCategoryFlowItem] = Field(default_factory=list)
     synced_at: str | None = None
     message: str | None = None
@@ -64,7 +70,7 @@ class MenjinInPrisonCategoryItem(BaseModel):
 
     code: str
     name: str
-    group: Literal["person", "vehicle"]
+    group: Literal["person", "vehicle", "item"]
     total: int
     is_alarm: bool = False
 
@@ -75,11 +81,14 @@ class MenjinInPrisonResult(BaseModel):
     status: DeskMenjinStatus
     gate_id: str | None = None
     person_total: int = 0
+    staff_and_visitor_total: int = 0
     internal_person_total: int = 0
     external_person_total: int = 0
+    inmate_total: int = 0
     vehicle_total: int = 0
     internal_vehicle_total: int = 0
     external_vehicle_total: int = 0
+    item_total: int = 0
     categories: list[MenjinInPrisonCategoryItem] = Field(default_factory=list)
     synced_at: str | None = None
     message: str | None = None
@@ -103,6 +112,23 @@ class MenjinAccessRecordItem(BaseModel):
     in_guider: str | None = None
     out_guider: str | None = None
     remark: str | None = None
+    duration_minutes: int | None = None
+    in_verifier: str | None = None
+    out_verifier: str | None = None
+    in_approvers: list[str] = Field(default_factory=list)
+    out_approvers: list[str] = Field(default_factory=list)
+    leave_way: str | None = None
+    voucher_type: str | None = None
+    approve_status: str | None = None
+    in_checked: bool = False
+    out_checked: bool = False
+    hand_checked: bool = False
+    bring_tools: list[str] = Field(default_factory=list)
+    bring_tool_person: str | None = None
+    person_num: int | None = None
+    driver_name: str | None = None
+    vehicle_type: str | None = None
+    car_use_type: str | None = None
 
 
 class MenjinAccessSearchResult(BaseModel):

@@ -41,6 +41,8 @@ const MENJIN_CATEGORY_COLORS: Record<string, string> = {
   G: '#2e7d62',
   I: '#2f4b70',
   O: '#b06a12',
+  A: '#7a6345',
+  T: '#4a6b7c',
 };
 
 const SEARCH_RANGES: readonly { value: MenjinSearchRange; label: string }[] = [
@@ -72,15 +74,21 @@ function formatLocalDateTime(y: number, m: number, d: number, hm: string): strin
   if (y === now.getFullYear() && m === now.getMonth() + 1 && d === now.getDate()) {
     return hm;
   }
-  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-  if (
-    y === yesterday.getFullYear()
-    && m === yesterday.getMonth() + 1
-    && d === yesterday.getDate()
-  ) {
-    return `昨天 ${hm}`;
+  if (y === now.getFullYear()) {
+    return `${m}月${d}日 ${hm}`;
   }
-  return `${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')} ${hm}`;
+  return `${y}年${m}月${d}日 ${hm}`;
+}
+
+function formatDuration(minutes: number | null): string | null {
+  if (minutes === null || !Number.isFinite(minutes) || minutes < 0) return null;
+  const total = Math.round(minutes);
+  if (total >= 60) {
+    const hours = Math.floor(total / 60);
+    const mins = total % 60;
+    return mins > 0 ? `${hours}小时${mins}分` : `${hours}小时`;
+  }
+  return `${total}分钟`;
 }
 
 function formatAccessTime(raw: string | null): string {
@@ -150,6 +158,10 @@ function MenjinGateSelect({
   value: string;
 }) {
   const hasSelected = value !== '' && !gates.some((gate) => gate.id === value);
+  const primaryGates = gates.filter((gate) => gate.is_primary);
+  const otherGates = gates.filter((gate) => !gate.is_primary);
+  const hasPrimaryGroup = primaryGates.length > 0;
+
   return (
     <span className={styles.mjGateWrap}>
       <select
@@ -160,11 +172,32 @@ function MenjinGateSelect({
       >
         <option value="">{allLabel}</option>
         {hasSelected ? <option value={value}>已选门岗</option> : null}
-        {gates.map((gate) => (
-          <option key={gate.id} value={gate.id}>
-            {gate.name}
-          </option>
-        ))}
+        {hasPrimaryGroup ? (
+          <>
+            <optgroup label="核心门岗">
+              {primaryGates.map((gate) => (
+                <option key={gate.id} value={gate.id}>
+                  {gate.name}
+                </option>
+              ))}
+            </optgroup>
+            {otherGates.length > 0 ? (
+              <optgroup label="其他门岗">
+                {otherGates.map((gate) => (
+                  <option key={gate.id} value={gate.id}>
+                    {gate.name}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
+          </>
+        ) : (
+          gates.map((gate) => (
+            <option key={gate.id} value={gate.id}>
+              {gate.name}
+            </option>
+          ))
+        )}
       </select>
       {failed && onRetry ? (
         <button
@@ -194,14 +227,19 @@ function DualFlowGroup({
   if (items.length === 0) {
     return <p className={styles.mjEmptyGroup}>当前无非零分类</p>;
   }
+  const hasInPrison = items.some((row) => row.in_prison > 0);
   return (
     <div className={styles.mjDualList}>
       {items.map((row) => {
         const inPct = row.in_count > 0 ? Math.max(4, Math.round((row.in_count / maxVal) * 100)) : 0;
         const outPct = row.out_count > 0 ? Math.max(4, Math.round((row.out_count / maxVal) * 100)) : 0;
-        const tip = `${row.name}：进 ${fmtNum(row.in_count)} · 出 ${fmtNum(row.out_count)} · 当前在监 ${fmtNum(row.in_prison)}${row.code === 'G' ? '（团体按人数计）' : ''}${row.is_alarm ? ' · 触发滞留预警' : ''}`;
+        const tip = `${row.name}：进 ${fmtNum(row.in_count)} · 出 ${fmtNum(row.out_count)} · 实时在监 ${fmtNum(row.in_prison)}${row.code === 'G' ? '（团体按人数计）' : ''}${row.is_alarm ? ' · 触发滞留预警' : ''}`;
         return (
-          <div className={styles.mjDual} key={row.code} title={tip}>
+          <div
+            className={hasInPrison ? `${styles.mjDual} ${styles.mjDualWithStay}` : styles.mjDual}
+            key={row.code}
+            title={tip}
+          >
             <span className={styles.mjDualLab}>
               <span className={styles.mjDualName}>{row.name}</span>
               {row.is_alarm ? <i className={styles.mjAdot} title="触发滞留预警" /> : null}
@@ -219,6 +257,18 @@ function DualFlowGroup({
               {' / '}
               {fmtNum(row.out_count)}
             </span>
+            {hasInPrison ? (
+              <span className={styles.mjDualStaySlot}>
+                {row.in_prison > 0 ? (
+                  <span
+                    className={`${styles.mjStayBadge} wb-num`}
+                    data-alarm={row.is_alarm ? 'true' : undefined}
+                  >
+                    在监 {fmtNum(row.in_prison)}
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
           </div>
         );
       })}
@@ -329,9 +379,11 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                   }
                   const personRows = data.categories.filter((c) => c.group === 'person');
                   const vehicleRows = data.categories.filter((c) => c.group === 'vehicle');
+                  const itemRows = data.categories.filter((c) => c.group === 'item');
                   const zeroCategories = data.categories.filter(isZeroFlow);
                   const visiblePerson = showZero ? personRows : personRows.filter((c) => !isZeroFlow(c));
                   const visibleVehicle = showZero ? vehicleRows : vehicleRows.filter((c) => !isZeroFlow(c));
+                  const visibleItem = showZero ? itemRows : itemRows.filter((c) => !isZeroFlow(c));
                   const hasAlarm = data.categories.some((c) => c.is_alarm);
                   const maxVal = Math.max(
                     1,
@@ -340,14 +392,14 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                   const periodText = data.period === 'month' ? '本月' : '今日';
                   const totalIn = data.person_in_total + data.vehicle_in_total;
                   const totalOut = data.person_out_total + data.vehicle_out_total;
-                  const totalInPrison = data.person_in_prison_total + data.vehicle_in_prison_total;
+                  const passInPrison = Math.max(0, data.person_in_prison_total - data.inmate_in_prison);
 
                   return (
                     <>
                       <div className={styles.mjKpi3}>
                         <div
                           className={`${styles.mjKbox} ${styles.mjKboxIn}`}
-                          title={`${periodText}进门合计 ${fmtNum(totalIn)}：人员 ${fmtNum(data.person_in_total)} · 车辆 ${fmtNum(data.vehicle_in_total)}`}
+                          title={`${periodText}进门合计 ${fmtNum(totalIn)}：人员 ${fmtNum(data.person_in_total)} · 车辆 ${fmtNum(data.vehicle_in_total)}${data.item_in_total > 0 ? ` · 物品 ${fmtNum(data.item_in_total)}` : ''}`}
                         >
                           <small>{periodText}进门</small>
                           <b className="wb-num">{fmtNum(totalIn)}</b>
@@ -357,7 +409,7 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                         </div>
                         <div
                           className={styles.mjKbox}
-                          title={`${periodText}出门合计 ${fmtNum(totalOut)}：人员 ${fmtNum(data.person_out_total)} · 车辆 ${fmtNum(data.vehicle_out_total)}`}
+                          title={`${periodText}出门合计 ${fmtNum(totalOut)}：人员 ${fmtNum(data.person_out_total)} · 车辆 ${fmtNum(data.vehicle_out_total)}${data.item_out_total > 0 ? ` · 物品 ${fmtNum(data.item_out_total)}` : ''}`}
                         >
                           <small>{periodText}出门</small>
                           <b className="wb-num">{fmtNum(totalOut)}</b>
@@ -367,12 +419,12 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                         </div>
                         <div
                           className={hasAlarm ? `${styles.mjKbox} ${styles.mjKboxWarn}` : styles.mjKbox}
-                          title={`当前在监合计 ${fmtNum(totalInPrison)}：人员 ${fmtNum(data.person_in_prison_total)} · 车辆 ${fmtNum(data.vehicle_in_prison_total)}${hasAlarm ? ' · 含预警分类' : ''}`}
+                          title={`实时在监（不受今日/本月周期切换影响）：人员 ${fmtNum(data.person_in_prison_total)}（通行 ${fmtNum(passInPrison)} · 罪犯 ${fmtNum(data.inmate_in_prison)}）· 车辆 ${fmtNum(data.vehicle_in_prison_total)} · 物品 ${fmtNum(data.item_in_prison_total)}${hasAlarm ? ' · 含预警分类' : ''}`}
                         >
-                          <small>当前在监</small>
-                          <b className="wb-num">{fmtNum(totalInPrison)}</b>
+                          <small>实时在监</small>
+                          <b className="wb-num">{fmtNum(data.person_in_prison_total)}</b>
                           <em className="wb-num">
-                            人 {fmtNum(data.person_in_prison_total)} · 车 {fmtNum(data.vehicle_in_prison_total)}
+                            通行 {fmtNum(passInPrison)} · 罪犯 {fmtNum(data.inmate_in_prison)}
                           </em>
                         </div>
                       </div>
@@ -389,6 +441,16 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                       </div>
                       <DualFlowGroup items={visibleVehicle} maxVal={maxVal} />
 
+                      {visibleItem.length > 0 ? (
+                        <>
+                          <div className={styles.mjSecH}>
+                            物品分类
+                            <span>进 / 出（件次）</span>
+                          </div>
+                          <DualFlowGroup items={visibleItem} maxVal={maxVal} />
+                        </>
+                      ) : null}
+
                       {zeroCategories.length > 0 ? (
                         <p className={styles.note}>
                           <button
@@ -402,6 +464,10 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                           {' · '}
                           {zeroCategories.map((c) => c.name).join('、')}
                         </p>
+                      ) : null}
+
+                      {gateId !== '' ? (
+                        <p className={styles.mjScopeHint}>按该门岗所属管控区口径统计</p>
                       ) : null}
                     </>
                   );
@@ -484,27 +550,51 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                   }
                   const personCategories = data.categories.filter((c) => c.group === 'person');
                   const vehicleCategories = data.categories.filter((c) => c.group === 'vehicle');
-                  const nonZeroPerson = personCategories.filter((c) => c.total > 0);
-                  const zeroPerson = personCategories.filter((c) => c.total === 0);
-                  const shownPerson = showZero ? personCategories : nonZeroPerson;
+                  const itemCategories = data.categories.filter((c) => c.group === 'item');
+                  const nonInmatePersons = personCategories.filter((c) => c.code !== 'C');
+                  const inmatePersons = personCategories.filter((c) => c.code === 'C');
+                  const orderedPersons = [...nonInmatePersons, ...inmatePersons];
+                  const nonZeroNonInmate = nonInmatePersons.filter((c) => c.total > 0);
+                  const nonZeroInmate = inmatePersons.filter((c) => c.total > 0);
+                  const stripItems = nonZeroNonInmate.length > 0 ? nonZeroNonInmate : nonZeroInmate;
+                  const stripIsFallbackInmate = nonZeroNonInmate.length === 0 && nonZeroInmate.length > 0;
+                  const stripBase = stripItems.reduce((sum, c) => sum + c.total, 0);
+
+                  const zeroPerson = orderedPersons.filter((c) => c.total === 0);
+                  const zeroItem = itemCategories.filter((c) => c.total === 0);
+                  const zeroFoldCategories = [...zeroPerson, ...zeroItem];
+                  const shownPerson = showZero ? orderedPersons : orderedPersons.filter((c) => c.total > 0);
+                  const shownItem = showZero
+                    ? itemCategories
+                    : (data.item_total > 0 ? itemCategories.filter((c) => c.total > 0) : []);
                   const alarms = data.categories.filter((c) => c.is_alarm);
-                  const stripBase = nonZeroPerson.reduce((sum, c) => sum + c.total, 0) || data.person_total;
 
                   return (
                     <>
-                      <div className={styles.mjHero2}>
+                      <div className={styles.mjHero3}>
                         <div
                           className={`${styles.mjHbox} ${styles.mjHboxPeople}`}
-                          title={`当前在监人员 ${fmtNum(data.person_total)} 人：内部人员（民警/职工） ${fmtNum(data.internal_person_total)} · 其他人员 ${fmtNum(data.external_person_total)}`}
+                          title={`在监通行人员（不含罪犯） ${fmtNum(data.staff_and_visitor_total)} 人：内部 ${fmtNum(data.internal_person_total)} · 外来等 ${fmtNum(data.external_person_total)}`}
                         >
                           <div className={styles.mjHboxTop}>
-                            <b className="wb-num">{fmtNum(data.person_total)}</b>
+                            <b className="wb-num">{fmtNum(data.staff_and_visitor_total)}</b>
                             <span className={styles.mjUnit}>人</span>
                           </div>
-                          <span className={styles.mjLbl}>当前在监人员</span>
+                          <span className={styles.mjLbl}>在监通行人员</span>
                           <small className="wb-num">
-                            内部人员 {fmtNum(data.internal_person_total)} · 其他人员 {fmtNum(data.external_person_total)}
+                            内部 {fmtNum(data.internal_person_total)} · 外来等 {fmtNum(data.external_person_total)}
                           </small>
+                        </div>
+                        <div
+                          className={`${styles.mjHbox} ${styles.mjHboxInmate}`}
+                          title={`门禁在监罪犯 ${fmtNum(data.inmate_total)} 人（门禁 C 类实时在监）`}
+                        >
+                          <div className={styles.mjHboxTop}>
+                            <b className="wb-num">{fmtNum(data.inmate_total)}</b>
+                            <span className={styles.mjUnit}>人</span>
+                          </div>
+                          <span className={styles.mjLbl}>门禁在监罪犯</span>
+                          <small>门禁 C 类实时在监</small>
                         </div>
                         <div
                           className={styles.mjHbox}
@@ -521,15 +611,18 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                         </div>
                       </div>
 
-                      <div aria-label="在监人员构成占比" className={styles.v8Strip}>
-                        {stripBase > 0 ? nonZeroPerson.map((c) => {
+                      <div
+                        aria-label={stripIsFallbackInmate ? '门禁在监罪犯构成占比' : '在监通行人员构成占比（不含罪犯）'}
+                        className={styles.v8Strip}
+                      >
+                        {stripBase > 0 ? stripItems.map((c) => {
                           const pct = ((c.total / stripBase) * 100).toFixed(1);
                           return (
                             <i
                               className={styles.mjStripSeg}
                               key={c.code}
                               style={{ width: `${pct}%`, background: categoryColor(c.code) }}
-                              title={`${c.name} ${fmtNum(c.total)} 人（占 ${pct}%）`}
+                              title={`${c.name} ${fmtNum(c.total)} 人（占${stripIsFallbackInmate ? '门禁在监罪犯' : '非罪犯在监人员'} ${pct}%）`}
                             />
                           );
                         }) : null}
@@ -551,20 +644,24 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
 
                       {shownPerson.length > 0 ? (
                         <div className={styles.v8Grid3}>
-                          {shownPerson.map((c) => (
-                            <div
-                              className={styles.mjChip}
-                              data-tone={c.is_alarm ? 'warn' : undefined}
-                              key={c.code}
-                              title={`${c.name} ${fmtNum(c.total)} 人${c.is_alarm ? ' · 触发滞留预警' : ''}`}
-                            >
-                              <b className="wb-num">{fmtNum(c.total)}</b>
-                              <span>
-                                {c.name}
-                                {c.is_alarm ? <i className={styles.mjAdot} title="触发滞留预警" /> : null}
-                              </span>
-                            </div>
-                          ))}
+                          {shownPerson.map((c) => {
+                            const isInmate = c.code === 'C';
+                            return (
+                              <div
+                                className={styles.mjChip}
+                                data-tone={c.is_alarm ? 'warn' : (isInmate ? 'inmate' : undefined)}
+                                key={c.code}
+                                title={`${c.name} ${fmtNum(c.total)} 人${isInmate ? '（门禁 C 类）' : ''}${c.is_alarm ? ' · 触发滞留预警' : ''}`}
+                              >
+                                <b className="wb-num">{fmtNum(c.total)}</b>
+                                <span>
+                                  {c.name}
+                                  {isInmate ? <em className={styles.mjInmateTag}>C类</em> : null}
+                                  {c.is_alarm ? <i className={styles.mjAdot} title="触发滞留预警" /> : null}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                       ) : null}
 
@@ -589,7 +686,28 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                         </div>
                       ) : null}
 
-                      {zeroPerson.length > 0 ? (
+                      {shownItem.length > 0 ? (
+                        <div className={styles.mjVeh2}>
+                          {shownItem.map((c) => (
+                            <div
+                              className={c.is_alarm ? `${styles.mjVitem} ${styles.mjVitemWarn}` : styles.mjVitem}
+                              key={c.code}
+                              title={`${c.name} ${fmtNum(c.total)} 件${c.is_alarm ? ' · 触发滞留预警' : ''}`}
+                            >
+                              <span>
+                                {c.name}
+                                {c.is_alarm ? <i className={styles.mjAdot} title="触发滞留预警" /> : null}
+                              </span>
+                              <b className="wb-num">
+                                {fmtNum(c.total)}
+                                <small>件</small>
+                              </b>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {zeroFoldCategories.length > 0 ? (
                         <p className={styles.note}>
                           <button
                             aria-expanded={showZero}
@@ -597,11 +715,15 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                             onClick={() => setShowZero((prev) => !prev)}
                             type="button"
                           >
-                            {showZero ? `收起 ${zeroPerson.length} 类 0 值` : `已折叠 ${zeroPerson.length} 类 0 值`}
+                            {showZero ? `收起 ${zeroFoldCategories.length} 类 0 值` : `已折叠 ${zeroFoldCategories.length} 类 0 值`}
                           </button>
                           {' · '}
-                          {zeroPerson.map((c) => c.name).join('、')}
+                          {zeroFoldCategories.map((c) => c.name).join('、')}
                         </p>
+                      ) : null}
+
+                      {gateId !== '' ? (
+                        <p className={styles.mjScopeHint}>按该门岗所属管控区口径统计</p>
                       ) : null}
                     </>
                   );
@@ -615,12 +737,76 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
   );
 }
 
-function buildGuiderText(item: MenjinAccessRecordItem): string | null {
-  const inG = item.in_guider?.trim() || '';
-  const outG = item.out_guider?.trim() || '';
-  if (inG && outG && inG !== outG) return `带领：进 ${inG} / 出 ${outG}`;
-  if (inG || outG) return `带领：${inG || outG}`;
+function buildPairText(inRaw: string | null, outRaw: string | null): string | null {
+  const inVal = inRaw?.trim() || '';
+  const outVal = outRaw?.trim() || '';
+  if (inVal && outVal) {
+    return inVal === outVal ? inVal : `进 ${inVal} / 出 ${outVal}`;
+  }
+  if (inVal) return `进 ${inVal}`;
+  if (outVal) return `出 ${outVal}`;
   return null;
+}
+
+function buildListPairText(inArr: readonly string[], outArr: readonly string[]): string | null {
+  const inText = inArr.map((s) => s.trim()).filter(Boolean).join('、');
+  const outText = outArr.map((s) => s.trim()).filter(Boolean).join('、');
+  if (inText && outText) {
+    return inText === outText ? inText : `进 ${inText} / 出 ${outText}`;
+  }
+  if (inText) return `进 ${inText}`;
+  if (outText) return `出 ${outText}`;
+  return null;
+}
+
+function buildDetailRows(item: MenjinAccessRecordItem): Array<{ label: string; value: string }> {
+  const rows: Array<{ label: string; value: string }> = [];
+  const verifier = buildPairText(item.in_verifier, item.out_verifier);
+  if (verifier) rows.push({ label: '核验人', value: verifier });
+
+  const approvers = buildListPairText(item.in_approvers, item.out_approvers);
+  if (approvers) rows.push({ label: '审批人', value: approvers });
+
+  const guider = buildPairText(item.in_guider, item.out_guider);
+  if (guider) rows.push({ label: '带领人', value: guider });
+
+  const leaveWay = item.leave_way?.trim();
+  if (leaveWay) rows.push({ label: '离开方式', value: leaveWay });
+
+  const voucher = item.voucher_type?.trim();
+  if (voucher) rows.push({ label: '通行凭证', value: voucher });
+
+  const approveStatus = item.approve_status?.trim();
+  if (approveStatus) rows.push({ label: '审批状态', value: approveStatus });
+
+  const tools = item.bring_tools.map((s) => s.trim()).filter(Boolean);
+  const toolPerson = item.bring_tool_person?.trim() || '';
+  if (tools.length > 0) {
+    rows.push({
+      label: '携带物品',
+      value: toolPerson ? `${tools.join('、')}（携带人：${toolPerson}）` : tools.join('、'),
+    });
+  } else if (toolPerson) {
+    rows.push({ label: '携带人', value: toolPerson });
+  }
+
+  const vehicleInfo = [
+    item.driver_name?.trim() ? `驾驶人 ${item.driver_name.trim()}` : null,
+    item.vehicle_type?.trim() || null,
+    item.car_use_type?.trim() || null,
+  ].filter(Boolean).join(' · ');
+  if (vehicleInfo) rows.push({ label: '车辆信息', value: vehicleInfo });
+
+  const remark = item.remark?.trim();
+  if (remark) rows.push({ label: '备注', value: remark });
+
+  return rows;
+}
+
+function emptyFallbackRanges(current: MenjinSearchRange): readonly { value: MenjinSearchRange; label: string }[] {
+  if (current === 'today') return SEARCH_RANGES.filter((r) => r.value !== 'today');
+  if (current === '7d') return SEARCH_RANGES.filter((r) => r.value === 'month');
+  return SEARCH_RANGES.filter((r) => r.value === '7d');
 }
 
 /** 卡片 3：人员进出门查询（仅显式提交/切筛选/翻页触发 POST，不落本地存储，切号/身份未确认清空）。 */
@@ -631,7 +817,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
 
   const [inputValue, setInputValue] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
-  const [range, setRange] = useState<MenjinSearchRange>('today');
+  const [range, setRange] = useState<MenjinSearchRange>('7d');
   const [gateId, setGateId] = useState('');
   const [page, setPage] = useState(1);
   const [result, setResult] = useState<MenjinAccessSearchResult | null>(null);
@@ -639,6 +825,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [selectedObjectId, setSelectedObjectId] = useState('');
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const composingRef = useRef(false);
@@ -655,6 +842,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
     setErrorMessage(null);
     setLoading(false);
     setSelectedObjectId('');
+    setExpandedKey(null);
   }, []);
 
   useEffect(() => {
@@ -696,6 +884,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
     setErrorStatus(null);
     setErrorMessage(null);
     setSelectedObjectId('');
+    setExpandedKey(null);
 
     try {
       const data = await searchDeskMenjinAccess(
@@ -923,12 +1112,33 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
             ) : result?.status === 'ok' && result.items.length === 0 ? (
               <CardState
                 action={(
-                  <button className="wb-btn wb-btn-sm" onClick={resetSearchState} type="button">
-                    清空重置
-                  </button>
+                  <div className={styles.mjEmptyActions}>
+                    {emptyFallbackRanges(range).map((target) => (
+                      <button
+                        className="wb-btn wb-btn-sm"
+                        key={target.value}
+                        onClick={() => handleRangeChange(target.value)}
+                        type="button"
+                      >
+                        改查{target.label}
+                      </button>
+                    ))}
+                    {gateId !== '' ? (
+                      <button
+                        className="wb-btn wb-btn-sm"
+                        onClick={() => handleGateChange('')}
+                        type="button"
+                      >
+                        改查全部门岗
+                      </button>
+                    ) : null}
+                    <button className="wb-btn wb-btn-sm" onClick={resetSearchState} type="button">
+                      清空重置
+                    </button>
+                  </div>
                 )}
                 icon="search"
-                note={`当前范围：${rangeLabel(range)}${selectedGateName ? ` · ${selectedGateName}` : ''} · 可切换近7天或本月核对`}
+                note={`当前范围：${rangeLabel(range)}${selectedGateName ? ` · ${selectedGateName}` : ''}`}
                 text={`未找到「${submittedQuery}」的进出门记录`}
               />
             ) : result?.status === 'ok' ? (
@@ -960,6 +1170,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
 
                 <div className={styles.mjRecs}>
                   {visibleItems.map((item) => {
+                    const isExpanded = expandedKey === item.record_key;
                     const idMeta = [item.person_code, item.org_name].filter(Boolean).join(' · ');
                     const inLine = item.in_time || item.in_gate
                       ? `进 ${[formatAccessTime(item.in_time), item.in_gate].filter(Boolean).join(' · ')}`
@@ -967,35 +1178,104 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
                     const outLine = !item.staying && (item.out_time || item.out_gate)
                       ? `出 ${[formatAccessTime(item.out_time), item.out_gate].filter(Boolean).join(' · ')}`
                       : null;
+                    const durationText = formatDuration(item.duration_minutes);
+                    const vehicleTag = item.vehicle_type?.trim() || item.car_use_type?.trim() || null;
+                    const hasBadges = durationText !== null
+                      || item.bring_tools.length > 0
+                      || item.in_checked
+                      || item.out_checked
+                      || item.hand_checked
+                      || (item.person_num !== null && item.person_num > 1)
+                      || vehicleTag !== null;
+                    const guiderBrief = buildPairText(item.in_guider, item.out_guider);
                     const extraLine = [
-                      buildGuiderText(item),
+                      guiderBrief ? `带领：${guiderBrief}` : null,
                       item.remark?.trim() ? `备注：${item.remark.trim()}` : null,
                     ].filter(Boolean).join(' · ');
+                    const detailRows = isExpanded ? buildDetailRows(item) : [];
 
                     return (
-                      <div className={styles.mjRec} key={item.record_key}>
-                        <span
-                          className={item.staying ? `${styles.mjDir} ${styles.mjDirStaying}` : `${styles.mjDir} ${styles.mjDirOut}`}
+                      <div
+                        className={styles.mjRec}
+                        data-expanded={isExpanded ? 'true' : 'false'}
+                        key={item.record_key}
+                      >
+                        <button
+                          aria-expanded={isExpanded}
+                          className={styles.mjRecBtn}
+                          onClick={() => setExpandedKey((prev) => (prev === item.record_key ? null : item.record_key))}
+                          type="button"
                         >
-                          {item.staying ? '在监' : '已出'}
-                        </span>
-                        <div className={styles.mjRmain}>
-                          <div className={styles.mjRtop}>
-                            <b>{item.name}</b>
-                            {item.type_label ? <span className={styles.mjType}>{item.type_label}</span> : null}
-                            {item.staying ? <span className={styles.mjStayTag}>在监未出</span> : null}
-                            {idMeta ? <span className={`${styles.mjIdMeta} wb-num`} title={idMeta}>{idMeta}</span> : null}
-                          </div>
-                          {inLine || outLine ? (
-                            <div className={`${styles.mjRtimes} wb-num`}>
-                              {inLine ? <span className={styles.mjRtimeIn}>{inLine}</span> : null}
-                              {outLine ? <span className={styles.mjRtimeOut}>{outLine}</span> : null}
+                          <span
+                            className={item.staying ? `${styles.mjDir} ${styles.mjDirStaying}` : `${styles.mjDir} ${styles.mjDirOut}`}
+                          >
+                            {item.staying ? '在监' : '已出'}
+                          </span>
+                          <div className={styles.mjRmain}>
+                            <div className={styles.mjRtop}>
+                              <b>{item.name}</b>
+                              {item.type_label ? <span className={styles.mjType}>{item.type_label}</span> : null}
+                              {item.staying ? <span className={styles.mjStayTag}>在监未出</span> : null}
+                              {idMeta ? <span className={`${styles.mjIdMeta} wb-num`} title={idMeta}>{idMeta}</span> : null}
                             </div>
-                          ) : null}
-                          {extraLine ? (
-                            <div className={styles.mjRsub} title={extraLine}>{extraLine}</div>
-                          ) : null}
-                        </div>
+                            {inLine || outLine ? (
+                              <div className={`${styles.mjRtimes} wb-num`}>
+                                {inLine ? <span className={styles.mjRtimeIn}>{inLine}</span> : null}
+                                {outLine ? <span className={styles.mjRtimeOut}>{outLine}</span> : null}
+                              </div>
+                            ) : null}
+                            {hasBadges ? (
+                              <div className={styles.mjBadges}>
+                                {durationText !== null ? (
+                                  <span
+                                    className={`${item.staying ? styles.mjDurStaying : styles.mjDurOut} wb-num`}
+                                  >
+                                    {item.staying ? `已在监 ${durationText}` : `停留 ${durationText}`}
+                                  </span>
+                                ) : null}
+                                {item.bring_tools.length > 0 ? (
+                                  <span className={`${styles.mjBadge} ${styles.mjBadgeWarn} wb-num`}>
+                                    带物 {item.bring_tools.length}件
+                                  </span>
+                                ) : null}
+                                {item.in_checked || item.out_checked ? (
+                                  <span className={`${styles.mjBadge} ${styles.mjBadgeOk}`}>安检</span>
+                                ) : null}
+                                {item.hand_checked ? (
+                                  <span className={`${styles.mjBadge} ${styles.mjBadgeInfo}`}>人工复核</span>
+                                ) : null}
+                                {item.person_num !== null && item.person_num > 1 ? (
+                                  <span className={`${styles.mjBadge} wb-num`}>
+                                    团体 {item.person_num}人
+                                  </span>
+                                ) : null}
+                                {vehicleTag !== null ? (
+                                  <span className={styles.mjBadge}>{vehicleTag}</span>
+                                ) : null}
+                              </div>
+                            ) : null}
+                            {!isExpanded && extraLine ? (
+                              <div className={styles.mjRsub} title={extraLine}>{extraLine}</div>
+                            ) : null}
+                          </div>
+                          <Icon className={styles.mjRecChev} name="chevron" size={14} />
+                        </button>
+                        {isExpanded ? (
+                          <div className={styles.mjDetail}>
+                            {detailRows.length > 0 ? (
+                              <dl className={styles.mjDetailList}>
+                                {detailRows.map((row) => (
+                                  <div className={styles.mjDetailRow} key={row.label}>
+                                    <dt>{row.label}</dt>
+                                    <dd>{row.value}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            ) : (
+                              <p className={styles.mjDetailEmpty}>无更多核验扩展信息</p>
+                            )}
+                          </div>
+                        ) : null}
                       </div>
                     );
                   })}

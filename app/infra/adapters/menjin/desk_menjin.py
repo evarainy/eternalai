@@ -40,10 +40,12 @@ _LOG = logging.getLogger("uvicorn.error.desk_menjin")
 _CHINA_TZ = timezone(timedelta(hours=8))
 _IN_MENJIN_TRANSPORT = ContextVar("in_desk_menjin_transport", default=False)
 _VEHICLE_CODES = {"I", "O"}
+_ITEM_CODES = {"A", "T"}
 _SUBTOTAL_CODES = {"PW", "IO"}
 _CATEGORY_NAMES = {
-    "P": "民警", "W": "职工", "C": "罪犯", "E": "外来人员", "G": "团体",
-    "I": "内部车辆", "O": "外部车辆",
+    "P": "警察", "W": "职工", "C": "罪犯", "E": "外来人员",
+    "I": "内部车辆", "O": "外部车辆", "G": "团体", "F": "外协",
+    "J": "外聘", "H": "被管团体", "A": "外部物品", "T": "内部物品", "LD": "领导",
 }
 
 type _Json = dict[str, Any]
@@ -199,8 +201,12 @@ def _category_code(value: object) -> str:
     return _required_text(value).upper()
 
 
-def _group(code: str) -> Literal["person", "vehicle"]:
-    return "vehicle" if code in _VEHICLE_CODES else "person"
+def _group(code: str) -> Literal["person", "vehicle", "item"]:
+    if code in _VEHICLE_CODES:
+        return "vehicle"
+    if code in _ITEM_CODES:
+        return "item"
+    return "person"
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,22 +233,37 @@ def _count(rows: dict[str, _Category], code: str) -> int:
 
 
 def _person_total(rows: dict[str, _Category]) -> int:
-    return sum(row.count for code, row in rows.items()
-               if code not in _VEHICLE_CODES and code not in _SUBTOTAL_CODES)
+    return sum(
+        row.count for code, row in rows.items()
+        if code not in _VEHICLE_CODES and code not in _ITEM_CODES and code not in _SUBTOTAL_CODES
+    )
 
 
 def _vehicle_total(rows: dict[str, _Category]) -> int:
     return _count(rows, "IO") if "IO" in rows else _count(rows, "I") + _count(rows, "O")
 
 
+def _item_total(rows: dict[str, _Category]) -> int:
+    return sum(_count(rows, code) for code in _ITEM_CODES)
+
+
 def _parse_gates(value: object, synced_at: str) -> MenjinGatesResult:
-    return MenjinGatesResult(
-        status="ok", synced_at=synced_at,
-        items=[MenjinGateItem(
+    items = []
+    for row in _rows(value):
+        app_types_value = row.get("gatesentryapptypes")
+        app_types = app_types_value if isinstance(app_types_value, list) else []
+        first_app_type = app_types[0] if app_types else None
+        items.append(MenjinGateItem(
             id=_required_text(row.get("id")), name=_required_text(row.get("name")),
             status=_text(row.get("status")) or "",
-        ) for row in _rows(value)],
-    )
+            is_primary=bool(app_types),
+            app_type_name=(
+                _text(first_app_type.get("apptypename"))
+                if isinstance(first_app_type, dict) else None
+            ),
+        ))
+    items.sort(key=lambda item: not item.is_primary)
+    return MenjinGatesResult(status="ok", synced_at=synced_at, items=items)
 
 
 def _parse_stats(
@@ -272,21 +293,30 @@ def _parse_stats(
         vehicle_in_total=_vehicle_total(entries),
         vehicle_out_total=_vehicle_total(exits),
         vehicle_in_prison_total=_vehicle_total(detention),
+        inmate_in_prison=_count(detention, "C"),
+        item_in_total=_item_total(entries),
+        item_out_total=_item_total(exits),
+        item_in_prison_total=_item_total(detention),
     )
 
 
 def _parse_in_prison(value: object, synced_at: str, gate_id: str | None) -> MenjinInPrisonResult:
     rows = _categories(value)
     person_total = _person_total(rows)
+    inmate_total = _count(rows, "C")
+    staff_and_visitor_total = person_total - inmate_total
     internal_person_total = (
         _count(rows, "PW") if "PW" in rows else _count(rows, "P") + _count(rows, "W")
     )
     return MenjinInPrisonResult(
         status="ok", gate_id=gate_id, synced_at=synced_at,
-        person_total=person_total, internal_person_total=internal_person_total,
-        external_person_total=max(0, person_total - internal_person_total),
+        person_total=person_total, staff_and_visitor_total=staff_and_visitor_total,
+        internal_person_total=internal_person_total,
+        external_person_total=max(0, staff_and_visitor_total - internal_person_total),
+        inmate_total=inmate_total,
         vehicle_total=_vehicle_total(rows),
         internal_vehicle_total=_count(rows, "I"), external_vehicle_total=_count(rows, "O"),
+        item_total=_item_total(rows),
         categories=[
             MenjinInPrisonCategoryItem(
                 code=code,
@@ -298,10 +328,99 @@ def _parse_in_prison(value: object, synced_at: str, gate_id: str | None) -> Menj
     )
 
 
+def _duration_minutes(
+    in_time: str | None, out_time: str | None, *, staying: bool, now: datetime,
+) -> int | None:
+    if in_time is None:
+        return None
+    try:
+        start = datetime.strptime(in_time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=_CHINA_TZ)
+        if staying:
+            end = now
+        elif out_time is not None:
+            end = datetime.strptime(out_time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=_CHINA_TZ)
+        else:
+            return None
+    except ValueError:
+        return None
+    elapsed = end - start
+    return elapsed // timedelta(minutes=1) if elapsed >= timedelta(0) else None
+
+
+def _approvers(row: _Json, direction: str) -> list[str]:
+    return list(dict.fromkeys(
+        name for index in range(1, 6)
+        if (name := _text(row.get(f"{direction}approvepersonname{index}"))) is not None
+    ))
+
+
+def _detail_code(value: object) -> str | None:
+    if isinstance(value, (int, float)):
+        value = str(value)
+    text = _text(value)
+    return text[:40] if text is not None else None
+
+
+def _checked(value: object) -> bool:
+    return (
+        value is True
+        or (type(value) is int and value == 1)
+        or (isinstance(value, str) and value in {"1", "Y", "TRUE"})
+    )
+
+
+def _tool_name(value: object) -> str | None:
+    name = _text(value)
+    if name is None:
+        return None
+    normalized = name.casefold()
+    if "://" in normalized or normalized.startswith(
+        ("/", "./", "../", "www.", "data:", "blob:", "file:", "mailto:", "tel:")
+    ):
+        return None
+    path = normalized.partition("?")[0].partition("#")[0]
+    if path.endswith((
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".ico",
+        ".tif", ".tiff", ".avif", ".heic", ".heif", ".apng",
+    )):
+        return None
+    return name
+
+
+def _bring_tools(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    names: dict[str, None] = {}
+    for item in value:
+        if isinstance(item, dict):
+            name = next(
+                (text for key in ("name", "toolname", "goodsname", "title")
+                 if (text := _tool_name(item.get(key))) is not None),
+                None,
+            )
+        else:
+            name = _tool_name(item)
+        if name is not None:
+            names[name[:40]] = None
+            if len(names) == 10:
+                break
+    return list(names)
+
+
+def _person_num(value: object) -> int | None:
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError:
+            return None
+    return value if type(value) is int and value > 0 else None
+
+
 def _parse_search(value: object, synced_at: str, *, query_name: str) -> MenjinAccessSearchResult:
     payload = _object(value)
     records: dict[str, MenjinAccessRecordItem] = {}
     needle = query_name.casefold()
+    now = datetime.now(_CHINA_TZ)
     for row in _rows(payload.get("list")):
         object_id = _required_text(row.get("id"))
         person_name = _required_text(row.get("name"))
@@ -311,6 +430,7 @@ def _parse_search(value: object, synced_at: str, *, query_name: str) -> MenjinAc
         out_record_fk = _text(row.get("outverifyrecordfk"))
         in_time = _text(row.get("inverifytime"))
         out_time = _text(row.get("outverifytime"))
+        staying = not out_time and not out_record_fk
         key = "|".join((in_record_fk or "", out_record_fk or "", object_id, in_time or ""))
         if key in records:
             continue
@@ -320,6 +440,10 @@ def _parse_search(value: object, synced_at: str, *, query_name: str) -> MenjinAc
             _text(row.get("inremark")) or _text(row.get("outremark"))
             or (_text(voucher.get("note")) if isinstance(voucher, dict) else None)
         )
+        leave_ways = dict.fromkeys(
+            text for key_name in ("leaveway", "leavewayother")
+            if (text := _text(row.get(key_name))) is not None
+        )
         records[key] = MenjinAccessRecordItem(
             record_key=key, object_id=object_id, name=person_name,
             type_code=code, type_label=_CATEGORY_NAMES.get(code, code),
@@ -327,9 +451,30 @@ def _parse_search(value: object, synced_at: str, *, query_name: str) -> MenjinAc
             org_name=_text(row.get("ouname")) or _text(row.get("unit")),
             in_time=in_time, in_gate=_text(row.get("sygatesentryname")),
             out_time=out_time, out_gate=_text(row.get("outsygatesentryname")),
-            staying=not out_time and not out_record_fk,
+            staying=staying,
             in_guider=_text(row.get("inguidername")), out_guider=_text(row.get("outguidername")),
             remark=remark[:120] if remark else None,
+            duration_minutes=_duration_minutes(in_time, out_time, staying=staying, now=now),
+            in_verifier=_text(row.get("inverifypersonname")),
+            out_verifier=_text(row.get("outverifypersonname")),
+            in_approvers=_approvers(row, "in"),
+            out_approvers=_approvers(row, "out"),
+            leave_way=" · ".join(leave_ways)[:60] or None,
+            voucher_type=_detail_code(row.get("vouchertype")),
+            approve_status=_detail_code(row.get("approveStatus")),
+            in_checked=_checked(row.get("ischeck")),
+            out_checked=_checked(row.get("outischeck")),
+            hand_checked=(
+                _checked(row.get("handcheckflag")) or _checked(row.get("outhandcheckflag"))
+            ),
+            bring_tools=_bring_tools(row.get("bringtoollist")),
+            bring_tool_person=(
+                _text(row.get("bringtoolpersonname")) or _text(row.get("outbringtoolpersonname"))
+            ),
+            person_num=_person_num(row.get("personnum")),
+            driver_name=_text(row.get("driver")),
+            vehicle_type=_text(row.get("vehicletype")),
+            car_use_type=_text(row.get("carusetype")),
         )
     return MenjinAccessSearchResult(
         status="ok", synced_at=synced_at,

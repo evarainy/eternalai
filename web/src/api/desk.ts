@@ -260,6 +260,8 @@ export interface MenjinGateItem {
   id: string;
   name: string;
   status: string;
+  is_primary: boolean;
+  app_type_name: string | null;
 }
 
 export interface MenjinGatesResult {
@@ -272,7 +274,7 @@ export interface MenjinGatesResult {
 export interface MenjinCategoryFlowItem {
   code: string;
   name: string;
-  group: 'person' | 'vehicle';
+  group: 'person' | 'vehicle' | 'item';
   in_count: number;
   out_count: number;
   in_prison: number;
@@ -286,9 +288,13 @@ export interface MenjinStatsResult {
   person_in_total: number;
   person_out_total: number;
   person_in_prison_total: number;
+  inmate_in_prison: number;
   vehicle_in_total: number;
   vehicle_out_total: number;
   vehicle_in_prison_total: number;
+  item_in_total: number;
+  item_out_total: number;
+  item_in_prison_total: number;
   categories: MenjinCategoryFlowItem[];
   synced_at: string | null;
   message: string | null;
@@ -297,7 +303,7 @@ export interface MenjinStatsResult {
 export interface MenjinInPrisonCategoryItem {
   code: string;
   name: string;
-  group: 'person' | 'vehicle';
+  group: 'person' | 'vehicle' | 'item';
   total: number;
   is_alarm: boolean;
 }
@@ -306,11 +312,14 @@ export interface MenjinInPrisonResult {
   status: DeskMenjinStatus;
   gate_id: string | null;
   person_total: number;
+  staff_and_visitor_total: number;
   internal_person_total: number;
   external_person_total: number;
+  inmate_total: number;
   vehicle_total: number;
   internal_vehicle_total: number;
   external_vehicle_total: number;
+  item_total: number;
   categories: MenjinInPrisonCategoryItem[];
   synced_at: string | null;
   message: string | null;
@@ -329,8 +338,25 @@ export interface MenjinAccessRecordItem {
   out_time: string | null;
   out_gate: string | null;
   staying: boolean;
+  duration_minutes: number | null;
   in_guider: string | null;
   out_guider: string | null;
+  in_verifier: string | null;
+  out_verifier: string | null;
+  in_approvers: string[];
+  out_approvers: string[];
+  leave_way: string | null;
+  voucher_type: string | null;
+  approve_status: string | null;
+  in_checked: boolean;
+  out_checked: boolean;
+  hand_checked: boolean;
+  bring_tools: string[];
+  bring_tool_person: string | null;
+  person_num: number | null;
+  driver_name: string | null;
+  vehicle_type: string | null;
+  car_use_type: string | null;
   remark: string | null;
 }
 
