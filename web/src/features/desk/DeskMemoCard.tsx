@@ -385,6 +385,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
 
     const doneIds = new Set(doneItems.map((item) => item.id));
     if (editingId !== null && doneIds.has(editingId)) {
+      if (isCurrentEditOverLimit()) return;
       cancelEdit();
     }
 
@@ -396,9 +397,10 @@ export function MemoCard({ onAsk, size }: CardProps) {
       return next;
     });
     await beginWrite(reqGen);
-    updateCache(reqGen, (list) => list.filter((it) => !doneIds.has(it.id)));
 
     try {
+      if (useAuthStore.getState().generation !== reqGen) return;
+      updateCache(reqGen, (list) => list.filter((it) => !doneIds.has(it.id)));
       const results = await Promise.allSettled(
         doneItems.map((item) => deleteDeskMemo(item.id)),
       );
@@ -469,6 +471,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
                   aria-pressed={active}
                   className={styles.memoTagPreset}
                   data-on={active ? 'true' : 'false'}
+                  disabled={creating}
                   key={preset}
                   onClick={() => {
                     setDraftTag(active ? '' : preset);
@@ -506,6 +509,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
             <button
               aria-label="清空标签"
               className={styles.memoTagClear}
+              disabled={creating}
               onClick={() => setDraftTag('')}
               title="清空标签"
               type="button"
@@ -549,14 +553,10 @@ export function MemoCard({ onAsk, size }: CardProps) {
           {doneCount > 0 ? (
             <button
               className={styles.memoClearBtn}
-              disabled={clearingDone || saving}
+              disabled={saving}
               onClick={() => { void handleClearDone(); }}
               onMouseDown={(event) => {
-                if (
-                  event.button === 0
-                  && editingId !== null
-                  && items?.some((it) => it.id === editingId && it.done)
-                ) {
+                if (event.button === 0 && editingId !== null) {
                   event.preventDefault();
                 }
               }}

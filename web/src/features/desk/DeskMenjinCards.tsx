@@ -71,9 +71,6 @@ function rangeLabel(range: MenjinSearchRange): string {
 
 function formatLocalDateTime(y: number, m: number, d: number, hm: string): string {
   const now = new Date();
-  if (y === now.getFullYear() && m === now.getMonth() + 1 && d === now.getDate()) {
-    return hm;
-  }
   if (y === now.getFullYear()) {
     return `${m}月${d}日 ${hm}`;
   }
@@ -399,7 +396,7 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                       <div className={styles.mjKpi3}>
                         <div
                           className={`${styles.mjKbox} ${styles.mjKboxIn}`}
-                          title={`${periodText}进门合计 ${fmtNum(totalIn)}：人员 ${fmtNum(data.person_in_total)} · 车辆 ${fmtNum(data.vehicle_in_total)}${data.item_in_total > 0 ? ` · 物品 ${fmtNum(data.item_in_total)}` : ''}`}
+                          title={`${periodText}进门人车合计 ${fmtNum(totalIn)}：人员 ${fmtNum(data.person_in_total)} · 车辆 ${fmtNum(data.vehicle_in_total)}${data.item_in_total > 0 ? `；物品 ${fmtNum(data.item_in_total)} 件（单列）` : ''}`}
                         >
                           <small>{periodText}进门</small>
                           <b className="wb-num">{fmtNum(totalIn)}</b>
@@ -409,7 +406,7 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                         </div>
                         <div
                           className={styles.mjKbox}
-                          title={`${periodText}出门合计 ${fmtNum(totalOut)}：人员 ${fmtNum(data.person_out_total)} · 车辆 ${fmtNum(data.vehicle_out_total)}${data.item_out_total > 0 ? ` · 物品 ${fmtNum(data.item_out_total)}` : ''}`}
+                          title={`${periodText}出门人车合计 ${fmtNum(totalOut)}：人员 ${fmtNum(data.person_out_total)} · 车辆 ${fmtNum(data.vehicle_out_total)}${data.item_out_total > 0 ? `；物品 ${fmtNum(data.item_out_total)} 件（单列）` : ''}`}
                         >
                           <small>{periodText}出门</small>
                           <b className="wb-num">{fmtNum(totalOut)}</b>
@@ -554,10 +551,7 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                   const nonInmatePersons = personCategories.filter((c) => c.code !== 'C');
                   const inmatePersons = personCategories.filter((c) => c.code === 'C');
                   const orderedPersons = [...nonInmatePersons, ...inmatePersons];
-                  const nonZeroNonInmate = nonInmatePersons.filter((c) => c.total > 0);
-                  const nonZeroInmate = inmatePersons.filter((c) => c.total > 0);
-                  const stripItems = nonZeroNonInmate.length > 0 ? nonZeroNonInmate : nonZeroInmate;
-                  const stripIsFallbackInmate = nonZeroNonInmate.length === 0 && nonZeroInmate.length > 0;
+                  const stripItems = nonInmatePersons.filter((c) => c.total > 0);
                   const stripBase = stripItems.reduce((sum, c) => sum + c.total, 0);
 
                   const zeroPerson = orderedPersons.filter((c) => c.total === 0);
@@ -612,7 +606,7 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                       </div>
 
                       <div
-                        aria-label={stripIsFallbackInmate ? '门禁在监罪犯构成占比' : '在监通行人员构成占比（不含罪犯）'}
+                        aria-label="在监通行人员构成占比（不含罪犯）"
                         className={styles.v8Strip}
                       >
                         {stripBase > 0 ? stripItems.map((c) => {
@@ -622,7 +616,7 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                               className={styles.mjStripSeg}
                               key={c.code}
                               style={{ width: `${pct}%`, background: categoryColor(c.code) }}
-                              title={`${c.name} ${fmtNum(c.total)} 人（占${stripIsFallbackInmate ? '门禁在监罪犯' : '非罪犯在监人员'} ${pct}%）`}
+                              title={`${c.name} ${fmtNum(c.total)} 人（占非罪犯在监人员 ${pct}%）`}
                             />
                           );
                         }) : null}
@@ -748,23 +742,15 @@ function buildPairText(inRaw: string | null, outRaw: string | null): string | nu
   return null;
 }
 
-function buildListPairText(inArr: readonly string[], outArr: readonly string[]): string | null {
-  const inText = inArr.map((s) => s.trim()).filter(Boolean).join('、');
-  const outText = outArr.map((s) => s.trim()).filter(Boolean).join('、');
-  if (inText && outText) {
-    return inText === outText ? inText : `进 ${inText} / 出 ${outText}`;
-  }
-  if (inText) return `进 ${inText}`;
-  if (outText) return `出 ${outText}`;
-  return null;
-}
-
 function buildDetailRows(item: MenjinAccessRecordItem): Array<{ label: string; value: string }> {
   const rows: Array<{ label: string; value: string }> = [];
   const verifier = buildPairText(item.in_verifier, item.out_verifier);
   if (verifier) rows.push({ label: '核验人', value: verifier });
 
-  const approvers = buildListPairText(item.in_approvers, item.out_approvers);
+  const approvers = buildPairText(
+    item.in_approvers.map((s) => s.trim()).filter(Boolean).join('、') || null,
+    item.out_approvers.map((s) => s.trim()).filter(Boolean).join('、') || null,
+  );
   if (approvers) rows.push({ label: '审批人', value: approvers });
 
   const guider = buildPairText(item.in_guider, item.out_guider);
@@ -830,7 +816,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
   const abortRef = useRef<AbortController | null>(null);
   const composingRef = useRef(false);
 
-  const resetSearchState = useCallback(() => {
+  const resetSearchState = useCallback((resetFilters = false) => {
     abortRef.current?.abort();
     abortRef.current = null;
     composingRef.current = false;
@@ -843,16 +829,20 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
     setLoading(false);
     setSelectedObjectId('');
     setExpandedKey(null);
+    if (resetFilters) {
+      setRange('7d');
+      setGateId('');
+    }
   }, []);
 
   useEffect(() => {
     if (unconfirmed) {
-      resetSearchState();
+      resetSearchState(true);
     }
   }, [unconfirmed, resetSearchState]);
 
   useEffect(() => {
-    resetSearchState();
+    resetSearchState(true);
   }, [generation, resetSearchState]);
 
   useEffect(() => () => { abortRef.current?.abort(); }, []);
@@ -1050,7 +1040,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
                 <button
                   aria-label="清空查询"
                   className={styles.mjClr}
-                  onClick={resetSearchState}
+                  onClick={() => resetSearchState(false)}
                   title="清空"
                   type="button"
                 >
@@ -1132,7 +1122,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
                         改查全部门岗
                       </button>
                     ) : null}
-                    <button className="wb-btn wb-btn-sm" onClick={resetSearchState} type="button">
+                    <button className="wb-btn wb-btn-sm" onClick={() => resetSearchState(true)} type="button">
                       清空重置
                     </button>
                   </div>
@@ -1234,8 +1224,8 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
                                   </span>
                                 ) : null}
                                 {item.bring_tools.length > 0 ? (
-                                  <span className={`${styles.mjBadge} ${styles.mjBadgeWarn} wb-num`}>
-                                    带物 {item.bring_tools.length}件
+                                  <span className={`${styles.mjBadge} ${styles.mjBadgeWarn}`}>
+                                    携带物品
                                   </span>
                                 ) : null}
                                 {item.in_checked || item.out_checked ? (

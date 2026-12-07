@@ -232,11 +232,23 @@ def _count(rows: dict[str, _Category], code: str) -> int:
     return row.count if row else 0
 
 
-def _person_total(rows: dict[str, _Category]) -> int:
+def _internal_person_total(rows: dict[str, _Category]) -> int:
+    return _count(rows, "PW") if "PW" in rows else _count(rows, "P") + _count(rows, "W")
+
+
+def _external_person_total(rows: dict[str, _Category]) -> int:
     return sum(
         row.count for code, row in rows.items()
-        if code not in _VEHICLE_CODES and code not in _ITEM_CODES and code not in _SUBTOTAL_CODES
+        if _group(code) == "person" and code not in _SUBTOTAL_CODES and code not in {"P", "W", "C"}
     )
+
+
+def _staff_and_visitor_total(rows: dict[str, _Category]) -> int:
+    return _internal_person_total(rows) + _external_person_total(rows)
+
+
+def _person_total(rows: dict[str, _Category]) -> int:
+    return _staff_and_visitor_total(rows) + _count(rows, "C")
 
 
 def _vehicle_total(rows: dict[str, _Category]) -> int:
@@ -302,17 +314,16 @@ def _parse_stats(
 
 def _parse_in_prison(value: object, synced_at: str, gate_id: str | None) -> MenjinInPrisonResult:
     rows = _categories(value)
-    person_total = _person_total(rows)
+    internal_person_total = _internal_person_total(rows)
+    external_person_total = _external_person_total(rows)
+    staff_and_visitor_total = internal_person_total + external_person_total
     inmate_total = _count(rows, "C")
-    staff_and_visitor_total = person_total - inmate_total
-    internal_person_total = (
-        _count(rows, "PW") if "PW" in rows else _count(rows, "P") + _count(rows, "W")
-    )
     return MenjinInPrisonResult(
         status="ok", gate_id=gate_id, synced_at=synced_at,
-        person_total=person_total, staff_and_visitor_total=staff_and_visitor_total,
+        person_total=staff_and_visitor_total + inmate_total,
+        staff_and_visitor_total=staff_and_visitor_total,
         internal_person_total=internal_person_total,
-        external_person_total=max(0, staff_and_visitor_total - internal_person_total),
+        external_person_total=external_person_total,
         inmate_total=inmate_total,
         vehicle_total=_vehicle_total(rows),
         internal_vehicle_total=_count(rows, "I"), external_vehicle_total=_count(rows, "O"),
@@ -328,20 +339,36 @@ def _parse_in_prison(value: object, synced_at: str, gate_id: str | None) -> Menj
     )
 
 
+def _parse_timestamp(raw: str) -> datetime | None:
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=_CHINA_TZ)
+    return parsed.astimezone(_CHINA_TZ)
+
+
 def _duration_minutes(
     in_time: str | None, out_time: str | None, *, staying: bool, now: datetime,
 ) -> int | None:
     if in_time is None:
         return None
-    try:
-        start = datetime.strptime(in_time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=_CHINA_TZ)
-        if staying:
-            end = now
-        elif out_time is not None:
-            end = datetime.strptime(out_time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=_CHINA_TZ)
-        else:
-            return None
-    except ValueError:
+    start = _parse_timestamp(in_time)
+    if start is None:
+        return None
+    if staying:
+        end: datetime | None = now
+    elif out_time is not None:
+        end = _parse_timestamp(out_time)
+    else:
+        return None
+    if end is None:
         return None
     elapsed = end - start
     return elapsed // timedelta(minutes=1) if elapsed >= timedelta(0) else None
