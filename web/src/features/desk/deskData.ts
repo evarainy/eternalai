@@ -40,7 +40,7 @@ export interface OldNotificationsSnapshot {
 export function useDeskQuery<T>(
   name: string | readonly unknown[],
   queryFn: (context: { signal: AbortSignal }) => Promise<T>,
-  options?: { enabled?: boolean; retry?: boolean | number },
+  options?: { enabled?: boolean; retry?: boolean | number; refetchOnWindowFocus?: boolean },
 ) {
   const generation = useAuthStore((state) => state.generation);
   const unconfirmed = useIdentityUnconfirmed();
@@ -52,6 +52,9 @@ export function useDeskQuery<T>(
     staleTime: STALE_TIME_MS,
     enabled,
     ...(options?.retry !== undefined ? { retry: options.retry } : {}),
+    ...(options?.refetchOnWindowFocus !== undefined
+      ? { refetchOnWindowFocus: options.refetchOnWindowFocus }
+      : {}),
   });
 }
 
@@ -119,11 +122,11 @@ export function deskMemosQueryKey(generation: number) {
   return ['desk', generation, 'memos'] as const;
 }
 
-/** 案头备忘录（服务端持久化，按登录代次隔离）。 */
+/** 案头备忘录（服务端持久化，按登录代次隔离，切回标签页不抢跑重取）。 */
 export function useDeskMemos(enabled = true) {
   return useDeskQuery(
     'memos',
     ({ signal }) => listDeskMemos(signal),
-    { enabled, retry: false },
+    { enabled, retry: false, refetchOnWindowFocus: false },
   );
 }

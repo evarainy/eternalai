@@ -100,7 +100,7 @@ class _DeskMemoRoute(APIRoute):
                 raise HTTPException(status_code=422, detail="备忘录请求无效。") from None
             except DeskMemoStoreError as exc:
                 _MEMO_LOG.warning(
-                    "desk_memos op=%s result=unavailable error=%s", self.name, type(exc).__name__,
+                    "desk_memos op=%s result=unavailable error=%s", self.name, exc,
                 )
                 raise HTTPException(
                     status_code=503,

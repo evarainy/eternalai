@@ -483,6 +483,8 @@ services/decision/*
 !app/api/v1/user_preferences.py
 !app/ports/user_preferences.py
 !app/infra/persistence/user_preferences.py
+!app/ports/desk_memos.py
+!app/infra/persistence/desk_memos.py
 
 # System entry APIs and the optional OA bridge runtime: exact source files only.
 !app/api/v1/system_entry.py

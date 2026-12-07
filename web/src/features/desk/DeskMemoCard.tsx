@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, MouseEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import message from 'antd/es/message';
 import {
@@ -7,7 +7,7 @@ import {
   deleteDeskMemo,
   updateDeskMemo,
 } from '../../api/desk';
-import type { DeskMemoItem, DeskMemoListResult } from '../../api/desk';
+import type { DeskMemoItem, DeskMemoListResult, DeskMemoUpdateInput } from '../../api/desk';
 import { ApiError } from '../../api/mutator';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { Icon } from '../../shared/ui/Icon';
@@ -17,10 +17,15 @@ import { DeskCard, QueryBody } from './deskCardPrimitives';
 import type { CardProps } from './deskCardPrimitives';
 import styles from './Desk.module.css';
 
+/** 与后端及数据库一致：按 Unicode 码点计数，最多 500 字。 */
 const MEMO_MAX_LENGTH = 500;
 
 function isImeComposing(event: KeyboardEvent): boolean {
   return event.nativeEvent.isComposing || event.keyCode === 229;
+}
+
+function codePointLength(text: string): number {
+  return Array.from(text).length;
 }
 
 function buildMemoAsk(items: readonly DeskMemoItem[] | undefined): string {
@@ -57,23 +62,13 @@ export function MemoCard({ onAsk, size }: CardProps) {
 
   const [draft, setDraft] = useState('');
   const [creating, setCreating] = useState(false);
-  const [pendingWrites, setPendingWrites] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingValue, setEditingValue] = useState('');
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const editRef = useRef<HTMLTextAreaElement | null>(null);
-  const editActionRef = useRef<'idle' | 'cancelled' | 'submitted'>('idle');
-
-  useEffect(() => {
-    setDraft('');
-    setCreating(false);
-    setPendingWrites(0);
-    setEditingId(null);
-    setEditingValue('');
-    setBusyIds(new Set());
-    editActionRef.current = 'idle';
-  }, [generation]);
+  const editHandledRef = useRef(false);
+  const inFlightWritesRef = useRef(0);
 
   useEffect(() => {
     if (editingId === null) return;
@@ -103,6 +98,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
   }, [items]);
 
   const ask = useMemo(() => buildMemoAsk(items), [items]);
+  const saving = creating || busyIds.size > 0;
 
   const markBusy = (id: string, busy: boolean) => {
     setBusyIds((prev) => {
@@ -123,16 +119,34 @@ export function MemoCard({ onAsk, size }: CardProps) {
     );
   };
 
+  const beginWrite = async (reqGen: number) => {
+    inFlightWritesRef.current += 1;
+    await queryClient.cancelQueries({ queryKey: deskMemosQueryKey(reqGen) });
+  };
+
+  const finishWrite = (reqGen: number, shouldSync: boolean) => {
+    inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1);
+    if (shouldSync && inFlightWritesRef.current === 0 && useAuthStore.getState().generation === reqGen) {
+      void queryClient.invalidateQueries({ queryKey: deskMemosQueryKey(reqGen) });
+    }
+  };
+
   const handleCreate = async () => {
     if (unconfirmed || creating || query.data === undefined) return;
     const content = draft.trim();
     if (!content) return;
+    if (codePointLength(content) > MEMO_MAX_LENGTH) {
+      void message.warning(`备忘内容最多 ${MEMO_MAX_LENGTH} 字`);
+      return;
+    }
     const reqGen = generation;
     setCreating(true);
-    setPendingWrites((count) => count + 1);
+    let succeeded = false;
+    await beginWrite(reqGen);
     try {
       const created = await createDeskMemo({ content });
       if (useAuthStore.getState().generation !== reqGen) return;
+      succeeded = true;
       updateCache(reqGen, (list) => [created, ...list.filter((it) => it.id !== created.id)]);
       setDraft('');
     } catch (err) {
@@ -142,99 +156,99 @@ export function MemoCard({ onAsk, size }: CardProps) {
     } finally {
       if (useAuthStore.getState().generation === reqGen) {
         setCreating(false);
-        setPendingWrites((count) => Math.max(0, count - 1));
       }
+      finishWrite(reqGen, succeeded);
     }
   };
 
-  const handleToggleDone = async (item: DeskMemoItem) => {
+  const patchMemo = async (
+    item: DeskMemoItem,
+    patch: DeskMemoUpdateInput,
+    errorFallback: string,
+  ) => {
     if (unconfirmed || busyIds.has(item.id)) return;
     const reqGen = generation;
-    const previousDone = item.done;
-    const nextDone = !previousDone;
+    const rollback: Partial<DeskMemoItem> = {};
+    if (patch.content !== undefined) rollback.content = item.content;
+    if (patch.done !== undefined) rollback.done = item.done;
+
     markBusy(item.id, true);
-    setPendingWrites((count) => count + 1);
+    let shouldSync = false;
+    await beginWrite(reqGen);
     updateCache(reqGen, (list) =>
-      list.map((it) => (it.id === item.id ? { ...it, done: nextDone } : it)),
+      list.map((it) => (it.id === item.id ? { ...it, ...patch } : it)),
     );
     try {
-      const updated = await updateDeskMemo(item.id, { done: nextDone });
+      const updated = await updateDeskMemo(item.id, patch);
       if (useAuthStore.getState().generation !== reqGen) return;
+      shouldSync = true;
       updateCache(reqGen, (list) =>
         list.map((it) => (it.id === updated.id ? updated : it)),
       );
     } catch (err) {
       if (useAuthStore.getState().generation !== reqGen) return;
       if (err instanceof ApiError && err.code === 'desk_memo_not_found') {
+        shouldSync = true;
         updateCache(reqGen, (list) => list.filter((it) => it.id !== item.id));
-        void queryClient.invalidateQueries({ queryKey: deskMemosQueryKey(reqGen) });
       } else {
         updateCache(reqGen, (list) =>
-          list.map((it) => (it.id === item.id ? { ...it, done: previousDone } : it)),
+          list.map((it) => (it.id === item.id ? { ...it, ...rollback } : it)),
         );
       }
-      const text = memoErrorText(err, '更新备忘状态失败，请稍后重试');
+      const text = memoErrorText(err, errorFallback);
       if (text !== null) void message.error(text);
     } finally {
       if (useAuthStore.getState().generation === reqGen) {
         markBusy(item.id, false);
-        setPendingWrites((count) => Math.max(0, count - 1));
       }
+      finishWrite(reqGen, shouldSync);
     }
   };
 
   const startEdit = (item: DeskMemoItem) => {
     if (unconfirmed || busyIds.has(item.id)) return;
-    editActionRef.current = 'idle';
+    editHandledRef.current = false;
     setEditingId(item.id);
     setEditingValue(item.content);
   };
 
   const cancelEdit = () => {
-    editActionRef.current = 'cancelled';
+    editHandledRef.current = true;
     setEditingId(null);
     setEditingValue('');
   };
 
   const commitEdit = async (item: DeskMemoItem, rawValue: string) => {
-    if (editActionRef.current !== 'idle') return;
-    editActionRef.current = 'submitted';
+    if (editHandledRef.current) return;
+    const nextContent = rawValue.trim();
+    if (codePointLength(nextContent) > MEMO_MAX_LENGTH) {
+      void message.warning(`备忘内容最多 ${MEMO_MAX_LENGTH} 字`);
+      return;
+    }
+    editHandledRef.current = true;
     setEditingId(null);
     setEditingValue('');
-    const nextContent = rawValue.trim();
     if (!nextContent || nextContent === item.content) return;
+    await patchMemo(item, { content: nextContent }, '保存备忘修改失败，请稍后重试');
+  };
+
+  const handleToggleDone = async (item: DeskMemoItem) => {
     if (unconfirmed || busyIds.has(item.id)) return;
-    const reqGen = generation;
-    const previousContent = item.content;
-    markBusy(item.id, true);
-    setPendingWrites((count) => count + 1);
-    updateCache(reqGen, (list) =>
-      list.map((it) => (it.id === item.id ? { ...it, content: nextContent } : it)),
-    );
-    try {
-      const updated = await updateDeskMemo(item.id, { content: nextContent });
-      if (useAuthStore.getState().generation !== reqGen) return;
-      updateCache(reqGen, (list) =>
-        list.map((it) => (it.id === updated.id ? updated : it)),
-      );
-    } catch (err) {
-      if (useAuthStore.getState().generation !== reqGen) return;
-      if (err instanceof ApiError && err.code === 'desk_memo_not_found') {
-        updateCache(reqGen, (list) => list.filter((it) => it.id !== item.id));
-        void queryClient.invalidateQueries({ queryKey: deskMemosQueryKey(reqGen) });
-      } else {
-        updateCache(reqGen, (list) =>
-          list.map((it) => (it.id === item.id ? { ...it, content: previousContent } : it)),
-        );
+    const patch: DeskMemoUpdateInput = { done: !item.done };
+    if (editingId === item.id) {
+      const nextContent = editingValue.trim();
+      if (codePointLength(nextContent) > MEMO_MAX_LENGTH) {
+        void message.warning(`备忘内容最多 ${MEMO_MAX_LENGTH} 字`);
+        return;
       }
-      const text = memoErrorText(err, '保存备忘修改失败，请稍后重试');
-      if (text !== null) void message.error(text);
-    } finally {
-      if (useAuthStore.getState().generation === reqGen) {
-        markBusy(item.id, false);
-        setPendingWrites((count) => Math.max(0, count - 1));
+      editHandledRef.current = true;
+      setEditingId(null);
+      setEditingValue('');
+      if (nextContent && nextContent !== item.content) {
+        patch.content = nextContent;
       }
     }
+    await patchMemo(item, patch, '更新备忘状态失败，请稍后重试');
   };
 
   const handleDelete = async (item: DeskMemoItem, index: number) => {
@@ -244,14 +258,17 @@ export function MemoCard({ onAsk, size }: CardProps) {
     }
     const reqGen = generation;
     markBusy(item.id, true);
-    setPendingWrites((count) => count + 1);
+    let shouldSync = false;
+    await beginWrite(reqGen);
     updateCache(reqGen, (list) => list.filter((it) => it.id !== item.id));
     try {
       await deleteDeskMemo(item.id);
+      if (useAuthStore.getState().generation !== reqGen) return;
+      shouldSync = true;
     } catch (err) {
       if (useAuthStore.getState().generation !== reqGen) return;
       if (err instanceof ApiError && err.code === 'desk_memo_not_found') {
-        void queryClient.invalidateQueries({ queryKey: deskMemosQueryKey(reqGen) });
+        shouldSync = true;
       } else {
         updateCache(reqGen, (list) => {
           if (list.some((it) => it.id === item.id)) return list;
@@ -265,8 +282,14 @@ export function MemoCard({ onAsk, size }: CardProps) {
     } finally {
       if (useAuthStore.getState().generation === reqGen) {
         markBusy(item.id, false);
-        setPendingWrites((count) => Math.max(0, count - 1));
       }
+      finishWrite(reqGen, shouldSync);
+    }
+  };
+
+  const preventEditBlur = (itemId: string) => (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.button === 0 && editingId === itemId) {
+      event.preventDefault();
     }
   };
 
@@ -277,7 +300,6 @@ export function MemoCard({ onAsk, size }: CardProps) {
         aria-busy={creating}
         aria-label="新增备忘"
         disabled={query.data === undefined}
-        maxLength={MEMO_MAX_LENGTH}
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
           if (isImeComposing(event) || event.key !== 'Enter') return;
@@ -289,7 +311,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
         type="text"
         value={draft}
       />
-      <small>{pendingWrites > 0 ? '保存中…' : '自动保存'}</small>
+      <small>{saving ? '保存中…' : '自动保存'}</small>
     </div>
   );
 
@@ -326,6 +348,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
                       className={styles.memoCheck}
                       disabled={isBusy}
                       onClick={() => { void handleToggleDone(item); }}
+                      onMouseDown={preventEditBlur(item.id)}
                       title={item.done ? '取消划掉' : '划掉'}
                       type="button"
                     >
@@ -336,7 +359,6 @@ export function MemoCard({ onAsk, size }: CardProps) {
                       <textarea
                         aria-label="编辑备忘内容"
                         className={styles.memoEdit}
-                        maxLength={MEMO_MAX_LENGTH}
                         onBlur={() => { void commitEdit(item, editingValue); }}
                         onChange={(event) => setEditingValue(event.target.value)}
                         onKeyDown={(event) => {
@@ -384,9 +406,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
                       className={styles.memoTool}
                       disabled={isBusy}
                       onClick={() => { void handleDelete(item, index); }}
-                      onMouseDown={() => {
-                        if (editingId === item.id) cancelEdit();
-                      }}
+                      onMouseDown={preventEditBlur(item.id)}
                       title="删掉"
                       type="button"
                     >

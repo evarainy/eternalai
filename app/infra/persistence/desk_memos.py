@@ -54,8 +54,6 @@ class PostgreSQLDeskMemoStore:
     ) -> DeskMemoItem:
         owner = _owner_params(principal)
         async with self._transaction() as session:
-            # The insert takes a fresh snapshot after acquiring the owner's lock.
-            await session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": json.dumps(["desk_memos", owner["tenant_id"], owner["ai_user_id"]])},

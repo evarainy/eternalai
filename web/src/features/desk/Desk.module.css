@@ -2107,10 +2107,8 @@
 
 /* ── 备忘录：暖色宣纸信笺、横格、左侧朱红竖线、楷体、右下折角（Chrome 101 兼容） ── */
 .memoCard {
-  --under: var(--desk, #f2f0eb);
   --cardbg: #fffdf4;
 
-  background: #fffdf4;
   border-color: rgb(140 110 50 / 22%);
   border-bottom-right-radius: 0;
 }
@@ -2123,7 +2121,7 @@
   height: 21px;
   content: '';
   pointer-events: none;
-  background: linear-gradient(135deg, #eadfbb 50%, var(--under) 50%);
+  background: linear-gradient(135deg, #eadfbb 50%, var(--desk, #f2f0eb) 50%);
   border-top-left-radius: 5px;
   box-shadow: -1px -1px 3px rgb(120 98 60 / 20%);
 }
