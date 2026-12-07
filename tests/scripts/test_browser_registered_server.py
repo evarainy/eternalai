@@ -115,6 +115,8 @@ def test_production_api_installs_access_without_browser_supervisor(monkeypatch) 
         "user_preferences": None, "user_skills": None, "authentication": None,
         "chat_history": None, "user_memories": None,
         "system_entry_service": None, "close_system_entry": None, "emobile": None,
+        "desk_oa": None, "desk_zhyw": None, "desk_u8": None, "desk_memos": None,
+        "desk_menjin": None,
         "session_tokens": None, "session_revocations": None,
         "session_binder": SimpleNamespace(
             bind=lambda _principal, session: session, restore_scope=lambda _principal: "scope"
