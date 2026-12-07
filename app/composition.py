@@ -79,7 +79,12 @@ from app.infra.adapters.business_mcp.fixed_read_profile import (
     load_fixed_read_profile,
     prepare_fixed_read_definition,
 )
-from app.infra.adapters.oa.factory import build_oa_read_provider_adapter
+from app.infra.adapters.oa.adapter import OAReadAdapter
+from app.infra.adapters.oa.desk_oa import DeskOAReader
+from app.infra.adapters.oa.factory import (
+    build_live_oa_read_provider,
+    build_oa_read_provider_adapter,
+)
 from app.infra.adapters.oa.profile import (
     LiveOAProfileTransport,
     OAUserProfileAdapter,
@@ -194,6 +199,7 @@ from app.ports.capability_gateway import CapabilityGatewayPort
 from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.credential_binding import CredentialBindingVerifierPort, OASessionRenewalPort
+from app.ports.desk import DeskOAReaderPort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
@@ -289,6 +295,7 @@ class ProductionComponents:
     close_system_entry: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
     user_preferences: UserPreferencesPort | None = None
     user_skills: UserSkillService | None = None
+    desk_oa: DeskOAReaderPort | None = None
 
 
 def build_user_skill_service(
@@ -945,17 +952,35 @@ def build_production_components(
         )
         return result in {"alive", "recovered", "refreshed_by_other"}
 
-    resolved_adapters = (
-        {
+    resolved_adapters: dict[str, AdapterPort]
+    desk_oa: DeskOAReaderPort | None = None
+    if settings.oa_read_adapter_mode == "live":
+        live_provider = build_live_oa_read_provider(settings.oa_read_settings())
+        secret_provider = CredentialStoreSecretProvider(
+            credential_store=credential_store, tenant_id=settings.source_tenant_id,
+        )
+        resolved_adapters = {
+            "oa": OAReadAdapter(
+                live_provider, secret_provider=secret_provider, session_renewal=oa_session_keeper,
+            )
+        }
+        desk_oa = DeskOAReader(
+            tenant_id=settings.source_tenant_id,
+            identity_mapping=resolved_identity_mapping,
+            secret_provider=secret_provider,
+            provider=live_provider,
+            session_renewal=oa_session_keeper,
+        )
+    elif adapters is None:
+        resolved_adapters = {
             "oa": build_oa_read_adapter(
                 settings=settings,
                 credential_store=credential_store,
                 session_renewal=oa_session_keeper,
             )
         }
-        if adapters is None
-        else dict(adapters)
-    )
+    else:
+        resolved_adapters = dict(adapters)
     mcp_profiles = {p.service_config_id: p for p in settings.mcp_services}
     mcp_tls_contexts: dict[tuple[str, int, str], ssl.SSLContext] = {}
     oauth_tls_contexts: dict[str, ssl.SSLContext] = {}
@@ -1671,6 +1696,7 @@ def build_production_components(
         leader_roster_admin_service=leader_roster_admin_service,
         credential_binding_service=credential_binding_service,
         system_entry_service=system_entry_service,
+        desk_oa=desk_oa,
         close_system_entry=(
             close_system_entry if oa_tickets is not None or zhyw_redis is not None else None
         ),

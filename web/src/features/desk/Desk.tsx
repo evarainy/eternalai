@@ -1,20 +1,11 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, DragEvent, ReactNode } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import type { UseQueryResult } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { oaWorkbenchNavigation } from '../../contracts/runtimeProjection';
-import { getBindingApiV1CredentialBindingsTargetSystemGet as getBinding } from '../../generated/credential-bindings/credential-bindings';
 import { Icon } from '../../shared/ui/Icon';
-import type { IconName } from '../../shared/ui/Icon';
-import { useAuthStore } from '../../stores/authStore';
 import {
   countByHandlingAction,
   countNextSevenDays,
-  countOaItems,
-  formatClock,
   groupByDue,
-  recentOaItems,
   summarizeCompleted,
   summarizeSent,
   useCompletedWork,
@@ -22,8 +13,11 @@ import {
   useOpenWork,
   useSentWork,
 } from './deskData';
-import type { DueRow } from './deskData';
-import { CARD_IDS, CARD_SIZES, CARD_SIZE_LABELS, DEFAULT_COLUMNS, useHomeLayoutStore } from './homeLayout';
+import type { DueRow, OldNotificationsSnapshot } from './deskData';
+import { CardState, DeskCard, QueryBody } from './deskCardPrimitives';
+import type { Ask, CardProps } from './deskCardPrimitives';
+import { AppsCard, NoticesCard, OaCard, OaReadCard } from './DeskStage1Cards';
+import { CARD_IDS, CARD_SIZES, CARD_SIZE_LABELS, useHomeLayoutStore } from './homeLayout';
 import type { CardId, CardSize } from './homeLayout';
 import styles from './Desk.module.css';
 
@@ -36,7 +30,15 @@ import styles from './Desk.module.css';
  * - 只放有真实数据来源的卡片。摆哪些、怎么排、多大，每个人可以自己定（见 `homeLayout.ts`）。
  */
 const CARD_TITLES: Record<CardId, string> = {
-  todo: '今日要办', types: '待办按类型', tasks: '交办情况', week: '未来 7 天到期', oa: 'OA 办公', done: '近 30 天办结',
+  todo: '今日要办',
+  types: '待办按类型',
+  tasks: '交办情况',
+  week: '未来 7 天到期',
+  oa: 'OA 办公',
+  done: '近 30 天办结',
+  oa_read: '待阅公文',
+  notices: '通知与消息',
+  apps: '常用应用',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -45,101 +47,28 @@ const CARD_NOTES: Record<CardId, string> = {
   types: '待办按办理动作分类的数量',
   tasks: '我交办出去、还在办的事',
   week: '未来一周每天到期几件',
-  oa: 'OA 里等我办的流程',
+  oa: 'OA 里等我办的流程与待阅公文',
   done: '最近一个月办结的事',
+  oa_read: 'OA 待阅公文总数、拟稿人与翻页列表',
+  notices: 'OA 系统消息首屏与旧 IM 通知摘要',
+  apps: '常用业务系统快捷入口与账号状态灯',
 };
 
-type Ask = (question: string) => void;
+const DEFAULT_SIZES: Record<CardId, CardSize> = {
+  todo: 'L',
+  types: 'S',
+  tasks: 'M',
+  week: 'M',
+  oa: 'M',
+  done: 'M',
+  oa_read: 'M',
+  notices: 'M',
+  apps: 'S',
+};
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
 function countText(count: number, truncated: boolean, unit: string): string {
   return truncated ? `至少 ${count} ${unit}` : `共 ${count} ${unit}`;
-}
-
-/** 取数的三种非正常状态都画在卡片里，卡片位置和大小不变。 */
-function CardState({
-  action,
-  icon,
-  note,
-  text,
-}: {
-  action?: ReactNode;
-  icon: IconName;
-  note?: string;
-  text: string;
-}) {
-  return (
-    <div className={styles.state}>
-      <Icon name={icon} size={22} />
-      <span>{text}</span>
-      {note === undefined ? null : <small>{note}</small>}
-      {action}
-    </div>
-  );
-}
-
-function CardSkeleton() {
-  return (
-    <div aria-label="正在读取" className={styles.skeleton} role="status">
-      <i /><i /><i /><i />
-    </div>
-  );
-}
-
-function queryBody<T>(query: UseQueryResult<T>, render: (data: T) => ReactNode): ReactNode {
-  if (query.data !== undefined) return render(query.data);
-  if (query.isError) {
-    return (
-      <CardState
-        action={(
-          <button className="wb-btn wb-btn-sm" onClick={() => { void query.refetch(); }} type="button">
-            重试
-          </button>
-        )}
-        icon="alert"
-        text="暂时取不到数据"
-      />
-    );
-  }
-  return <CardSkeleton />;
-}
-
-function DeskCard({
-  ask,
-  children,
-  foot,
-  onAsk,
-  size,
-  sub,
-  title,
-}: {
-  ask: string;
-  children: ReactNode;
-  foot?: ReactNode;
-  onAsk: Ask;
-  size: CardSize | 'auto';
-  sub?: string;
-  title: string;
-}) {
-  return (
-    <article aria-label={title} className={styles.card} data-size={size}>
-      <header className={styles.cardHead}>
-        <h2>{title}</h2>
-        {sub === undefined ? null : <small>{sub}</small>}
-        <button
-          aria-label={`就「${title}」问 AI`}
-          className={styles.ask}
-          onClick={() => onAsk(ask)}
-          title="就这张卡片问 AI"
-          type="button"
-        >
-          <Icon name="sparkle" size={17} />
-        </button>
-      </header>
-      <div className={styles.cardBody}>{children}</div>
-      {foot === undefined ? null : <footer className={styles.cardFoot}>{foot}</footer>}
-    </article>
-  );
 }
 
 function workObjectHref(id: string): string {
@@ -165,8 +94,6 @@ function DueRows({ label, rows }: { label: string; rows: readonly DueRow[] }) {
   );
 }
 
-type CardProps = { onAsk: Ask; size: CardSize | 'auto' };
-
 function TodoCard({ onAsk, size }: CardProps) {
   const query = useOpenWork();
   const now = useMinuteNow();
@@ -190,17 +117,20 @@ function TodoCard({ onAsk, size }: CardProps) {
       sub={sub}
       title="今日要办"
     >
-      {queryBody(query, () => (
-        groups === null || groups.overdue.length + groups.today.length + groups.tomorrow.length === 0
-          ? <CardState icon="check" text="今天和明天没有到期的事" />
-          : (
-            <>
-              <DueRows label="已超期" rows={groups.overdue} />
-              <DueRows label="今天" rows={groups.today} />
-              <DueRows label="明天" rows={groups.tomorrow} />
-            </>
-          )
-      ))}
+      <QueryBody
+        query={query}
+        render={() => (
+          groups === null || groups.overdue.length + groups.today.length + groups.tomorrow.length === 0
+            ? <CardState icon="check" text="今天和明天没有到期的事" />
+            : (
+              <>
+                <DueRows label="已超期" rows={groups.overdue} />
+                <DueRows label="今天" rows={groups.today} />
+                <DueRows label="明天" rows={groups.tomorrow} />
+              </>
+            )
+        )}
+      />
     </DeskCard>
   );
 }
@@ -220,21 +150,24 @@ function TypesCard({ onAsk, size }: CardProps) {
       sub={query.data === undefined ? undefined : countText(query.data.items.length, query.data.limit_exceeded, '件')}
       title="待办按类型"
     >
-      {queryBody(query, () => (
-        bars.length === 0
-          ? <CardState icon="check" text="现在没有待办" />
-          : (
-            <div className={styles.bars}>
-              {bars.map((bar) => (
-                <div className={styles.bar} key={bar.label}>
-                  <span>{bar.label}</span>
-                  <span className={styles.barTrack}><i style={{ width: `${(bar.value / max) * 100}%` }} /></span>
-                  <b className="wb-num">{bar.value}</b>
-                </div>
-              ))}
-            </div>
-          )
-      ))}
+      <QueryBody
+        query={query}
+        render={() => (
+          bars.length === 0
+            ? <CardState icon="check" text="现在没有待办" />
+            : (
+              <div className={styles.bars}>
+                {bars.map((bar) => (
+                  <div className={styles.bar} key={bar.label}>
+                    <span>{bar.label}</span>
+                    <span className={styles.barTrack}><i style={{ width: `${(bar.value / max) * 100}%` }} /></span>
+                    <b className="wb-num">{bar.value}</b>
+                  </div>
+                ))}
+              </div>
+            )
+        )}
+      />
     </DeskCard>
   );
 }
@@ -256,37 +189,40 @@ function TasksCard({ onAsk, size }: CardProps) {
       sub={summary === null ? undefined : `进行中${more ? '至少' : ''} ${summary.active} 项`}
       title="交办情况"
     >
-      {queryBody(query, () => (
-        summary === null || summary.tasks.length === 0
-          ? <CardState icon="check" text="现在没有交办出去、还在办的事" />
-          : (
-            <>
-              <div className={styles.counts}>
-                <span><b className="wb-num">{summary.active}</b>进行中</span>
-                <span><b className="wb-num">{summary.dueToday}</b>今天到期</span>
-                <span data-hot={summary.overdue > 0 ? 'true' : 'false'}>
-                  <b className="wb-num">{summary.overdue}</b>已超期
-                </span>
-              </div>
-              {summary.tasks.map((task) => (
-                <Link className={styles.task} key={task.id} to={workObjectHref(task.id)}>
-                  <b>{task.title}</b>
-                  <span className={styles.taskState} data-tone={task.tone}>{task.state}</span>
-                  {task.total === 0 ? null : (
-                    <>
-                      <span aria-hidden="true" className={styles.progress}>
-                        {Array.from({ length: task.total }, (_, index) => (
-                          <i data-on={index < task.done ? 'true' : 'false'} key={index} />
-                        ))}
-                      </span>
-                      <span className={`${styles.taskCount} wb-num`}>{`${task.done} / ${task.total}`}</span>
-                    </>
-                  )}
-                </Link>
-              ))}
-            </>
-          )
-      ))}
+      <QueryBody
+        query={query}
+        render={() => (
+          summary === null || summary.tasks.length === 0
+            ? <CardState icon="check" text="现在没有交办出去、还在办的事" />
+            : (
+              <>
+                <div className={styles.counts}>
+                  <span><b className="wb-num">{summary.active}</b>进行中</span>
+                  <span><b className="wb-num">{summary.dueToday}</b>今天到期</span>
+                  <span data-hot={summary.overdue > 0 ? 'true' : 'false'}>
+                    <b className="wb-num">{summary.overdue}</b>已超期
+                  </span>
+                </div>
+                {summary.tasks.map((task) => (
+                  <Link className={styles.task} key={task.id} to={workObjectHref(task.id)}>
+                    <b>{task.title}</b>
+                    <span className={styles.taskState} data-tone={task.tone}>{task.state}</span>
+                    {task.total === 0 ? null : (
+                      <>
+                        <span aria-hidden="true" className={styles.progress}>
+                          {Array.from({ length: task.total }, (_, index) => (
+                            <i data-on={index < task.done ? 'true' : 'false'} key={index} />
+                          ))}
+                        </span>
+                        <span className={`${styles.taskCount} wb-num`}>{`${task.done} / ${task.total}`}</span>
+                      </>
+                    )}
+                  </Link>
+                ))}
+              </>
+            )
+        )}
+      />
     </DeskCard>
   );
 }
@@ -308,98 +244,26 @@ function WeekCard({ onAsk, size }: CardProps) {
       sub={query.data === undefined ? undefined : countText(total, query.data.limit_exceeded, '件')}
       title="未来 7 天到期"
     >
-      {queryBody(query, () => (
-        total === 0
-          ? <CardState icon="check" text="未来 7 天没有到期的事" />
-          : (
-            <div className={styles.columns}>
-              {columns.map((column) => (
-                <div data-today={column.today ? 'true' : 'false'} key={column.label} title={`${column.label} ${column.value} 件`}>
-                  <span className={styles.columnBar}>
-                    <em className="wb-num">{column.value === 0 ? '' : column.value}</em>
-                    <i style={{ height: `${(column.value / max) * 100}%` }} />
-                  </span>
-                  <span className={styles.columnLabel}>{column.label}</span>
-                </div>
-              ))}
-            </div>
-          )
-      ))}
-    </DeskCard>
-  );
-}
-
-function OaCard({ onAsk, size }: CardProps) {
-  const generation = useAuthStore((state) => state.generation);
-  const work = useOpenWork();
-  // 与外壳的系统状态共用同一份缓存。
-  const binding = useQuery({
-    queryKey: ['credential-binding', generation, 'oa'] as const,
-    queryFn: () => getBinding('oa'),
-  });
-  const navigation = oaWorkbenchNavigation();
-  const now = useMinuteNow();
-  const sync = work.data?.oa_sync;
-  const synced = sync?.last_success_at ?? null;
-  const needsBinding = binding.data !== undefined
-    && (!binding.data.bound || binding.data.poll_status === 'invalid' || binding.data.poll_status === 'captcha_required');
-  // 列表接口成功不等于 OA 同步成功：从没同步成功过，就不能说「OA 里没有待办」。
-  const neverSynced = sync !== undefined && synced === null;
-  const syncFailed = sync !== undefined && (sync.status === 'failed' || sync.status === 'unsupported_scope');
-  const sub = synced === null
-    ? undefined
-    : `${formatClock(Date.parse(synced))} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
-  return (
-    <DeskCard
-      ask="OA 里有什么要我处理的？"
-      foot={navigation.kind === 'allowed' ? (
-        <a className={styles.more} href={navigation.href} rel="noopener noreferrer" target="_blank">
-          打开 OA 办公<Icon name="open" size={15} />
-        </a>
-      ) : undefined}
-      onAsk={onAsk}
-      size={size}
-      sub={sub}
-      title="OA 办公"
-    >
-      {needsBinding ? (
-        <CardState
-          action={<Link className="wb-btn wb-btn-sm" to="/settings/bindings">绑定账号</Link>}
-          icon="lock"
-          note="绑定后这里显示你的 OA 待办"
-          text={binding.data?.bound === true ? 'OA 登录已失效' : '还没有绑定 OA 账号'}
-        />
-      ) : queryBody(work, (data) => {
-        if (neverSynced) {
-          return (
-            <CardState
-              action={<Link className="wb-btn wb-btn-sm" to="/work-objects">去工作事项刷新</Link>}
-              icon={syncFailed ? 'alert' : 'clock'}
-              note={binding.isError ? '也读不到 OA 账号的绑定状态' : undefined}
-              text={syncFailed ? 'OA 数据没有同步成功' : '还没有取到 OA 数据'}
-            />
-          );
-        }
-        const groups = groupByDue(data.items.filter((item) => item.state_authority === 'external_snapshot'), now);
-        const recent = recentOaItems(data.items, now, 5);
-        return (
-          <>
-            <div className={styles.kpis}>
-              <span><b className="wb-num">{countOaItems(data.items)}{data.limit_exceeded ? '+' : ''}</b>待办</span>
-              <span><b className="wb-num">{groups.today.length + groups.tomorrow.length}</b>今明到期</span>
-              <span data-hot={groups.overdue.length > 0 ? 'true' : 'false'}>
-                <b className="wb-num">{groups.overdue.length}</b>已超期
-              </span>
-            </div>
-            {recent.length === 0 ? <p className={styles.note}>OA 里现在没有待办。</p> : recent.map((row) => (
-              <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
-                <span>{row.title}</span>
-                <small className="wb-num">{row.when}</small>
-              </Link>
-            ))}
-          </>
-        );
-      })}
+      <QueryBody
+        query={query}
+        render={() => (
+          total === 0
+            ? <CardState icon="check" text="未来 7 天没有到期的事" />
+            : (
+              <div className={styles.columns}>
+                {columns.map((column) => (
+                  <div data-today={column.today ? 'true' : 'false'} key={column.label} title={`${column.label} ${column.value} 件`}>
+                    <span className={styles.columnBar}>
+                      <em className="wb-num">{column.value === 0 ? '' : column.value}</em>
+                      <i style={{ height: `${(column.value / max) * 100}%` }} />
+                    </span>
+                    <span className={styles.columnLabel}>{column.label}</span>
+                  </div>
+                ))}
+              </div>
+            )
+        )}
+      />
     </DeskCard>
   );
 }
@@ -419,23 +283,26 @@ function DoneCard({ onAsk, size }: CardProps) {
       sub="工作台内的事项"
       title="近 30 天办结"
     >
-      {queryBody(query, () => (
-        summary === null ? null : (
-          <>
-            <div className={styles.figure}>
-              <b className="wb-num">{summary.total}</b>
-              <span>{doneTruncated ? '件以上' : '件'}</span>
-            </div>
-            {summary.withDue === 0 ? null : (
-              <div className={styles.meter}>
-                <p>按期办结<span className="wb-num">{`${summary.onTime} / ${summary.withDue}`}</span></p>
-                <div><i style={{ width: `${(summary.onTime / summary.withDue) * 100}%` }} /></div>
+      <QueryBody
+        query={query}
+        render={() => (
+          summary === null ? null : (
+            <>
+              <div className={styles.figure}>
+                <b className="wb-num">{summary.total}</b>
+                <span>{doneTruncated ? '件以上' : '件'}</span>
               </div>
-            )}
-            <p className={styles.note}>OA 里已办结的事还没有接进来，这里只算工作台内交办的事项。</p>
-          </>
-        )
-      ))}
+              {summary.withDue === 0 ? null : (
+                <div className={styles.meter}>
+                  <p>按期办结<span className="wb-num">{`${summary.onTime} / ${summary.withDue}`}</span></p>
+                  <div><i style={{ width: `${(summary.onTime / summary.withDue) * 100}%` }} /></div>
+                </div>
+              )}
+              <p className={styles.note}>OA 里已办结的事还没有接进来，这里只算工作台内交办的事项。</p>
+            </>
+          )
+        )}
+      />
     </DeskCard>
   );
 }
@@ -447,6 +314,9 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   week: WeekCard,
   oa: OaCard,
   done: DoneCard,
+  oa_read: OaReadCard,
+  notices: NoticesCard,
+  apps: AppsCard,
 };
 
 interface Stat {
@@ -522,15 +392,17 @@ function Stats({ onAsk }: { onAsk: Ask }) {
   );
 }
 
-const DEFAULT_SIZES = Object.fromEntries(
-  DEFAULT_COLUMNS.flat().map((slot) => [slot.id, slot.size]),
-) as Record<CardId, CardSize>;
-
 /**
  * 首页。平时是一张张摆好的卡片；自定义时卡片可以拖到别的位置（包括别的列）、改大小、移出，
  * 每列末尾可以把没摆出来的卡片加回来。
  */
-export const Desk = memo(function Desk({ onAsk }: { onAsk: Ask }) {
+export const Desk = memo(function Desk({
+  onAsk,
+  oldNotifications,
+}: {
+  onAsk: Ask;
+  oldNotifications?: OldNotificationsSnapshot;
+}) {
   const columns = useHomeLayoutStore((state) => state.columns);
   const customizing = useHomeLayoutStore((state) => state.customizing);
   const place = useHomeLayoutStore((state) => state.place);
@@ -602,7 +474,7 @@ export const Desk = memo(function Desk({ onAsk }: { onAsk: Ask }) {
                     } : undefined}
                     style={style}
                   >
-                    <Card onAsk={onAsk} size={slot.size} />
+                    <Card oldNotifications={oldNotifications} onAsk={onAsk} size={slot.size} />
                     {customizing ? (
                       <div className={styles.slotTools}>
                         <div aria-label={`${CARD_TITLES[slot.id]}的大小`} className={styles.sizes} role="group">

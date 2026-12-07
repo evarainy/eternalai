@@ -8,8 +8,10 @@ import { Alert, Button, Checkbox, Space, Typography } from 'antd';
 import { ConfirmCard } from '../components/ConfirmCard';
 import { RecordsList } from '../components/RecordsList';
 import { Desk, HomeCustomizeBar } from '../features/desk/Desk';
+import type { OldNotificationItem, OldNotificationsSnapshot } from '../features/desk/deskData';
 import { useHomeLayoutStore } from '../features/desk/homeLayout';
 import { DeliveryComposerButton } from '../features/messages/DeliveryComposer';
+import { safeNotificationLink, targetKey, useEMobile } from '../features/messages/emobile/store';
 import { Icon } from '../shared/ui/Icon';
 import { ApiError, isDFormCollectionError } from '../api/mutator';
 import {
@@ -1340,6 +1342,52 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     if (deskRef.current !== null) deskRef.current.inert = sheetShown;
   }, [sheetShown]);
 
+  // 仅从 useEMobile 读取只读通知摘要供首页「通知与消息」卡展示，绝不挂载 NotificationPane 或触发 markOldRead。
+  const emobilePhase = useEMobile((state) => state.status.phase);
+  const emobileTargets = useEMobile((state) => state.targets);
+  const emobileUnread = useEMobile((state) => state.unread);
+  const emobileHistories = useEMobile((state) => state.histories);
+  const emobileListLoading = useEMobile((state) => state.listLoading);
+  const emobileListFailed = useEMobile((state) => state.listFailed);
+  const oldNotifications = useMemo<OldNotificationsSnapshot>(() => {
+    const sources = Object.values(emobileTargets)
+      .filter((target) => target.isNotification === true && target.listed)
+      .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0) || a.targetId.localeCompare(b.targetId));
+    let unreadTotal = 0;
+    const items: OldNotificationItem[] = sources.map((source) => {
+      const key = targetKey(source);
+      const count = emobileUnread[key] ?? 0;
+      unreadTotal += count;
+      const messages = emobileHistories[key]?.messages;
+      const latest = messages?.[messages.length - 1];
+      const latestTime = latest ? (latest.timestamp ?? latest.receivedAt) : 0;
+      const targetTime = source.timestamp ?? 0;
+      const latestText = latest ? latest.card?.title || latest.text || latest.card?.description || '' : '';
+      const summary = latest && latestTime >= targetTime
+        ? latestText || source.notificationPreview || source.summary || ''
+        : source.notificationPreview || source.summary || latestText;
+      const rawLink = latest && latestTime >= targetTime
+        ? (latest.notificationLink ?? source.notificationLink)
+        : (source.notificationLink ?? latest?.notificationLink);
+      const timestamp = Math.max(targetTime, latestTime) || null;
+      return {
+        sourceKey: key,
+        title: source.title.trim() || '应用通知',
+        summary: summary.trim(),
+        timestamp,
+        unread: count,
+        link: safeNotificationLink(rawLink),
+      };
+    });
+    return {
+      phase: emobilePhase,
+      listLoading: emobileListLoading,
+      listFailed: emobileListFailed,
+      unreadTotal,
+      items,
+    };
+  }, [emobilePhase, emobileTargets, emobileUnread, emobileHistories, emobileListLoading, emobileListFailed]);
+
   return (
     <div
       className={styles.page}
@@ -1352,7 +1400,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       {/* 首页一直在；对话纸摊开时它退到后面。 */}
       <div className={styles.scroll} ref={deskRef}>
         <div className={styles.deskWrap}>
-          <Desk onAsk={askFromDesk} />
+          <Desk oldNotifications={oldNotifications} onAsk={askFromDesk} />
         </div>
       </div>
 

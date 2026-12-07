@@ -411,6 +411,16 @@ export function oaWorkbenchNavigation(
   return projectOaNavigation(entryPath, config);
 }
 
+/**
+ * 复用与系统消息深链同一条 OA 链接校验路径：仅放行部署配置同源且命中白名单前缀的相对/绝对地址。
+ */
+export function oaLinkNavigation(
+  link: string | null,
+  navigationConfig: OaNavigationConfig | null = deployedOaNavigationConfig(),
+): SystemMessageView['navigation'] {
+  return projectOaNavigation(link, normalizeOaNavigationConfig(navigationConfig));
+}
+
 export function projectTextResponse(
   text: string,
   presentationKind: PresentationKind,

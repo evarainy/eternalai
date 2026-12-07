@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import re
@@ -17,7 +18,7 @@ from time import monotonic
 from types import TracebackType
 from typing import IO, Any, NoReturn, Protocol, TypeGuard
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import (
     HTTPRedirectHandler,
     OpenerDirector,
@@ -45,6 +46,7 @@ from app.infra.adapters.oa.contracts import (
 )
 from app.ports.auth import OASessionCredential
 from app.ports.credential_binding import OASessionHeartbeatResult
+from app.ports.desk import OAPendingDocumentItem
 
 _CHAT_STAGE_LOGGER = logging.getLogger("uvicorn.error.chat_stages")
 _CHAT_STAGE_NODES = frozenset({
@@ -138,6 +140,44 @@ _DEFAULT_MAX_PAGES = 50
 _DEFAULT_MAX_RECORDS = 5_000
 _DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _INITIAL_MESSAGE_CENTER_CURSOR = ("0", "0")
+_PENDING_DOCUMENTS_FORM = {
+    "btnType": "2",
+    "writtendateselect": "0,,",
+    "issueddateselect": "0,,",
+    "createdateselect": "0,,",
+    "lastmodifydateselect": "0,,",
+    "deadlineselect": "0,,",
+    "opendateselect": "0,,",
+    "receivedateselect": "0,,",
+    "docnodetype": "-1",
+    "customListId": "-5",
+    "menuIds": "616,100041",
+    "menuPathIds": "616,100041",
+    "customTabId": "0",
+    "readstatus": "",
+    "odocSubject": "",
+    "odoctype": "",
+    "dispatchnum": "",
+    "topictype": "",
+    "urgencydegree": "",
+    "send_unit": "",
+    "receive_unit": "",
+    "issueduserid": "",
+    "ownerid": "",
+    "departmentid": "",
+    "dealinguserid": "",
+    "undealeduserid": "",
+    "receivenum": "",
+    "docabstract": "",
+    "workflowid": "",
+    "requestname": "",
+}
+_DOCUMENT_LINK_START = r"(?:https?://|/(?!/)|\.\.?/)"
+_DIRECT_DOCUMENT_LINK = re.compile(rf"""{_DOCUMENT_LINK_START}[^\s'"<>()]+""", re.I)
+_QUOTED_DOCUMENT_LINK = re.compile(
+    rf"""(['"])({_DOCUMENT_LINK_START}[^'"\r\n]+)\1""", re.I,
+)
+_DOCUMENT_LINK_ENTITIES = re.compile(r"&(?:quot|apos|amp|#39);", re.I)
 _MAX_CONFIGURED_PAGES = 1_000
 _MAX_CONFIGURED_PAGE_SIZE = 1_000
 _MAX_CONFIGURED_RECORDS = 1_000_000
@@ -560,6 +600,146 @@ class LiveOAReadProvider:
             credential = None
             raw_records.clear()
             collection = None
+
+    async def list_pending_documents_page(
+        self, credential: OASessionCredential | None, *, page: int = 1,
+    ) -> tuple[list[OAPendingDocumentItem], int, int]:
+        if page < 1:
+            raise ValueError("OA pending-document page must be positive")
+        cookie_header = self._desk_read_cookie_header(credential)
+        opener = self._opener_factory()
+
+        split = await self._request_form_payload(
+            opener=opener,
+            cookie_header=cookie_header,
+            endpoint_path="/api/odoc/odocCustomPage/getCustomPageList",
+            parameters=_PENDING_DOCUMENTS_FORM,
+        )
+        _check_pending_documents_response(split, step="split")
+        sessionkey = split.get("sessionkey")
+        if not isinstance(sessionkey, str) or not sessionkey.strip():
+            raise OALivePayloadInvalid("OA pending-document query key is missing")
+
+        counts = await self._request_form_payload(
+            opener=opener,
+            cookie_header=cookie_header,
+            endpoint_path="/api/ec/dev/table/counts",
+            parameters={"dataKey": sessionkey},
+        )
+        _check_pending_documents_response(counts, step="counts")
+        total = counts.get("count")
+        if counts.get("status") is not True or type(total) is not int or total < 0:
+            raise OALivePayloadInvalid("OA pending-document count is invalid")
+
+        data = await self._request_form_payload(
+            opener=opener,
+            cookie_header=cookie_header,
+            endpoint_path="/api/ec/dev/table/datas",
+            parameters={"dataKey": sessionkey, "current": str(page), "sortParams": "[]"},
+        )
+        _check_pending_documents_response(data, step="datas")
+        rows, page_size_raw = data.get("datas"), data.get("pageSize")
+        if (
+            data.get("status") is not True
+            or not isinstance(rows, list)
+            or not isinstance(page_size_raw, str)
+            or not re.fullmatch(r"[1-9][0-9]*", page_size_raw)
+        ):
+            raise OALivePayloadInvalid("OA pending-document page is invalid")
+        try:
+            page_size = int(page_size_raw)
+        except ValueError:
+            raise OALivePayloadInvalid("OA pending-document page size is invalid") from None
+        return [self._pending_document_item(row) for row in rows], total, page_size
+
+    async def list_system_messages_first_page(
+        self, credential: OASessionCredential | None,
+    ) -> tuple[OASystemMessageCollection, bool]:
+        cookie_header = self._desk_read_cookie_header(credential)
+        payload = await self._request_message_center_page(
+            opener=self._opener_factory(),
+            cookie_header=cookie_header,
+            form=self._system_messages_form,
+            cursor=_INITIAL_MESSAGE_CENTER_CURSOR,
+        )
+        _raise_for_business_error(payload)
+        records, next_cursor = _read_message_center_page(payload)
+        try:
+            collection = normalize_system_message_records(
+                records,
+                record_limit=self._page_size,
+                is_complete=not records,
+                link_normalizer=self._normalize_system_message_link,
+            )
+        except (TypeError, ValueError):
+            raise OALivePayloadInvalid("OA system-message page is invalid") from None
+        return collection, bool(records) and next_cursor != _INITIAL_MESSAGE_CENTER_CURSOR
+
+    def _desk_read_cookie_header(self, credential: OASessionCredential | None) -> str:
+        if credential is None:
+            raise OALiveIdentityUnbound("OA credential is required")
+        ttl_status = _credential_ttl_status(credential.expires_at, self._clock())
+        if ttl_status == "invalid":
+            raise OALiveRequestError("OA credential expiry is invalid")
+        if ttl_status == "expired":
+            raise OALiveSessionLocallyExpired("OA Session has expired")
+        return build_cookie_header(credential.cookies)
+
+    def _pending_document_item(self, row: object) -> OAPendingDocumentItem:
+        if not isinstance(row, Mapping):
+            raise OALivePayloadInvalid("OA pending-document row is invalid")
+        document_ref = row.get("requestid")
+        title_span = row.get("requestnamespan")
+        if not isinstance(document_ref, str) or not document_ref.strip():
+            raise OALivePayloadInvalid("OA pending-document identifier is invalid")
+        if not isinstance(title_span, str):
+            raise OALivePayloadInvalid("OA pending-document title is invalid")
+        title = _pending_document_text(title_span)
+        if not title:
+            raise OALivePayloadInvalid("OA pending-document title is invalid")
+        return OAPendingDocumentItem(
+            document_ref=document_ref,
+            title=title,
+            drafter=_pending_document_text(row.get("createrspan")) or None,
+            drafted_at=_pending_document_text(row.get("createdatespan")) or None,
+            link=self._pending_document_link(title_span, document_ref),
+        )
+
+    def _pending_document_link(self, title_span: str, document_ref: str) -> str | None:
+        raw = _DOCUMENT_LINK_ENTITIES.sub(
+            lambda match: html.unescape(match[0].lower()), title_span.strip(),
+        )
+        candidates = (
+            [raw] if _DIRECT_DOCUMENT_LINK.fullmatch(raw)
+            else [match[2] for match in _QUOTED_DOCUMENT_LINK.finditer(raw)]
+        )
+        paths: set[str] = set()
+        for candidate in candidates:
+            # Browser URL parsing treats backslashes as separators for HTTP(S).
+            if "\\" in candidate or "\t" in candidate:
+                continue
+            try:
+                candidate_url = urlsplit(candidate)
+                if candidate_url.scheme and not candidate_url.netloc:
+                    continue
+                url = urlsplit(urljoin(self._base_url, candidate))
+                if (
+                    url.scheme not in {"http", "https"}
+                    or url.username is not None
+                    or url.password is not None
+                    or url.port == 0
+                    or origin_tuple(url) != self._allowed_origin
+                    or url.path.startswith("//")
+                ):
+                    continue
+            except ValueError:
+                continue
+            paths.add(urlunsplit(("", "", url.path or "/", url.query, url.fragment)))
+        if len(paths) != 1:
+            return None
+        link = paths.pop()
+        query = parse_qs(urlsplit(link).query, keep_blank_values=True)
+        return link if query.get("requestid") == [document_ref] else None
 
     async def _list_pending_workflow_records(
         self,
@@ -1496,6 +1676,21 @@ def _raise_for_business_error(payload: Mapping[str, Any]) -> None:
             raise OALiveIdentityExpired("OA Session is no longer valid")
         if normalized in _PERMISSION_DENIED_CODES:
             raise OALivePermissionDenied("OA permission was denied")
+
+
+def _check_pending_documents_response(payload: Mapping[str, Any], *, step: str) -> None:
+    _raise_for_business_error(payload)
+    if payload.get("status") is False and "errorCode" in payload:
+        code = payload.get("errorCode")
+        if isinstance(code, str) and code.strip() in _PENDING_SESSION_SUSPECT_CODES:
+            raise OALiveSessionSuspected("OA rejected the request; Session is suspect", step=step)
+        raise OALiveBusinessRejected("OA rejected the pending-document request")
+
+
+def _pending_document_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(html.unescape(re.sub(r"<[^>]*>", "", value)).split())
 
 
 def _build_pending_workflows_split_form(

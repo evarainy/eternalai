@@ -1,4 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
+import {
+  getDeskOaPendingDocuments,
+  getDeskOaSystemMessages,
+} from '../../api/desk';
 import { listWorkObjectsApiV1WorkObjectsGet as listWorkObjects } from '../../generated/work-objects/work-objects';
 import { useAuthStore } from '../../stores/authStore';
 
@@ -11,12 +15,36 @@ export * from '../../shared/work/workSummaries';
 
 const STALE_TIME_MS = 60_000;
 
-function useDeskQuery<T>(name: string, queryFn: () => Promise<T>) {
+export interface OldNotificationItem {
+  sourceKey: string;
+  title: string;
+  summary: string;
+  timestamp: number | null;
+  unread: number;
+  link: string | null;
+}
+
+export interface OldNotificationsSnapshot {
+  phase: string;
+  listLoading: boolean;
+  listFailed: boolean;
+  unreadTotal: number;
+  items: readonly OldNotificationItem[];
+}
+
+export function useDeskQuery<T>(
+  name: string | readonly unknown[],
+  queryFn: (context: { signal: AbortSignal }) => Promise<T>,
+  options?: { enabled?: boolean; retry?: boolean | number },
+) {
   const generation = useAuthStore((state) => state.generation);
+  const key = Array.isArray(name) ? ['desk', generation, ...name] : ['desk', generation, name];
   return useQuery({
-    queryKey: ['desk', generation, name] as const,
+    queryKey: key,
     queryFn,
     staleTime: STALE_TIME_MS,
+    ...(options?.enabled !== undefined ? { enabled: options.enabled } : {}),
+    ...(options?.retry !== undefined ? { retry: options.retry } : {}),
   });
 }
 
@@ -33,4 +61,22 @@ export function useCompletedWork() {
 /** 我交办出去、还在办的事。 */
 export function useSentWork() {
   return useDeskQuery('sent-work', () => listWorkObjects({ queue: 'mine_sent', completion: 'active' }));
+}
+
+/** OA 待阅公文（按页只读）。 */
+export function useDeskOaPendingDocuments(page = 1, enabled = true) {
+  return useDeskQuery(
+    ['oa-pending-documents', page] as const,
+    ({ signal }) => getDeskOaPendingDocuments(page, signal),
+    { enabled, retry: false },
+  );
+}
+
+/** OA 系统消息（仅首屏，不沿游标全量聚合）。 */
+export function useDeskOaSystemMessages(enabled = true) {
+  return useDeskQuery(
+    'oa-system-messages',
+    ({ signal }) => getDeskOaSystemMessages(signal),
+    { enabled, retry: false },
+  );
 }

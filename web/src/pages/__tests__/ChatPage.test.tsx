@@ -43,7 +43,18 @@ vi.mock('../../generated/me/me', () => ({
 }));
 
 // 首页独立取数，不能消耗下面各业务用例专用的 fetch 响应。
-const deskMock = vi.hoisted(() => ({ listWorkObjects: vi.fn(), readWorkQueue: vi.fn(), getBinding: vi.fn() }));
+const deskMock = vi.hoisted(() => ({
+  listWorkObjects: vi.fn(),
+  readWorkQueue: vi.fn(),
+  getBinding: vi.fn(),
+  getDeskOaPendingDocuments: vi.fn(),
+  getDeskOaSystemMessages: vi.fn(),
+}));
+vi.mock('../../api/desk', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/desk')>(),
+  getDeskOaPendingDocuments: deskMock.getDeskOaPendingDocuments,
+  getDeskOaSystemMessages: deskMock.getDeskOaSystemMessages,
+}));
 vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../generated/work-objects/work-objects')>(),
   listWorkObjectsApiV1WorkObjectsGet: deskMock.listWorkObjects,
@@ -308,6 +319,12 @@ beforeEach(() => {
   deskMock.readWorkQueue.mockResolvedValue(emptyWork);
   deskMock.getBinding.mockResolvedValue({
     bound: false, poll_failure_count: 0, poll_status: 'active', target_system: 'oa', updated_at: null,
+  });
+  deskMock.getDeskOaPendingDocuments.mockResolvedValue({
+    status: 'unbound', items: [], total: 0, page: 1, page_size: 10, page_count: 0, synced_at: null, message: null,
+  });
+  deskMock.getDeskOaSystemMessages.mockResolvedValue({
+    status: 'unbound', items: [], has_more: false, synced_at: null, message: null,
   });
   identityMock.readMe.mockReset();
   identityMock.readMe.mockResolvedValue({

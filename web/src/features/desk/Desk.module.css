@@ -923,3 +923,183 @@
   background: rgb(255 255 255 / 12%);
   border-color: transparent;
 }
+
+/* ── 阶段 1 增补：单字方印、卡内切换、两行列表、分页、通知分区、常用应用磁贴 ── */
+.cardMono {
+  display: grid;
+  width: 1.45rem;
+  height: 1.45rem;
+  flex: none;
+  color: #fff;
+  font-size: 0.78rem;
+  font-weight: 800;
+  background: var(--c, var(--primary));
+  border-radius: 6px;
+  place-items: center;
+}
+
+.segInline {
+  display: inline-flex;
+  padding: 2px;
+  margin-bottom: 0.45rem;
+  background: var(--paper-2);
+  border-radius: 8px;
+}
+
+.segInline > button {
+  height: 1.55rem;
+  padding: 0 0.6rem;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+}
+
+.segInline > button[data-on='true'] {
+  color: var(--text);
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(16 26 46 / 14%);
+}
+
+.listMain {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.listTitle {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.listSub {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.78rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.unreadDot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: var(--seal);
+  border-radius: 50%;
+}
+
+.cardPager {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-right: auto;
+  color: var(--text-3);
+  font-size: 0.8rem;
+}
+
+.noticeSection + .noticeSection {
+  margin-top: 0.35rem;
+}
+
+.noticeInlineState {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.45rem 0.6rem;
+  color: var(--text-2);
+  font-size: 0.84rem;
+  background: var(--paper-2);
+  border-radius: 8px;
+}
+
+.noticeMuted {
+  margin: 0.35rem 0;
+  color: var(--text-3);
+  font-size: 0.84rem;
+}
+
+.noticeError {
+  margin: 0.4rem 0 0;
+  padding: 0.4rem 0.6rem;
+  color: var(--seal);
+  font-size: 0.82rem;
+  background: var(--seal-soft);
+  border-radius: 8px;
+}
+
+.appTiles {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(7.4rem, 1fr));
+}
+
+.appTile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.65rem 0.45rem;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  background: var(--paper-2);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+
+.appTile:hover:enabled {
+  background: #fff;
+  border-color: var(--line-2);
+}
+
+.appTile:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.appTile[data-pending='true'] .appTileMono {
+  filter: saturate(0.5);
+  opacity: 0.75;
+}
+
+.appTileMono {
+  display: grid;
+  width: 2.2rem;
+  height: 2.2rem;
+  color: #fff;
+  font-size: 1rem;
+  font-weight: 800;
+  background: var(--c);
+  border-radius: 9px;
+  place-items: center;
+}
+
+.appTileName {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.appTileLight {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+}

@@ -1,0 +1,85 @@
+.binding {
+  display: grid;
+  gap: 0.7rem;
+}
+
+.binding > p {
+  margin: 0;
+}
+
+.bindingField {
+  display: grid;
+  align-items: center;
+  gap: 0.7rem;
+  grid-template-columns: 2.6rem minmax(0, 1fr);
+}
+
+.bindingField > span {
+  color: var(--text-3);
+  font-size: 0.933rem;
+}
+
+.bindingField > input {
+  width: 100%;
+  height: 2.5rem;
+  padding: 0 0.75rem;
+  color: var(--text);
+  font: inherit;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-ctl);
+  outline: 0;
+  transition: border-color 0.15s;
+}
+
+.bindingField > input:hover:enabled {
+  border-color: var(--line-3);
+}
+
+.bindingField > input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-ring);
+}
+
+.bindingField > input:disabled {
+  background: var(--paper-2);
+}
+
+.bindingActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.1rem;
+}
+
+.bindingNote {
+  padding: 0.5rem 0.7rem;
+  font-size: 0.867rem;
+  line-height: 1.5;
+  border-radius: var(--r-ctl);
+}
+
+.bindingNote[data-tone='error'] {
+  color: var(--seal);
+  background: var(--seal-soft);
+}
+
+.captchaRow {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.5rem;
+  color: var(--text-3);
+  font-size: 0.867rem;
+}
+
+.captchaRow > img {
+  width: min(100%, 19rem);
+  min-width: 0;
+  height: auto;
+}
+
+.captchaRow > button {
+  flex: none;
+}

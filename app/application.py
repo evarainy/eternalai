@@ -4,8 +4,9 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette.middleware.base import RequestResponseEndpoint
 
 from app.admin.d_form import AdminDFormManagementService
 from app.admin.leader_roster import AdminLeaderRosterService
@@ -29,6 +30,8 @@ from app.api.v1.csrf import (
     make_csrf_protected_principal,
     make_require_csrf,
 )
+from app.api.v1.desk import DESK_RESPONSE_HEADERS
+from app.api.v1.desk import make_router as make_desk_router
 from app.api.v1.file_artifacts import make_router as make_file_artifacts_router
 from app.api.v1.health import HealthCheck
 from app.api.v1.health import make_router as make_health_router
@@ -90,6 +93,7 @@ from app.ports.browser_fill_stop import DFormManagementPort
 from app.ports.browser_gateway import BrowserGatewayRegistration
 from app.ports.browser_screen import BrowserScreenPort
 from app.ports.conversation_history import ConversationHistoryPort
+from app.ports.desk import DeskOAReaderPort
 from app.ports.runtime import RuntimePort
 from app.ports.user_memories import UserMemoryStore
 from app.ports.user_preferences import UserPreferencesPort
@@ -99,6 +103,17 @@ from app.user_skills.service import UserSkillService
 from app.work_dispatch.recurrence import WorkObjectSeriesScheduler, WorkObjectSeriesService
 
 _EMPTY_CSRF_ALLOWED_ORIGINS: frozenset[str] = frozenset()
+_DESK_PREFIX = "/api/v1/desk"
+
+
+def _desk_headers(request: Request) -> dict[str, str]:
+    path = request.scope["path"]
+    root_path = request.scope.get("root_path", "")
+    if root_path and path.startswith(f"{root_path}/"):
+        path = path.removeprefix(root_path)
+    if path == _DESK_PREFIX or path.startswith(f"{_DESK_PREFIX}/"):
+        return DESK_RESPONSE_HEADERS
+    return {}
 
 
 def create_app(
@@ -107,6 +122,7 @@ def create_app(
     work_object_service: WorkObjectService | None = None,
     credential_binding_service: CredentialBindingService | None = None,
     *,
+    desk_oa: DeskOAReaderPort | None = None,
     system_entry_service: SystemEntryService | None = None,
     close_system_entry: Callable[[], Awaitable[None]] | None = None,
     user_profile: UserProfilePort | None = None,
@@ -234,6 +250,21 @@ def create_app(
 
     application = FastAPI(title="EternalAI", version="0.1.0", lifespan=lifespan)
 
+    @application.middleware("http")
+    async def desk_response_headers(
+        request: Request, call_next: RequestResponseEndpoint,
+    ) -> Response:
+        response = await call_next(request)
+        response.headers.update(_desk_headers(request))
+        return response
+
+    @application.exception_handler(500)
+    async def server_error(request: Request, _exc: Exception) -> Response:
+        # Starlette renders unhandled 500s outside user middleware.
+        return PlainTextResponse(
+            "Internal Server Error", status_code=500, headers=_desk_headers(request),
+        )
+
     @application.exception_handler(BrowserChatError)
     async def browser_chat_failure_handler(
         _request: object,
@@ -261,6 +292,9 @@ def create_app(
     )
     application.include_router(
         make_mcp_router(mcp_service, csrf_protected_principal), prefix="/api/v1/mcp"
+    )
+    application.include_router(
+        make_desk_router(desk_oa, csrf_protected_principal), prefix=_DESK_PREFIX,
     )
     resolved_diagnostics = dict(diagnostic_checks or {})
     if background_job_service is not None:
@@ -596,6 +630,7 @@ def create_production_app(
         ),
         credential_binding_service=components.credential_binding_service,
         system_entry_service=components.system_entry_service,
+        desk_oa=components.desk_oa,
         close_system_entry=components.close_system_entry,
         user_profile=components.user_profile,
         user_preferences=components.user_preferences,
