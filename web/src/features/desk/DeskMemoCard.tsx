@@ -124,9 +124,9 @@ export function MemoCard({ onAsk, size }: CardProps) {
     await queryClient.cancelQueries({ queryKey: deskMemosQueryKey(reqGen) });
   };
 
-  const finishWrite = (reqGen: number, shouldSync: boolean) => {
+  const finishWrite = (reqGen: number) => {
     inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1);
-    if (shouldSync && inFlightWritesRef.current === 0 && useAuthStore.getState().generation === reqGen) {
+    if (inFlightWritesRef.current === 0 && useAuthStore.getState().generation === reqGen) {
       void queryClient.invalidateQueries({ queryKey: deskMemosQueryKey(reqGen) });
     }
   };
@@ -141,12 +141,10 @@ export function MemoCard({ onAsk, size }: CardProps) {
     }
     const reqGen = generation;
     setCreating(true);
-    let succeeded = false;
     await beginWrite(reqGen);
     try {
       const created = await createDeskMemo({ content });
       if (useAuthStore.getState().generation !== reqGen) return;
-      succeeded = true;
       updateCache(reqGen, (list) => [created, ...list.filter((it) => it.id !== created.id)]);
       setDraft('');
     } catch (err) {
@@ -157,7 +155,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
       if (useAuthStore.getState().generation === reqGen) {
         setCreating(false);
       }
-      finishWrite(reqGen, succeeded);
+      finishWrite(reqGen);
     }
   };
 
@@ -173,7 +171,6 @@ export function MemoCard({ onAsk, size }: CardProps) {
     if (patch.done !== undefined) rollback.done = item.done;
 
     markBusy(item.id, true);
-    let shouldSync = false;
     await beginWrite(reqGen);
     updateCache(reqGen, (list) =>
       list.map((it) => (it.id === item.id ? { ...it, ...patch } : it)),
@@ -181,14 +178,12 @@ export function MemoCard({ onAsk, size }: CardProps) {
     try {
       const updated = await updateDeskMemo(item.id, patch);
       if (useAuthStore.getState().generation !== reqGen) return;
-      shouldSync = true;
       updateCache(reqGen, (list) =>
         list.map((it) => (it.id === updated.id ? updated : it)),
       );
     } catch (err) {
       if (useAuthStore.getState().generation !== reqGen) return;
       if (err instanceof ApiError && err.code === 'desk_memo_not_found') {
-        shouldSync = true;
         updateCache(reqGen, (list) => list.filter((it) => it.id !== item.id));
       } else {
         updateCache(reqGen, (list) =>
@@ -201,12 +196,15 @@ export function MemoCard({ onAsk, size }: CardProps) {
       if (useAuthStore.getState().generation === reqGen) {
         markBusy(item.id, false);
       }
-      finishWrite(reqGen, shouldSync);
+      finishWrite(reqGen);
     }
   };
 
   const startEdit = (item: DeskMemoItem) => {
     if (unconfirmed || busyIds.has(item.id)) return;
+    if (editingId !== null && editingId !== item.id && codePointLength(editingValue.trim()) > MEMO_MAX_LENGTH) {
+      return;
+    }
     editHandledRef.current = false;
     setEditingId(item.id);
     setEditingValue(item.content);
@@ -258,18 +256,13 @@ export function MemoCard({ onAsk, size }: CardProps) {
     }
     const reqGen = generation;
     markBusy(item.id, true);
-    let shouldSync = false;
     await beginWrite(reqGen);
     updateCache(reqGen, (list) => list.filter((it) => it.id !== item.id));
     try {
       await deleteDeskMemo(item.id);
-      if (useAuthStore.getState().generation !== reqGen) return;
-      shouldSync = true;
     } catch (err) {
       if (useAuthStore.getState().generation !== reqGen) return;
-      if (err instanceof ApiError && err.code === 'desk_memo_not_found') {
-        shouldSync = true;
-      } else {
+      if (!(err instanceof ApiError && err.code === 'desk_memo_not_found')) {
         updateCache(reqGen, (list) => {
           if (list.some((it) => it.id === item.id)) return list;
           const next = [...list];
@@ -283,7 +276,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
       if (useAuthStore.getState().generation === reqGen) {
         markBusy(item.id, false);
       }
-      finishWrite(reqGen, shouldSync);
+      finishWrite(reqGen);
     }
   };
 
