@@ -35,6 +35,9 @@ export const CARD_IDS = [
   'u8_exec',
   'u8_table',
   'memo',
+  'mj_stats',
+  'mj_in',
+  'mj_search',
 ] as const;
 
 export type CardId = (typeof CARD_IDS)[number];
@@ -53,7 +56,7 @@ export const DEFAULT_COLUMNS: HomeColumns = [
   [{ id: 'oa', size: 'M' }, { id: 'memo', size: 'M' }],
 ];
 
-export type HomePresetId = 'leader' | 'ward' | 'general';
+export type HomePresetId = 'leader' | 'ward' | 'general' | 'menjin';
 
 export interface HomePreset {
   id: HomePresetId;
@@ -88,6 +91,15 @@ export const HOME_PRESETS: readonly HomePreset[] = [
       [{ id: 'todo', size: 'L' }, { id: 'apps', size: 'S' }],
       [{ id: 'oa', size: 'M' }, { id: 'oa_read', size: 'M' }],
       [{ id: 'notices', size: 'M' }, { id: 'memo', size: 'M' }],
+    ],
+  },
+  {
+    id: 'menjin',
+    label: '门禁总览',
+    columns: [
+      [{ id: 'mj_stats', size: 'M' }, { id: 'todo', size: 'M' }],
+      [{ id: 'mj_in', size: 'M' }, { id: 'memo', size: 'M' }],
+      [{ id: 'mj_search', size: 'M' }, { id: 'oa', size: 'M' }],
     ],
   },
 ];

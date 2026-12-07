@@ -43,6 +43,15 @@ from app.ports.desk_memos import (
     DeskMemoStoreError,
     DeskMemoStorePort,
 )
+from app.ports.desk_menjin import (
+    DeskMenjinReaderPort,
+    MenjinAccessSearchResult,
+    MenjinGatesResult,
+    MenjinInPrisonResult,
+    MenjinPeriod,
+    MenjinSearchRange,
+    MenjinStatsResult,
+)
 from app.ports.system_entry import SystemEntryError, U8CaptchaAnswer
 
 DESK_RESPONSE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
@@ -136,6 +145,16 @@ class ZhywDrilldownRequest(BaseModel):
     page_size: int = Field(20, ge=1, le=100)
 
 
+class MenjinAccessSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(repr=False)
+    range: MenjinSearchRange = "today"
+    gate_id: str | None = Field(default=None, max_length=64)
+    page: int = Field(1, ge=1)
+    page_size: int = Field(20, ge=1)
+
+
 class _ZhywSearchRoute(APIRoute):
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         original = super().get_route_handler()
@@ -155,6 +174,7 @@ def make_router(
     desk_zhyw: DeskZhywReaderPort | None = None,
     desk_u8: DeskU8ReaderPort | None = None,
     desk_memos: DeskMemoStorePort | None = None,
+    desk_menjin: DeskMenjinReaderPort | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -222,6 +242,33 @@ def make_router(
             return ZhywTodosResult(status="not_configured", page=page, page_size=page_size)
         return await desk_zhyw.list_todos(principal, page=page, page_size=page_size)
 
+    @router.get("/menjin/gates")
+    async def menjin_gates(
+        principal: Principal = Depends(require_principal),
+    ) -> MenjinGatesResult:
+        if desk_menjin is None:
+            return MenjinGatesResult(status="not_configured")
+        return await desk_menjin.list_gates(principal)
+
+    @router.get("/menjin/stats")
+    async def menjin_stats(
+        principal: Principal = Depends(require_principal),
+        period: MenjinPeriod = "today",
+        gate_id: str | None = Query(default=None, max_length=64),
+    ) -> MenjinStatsResult:
+        if desk_menjin is None:
+            return MenjinStatsResult(status="not_configured", period=period, gate_id=gate_id)
+        return await desk_menjin.get_stats(principal, period=period, gate_id=gate_id)
+
+    @router.get("/menjin/in-prison")
+    async def menjin_in_prison(
+        principal: Principal = Depends(require_principal),
+        gate_id: str | None = Query(default=None, max_length=64),
+    ) -> MenjinInPrisonResult:
+        if desk_menjin is None:
+            return MenjinInPrisonResult(status="not_configured", gate_id=gate_id)
+        return await desk_menjin.get_in_prison(principal, gate_id=gate_id)
+
     search_router = APIRouter(route_class=_ZhywSearchRoute)
 
     @search_router.post("/zhyw/inmates/search")
@@ -235,6 +282,20 @@ def make_router(
         if desk_zhyw is None:
             return ZhywInmateListResult(status="not_configured", page=payload.page)
         return await desk_zhyw.search_inmates(principal, query=query, page=payload.page)
+
+    @search_router.post("/menjin/access-search")
+    async def menjin_access_search(
+        payload: MenjinAccessSearchRequest,
+        principal: Principal = Depends(require_principal),
+    ) -> MenjinAccessSearchResult:
+        if desk_menjin is None:
+            return MenjinAccessSearchResult(
+                status="not_configured", page=payload.page, page_size=payload.page_size,
+            )
+        return await desk_menjin.search_access(
+            principal, name=payload.name, search_range=payload.range, gate_id=payload.gate_id,
+            page=payload.page, page_size=payload.page_size,
+        )
 
     router.include_router(search_router)
 

@@ -1,5 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
 import {
+  getDeskMenjinGates,
+  getDeskMenjinInPrison,
+  getDeskMenjinStats,
   getDeskOaPendingDocuments,
   getDeskOaSystemMessages,
   getDeskU8Budget,
@@ -7,6 +10,7 @@ import {
   getDeskZhywTodos,
   listDeskMemos,
 } from '../../api/desk';
+import type { MenjinPeriod } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { listWorkObjectsApiV1WorkObjectsGet as listWorkObjects } from '../../generated/work-objects/work-objects';
 import { useAuthStore } from '../../stores/authStore';
@@ -127,6 +131,33 @@ export function useDeskMemos(enabled = true) {
   return useDeskQuery(
     'memos',
     ({ signal }) => listDeskMemos(signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** 智能门禁门岗列表（三张门禁卡片共享缓存，按登录代次隔离）。 */
+export function useDeskMenjinGates(enabled = true) {
+  return useDeskQuery(
+    'menjin-gates',
+    ({ signal }) => getDeskMenjinGates(signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** 智能门禁进出分类统计（按周期与门岗区分缓存）。 */
+export function useDeskMenjinStats(period: MenjinPeriod, gateId?: string, enabled = true) {
+  return useDeskQuery(
+    ['menjin-stats', period, gateId ?? ''] as const,
+    ({ signal }) => getDeskMenjinStats(period, gateId || undefined, signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** 智能门禁实时在监人员与车辆统计（按门岗区分缓存）。 */
+export function useDeskMenjinInPrison(gateId?: string, enabled = true) {
+  return useDeskQuery(
+    ['menjin-in-prison', gateId ?? ''] as const,
+    ({ signal }) => getDeskMenjinInPrison(gateId || undefined, signal),
     { enabled, retry: false, refetchOnWindowFocus: false },
   );
 }

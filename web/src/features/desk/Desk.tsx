@@ -30,6 +30,7 @@ import {
 } from './DeskStage2Cards';
 import { U8ExecCard, U8TableCard } from './DeskStage3Cards';
 import { MemoCard } from './DeskMemoCard';
+import { MenjinInPrisonCard, MenjinSearchCard, MenjinStatsCard } from './DeskMenjinCards';
 import {
   CARD_IDS,
   CARD_SIZES,
@@ -66,6 +67,9 @@ const CARD_TITLES: Record<CardId, string> = {
   u8_exec: '预算执行情况',
   u8_table: '预算执行情况表',
   memo: '备忘录',
+  mj_stats: '进出分类统计',
+  mj_in: '在监人员与车辆',
+  mj_search: '人员进出门查询',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -87,6 +91,9 @@ const CARD_NOTES: Record<CardId, string> = {
   u8_exec: 'U8 财务圆环执行率、序时进度刻度与 1–12 月趋势图',
   u8_table: '按项目列出预算、已执行、结余、执行率与合计行',
   memo: '随手记。直接改、点圆圈划掉；也可以把某一条交给 AI 去办',
+  mj_stats: '切换今日/本月与门岗，按人员和车辆分类对比进出门人次及当前在监规模',
+  mj_in: '实时展示监内人员与车辆总数、人员分类构成占比及滞留预警状态',
+  mj_search: '按姓名、时间范围与门岗检索进出门核验记录，支持重名区分且不留本地历史',
 };
 
 const DEFAULT_SIZES: Record<CardId, CardSize> = {
@@ -107,9 +114,12 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   u8_exec: 'M',
   u8_table: 'L',
   memo: 'M',
+  mj_stats: 'M',
+  mj_in: 'M',
+  mj_search: 'M',
 };
 
-type CardCategory = '办公' | '业务系统' | '监管业务' | '财务';
+type CardCategory = '办公' | '业务系统' | '监管业务' | '财务' | '门禁安防';
 
 const CARD_LIBRARY_CATEGORIES: readonly ('全部' | CardCategory)[] = [
   '全部',
@@ -117,6 +127,7 @@ const CARD_LIBRARY_CATEGORIES: readonly ('全部' | CardCategory)[] = [
   '业务系统',
   '监管业务',
   '财务',
+  '门禁安防',
 ];
 
 const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?: readonly [string, string] }> = {
@@ -137,6 +148,9 @@ const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?:
   u8_exec: { category: '财务', source: 'U8 财务 · 预算执行图', mono: ['财', '#b06a12'] },
   u8_table: { category: '财务', source: 'U8 财务 · 预算执行表', mono: ['财', '#b06a12'] },
   memo: { category: '办公', source: '本人录入' },
+  mj_stats: { category: '门禁安防', source: '智能门禁 · 进出分类统计', mono: ['门', '#2f4b70'] },
+  mj_in: { category: '门禁安防', source: '智能门禁 · 实时在监统计', mono: ['门', '#2f4b70'] },
+  mj_search: { category: '门禁安防', source: '智能门禁 · 进出门核验', mono: ['门', '#2f4b70'] },
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -398,6 +412,9 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   u8_exec: U8ExecCard,
   u8_table: U8TableCard,
   memo: MemoCard,
+  mj_stats: MenjinStatsCard,
+  mj_in: MenjinInPrisonCard,
+  mj_search: MenjinSearchCard,
 };
 
 interface Stat {

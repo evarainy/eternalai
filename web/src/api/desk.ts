@@ -245,6 +245,114 @@ export interface DeskMemoUpdateInput {
   done?: boolean;
 }
 
+export type DeskMenjinStatus =
+  | 'ok'
+  | 'timeout'
+  | 'upstream_error'
+  | 'protocol_error'
+  | 'not_configured';
+
+export type MenjinPeriod = 'today' | 'month';
+
+export type MenjinSearchRange = 'today' | '7d' | 'month';
+
+export interface MenjinGateItem {
+  id: string;
+  name: string;
+  status: string;
+}
+
+export interface MenjinGatesResult {
+  status: DeskMenjinStatus;
+  items: MenjinGateItem[];
+  synced_at: string | null;
+  message: string | null;
+}
+
+export interface MenjinCategoryFlowItem {
+  code: string;
+  name: string;
+  group: 'person' | 'vehicle';
+  in_count: number;
+  out_count: number;
+  in_prison: number;
+  is_alarm: boolean;
+}
+
+export interface MenjinStatsResult {
+  status: DeskMenjinStatus;
+  period: MenjinPeriod;
+  gate_id: string | null;
+  person_in_total: number;
+  person_out_total: number;
+  person_in_prison_total: number;
+  vehicle_in_total: number;
+  vehicle_out_total: number;
+  vehicle_in_prison_total: number;
+  categories: MenjinCategoryFlowItem[];
+  synced_at: string | null;
+  message: string | null;
+}
+
+export interface MenjinInPrisonCategoryItem {
+  code: string;
+  name: string;
+  group: 'person' | 'vehicle';
+  total: number;
+  is_alarm: boolean;
+}
+
+export interface MenjinInPrisonResult {
+  status: DeskMenjinStatus;
+  gate_id: string | null;
+  person_total: number;
+  internal_person_total: number;
+  external_person_total: number;
+  vehicle_total: number;
+  internal_vehicle_total: number;
+  external_vehicle_total: number;
+  categories: MenjinInPrisonCategoryItem[];
+  synced_at: string | null;
+  message: string | null;
+}
+
+export interface MenjinAccessRecordItem {
+  record_key: string;
+  object_id: string;
+  name: string;
+  type_code: string;
+  type_label: string;
+  person_code: string | null;
+  org_name: string | null;
+  in_time: string | null;
+  in_gate: string | null;
+  out_time: string | null;
+  out_gate: string | null;
+  staying: boolean;
+  in_guider: string | null;
+  out_guider: string | null;
+  remark: string | null;
+}
+
+export interface MenjinAccessSearchInput {
+  name: string;
+  range?: MenjinSearchRange;
+  gate_id?: string | null;
+  page?: number;
+  page_size?: number;
+}
+
+export interface MenjinAccessSearchResult {
+  status: DeskMenjinStatus;
+  items: MenjinAccessRecordItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  synced_at: string | null;
+  message: string | null;
+}
+
 export function getDeskOaPendingDocuments(
   page = 1,
   signal?: AbortSignal,
@@ -386,6 +494,60 @@ export function deleteDeskMemo(
   return customInstance({
     url: `/api/v1/desk/memos/${encodeURIComponent(memoId)}`,
     method: 'DELETE',
+    signal,
+  });
+}
+
+/** 智能门禁门岗列表（只读）。 */
+export function getDeskMenjinGates(
+  signal?: AbortSignal,
+): Promise<MenjinGatesResult> {
+  return customInstance({
+    url: '/api/v1/desk/menjin/gates',
+    method: 'GET',
+    signal,
+  });
+}
+
+/** 智能门禁进出分类统计（今日 / 本月，可选门岗）。 */
+export function getDeskMenjinStats(
+  period: MenjinPeriod,
+  gateId?: string,
+  signal?: AbortSignal,
+): Promise<MenjinStatsResult> {
+  return customInstance({
+    url: '/api/v1/desk/menjin/stats',
+    method: 'GET',
+    params: {
+      period,
+      ...(gateId ? { gate_id: gateId } : {}),
+    },
+    signal,
+  });
+}
+
+/** 智能门禁实时在监人员与车辆统计（可选门岗）。 */
+export function getDeskMenjinInPrison(
+  gateId?: string,
+  signal?: AbortSignal,
+): Promise<MenjinInPrisonResult> {
+  return customInstance({
+    url: '/api/v1/desk/menjin/in-prison',
+    method: 'GET',
+    params: gateId ? { gate_id: gateId } : undefined,
+    signal,
+  });
+}
+
+/** 受 CSRF 保护的 POST 门禁人员进出门查询，姓名仅放正文不入 URL。 */
+export function searchDeskMenjinAccess(
+  payload: MenjinAccessSearchInput,
+  signal?: AbortSignal,
+): Promise<MenjinAccessSearchResult> {
+  return customInstance({
+    url: '/api/v1/desk/menjin/access-search',
+    method: 'POST',
+    data: payload,
     signal,
   });
 }

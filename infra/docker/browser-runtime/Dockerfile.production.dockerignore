@@ -36,6 +36,8 @@ app/infra/adapters/*
 app/infra/adapters/browser/*
 !app/infra/adapters/business_mcp/
 app/infra/adapters/business_mcp/*
+!app/infra/adapters/menjin/
+app/infra/adapters/menjin/*
 !app/infra/adapters/oa/
 app/infra/adapters/oa/*
 !app/infra/adapters/zhyw/
@@ -209,6 +211,8 @@ services/decision/*
 !app/infra/adapters/business_mcp/fixed_read_profile.py
 !app/infra/adapters/business_mcp/reads.py
 !app/infra/adapters/business_mcp/writes.py
+!app/infra/adapters/menjin/__init__.py
+!app/infra/adapters/menjin/desk_menjin.py
 !app/infra/adapters/oa/adapter.py
 !app/infra/adapters/oa/capabilities.py
 !app/infra/adapters/oa/contracts.py
@@ -484,6 +488,7 @@ services/decision/*
 !app/ports/user_preferences.py
 !app/infra/persistence/user_preferences.py
 !app/ports/desk_memos.py
+!app/ports/desk_menjin.py
 !app/infra/persistence/desk_memos.py
 
 # System entry APIs and the optional OA bridge runtime: exact source files only.

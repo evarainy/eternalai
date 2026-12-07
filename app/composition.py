@@ -81,6 +81,7 @@ from app.infra.adapters.business_mcp.fixed_read_profile import (
     load_fixed_read_profile,
     prepare_fixed_read_definition,
 )
+from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
 from app.infra.adapters.oa.adapter import OAReadAdapter
 from app.infra.adapters.oa.desk_oa import DeskOAReader
 from app.infra.adapters.oa.factory import (
@@ -207,6 +208,7 @@ from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.credential_binding import CredentialBindingVerifierPort, OASessionRenewalPort
 from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
 from app.ports.desk_memos import DeskMemoStorePort
+from app.ports.desk_menjin import DeskMenjinReaderPort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
@@ -306,6 +308,7 @@ class ProductionComponents:
     desk_zhyw: DeskZhywReaderPort | None = None
     desk_u8: DeskU8ReaderPort | None = None
     desk_memos: DeskMemoStorePort | None = None
+    desk_menjin: DeskMenjinReaderPort | None = None
 
 
 def build_user_skill_service(
@@ -1527,6 +1530,10 @@ def build_production_components(
         )
         desk_zhyw = DeskZhywReader(entry=zhyw_entry, timeout_seconds=settings.oa_timeout_seconds)
 
+    desk_menjin = (
+        DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
+    )
+
     async def close_system_entry() -> None:
         try:
             if oa_tickets is not None:
@@ -1536,8 +1543,12 @@ def build_production_components(
                 if zhyw_redis is not None:
                     await zhyw_redis.aclose()
             finally:
-                if u8_redis is not None:
-                    await u8_redis.aclose()
+                try:
+                    if u8_redis is not None:
+                        await u8_redis.aclose()
+                finally:
+                    if desk_menjin is not None:
+                        await desk_menjin.close()
 
     oa_entry_verifier = OAEntryVerifier(resolved_binding_verifier)
     system_entry_service = SystemEntryService(
@@ -1744,9 +1755,10 @@ def build_production_components(
         desk_oa=desk_oa,
         desk_zhyw=desk_zhyw,
         desk_u8=desk_u8,
+        desk_menjin=desk_menjin,
         close_system_entry=(
             close_system_entry
-            if oa_tickets is not None or zhyw_redis is not None or u8_redis is not None
+            if any(item is not None for item in (oa_tickets, zhyw_redis, u8_redis, desk_menjin))
             else None
         ),
         credential_polling_job_queue=credential_polling_job_queue,
