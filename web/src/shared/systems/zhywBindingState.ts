@@ -12,6 +12,10 @@ export function deskZhywTodosQueryPrefix(generation: number) {
   return ['desk', generation, 'zhyw-todos'] as const;
 }
 
+export function deskZhywDrilldownQueryPrefix(generation: number) {
+  return ['desk', generation, 'zhyw-drilldown'] as const;
+}
+
 const ZHYW_BINDING_CHANNEL = 'eternalai-zhyw-binding';
 const ZHYW_BINDING_CHANGED_MESSAGE = 'zhyw-binding-changed';
 

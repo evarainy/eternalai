@@ -15,6 +15,10 @@ import type {
 } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { launchSystemSso } from '../../shared/systems/systems';
+import {
+  deskZhywDrilldownQueryPrefix,
+  subscribeZhywBindingChanged,
+} from '../../shared/systems/zhywBindingState';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import {
@@ -749,6 +753,19 @@ export function ZhywSearchCard({ onAsk, size }: CardProps) {
     }
   }, [unconfirmed]);
 
+  useEffect(() => subscribeZhywBindingChanged(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLoading(false);
+    setSubmittedQuery('');
+    setPage(1);
+    setItems([]);
+    setHasMore(false);
+    setScopeLabel(null);
+    setStatus(null);
+    setErrorMessage(null);
+  }), []);
+
   useEffect(() => () => { abortRef.current?.abort(); }, []);
 
   const runSearch = async (queryText: string, nextPage: number, append: boolean) => {
@@ -953,7 +970,7 @@ export function ZhywDrilldownDrawer({
   useEffect(() => { setPage(1); }, [metricKey]);
 
   const query = useQuery({
-    queryKey: ['desk', generation, 'zhyw-drilldown', metricKey, page] as const,
+    queryKey: [...deskZhywDrilldownQueryPrefix(generation), metricKey, page] as const,
     queryFn: ({ signal }) => drilldownDeskZhyw(metricKey!, page, 20, signal),
     enabled: metricKey !== null && !unconfirmed,
     staleTime: 0,

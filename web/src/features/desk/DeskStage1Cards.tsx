@@ -149,13 +149,13 @@ export function OaCard({ onAsk, size }: CardProps) {
   const sub = unconfirmed || effectiveSynced === null
     ? undefined
     : `${formatClock(Date.parse(effectiveSynced))} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
-  const readCountText = !unconfirmed && pendingDocs.data?.status === 'ok' ? String(pendingDocs.data.total) : '–';
-  const todosReady = !unconfirmed && work.data !== undefined && !neverSynced && !needsBinding;
+  const readCountText = pendingDocs.data?.status === 'ok' ? String(pendingDocs.data.total) : '–';
+  const todosReady = work.data !== undefined && !neverSynced && !needsBinding;
 
   return (
     <DeskCard
       ask="OA 里有哪些急件待办和未读待阅公文？"
-      foot={!unconfirmed && navigation.kind === 'allowed' ? (
+      foot={navigation.kind === 'allowed' ? (
         <a className={styles.more} href={navigation.href} rel="noopener noreferrer" target="_blank">
           打开 OA 办公<Icon name="open" size={15} />
         </a>

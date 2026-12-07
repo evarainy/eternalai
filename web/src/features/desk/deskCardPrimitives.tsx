@@ -101,6 +101,7 @@ export function DeskCard({
   sub?: string;
   title: string;
 }) {
+  const unconfirmed = useIdentityUnconfirmed();
   return (
     <article aria-label={title} className={styles.card} data-size={size}>
       <header className={styles.cardHead}>
@@ -114,19 +115,21 @@ export function DeskCard({
           </span>
         )}
         <h2>{title}</h2>
-        {sub === undefined ? null : <small>{sub}</small>}
-        <button
-          aria-label={`就「${title}」问 AI`}
-          className={styles.ask}
-          onClick={() => onAsk(ask)}
-          title="就这张卡片问 AI"
-          type="button"
-        >
-          <Icon name="sparkle" size={17} />
-        </button>
+        {!unconfirmed && sub !== undefined ? <small>{sub}</small> : null}
+        {!unconfirmed ? (
+          <button
+            aria-label={`就「${title}」问 AI`}
+            className={styles.ask}
+            onClick={() => onAsk(ask)}
+            title="就这张卡片问 AI"
+            type="button"
+          >
+            <Icon name="sparkle" size={17} />
+          </button>
+        ) : null}
       </header>
       <div className={styles.cardBody}>{children}</div>
-      {foot === undefined ? null : <footer className={styles.cardFoot}>{foot}</footer>}
+      {!unconfirmed && foot !== undefined ? <footer className={styles.cardFoot}>{foot}</footer> : null}
     </article>
   );
 }

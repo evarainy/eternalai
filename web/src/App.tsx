@@ -30,9 +30,11 @@ import { WORKBENCH_BUTTON_CONFIG, buildWorkbenchTheme } from './app/theme';
 import { getReturnPath } from './pages/loginNavigation';
 import {
   deskU8BudgetQueryKey,
+  passwordBindingQueryKey,
   subscribeU8BindingChanged,
 } from './shared/systems/passwordAccounts';
 import {
+  deskZhywDrilldownQueryPrefix,
   deskZhywSummaryQueryKey,
   deskZhywTodosQueryPrefix,
   subscribeZhywBindingChanged,
@@ -84,23 +86,28 @@ export function AuthenticationEffects() {
   useEffect(() => {
     const offU8 = subscribeU8BindingChanged(() => {
       const gen = useAuthStore.getState().generation;
-      const key = deskU8BudgetQueryKey(gen);
-      void activeQueryClient.cancelQueries({ queryKey: key }).then(() => (
-        activeQueryClient.resetQueries({ queryKey: key })
-      ));
+      const budgetKey = deskU8BudgetQueryKey(gen);
+      const bindKey = passwordBindingQueryKey(gen, 'u8');
+      void activeQueryClient.cancelQueries({ queryKey: budgetKey }).then(() => Promise.all([
+        activeQueryClient.invalidateQueries({ queryKey: bindKey }),
+        activeQueryClient.resetQueries({ queryKey: budgetKey }),
+      ]));
     });
     const offZhyw = subscribeZhywBindingChanged(() => {
       const gen = useAuthStore.getState().generation;
       const summaryKey = deskZhywSummaryQueryKey(gen);
       const todosKey = deskZhywTodosQueryPrefix(gen);
+      const drilldownKey = deskZhywDrilldownQueryPrefix(gen);
       const bindKey = zhywBindingKey(gen);
       void Promise.all([
         activeQueryClient.cancelQueries({ queryKey: summaryKey }),
         activeQueryClient.cancelQueries({ queryKey: todosKey }),
+        activeQueryClient.cancelQueries({ queryKey: drilldownKey }),
       ]).then(() => Promise.all([
         activeQueryClient.invalidateQueries({ queryKey: bindKey }),
         activeQueryClient.resetQueries({ queryKey: summaryKey }),
         activeQueryClient.resetQueries({ queryKey: todosKey }),
+        activeQueryClient.resetQueries({ queryKey: drilldownKey }),
       ]));
     });
     return () => {
