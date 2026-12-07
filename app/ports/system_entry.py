@@ -25,6 +25,7 @@ SystemEntryFailureCode: TypeAlias = Literal[
     "entry_configuration_error",
     "entry_account_required",
     "entry_account_mismatch",
+    "entry_identity_changed",
     "entry_oa_login_required",
     "entry_zhyw_not_bound",
     "entry_unavailable",
@@ -58,12 +59,23 @@ class U8CaptchaView(BaseModel):
 class ZhywBindingView(BaseModel):
     configured: bool
     bound: bool
+    binding_scope: str | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None,
+    )
 
 
 class ZhywEntryPort(Protocol):
+    def binding_scope(self, principal: Principal) -> str | None:
+        """Return the opaque form scope for the current verified binding owner."""
+        ...
+
     async def is_bound(self, principal: Principal) -> bool: ...
 
-    async def bind(self, principal: Principal, login_id: str) -> None: ...
+    async def bind(
+        self, principal: Principal, login_id: str, *, verified_target: Principal | None = None,
+    ) -> None:
+        """Save for the caller using their own OA proof or a freshly verified OA target."""
+        ...
 
     async def enter(self, principal: Principal) -> str: ...
 

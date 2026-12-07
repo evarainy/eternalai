@@ -17,6 +17,7 @@ export function createSystemEntry(target: 'oa' | 'u8' | 'zhyw', captcha?: U8Capt
 export interface ZhywBinding {
   configured: boolean;
   bound: boolean;
+  binding_scope?: string;
 }
 
 const ZHYW_BINDING_URL = '/api/v1/system-entry/zhyw/binding';
@@ -25,8 +26,17 @@ export function getZhywBinding(signal?: AbortSignal): Promise<ZhywBinding> {
   return customInstance({ url: ZHYW_BINDING_URL, method: 'GET', signal });
 }
 
-export function bindZhyw(loginId: string): Promise<ZhywBinding> {
-  return customInstance({ url: ZHYW_BINDING_URL, method: 'PUT', data: { login_id: loginId } });
+export function bindZhyw(
+  loginId: string,
+  verification?: { oaPassword: string; expectedRestoreScope: string; expectedBindingScope: string },
+): Promise<ZhywBinding> {
+  const data = verification ? {
+    login_id: loginId,
+    oa_password: verification.oaPassword,
+    expected_restore_scope: verification.expectedRestoreScope,
+    expected_binding_scope: verification.expectedBindingScope,
+  } : { login_id: loginId };
+  return customInstance({ url: ZHYW_BINDING_URL, method: 'PUT', data });
 }
 
 export interface U8CaptchaAnswer {

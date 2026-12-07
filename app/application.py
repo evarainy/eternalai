@@ -400,7 +400,9 @@ def create_app(
         prefix="/api/v1/credential-bindings",
     )
     application.include_router(
-        make_system_entry_router(system_entry_service, csrf_protected_principal),
+        make_system_entry_router(
+            system_entry_service, csrf_protected_principal, restore_scope=session_restore_scope,
+        ),
         prefix="/api/v1/system-entry",
     )
     return application
