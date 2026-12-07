@@ -2,6 +2,7 @@ import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, DragEvent, ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { Icon } from '../../shared/ui/Icon';
+import { useAuthStore } from '../../stores/authStore';
 import {
   countByHandlingAction,
   countNextSevenDays,
@@ -15,8 +16,16 @@ import {
 } from './deskData';
 import type { DueRow, OldNotificationsSnapshot } from './deskData';
 import { CardState, DeskCard, QueryBody } from './deskCardPrimitives';
-import type { Ask, CardProps } from './deskCardPrimitives';
+import type { Ask, CardProps, ZhywDrilldownTarget } from './deskCardPrimitives';
 import { AppsCard, NoticesCard, OaCard, OaReadCard } from './DeskStage1Cards';
+import {
+  ZhywCustodyCard,
+  ZhywDrilldownDrawer,
+  ZhywKeyCard,
+  ZhywReleaseCard,
+  ZhywSearchCard,
+  ZhywTodoCard,
+} from './DeskStage2Cards';
 import { CARD_IDS, CARD_SIZES, CARD_SIZE_LABELS, useHomeLayoutStore } from './homeLayout';
 import type { CardId, CardSize } from './homeLayout';
 import styles from './Desk.module.css';
@@ -39,6 +48,11 @@ const CARD_TITLES: Record<CardId, string> = {
   oa_read: '待阅公文',
   notices: '通知与消息',
   apps: '常用应用',
+  zhyw_custody: '押犯态势',
+  zhyw_release: '释放预警',
+  zhyw_key: '重点罪犯',
+  zhyw_todo: '综合业务待办',
+  zhyw_search: '罪犯快查',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -52,6 +66,11 @@ const CARD_NOTES: Record<CardId, string> = {
   oa_read: 'OA 待阅公文总数、拟稿人与翻页列表',
   notices: 'OA 系统消息首屏与旧 IM 通知摘要',
   apps: '常用业务系统快捷入口与账号状态灯',
+  zhyw_custody: '在押、在册、寄押总盘与不在押分类，支持下钻名单',
+  zhyw_release: '今日/7/30 天释放聚焦、本月进度与 60/90/180 天累计窗口',
+  zhyw_key: '重点罪类横条占比与重刑特殊关注胶囊，0 值自动折叠',
+  zhyw_todo: '综合业务平台待办总数与本页流程列表',
+  zhyw_search: '按本人账号权限实时检索罪犯，证件号脱敏不落本地历史',
 };
 
 const DEFAULT_SIZES: Record<CardId, CardSize> = {
@@ -64,6 +83,11 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   oa_read: 'M',
   notices: 'M',
   apps: 'S',
+  zhyw_custody: 'M',
+  zhyw_release: 'M',
+  zhyw_key: 'M',
+  zhyw_todo: 'M',
+  zhyw_search: 'M',
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -317,6 +341,11 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   oa_read: OaReadCard,
   notices: NoticesCard,
   apps: AppsCard,
+  zhyw_custody: ZhywCustodyCard,
+  zhyw_release: ZhywReleaseCard,
+  zhyw_key: ZhywKeyCard,
+  zhyw_todo: ZhywTodoCard,
+  zhyw_search: ZhywSearchCard,
 };
 
 interface Stat {
@@ -403,6 +432,7 @@ export const Desk = memo(function Desk({
   onAsk: Ask;
   oldNotifications?: OldNotificationsSnapshot;
 }) {
+  const generation = useAuthStore((state) => state.generation);
   const columns = useHomeLayoutStore((state) => state.columns);
   const customizing = useHomeLayoutStore((state) => state.customizing);
   const place = useHomeLayoutStore((state) => state.place);
@@ -411,6 +441,7 @@ export const Desk = memo(function Desk({
   const [dragging, setDragging] = useState<CardId | null>(null);
   const [drop, setDrop] = useState<{ column: number; index: number } | null>(null);
   const [libraryColumn, setLibraryColumn] = useState<number | null>(null);
+  const [drilldown, setDrilldown] = useState<ZhywDrilldownTarget | null>(null);
   const placed = new Set(columns.flat().map((slot) => slot.id));
   const spare = CARD_IDS.filter((id) => !placed.has(id));
 
@@ -418,6 +449,11 @@ export const Desk = memo(function Desk({
   useEffect(() => {
     if (!customizing) { setDragging(null); setDrop(null); setLibraryColumn(null); }
   }, [customizing]);
+
+  // 切换账号时立刻关闭下钻抽屉，不跨身份保留人员明细视图。
+  useEffect(() => {
+    setDrilldown(null);
+  }, [generation]);
 
   /** 鼠标在这一列的哪两张卡片之间：按各卡片的中线判断。 */
   const dropIndex = (event: DragEvent<HTMLDivElement>): number => {
@@ -474,7 +510,12 @@ export const Desk = memo(function Desk({
                     } : undefined}
                     style={style}
                   >
-                    <Card oldNotifications={oldNotifications} onAsk={onAsk} size={slot.size} />
+                    <Card
+                      oldNotifications={oldNotifications}
+                      onAsk={onAsk}
+                      onDrilldown={setDrilldown}
+                      size={slot.size}
+                    />
                     {customizing ? (
                       <div className={styles.slotTools}>
                         <div aria-label={`${CARD_TITLES[slot.id]}的大小`} className={styles.sizes} role="group">
@@ -533,6 +574,11 @@ export const Desk = memo(function Desk({
           </div>
         ))}
       </div>
+      <ZhywDrilldownDrawer
+        onAsk={onAsk}
+        onClose={() => setDrilldown(null)}
+        target={drilldown}
+      />
     </div>
   );
 });

@@ -1,4 +1,4 @@
-"""Read contracts for the workbench OA cards."""
+"""Read contracts for the workbench cards."""
 
 from __future__ import annotations
 
@@ -67,3 +67,138 @@ class DeskOAReaderPort(Protocol):
     async def list_system_messages_first_page(
         self, principal: Principal,
     ) -> OASystemMessagesResult: ...
+
+
+DeskZhywStatus = Literal[
+    "ok", "unbound", "oa_login_required", "account_mismatch", "permission_denied",
+    "timeout", "upstream_error", "protocol_error", "not_configured",
+]
+ZhywMetricKey = Literal[
+    "zc", "zc_nan", "zc_nan_wcn", "zc_nv", "zc_nv_wcn", "sh", "wq", "slzf", "sfsd", "sfsq",
+    "shei", "se", "xjf", "gj", "zy", "zy_gy", "zy_jwjz", "zy_jwzy", "zy_ljtq", "zy_txljtq",
+    "bzy", "bzy_zyjwzx", "bzy_jhzs", "bzy_tt", "jrsy", "jrsy_xsy", "jrsy_ysdr", "sf_180",
+    "sf_90", "sf_60", "sf_30", "sf_7", "sf_0", "sf_bysf", "sf_bywsf", "sf_xy", "jyrs",
+]
+
+
+class ZhywSummaryCounts(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    zc: int | None = None
+    zc_nan: int | None = None
+    zc_nan_wcn: int | None = None
+    zc_nv: int | None = None
+    zc_nv_wcn: int | None = None
+    sh: int | None = None
+    wq: int | None = None
+    slzf: int | None = None
+    sfsd: int | None = None
+    sfsq: int | None = None
+    shei: int | None = None
+    se: int | None = None
+    xjf: int | None = None
+    gj: int | None = None
+    zy: int | None = None
+    zy_gy: int | None = None
+    zy_jwjz: int | None = None
+    zy_jwzy: int | None = None
+    zy_ljtq: int | None = None
+    zy_txljtq: int | None = None
+    bzy: int | None = None
+    bzy_zyjwzx: int | None = None
+    bzy_jhzs: int | None = None
+    bzy_tt: int | None = None
+    jrsy: int | None = None
+    jrsy_xsy: int | None = None
+    jrsy_ysdr: int | None = None
+    sf_180: int | None = None
+    sf_90: int | None = None
+    sf_60: int | None = None
+    sf_30: int | None = None
+    sf_7: int | None = None
+    sf_0: int | None = None
+    sf_bysf: int | None = None
+    sf_bywsf: int | None = None
+    sf_xy: int | None = None
+    jyrs: int | None = None
+
+
+class ZhywSummaryResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: DeskZhywStatus
+    scope_label: str | None = None
+    counts: ZhywSummaryCounts | None = None
+    synced_at: str | None = None
+    message: str | None = None
+
+
+class ZhywTodoItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    proc_inst_id: str | None = None
+    proc_inst_name: str
+    proc_def_name: str | None = None
+    create_time: str | None = None
+    start_dept_name: str | None = None
+    handle_path: str | None = None
+    handle_url: str | None = None
+
+
+class ZhywTodosResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: DeskZhywStatus
+    items: list[ZhywTodoItem] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    page_count: int = 0
+    synced_at: str | None = None
+    message: str | None = None
+
+
+class ZhywInmateSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    xm: str
+    bh: str | None = None
+    zj_hm_masked: str | None = None
+    jq_name: str | None = None
+    zf_zt1_label: str | None = None
+    zf_zt2_label: str | None = None
+    release_date: str | None = None
+    profile_url: str | None = None
+
+
+class ZhywInmateListResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: DeskZhywStatus
+    items: list[ZhywInmateSummary] = Field(default_factory=list)
+    total: int | None = None
+    page: int = 1
+    page_size: int = 20
+    has_more: bool = False
+    scope_label: str | None = None
+    synced_at: str | None = None
+    message: str | None = None
+
+
+class DeskZhywReaderPort(Protocol):
+    async def get_summary(self, principal: Principal) -> ZhywSummaryResult: ...
+
+    async def list_todos(
+        self, principal: Principal, *, page: int = 1, page_size: int = 20,
+    ) -> ZhywTodosResult: ...
+
+    async def search_inmates(
+        self, principal: Principal, *, query: str, page: int = 1,
+    ) -> ZhywInmateListResult: ...
+
+    async def drilldown(
+        self, principal: Principal, *, metric_key: ZhywMetricKey, page: int = 1,
+        page_size: int = 20,
+    ) -> ZhywInmateListResult: ...

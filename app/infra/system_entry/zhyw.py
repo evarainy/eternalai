@@ -73,18 +73,32 @@ class ZhywEntry:
             _log.warning("system_entry target=zhyw stage=binding_save result=unavailable")
             raise SystemEntryError("entry_unavailable") from None
 
-    async def enter(self, principal: Principal) -> str:
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    async def verify_and_digest_binding(self, principal: Principal) -> tuple[str, str]:
         key = self._binding_key(principal)
         binding = await self._redis.get(key)
         if binding is None:
             raise SystemEntryError("entry_zhyw_not_bound")
         account = self._cipher.decrypt(binding[:12], binding[12:], key).decode()
         self._require_owner(principal, account)
+        return account, sha256(binding).hexdigest()
+
+    def _issue_sso_jwt_for_account(self, account: str) -> str:
         claims = json.dumps({
             "LoginId": account, "iss": "OA", "aud": "Zhyw",
             "exp": int(time.time()) + _JWT_TTL_SECONDS,
         }).encode()
         signed = _b64url(b'{"typ":"JWT","alg":"HS256"}') + b"." + _b64url(claims)
         signature = _b64url(hmac.digest(self._signing_key, signed, "sha256"))
-        token = (signed + b"." + signature).decode("ascii")
+        return (signed + b"." + signature).decode("ascii")
+
+    async def issue_sso_jwt(self, principal: Principal) -> tuple[str, str]:
+        account, binding_digest = await self.verify_and_digest_binding(principal)
+        return self._issue_sso_jwt_for_account(account), binding_digest
+
+    async def enter(self, principal: Principal) -> str:
+        token, _ = await self.issue_sso_jwt(principal)
         return self._base_url + "/login?" + urlencode({"arg0": token})

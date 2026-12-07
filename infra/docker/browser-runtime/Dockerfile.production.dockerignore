@@ -38,6 +38,8 @@ app/infra/adapters/browser/*
 app/infra/adapters/business_mcp/*
 !app/infra/adapters/oa/
 app/infra/adapters/oa/*
+!app/infra/adapters/zhyw/
+app/infra/adapters/zhyw/*
 !app/infra/auth/
 app/infra/auth/*
 !app/infra/communication/
@@ -213,6 +215,8 @@ services/decision/*
 !app/infra/adapters/oa/orginfo.py
 !app/infra/adapters/oa/profile.py
 !app/infra/adapters/oa/provider.py
+!app/infra/adapters/zhyw/__init__.py
+!app/infra/adapters/zhyw/desk_zhyw.py
 !app/infra/auth/__init__.py
 !app/infra/auth/background.py
 !app/infra/auth/crypto.py

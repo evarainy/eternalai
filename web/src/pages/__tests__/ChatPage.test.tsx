@@ -49,11 +49,19 @@ const deskMock = vi.hoisted(() => ({
   getBinding: vi.fn(),
   getDeskOaPendingDocuments: vi.fn(),
   getDeskOaSystemMessages: vi.fn(),
+  getDeskZhywSummary: vi.fn(),
+  getDeskZhywTodos: vi.fn(),
+  searchDeskZhywInmates: vi.fn(),
+  drilldownDeskZhyw: vi.fn(),
 }));
 vi.mock('../../api/desk', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/desk')>(),
   getDeskOaPendingDocuments: deskMock.getDeskOaPendingDocuments,
   getDeskOaSystemMessages: deskMock.getDeskOaSystemMessages,
+  getDeskZhywSummary: deskMock.getDeskZhywSummary,
+  getDeskZhywTodos: deskMock.getDeskZhywTodos,
+  searchDeskZhywInmates: deskMock.searchDeskZhywInmates,
+  drilldownDeskZhyw: deskMock.drilldownDeskZhyw,
 }));
 vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../generated/work-objects/work-objects')>(),
@@ -325,6 +333,18 @@ beforeEach(() => {
   });
   deskMock.getDeskOaSystemMessages.mockResolvedValue({
     status: 'unbound', items: [], has_more: false, synced_at: null, message: null,
+  });
+  deskMock.getDeskZhywSummary.mockResolvedValue({
+    status: 'unbound', scope_label: null, counts: null, synced_at: null, message: null,
+  });
+  deskMock.getDeskZhywTodos.mockResolvedValue({
+    status: 'unbound', items: [], total: 0, page: 1, page_size: 20, page_count: 0, synced_at: null, message: null,
+  });
+  deskMock.searchDeskZhywInmates.mockResolvedValue({
+    status: 'unbound', items: [], total: null, page: 1, page_size: 20, has_more: false, scope_label: null, synced_at: null, message: null,
+  });
+  deskMock.drilldownDeskZhyw.mockResolvedValue({
+    status: 'unbound', items: [], total: null, page: 1, page_size: 20, has_more: false, scope_label: null, synced_at: null, message: null,
   });
   identityMock.readMe.mockReset();
   identityMock.readMe.mockResolvedValue({

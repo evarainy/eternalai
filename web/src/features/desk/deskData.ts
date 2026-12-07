@@ -2,6 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 import {
   getDeskOaPendingDocuments,
   getDeskOaSystemMessages,
+  getDeskZhywSummary,
+  getDeskZhywTodos,
 } from '../../api/desk';
 import { listWorkObjectsApiV1WorkObjectsGet as listWorkObjects } from '../../generated/work-objects/work-objects';
 import { useAuthStore } from '../../stores/authStore';
@@ -77,6 +79,24 @@ export function useDeskOaSystemMessages(enabled = true) {
   return useDeskQuery(
     'oa-system-messages',
     ({ signal }) => getDeskOaSystemMessages(signal),
+    { enabled, retry: false },
+  );
+}
+
+/** 综合业务平台汇总统计（getJrgz + getJy + 按需 getInfo 范围标签）。 */
+export function useDeskZhywSummary(enabled = true) {
+  return useDeskQuery(
+    'zhyw-summary',
+    ({ signal }) => getDeskZhywSummary(signal),
+    { enabled, retry: false },
+  );
+}
+
+/** 综合业务平台待办流程（按页读取）。 */
+export function useDeskZhywTodos(page = 1, pageSize = 20, enabled = true) {
+  return useDeskQuery(
+    ['zhyw-todos', page, pageSize] as const,
+    ({ signal }) => getDeskZhywTodos(page, pageSize, signal),
     { enabled, retry: false },
   );
 }

@@ -90,6 +90,7 @@ from app.infra.adapters.oa.profile import (
     OAUserProfileAdapter,
 )
 from app.infra.adapters.oa.provider import OASessionHeartbeat
+from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
 from app.infra.auth.background import OAPasswordCredentialAcquirer
 from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder
 from app.infra.auth.oa import (
@@ -199,7 +200,7 @@ from app.ports.capability_gateway import CapabilityGatewayPort
 from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.credential_binding import CredentialBindingVerifierPort, OASessionRenewalPort
-from app.ports.desk import DeskOAReaderPort
+from app.ports.desk import DeskOAReaderPort, DeskZhywReaderPort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
@@ -296,6 +297,7 @@ class ProductionComponents:
     user_preferences: UserPreferencesPort | None = None
     user_skills: UserSkillService | None = None
     desk_oa: DeskOAReaderPort | None = None
+    desk_zhyw: DeskZhywReaderPort | None = None
 
 
 def build_user_skill_service(
@@ -1495,6 +1497,7 @@ def build_production_components(
         )
     zhyw_redis = None
     zhyw_entry = None
+    desk_zhyw: DeskZhywReaderPort | None = None
     if settings.zhyw_base_url is not None and settings.zhyw_sso_key is not None:
         zhyw_redis = make_entry_redis(settings.redis_url)
         zhyw_entry = ZhywEntry(
@@ -1502,6 +1505,7 @@ def build_production_components(
             identity_key=settings.identity_hmac_key,
             encryption_key=settings.credential_encryption_key,
         )
+        desk_zhyw = DeskZhywReader(entry=zhyw_entry, timeout_seconds=settings.oa_timeout_seconds)
 
     async def close_system_entry() -> None:
         try:
@@ -1697,6 +1701,7 @@ def build_production_components(
         credential_binding_service=credential_binding_service,
         system_entry_service=system_entry_service,
         desk_oa=desk_oa,
+        desk_zhyw=desk_zhyw,
         close_system_entry=(
             close_system_entry if oa_tickets is not None or zhyw_redis is not None else None
         ),

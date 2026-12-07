@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
+import type { ZhywMetricKey } from '../../api/desk';
 import { Icon } from '../../shared/ui/Icon';
 import type { IconName } from '../../shared/ui/Icon';
 import type { OldNotificationsSnapshot } from './deskData';
@@ -8,10 +9,18 @@ import styles from './Desk.module.css';
 
 export type Ask = (question: string) => void;
 
+export interface ZhywDrilldownTarget {
+  metricKey: ZhywMetricKey;
+  label: string;
+  count: number | null;
+  scopeLabel: string | null;
+}
+
 export interface CardProps {
   onAsk: Ask;
   size: CardSize | 'auto';
   oldNotifications?: OldNotificationsSnapshot;
+  onDrilldown?: (target: ZhywDrilldownTarget) => void;
 }
 
 /** 取数的三种非正常状态都画在卡片里，卡片位置和大小不变。 */

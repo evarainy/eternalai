@@ -17,7 +17,22 @@ export const CARD_SIZES: readonly CardSize[] = ['S', 'M', 'L'];
 
 export const CARD_SIZE_LABELS: Record<CardSize, string> = { S: '小', M: '中', L: '大' };
 
-export const CARD_IDS = ['todo', 'types', 'tasks', 'week', 'oa', 'done', 'oa_read', 'notices', 'apps'] as const;
+export const CARD_IDS = [
+  'todo',
+  'types',
+  'tasks',
+  'week',
+  'oa',
+  'done',
+  'oa_read',
+  'notices',
+  'apps',
+  'zhyw_custody',
+  'zhyw_release',
+  'zhyw_key',
+  'zhyw_todo',
+  'zhyw_search',
+] as const;
 
 export type CardId = (typeof CARD_IDS)[number];
 
