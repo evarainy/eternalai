@@ -458,6 +458,7 @@ class DeskMenjinReader:
             token = self._token
             if token is not None and token[1] > time.monotonic():
                 return token
+            login_started = time.monotonic()
             payload = await self._post(
                 "/login", {"username": self._settings.username,
                            "password": self._settings.password_md5},
@@ -466,7 +467,7 @@ class DeskMenjinReader:
             if expire == 0:
                 raise _ReadError("protocol_error")
             ttl = max(1, expire - 300) if expire > 300 else expire
-            token = (_required_text(payload.get("token")), time.monotonic() + ttl)
+            token = (_required_text(payload.get("token")), login_started + ttl)
             self._token = token
             return token
 
