@@ -32,6 +32,8 @@ export const CARD_IDS = [
   'zhyw_key',
   'zhyw_todo',
   'zhyw_search',
+  'u8_exec',
+  'u8_table',
 ] as const;
 
 export type CardId = (typeof CARD_IDS)[number];

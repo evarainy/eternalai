@@ -10,7 +10,11 @@ import {
 } from '../../generated/credential-bindings/credential-bindings';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
-import { passwordBindingQueryKey, usePasswordBinding } from './passwordAccounts';
+import {
+  deskU8BudgetQueryKey,
+  passwordBindingQueryKey,
+  usePasswordBinding,
+} from './passwordAccounts';
 import type { PasswordTarget } from './systems';
 import { U8CaptchaFields } from './U8Captcha';
 import styles from './Systems.module.css';
@@ -107,6 +111,11 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
       if (!current()) return;
       queryClient.setQueryData(queryKey, updated);
       if (target === 'oa') await queryClient.resetQueries({ queryKey: browserQueryKey });
+      if (target === 'u8') {
+        const u8DeskKey = deskU8BudgetQueryKey(generation);
+        await queryClient.cancelQueries({ queryKey: u8DeskKey });
+        queryClient.removeQueries({ queryKey: u8DeskKey });
+      }
       if (!current()) return;
       setMessage({
         tone: 'ok',
@@ -135,6 +144,11 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
       if (!current()) return;
       queryClient.setQueryData(queryKey, updated);
       if (target === 'oa') await queryClient.resetQueries({ queryKey: browserQueryKey });
+      if (target === 'u8') {
+        const u8DeskKey = deskU8BudgetQueryKey(generation);
+        await queryClient.cancelQueries({ queryKey: u8DeskKey });
+        queryClient.removeQueries({ queryKey: u8DeskKey });
+      }
       if (!current()) return;
       setMessage({ tone: 'ok', text: '已解除绑定。' });
     } catch {

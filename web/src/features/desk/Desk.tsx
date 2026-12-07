@@ -26,6 +26,7 @@ import {
   ZhywSearchCard,
   ZhywTodoCard,
 } from './DeskStage2Cards';
+import { U8ExecCard, U8TableCard } from './DeskStage3Cards';
 import { CARD_IDS, CARD_SIZES, CARD_SIZE_LABELS, useHomeLayoutStore } from './homeLayout';
 import type { CardId, CardSize } from './homeLayout';
 import styles from './Desk.module.css';
@@ -53,6 +54,8 @@ const CARD_TITLES: Record<CardId, string> = {
   zhyw_key: '重点罪犯',
   zhyw_todo: '综合业务待办',
   zhyw_search: '罪犯快查',
+  u8_exec: '预算执行情况',
+  u8_table: '预算执行情况表',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -71,6 +74,8 @@ const CARD_NOTES: Record<CardId, string> = {
   zhyw_key: '重点罪类横条占比与重刑特殊关注胶囊，0 值自动折叠',
   zhyw_todo: '综合业务平台待办总数与本页流程列表',
   zhyw_search: '按本人账号权限实时检索罪犯，证件号脱敏不落本地历史',
+  u8_exec: 'U8 财务圆环执行率、序时进度刻度与 1–12 月趋势图',
+  u8_table: '按项目列出预算、已执行、结余、执行率与合计行',
 };
 
 const DEFAULT_SIZES: Record<CardId, CardSize> = {
@@ -88,6 +93,8 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   zhyw_key: 'M',
   zhyw_todo: 'M',
   zhyw_search: 'M',
+  u8_exec: 'M',
+  u8_table: 'L',
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -346,6 +353,8 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   zhyw_key: ZhywKeyCard,
   zhyw_todo: ZhywTodoCard,
   zhyw_search: ZhywSearchCard,
+  u8_exec: U8ExecCard,
+  u8_table: U8TableCard,
 };
 
 interface Stat {

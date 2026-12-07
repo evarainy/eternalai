@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import re
 import ssl
@@ -90,6 +92,7 @@ from app.infra.adapters.oa.profile import (
     OAUserProfileAdapter,
 )
 from app.infra.adapters.oa.provider import OASessionHeartbeat
+from app.infra.adapters.u8.desk_u8 import DeskU8Reader
 from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
 from app.infra.auth.background import OAPasswordCredentialAcquirer
 from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder
@@ -157,6 +160,7 @@ from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.infra.system_entry.oa_login import OAEntryVerifier
 from app.infra.system_entry.tickets import RedisOAEntryTickets, make_entry_redis
+from app.infra.system_entry.u8_session import U8CardSessionStore
 from app.infra.system_entry.zhyw import ZhywEntry
 from app.infra.user_skills.closing import UserSkillTaskCloser
 from app.infra.workflow.catalog import OVERVIEW_ID, production_workflow_capabilities
@@ -200,7 +204,7 @@ from app.ports.capability_gateway import CapabilityGatewayPort
 from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.credential_binding import CredentialBindingVerifierPort, OASessionRenewalPort
-from app.ports.desk import DeskOAReaderPort, DeskZhywReaderPort
+from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
@@ -298,6 +302,7 @@ class ProductionComponents:
     user_skills: UserSkillService | None = None
     desk_oa: DeskOAReaderPort | None = None
     desk_zhyw: DeskZhywReaderPort | None = None
+    desk_u8: DeskU8ReaderPort | None = None
 
 
 def build_user_skill_service(
@@ -1490,6 +1495,18 @@ def build_production_components(
             timeout=settings.oa_timeout_seconds,
         ) if settings.u8_rsa_public_key_path is not None else None
     )
+    u8_redis = None
+    u8_session_store = None
+    desk_u8: DeskU8ReaderPort | None = None
+    if u8_login is not None:
+        u8_redis = make_entry_redis(settings.redis_url)
+        u8_session_store = U8CardSessionStore(
+            redis=u8_redis, encryption_key=settings.credential_encryption_key,
+            binding_store=credential_store, u8_login=u8_login,
+        )
+        desk_u8 = DeskU8Reader(
+            sessions=u8_session_store, password_reader=credential_store, u8_login=u8_login,
+        )
     oa_tickets = None
     if settings.oa_bridge_public_base is not None:
         oa_tickets = RedisOAEntryTickets(
@@ -1512,8 +1529,12 @@ def build_production_components(
             if oa_tickets is not None:
                 await oa_tickets.aclose()
         finally:
-            if zhyw_redis is not None:
-                await zhyw_redis.aclose()
+            try:
+                if zhyw_redis is not None:
+                    await zhyw_redis.aclose()
+            finally:
+                if u8_redis is not None:
+                    await u8_redis.aclose()
 
     oa_entry_verifier = OAEntryVerifier(resolved_binding_verifier)
     system_entry_service = SystemEntryService(
@@ -1551,6 +1572,7 @@ def build_production_components(
         verifier=resolved_binding_verifier,
         oa_session_keeper=oa_session_keeper,
         u8_login=u8_login,
+        u8_session_lifecycle=u8_session_store,
     )
     user_profile = build_user_profile_port(
         settings=settings,
@@ -1577,7 +1599,23 @@ def build_production_components(
     async def run_credential_polling_job(payload: dict[str, Any]) -> int:
         if payload:
             raise ValueError("credential polling job payload must be empty")
-        return await credential_polling_service.run_due()
+        if u8_session_store is None:
+            return await credential_polling_service.run_due()
+        oa_result, u8_result = await asyncio.gather(
+            credential_polling_service.run_due(), u8_session_store.keepalive_due_sessions(),
+            return_exceptions=True,
+        )
+        if isinstance(u8_result, BaseException):
+            logging.getLogger("uvicorn.error.desk_u8").warning(
+                "op=keepalive status=unavailable stage=scan",
+            )
+            if not isinstance(u8_result, Exception):
+                raise u8_result
+        if isinstance(oa_result, BaseException):
+            raise oa_result
+        if isinstance(u8_result, Exception):
+            raise RuntimeError("U8 keepalive scan failed") from None
+        return oa_result + u8_result
 
     credential_polling_job_queue: JobQueuePort = InMemoryJobQueue(
         handlers={CREDENTIAL_POLLING_TASK_TYPE: run_credential_polling_job},
@@ -1702,8 +1740,11 @@ def build_production_components(
         system_entry_service=system_entry_service,
         desk_oa=desk_oa,
         desk_zhyw=desk_zhyw,
+        desk_u8=desk_u8,
         close_system_entry=(
-            close_system_entry if oa_tickets is not None or zhyw_redis is not None else None
+            close_system_entry
+            if oa_tickets is not None or zhyw_redis is not None or u8_redis is not None
+            else None
         ),
         credential_polling_job_queue=credential_polling_job_queue,
         credential_polling_scheduler=credential_polling_scheduler,

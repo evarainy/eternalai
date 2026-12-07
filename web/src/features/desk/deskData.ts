@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import {
   getDeskOaPendingDocuments,
   getDeskOaSystemMessages,
+  getDeskU8Budget,
   getDeskZhywSummary,
   getDeskZhywTodos,
 } from '../../api/desk';
@@ -97,6 +98,15 @@ export function useDeskZhywTodos(page = 1, pageSize = 20, enabled = true) {
   return useDeskQuery(
     ['zhyw-todos', page, pageSize] as const,
     ({ signal }) => getDeskZhywTodos(page, pageSize, signal),
+    { enabled, retry: false },
+  );
+}
+
+/** U8 财务预算执行情况（圆环图与明细表共享同一份查询缓存，按登录代次隔离）。 */
+export function useDeskU8Budget(enabled = true) {
+  return useDeskQuery(
+    'u8-budget',
+    ({ signal }) => getDeskU8Budget(signal),
     { enabled, retry: false },
   );
 }

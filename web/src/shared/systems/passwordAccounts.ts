@@ -9,6 +9,10 @@ export function passwordBindingQueryKey(generation: number, target: PasswordTarg
   return ['credential-binding', generation, target] as const;
 }
 
+export function deskU8BudgetQueryKey(generation: number) {
+  return ['desk', generation, 'u8-budget'] as const;
+}
+
 /** 某个系统的密码绑定状态；软件中心、账号设置与首页卡片读的是同一份。 */
 export function usePasswordBinding(target: PasswordTarget): UseQueryResult<CredentialBindingView> {
   const generation = useAuthStore((state) => state.generation);

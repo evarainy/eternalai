@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from typing import NoReturn, TypeVar
 
@@ -24,7 +25,10 @@ from app.ports.credential_binding import (
     OASessionRenewalPort,
     PasswordBindingCredential,
 )
+from app.ports.desk import U8CardSessionLifecyclePort
 from app.ports.system_entry import SystemEntryError, U8CaptchaAnswer, U8LoginPort
+
+_U8_LOG = logging.getLogger("uvicorn.error.desk_u8")
 
 
 class PasswordBindingRequest(PasswordBindingCredential):
@@ -64,11 +68,13 @@ class CredentialBindingService:
         verifier: CredentialBindingVerifierPort,
         oa_session_keeper: OASessionRenewalPort | None = None,
         u8_login: U8LoginPort | None = None,
+        u8_session_lifecycle: U8CardSessionLifecyclePort | None = None,
     ) -> None:
         self._store = store
         self._verifier = verifier
         self._oa_session_keeper = oa_session_keeper
         self._u8_login = u8_login
+        self._u8_session_lifecycle = u8_session_lifecycle
 
     async def get(
         self,
@@ -89,11 +95,16 @@ class CredentialBindingService:
         credential: PasswordBindingCredential,
         *, u8_captcha: U8CaptchaAnswer | None = None,
     ) -> CredentialBindingView:
+        lifecycle = self._u8_session_lifecycle if target_system == "u8" else None
+        session = None
         if target_system == "u8":
-            if self._u8_login is None:
-                raise system_entry_failure(SystemEntryError("entry_not_configured"))
             try:
-                await self._u8_login.login(credential, captcha=u8_captcha)
+                if lifecycle is not None:
+                    session = await lifecycle.login_for_binding(credential, captcha=u8_captcha)
+                elif self._u8_login is not None:
+                    await self._u8_login.login(credential, captcha=u8_captcha)
+                else:
+                    raise SystemEntryError("entry_not_configured")
             except SystemEntryError as exc:
                 raise system_entry_failure(exc) from None
         try:
@@ -119,13 +130,31 @@ class CredentialBindingService:
                         principal.ai_user_id,
                     ):
                         _raise_binding_failed()
-                return await self._store.bind_password(
+                binding = await self._store.bind_password(
                     principal.ai_user_id,
                     target_system,
                     credential,
                     tenant_id=principal.org_ctx.tenant_id,
                     expected_write=stamp,
                 )
+                if lifecycle is not None and session is not None:
+                    try:
+                        committed = await self._store.snapshot(
+                            principal.ai_user_id, "u8", tenant_id=principal.org_ctx.tenant_id,
+                        )
+                        token, expire_seconds = session
+                        await lifecycle.save_bound_session_locked(
+                            principal, binding_id=committed.binding_id,
+                            binding_revision=committed.binding_revision, token=token,
+                            expire_seconds=expire_seconds,
+                            previous_binding_id=None if snapshot.absent else snapshot.binding_id,
+                            previous_binding_revision=(
+                                None if snapshot.absent else snapshot.binding_revision
+                            ),
+                        )
+                    except Exception:
+                        _U8_LOG.warning("op=bind status=unavailable stage=session_cache")
+                return binding
         except HTTPException:
             raise
         except Exception:
@@ -137,9 +166,29 @@ class CredentialBindingService:
         target_system: CredentialTargetSystem,
     ) -> CredentialBindingView:
         try:
-            return await self._store.unbind_password(
-                principal.ai_user_id, target_system, tenant_id=principal.org_ctx.tenant_id
-            )
+            lifecycle = self._u8_session_lifecycle if target_system == "u8" else None
+            tenant_id = principal.org_ctx.tenant_id
+            user_id = principal.ai_user_id
+            if lifecycle is None:
+                return await self._store.unbind_password(
+                    user_id, target_system, tenant_id=tenant_id,
+                )
+            async with self._store.poll_lock(user_id, "u8", tenant_id=tenant_id) as acquired:
+                if not acquired:
+                    _raise_binding_unavailable()
+                before = await self._store.snapshot(user_id, "u8", tenant_id=tenant_id)
+                binding = await self._store.unbind_password(user_id, "u8", tenant_id=tenant_id)
+                if not before.absent:
+                    try:
+                        await lifecycle.clear_binding_artifacts_locked(
+                            principal, binding_id=before.binding_id,
+                            binding_revision=before.binding_revision,
+                        )
+                    except Exception:
+                        _U8_LOG.warning("op=unbind status=unavailable stage=session_cache")
+                return binding
+        except HTTPException:
+            raise
         except Exception:
             _raise_binding_unavailable()
 

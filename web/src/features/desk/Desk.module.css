@@ -1587,3 +1587,391 @@
   padding-top: 0.75rem;
   border-top: 1px solid var(--line);
 }
+
+/* ── 阶段 3 增补：U8 预算执行情况圆环图、月度柱线图与执行情况表（对齐 v8 样板） ── */
+.u8StaleBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.36rem 0.55rem;
+  margin-bottom: 0.5rem;
+  color: var(--warn);
+  font-size: 0.76rem;
+  font-weight: 600;
+  background: var(--warn-soft);
+  border-radius: 9px;
+}
+
+.v8DonutWrap {
+  display: grid;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0.05rem 0 0.48rem;
+  grid-template-columns: 96px minmax(0, 1fr);
+}
+
+.v8Ring {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  flex: none;
+}
+
+.v8Ring svg {
+  display: block;
+  width: 96px;
+  height: 96px;
+  overflow: visible;
+}
+
+.v8RingCenter {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.v8RingCenter b {
+  color: var(--text);
+  font-size: 1.2rem;
+  font-weight: 800;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+}
+
+.v8RingCenter span {
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 0.68rem;
+}
+
+.v8Leg {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.32rem;
+}
+
+.v8LegRow {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 0.26rem 0.5rem;
+  background: var(--paper-2);
+  border-radius: 9px;
+}
+
+.v8LegTop {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.v8LegDot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.v8LegName {
+  color: var(--text-2);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.v8LegPct {
+  margin-left: auto;
+  padding: 0 0.35rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+  border-radius: 5px;
+}
+
+.v8LegPctExec {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.v8LegPctRem {
+  color: var(--text-2);
+  background: var(--paper-3);
+}
+
+.v8LegVal {
+  overflow: hidden;
+  padding-left: 0.7rem;
+  color: var(--text);
+  font-size: 0.96rem;
+  font-weight: 800;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v8LegSum {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  padding: 0.08rem 0.1rem 0;
+  color: var(--text-3);
+  font-size: 0.73rem;
+}
+
+.v8LegSum b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.v8PaceWarn,
+.v8PaceOk {
+  padding: 1px 0.38rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 5px;
+}
+
+.v8PaceWarn {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.v8PaceOk {
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.v8Mhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0.25rem 0 0.15rem;
+  color: var(--text-3);
+  font-size: 0.73rem;
+}
+
+.v8Mchart {
+  position: relative;
+  height: 62px;
+  padding: 8px 2px 0;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.v8Mbars {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  height: 100%;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.v8Mbars > span {
+  display: flex;
+  height: 100%;
+  flex: 1;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.v8Mbars i {
+  width: 100%;
+  max-width: 14px;
+  min-height: 2px;
+  background: rgb(36 80 200 / 24%);
+  border-radius: 3px 3px 0 0;
+  transition: background-color 0.15s;
+}
+
+.v8Mbars > span:hover i,
+.v8MbarCur i {
+  background: var(--primary);
+}
+
+.v8Mline {
+  position: absolute;
+  z-index: 2;
+  inset: 8px 2px 0;
+  width: calc(100% - 4px);
+  height: calc(100% - 8px);
+  pointer-events: none;
+}
+
+.v8Mline polyline {
+  fill: none;
+  stroke: #b06a12;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+}
+
+.v8Mline circle {
+  fill: #b06a12;
+  stroke: #fff;
+  stroke-width: 1.2;
+}
+
+.v8Mlabs {
+  display: flex;
+  gap: 3px;
+  padding-top: 3px;
+  color: var(--text-3);
+  font-size: 10px;
+}
+
+.v8Mlabs span {
+  flex: 1;
+  text-align: center;
+}
+
+/* 预算执行情况表 */
+.v8Btbl {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+
+.v8ColXm {
+  width: auto;
+}
+
+.v8ColNum {
+  width: 3.45rem;
+}
+
+.v8ColRem {
+  width: 3.1rem;
+}
+
+.v8ColRate {
+  width: 3.2rem;
+}
+
+.v8Btbl th {
+  padding: 0.18rem 0.18rem 0.32rem;
+  color: var(--text-3);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-align: right;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.v8Btbl th:first-child {
+  padding-left: 0;
+  text-align: left;
+}
+
+.v8Btbl td {
+  overflow: hidden;
+  padding: 0.38rem 0.18rem;
+  text-align: right;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+}
+
+.v8Btbl td:first-child {
+  padding-left: 0;
+  text-align: left;
+}
+
+.v8Btbl tbody tr:hover td {
+  background: var(--paper-2);
+}
+
+.v8Xm {
+  display: flex;
+  align-items: center;
+  gap: 0.28rem;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v8SrcTag {
+  flex: none;
+  padding: 0 0.28rem;
+  color: var(--text-3);
+  font-size: 0.65rem;
+  font-style: normal;
+  font-weight: 600;
+  background: var(--paper-2);
+  border-radius: 4px;
+}
+
+.v8Bm {
+  display: block;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.7rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v8Rate {
+  font-weight: 700;
+}
+
+.v8Rate[data-tone='low'] {
+  color: var(--warn);
+}
+
+.v8Rate[data-tone='ok'] {
+  color: var(--ok);
+}
+
+.v8Rbar {
+  display: block;
+  height: 3px;
+  margin-top: 3px;
+  overflow: hidden;
+  background: var(--paper-3);
+  border-radius: 2px;
+}
+
+.v8Rbar i {
+  display: block;
+  height: 100%;
+  background: var(--primary);
+}
+
+.v8Rbar[data-tone='ok'] i {
+  background: var(--ok);
+}
+
+.v8Rbar[data-tone='low'] i {
+  background: #c98a0a;
+}
+
+.v8Btbl tfoot td {
+  padding-top: 0.42rem;
+  padding-bottom: 0.42rem;
+  color: var(--text);
+  font-weight: 800;
+  background: var(--paper-2);
+  border-top: 1px solid var(--line-2);
+  border-bottom: 0;
+}
+
+.v8Btbl tfoot td:first-child {
+  padding-left: 0.35rem;
+  border-radius: 7px 0 0 7px;
+}
+
+.v8Btbl tfoot td:last-child {
+  padding-right: 0.35rem;
+  border-radius: 0 7px 7px 0;
+}

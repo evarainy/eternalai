@@ -153,6 +153,74 @@ export interface ZhywInmateListResult {
   message: string | null;
 }
 
+export type DeskU8Status =
+  | 'live'
+  | 'stale_captcha_required'
+  | 'captcha_required'
+  | 'unbound'
+  | 'timeout'
+  | 'upstream_error'
+  | 'protocol_error'
+  | 'not_configured';
+
+export type U8BudgetNameSource = 'xmmc' | 'xm' | 'abstract' | 'unknown';
+
+export interface U8BudgetSummary {
+  total_amount: number;
+  exec_amount: number;
+  remaining_amount: number;
+  exec_rate: number;
+  remaining_rate: number;
+}
+
+export interface U8BudgetMonthItem {
+  month: number;
+  exec_amount: number;
+  monthly_rate: number | null;
+  cumulative_rate: number | null;
+}
+
+export interface U8BudgetRow {
+  zbid: string;
+  name: string;
+  name_source: U8BudgetNameSource;
+  department: string | null;
+  function_subject: string | null;
+  budget_amount: number;
+  exec_amount: number;
+  remaining_amount: number;
+  exec_rate: number;
+}
+
+export interface U8BudgetTotalRow {
+  budget_amount: number;
+  exec_amount: number;
+  remaining_amount: number;
+  exec_rate: number | null;
+}
+
+export interface U8BudgetSnapshot {
+  fiscal_year: string;
+  unit: '万元';
+  schemes: string[];
+  summary: U8BudgetSummary;
+  months: U8BudgetMonthItem[];
+  rows: U8BudgetRow[];
+  total_row: U8BudgetTotalRow;
+  synced_at: string;
+}
+
+export interface U8BudgetResult {
+  status: DeskU8Status;
+  data: U8BudgetSnapshot | null;
+  synced_at: string | null;
+  message: string | null;
+}
+
+export interface U8SessionCreateResult {
+  status: 'ready';
+}
+
 export function getDeskOaPendingDocuments(
   page = 1,
   signal?: AbortSignal,
@@ -223,6 +291,30 @@ export function drilldownDeskZhyw(
     url: '/api/v1/desk/zhyw/drilldown',
     method: 'POST',
     data: { metric_key: metricKey, page, page_size: pageSize },
+    signal,
+  });
+}
+
+/** U8 财务预算执行情况（圆环 + 月度趋势 + 明细表，单位：万元）。 */
+export function getDeskU8Budget(
+  signal?: AbortSignal,
+): Promise<U8BudgetResult> {
+  return customInstance({
+    url: '/api/v1/desk/u8/budget',
+    method: 'GET',
+    signal,
+  });
+}
+
+/** 受 CSRF 保护的 POST 验证码建会话（与浏览器免登会话相互独立，响应不含 token）。 */
+export function createDeskU8Session(
+  answer: { guid: string; code: string },
+  signal?: AbortSignal,
+): Promise<U8SessionCreateResult> {
+  return customInstance({
+    url: '/api/v1/desk/u8/session',
+    method: 'POST',
+    data: answer,
     signal,
   });
 }

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from app.ports.auth import Principal
+from app.ports.credential_binding import PasswordBindingCredential
+from app.ports.system_entry import U8CaptchaAnswer
 
 DeskOAStatus = Literal[
     "ok", "unbound", "expired", "permission_denied", "timeout", "upstream_error",
@@ -202,3 +204,104 @@ class DeskZhywReaderPort(Protocol):
         self, principal: Principal, *, metric_key: ZhywMetricKey, page: int = 1,
         page_size: int = 20,
     ) -> ZhywInmateListResult: ...
+
+
+DeskU8Status = Literal[
+    "live", "stale_captcha_required", "captcha_required", "unbound", "timeout",
+    "upstream_error", "protocol_error", "not_configured",
+]
+U8BudgetNameSource = Literal["xmmc", "xm", "abstract", "unknown"]
+
+
+class U8BudgetSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    total_amount: float
+    exec_amount: float
+    remaining_amount: float
+    exec_rate: float
+    remaining_rate: float
+
+
+class U8BudgetMonthItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    month: int = Field(ge=1, le=12)
+    exec_amount: float
+    monthly_rate: float | None = None
+    cumulative_rate: float | None = None
+
+
+class U8BudgetRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    zbid: str
+    name: str
+    name_source: U8BudgetNameSource
+    department: str | None = None
+    function_subject: str | None = None
+    budget_amount: float
+    exec_amount: float
+    remaining_amount: float
+    exec_rate: float
+
+
+class U8BudgetTotalRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    budget_amount: float
+    exec_amount: float
+    remaining_amount: float
+    exec_rate: float | None = None
+
+
+class U8BudgetSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fiscal_year: str
+    unit: Literal["万元"] = "万元"
+    schemes: list[str] = Field(default_factory=list)
+    summary: U8BudgetSummary
+    months: list[U8BudgetMonthItem] = Field(default_factory=list)
+    rows: list[U8BudgetRow] = Field(default_factory=list)
+    total_row: U8BudgetTotalRow
+    synced_at: str
+
+
+class U8BudgetResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: DeskU8Status
+    data: U8BudgetSnapshot | None = None
+    synced_at: str | None = None
+    message: str | None = None
+
+
+class U8SessionCreateResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ready"] = "ready"
+
+
+class DeskU8ReaderPort(Protocol):
+    async def get_budget(self, principal: Principal) -> U8BudgetResult: ...
+
+    async def create_session(
+        self, principal: Principal, *, captcha: U8CaptchaAnswer,
+    ) -> U8SessionCreateResult: ...
+
+
+class U8CardSessionLifecyclePort(Protocol):
+    async def login_for_binding(
+        self, credential: PasswordBindingCredential, *, captcha: U8CaptchaAnswer | None,
+    ) -> tuple[SecretStr, int]: ...
+
+    async def save_bound_session_locked(
+        self, principal: Principal, *, binding_id: str, binding_revision: int,
+        token: SecretStr, expire_seconds: int, previous_binding_id: str | None,
+        previous_binding_revision: int | None,
+    ) -> None: ...
+
+    async def clear_binding_artifacts_locked(
+        self, principal: Principal, *, binding_id: str, binding_revision: int,
+    ) -> None: ...

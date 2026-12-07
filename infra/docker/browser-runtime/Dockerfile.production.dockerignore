@@ -40,6 +40,8 @@ app/infra/adapters/business_mcp/*
 app/infra/adapters/oa/*
 !app/infra/adapters/zhyw/
 app/infra/adapters/zhyw/*
+!app/infra/adapters/u8/
+app/infra/adapters/u8/*
 !app/infra/auth/
 app/infra/auth/*
 !app/infra/communication/
@@ -217,6 +219,8 @@ services/decision/*
 !app/infra/adapters/oa/provider.py
 !app/infra/adapters/zhyw/__init__.py
 !app/infra/adapters/zhyw/desk_zhyw.py
+!app/infra/adapters/u8/__init__.py
+!app/infra/adapters/u8/desk_u8.py
 !app/infra/auth/__init__.py
 !app/infra/auth/background.py
 !app/infra/auth/crypto.py
@@ -496,6 +500,7 @@ app/infra/system_entry/*
 !app/infra/system_entry/oa_bridge.py
 !app/infra/system_entry/tickets.py
 !app/infra/system_entry/zhyw.py
+!app/infra/system_entry/u8_session.py
 
 # Personal saved read flows (我的功能): exact source files only.
 !app/api/v1/my_skills.py

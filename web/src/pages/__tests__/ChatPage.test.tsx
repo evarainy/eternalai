@@ -53,6 +53,8 @@ const deskMock = vi.hoisted(() => ({
   getDeskZhywTodos: vi.fn(),
   searchDeskZhywInmates: vi.fn(),
   drilldownDeskZhyw: vi.fn(),
+  getDeskU8Budget: vi.fn(),
+  createDeskU8Session: vi.fn(),
 }));
 vi.mock('../../api/desk', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/desk')>(),
@@ -62,6 +64,8 @@ vi.mock('../../api/desk', async (importOriginal) => ({
   getDeskZhywTodos: deskMock.getDeskZhywTodos,
   searchDeskZhywInmates: deskMock.searchDeskZhywInmates,
   drilldownDeskZhyw: deskMock.drilldownDeskZhyw,
+  getDeskU8Budget: deskMock.getDeskU8Budget,
+  createDeskU8Session: deskMock.createDeskU8Session,
 }));
 vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../generated/work-objects/work-objects')>(),
@@ -346,6 +350,10 @@ beforeEach(() => {
   deskMock.drilldownDeskZhyw.mockResolvedValue({
     status: 'unbound', items: [], total: null, page: 1, page_size: 20, has_more: false, scope_label: null, synced_at: null, message: null,
   });
+  deskMock.getDeskU8Budget.mockResolvedValue({
+    status: 'unbound', data: null, synced_at: null, message: null,
+  });
+  deskMock.createDeskU8Session.mockResolvedValue({ status: 'ready' });
   identityMock.readMe.mockReset();
   identityMock.readMe.mockResolvedValue({
     authenticated: true,

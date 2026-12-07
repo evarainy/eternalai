@@ -8,20 +8,25 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.api.v1.auth import PrincipalDependency
+from app.api.v1.system_entry import system_entry_failure
 from app.ports.auth import Principal
 from app.ports.desk import (
     DeskOAReaderPort,
+    DeskU8ReaderPort,
     DeskZhywReaderPort,
     OAPendingDocumentsResult,
     OASystemMessagesResult,
+    U8BudgetResult,
+    U8SessionCreateResult,
     ZhywInmateListResult,
     ZhywMetricKey,
     ZhywSummaryResult,
     ZhywTodosResult,
 )
+from app.ports.system_entry import SystemEntryError, U8CaptchaAnswer
 
 DESK_RESPONSE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
@@ -58,6 +63,7 @@ class _ZhywSearchRoute(APIRoute):
 def make_router(
     desk_oa: DeskOAReaderPort | None, require_principal: PrincipalDependency,
     desk_zhyw: DeskZhywReaderPort | None = None,
+    desk_u8: DeskU8ReaderPort | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -83,6 +89,33 @@ def make_router(
         if desk_oa is None:
             return OASystemMessagesResult(status="not_configured", message="OA 读取未配置。")
         return await desk_oa.list_system_messages_first_page(principal)
+
+    @router.get("/u8/budget")
+    async def u8_budget(
+        principal: Principal = Depends(require_principal),
+    ) -> U8BudgetResult:
+        if desk_u8 is None:
+            return U8BudgetResult(status="not_configured")
+        return await desk_u8.get_budget(principal)
+
+    @router.post("/u8/session", openapi_extra={
+        "requestBody": {"required": True, "content": {
+            "application/json": {"schema": U8CaptchaAnswer.model_json_schema()},
+        }},
+    })
+    async def create_u8_session(
+        request: Request, principal: Principal = Depends(require_principal),
+    ) -> U8SessionCreateResult:
+        try:
+            captcha = U8CaptchaAnswer.model_validate_json(await request.body())
+        except ValidationError:
+            raise system_entry_failure(SystemEntryError("entry_captcha_invalid")) from None
+        try:
+            if desk_u8 is None:
+                raise SystemEntryError("entry_not_configured")
+            return await desk_u8.create_session(principal, captcha=captcha)
+        except SystemEntryError as exc:
+            raise system_entry_failure(exc) from None
 
     @router.get("/zhyw/summary")
     async def zhyw_summary(
