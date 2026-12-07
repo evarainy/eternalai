@@ -1953,55 +1953,24 @@
   border-color: transparent;
 }
 
-.libScrim {
-  position: fixed;
-  z-index: 1040;
-  inset: 0;
-  background: rgb(10 16 29 / 40%);
-}
-
-.libDialog {
-  position: fixed;
-  z-index: 1041;
-  top: 50%;
-  left: 50%;
+.libModalTitle {
   display: flex;
-  width: min(1040px, calc(100vw - 64px));
-  height: min(720px, calc(100vh - 64px));
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--paper);
-  border-radius: var(--r-sheet);
-  box-shadow: var(--float), 0 0 0 1px rgb(16 26 46 / 12%);
-  transform: translate(-50%, -50%);
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.65rem;
 }
 
-.libHead {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  padding: 0.95rem 1.25rem;
-  border-bottom: 1px solid var(--line);
-}
-
-.libHead h3 {
-  margin: 0;
-  color: var(--text);
-  font-size: 1.05rem;
-  font-weight: 800;
-}
-
-.libHead small {
+.libModalTitle small {
   color: var(--text-3);
   font-size: 0.8rem;
+  font-weight: 500;
 }
 
 .libBody {
   display: grid;
+  height: min(600px, calc(100vh - 180px));
   min-height: 0;
-  flex: 1;
+  border-top: 1px solid var(--line);
   grid-template-columns: 168px minmax(0, 1fr);
 }
 

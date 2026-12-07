@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
-from typing import NoReturn, TypeVar
+from typing import Annotated, NoReturn, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, WrapSerializer
 
 from app.api.v1.auth import PrincipalDependency
 from app.api.v1.system_entry import system_entry_failure
@@ -58,6 +58,13 @@ _BROWSER_ACTIVATION_BODY = {
     }
 }
 BindingRequest = TypeVar("BindingRequest", bound=BaseModel)
+
+
+# Keep the existing nullable timestamp in responses that omit the new optional status.
+_BindingResponse = Annotated[
+    CredentialBindingView,
+    WrapSerializer(lambda view, handler: {"updated_at": None, **handler(view)}),
+]
 
 
 class CredentialBindingService:
@@ -154,6 +161,8 @@ class CredentialBindingService:
                         )
                     except Exception:
                         _U8_LOG.warning("op=bind status=unavailable stage=session_cache")
+                        return binding.model_copy(update={"card_session_status": "unavailable"})
+                    return binding.model_copy(update={"card_session_status": "ready"})
                 return binding
         except HTTPException:
             raise
@@ -267,7 +276,9 @@ def make_router(
             _raise_binding_unavailable()
         return service
 
-    @router.get("/{target_system}", response_model=CredentialBindingView)
+    @router.get(
+        "/{target_system}", response_model=_BindingResponse, response_model_exclude_none=True,
+    )
     async def get_binding(
         target_system: CredentialTargetSystem,
         principal: Principal = Depends(require_principal),
@@ -276,7 +287,8 @@ def make_router(
 
     @router.put(
         "/{target_system}",
-        response_model=CredentialBindingView,
+        response_model=_BindingResponse,
+        response_model_exclude_none=True,
         openapi_extra=_BINDING_REQUEST_BODY,
     )
     async def bind_password(
@@ -293,7 +305,9 @@ def make_router(
         credential = PasswordBindingCredential(login_id=body.login_id, password=body.password)
         return await configured().bind(principal, target_system, credential, u8_captcha=captcha)
 
-    @router.delete("/{target_system}", response_model=CredentialBindingView)
+    @router.delete(
+        "/{target_system}", response_model=_BindingResponse, response_model_exclude_none=True,
+    )
     async def unbind_password(
         target_system: CredentialTargetSystem,
         principal: Principal = Depends(require_principal),

@@ -35,14 +35,14 @@ class ZhywInmateSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     q: str = Field(min_length=1, max_length=64, repr=False)
-    page: int = Field(1, ge=1, le=200)
+    page: int = Field(1, ge=1)
 
 
 class ZhywDrilldownRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     metric_key: ZhywMetricKey
-    page: int = Field(1, ge=1, le=200)
+    page: int = Field(1, ge=1)
     page_size: int = Field(20, ge=1, le=100)
 
 
@@ -69,11 +69,9 @@ def make_router(
 
     @router.get("/oa/pending-documents")
     async def pending_documents(
-        response: Response,
         principal: Principal = Depends(require_principal),
-        page: int = Query(1, ge=1, le=500),
+        page: int = Query(1, ge=1),
     ) -> OAPendingDocumentsResult:
-        response.headers.update(DESK_RESPONSE_HEADERS)
         if desk_oa is None:
             return OAPendingDocumentsResult(
                 status="not_configured", page=page, message="OA 读取未配置。",
@@ -82,10 +80,8 @@ def make_router(
 
     @router.get("/oa/system-messages")
     async def system_messages(
-        response: Response,
         principal: Principal = Depends(require_principal),
     ) -> OASystemMessagesResult:
-        response.headers.update(DESK_RESPONSE_HEADERS)
         if desk_oa is None:
             return OASystemMessagesResult(status="not_configured", message="OA 读取未配置。")
         return await desk_oa.list_system_messages_first_page(principal)
@@ -128,7 +124,7 @@ def make_router(
     @router.get("/zhyw/todos")
     async def zhyw_todos(
         principal: Principal = Depends(require_principal),
-        page: int = Query(1, ge=1, le=200),
+        page: int = Query(1, ge=1),
         page_size: int = Query(20, ge=1, le=100),
     ) -> ZhywTodosResult:
         if desk_zhyw is None:

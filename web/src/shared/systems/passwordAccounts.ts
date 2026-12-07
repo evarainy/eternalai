@@ -13,6 +13,32 @@ export function deskU8BudgetQueryKey(generation: number) {
   return ['desk', generation, 'u8-budget'] as const;
 }
 
+const U8_BINDING_CHANNEL = 'eternalai-u8-binding';
+const U8_BINDING_CHANGED_MESSAGE = 'u8-binding-changed';
+
+/** 向同源其他标签页广播无业务数据的 U8 绑定变更，用于立即清理旧预算缓存。 */
+export function notifyU8BindingChanged(): void {
+  try {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel(U8_BINDING_CHANNEL);
+    channel.postMessage(U8_BINDING_CHANGED_MESSAGE);
+    channel.close();
+  } catch { /* Same-tab cleanup already completed. */ }
+}
+
+export function subscribeU8BindingChanged(listener: () => void): () => void {
+  if (typeof BroadcastChannel === 'undefined') return () => {};
+  try {
+    const channel = new BroadcastChannel(U8_BINDING_CHANNEL);
+    channel.onmessage = (event: MessageEvent) => {
+      if (event.data === U8_BINDING_CHANGED_MESSAGE) listener();
+    };
+    return () => channel.close();
+  } catch {
+    return () => {};
+  }
+}
+
 /** 某个系统的密码绑定状态；软件中心、账号设置与首页卡片读的是同一份。 */
 export function usePasswordBinding(target: PasswordTarget): UseQueryResult<CredentialBindingView> {
   const generation = useAuthStore((state) => state.generation);

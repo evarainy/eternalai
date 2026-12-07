@@ -1,4 +1,5 @@
-import { useQuery } from '@tanstack/react-query';
+import { useEffect } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   getDeskOaPendingDocuments,
   getDeskOaSystemMessages,
@@ -6,7 +7,18 @@ import {
   getDeskZhywSummary,
   getDeskZhywTodos,
 } from '../../api/desk';
+import { useIdentityUnconfirmed } from '../../app/identity';
 import { listWorkObjectsApiV1WorkObjectsGet as listWorkObjects } from '../../generated/work-objects/work-objects';
+import {
+  deskU8BudgetQueryKey,
+  subscribeU8BindingChanged,
+} from '../../shared/systems/passwordAccounts';
+import {
+  deskZhywSummaryQueryKey,
+  deskZhywTodosQueryPrefix,
+  subscribeZhywBindingChanged,
+  zhywBindingKey,
+} from '../../shared/systems/zhywBindingState';
 import { useAuthStore } from '../../stores/authStore';
 
 /**
@@ -41,14 +53,49 @@ export function useDeskQuery<T>(
   options?: { enabled?: boolean; retry?: boolean | number },
 ) {
   const generation = useAuthStore((state) => state.generation);
+  const unconfirmed = useIdentityUnconfirmed();
   const key = Array.isArray(name) ? ['desk', generation, ...name] : ['desk', generation, name];
+  const enabled = (options?.enabled ?? true) && !unconfirmed;
   return useQuery({
     queryKey: key,
     queryFn,
     staleTime: STALE_TIME_MS,
-    ...(options?.enabled !== undefined ? { enabled: options.enabled } : {}),
+    enabled,
     ...(options?.retry !== undefined ? { retry: options.retry } : {}),
   });
+}
+
+/** 监听同源标签页的 U8/综合业务绑定变更，立即清理并重读本页缓存。 */
+export function useDeskBindingBroadcastSync(): void {
+  const queryClient = useQueryClient();
+  const generation = useAuthStore((state) => state.generation);
+
+  useEffect(() => {
+    const offU8 = subscribeU8BindingChanged(() => {
+      const key = deskU8BudgetQueryKey(generation);
+      void queryClient.cancelQueries({ queryKey: key }).then(() => {
+        queryClient.removeQueries({ queryKey: key });
+        void queryClient.invalidateQueries({ queryKey: key });
+      });
+    });
+    const offZhyw = subscribeZhywBindingChanged(() => {
+      const summaryKey = deskZhywSummaryQueryKey(generation);
+      const todosKey = deskZhywTodosQueryPrefix(generation);
+      const bindKey = zhywBindingKey(generation);
+      void Promise.all([
+        queryClient.cancelQueries({ queryKey: summaryKey }),
+        queryClient.cancelQueries({ queryKey: todosKey }),
+      ]).then(() => {
+        void queryClient.invalidateQueries({ queryKey: bindKey });
+        void queryClient.invalidateQueries({ queryKey: summaryKey });
+        void queryClient.invalidateQueries({ queryKey: todosKey });
+      });
+    });
+    return () => {
+      offU8();
+      offZhyw();
+    };
+  }, [generation, queryClient]);
 }
 
 /** 没办完的事：OA 待办和内部工作事项。 */

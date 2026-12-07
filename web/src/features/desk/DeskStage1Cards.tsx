@@ -1,19 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import type { DeskOAStatus, OAPendingDocumentItem } from '../../api/desk';
-import { ApiError } from '../../api/mutator';
-import {
-  createSystemEntry,
-  getSystemEntryAvailability,
-  systemEntryErrorMessage,
-} from '../../api/systemEntry';
+import { getSystemEntryAvailability } from '../../api/systemEntry';
 import type { U8CaptchaAnswer } from '../../api/systemEntry';
 import { oaLinkNavigation, oaWorkbenchNavigation } from '../../contracts/runtimeProjection';
 import { getBindingApiV1CredentialBindingsTargetSystemGet as getBinding } from '../../generated/credential-bindings/credential-bindings';
 import { Icon } from '../../shared/ui/Icon';
-import { SYSTEMS, openSystem, systemHref } from '../../shared/systems/systems';
+import {
+  SYSTEMS,
+  launchSystemSso,
+  openSystem,
+  resolveSystemEntry,
+} from '../../shared/systems/systems';
 import type { BusinessSystem } from '../../shared/systems/systems';
 import { SystemLight } from '../../shared/systems/SystemStatus';
 import { U8EntryCaptcha } from '../../shared/systems/U8Captcha';
@@ -137,8 +137,8 @@ export function OaCard({ onAsk, size }: CardProps) {
   const synced = sync?.last_success_at ?? null;
   const needsBinding = binding.data !== undefined
     && (!binding.data.bound || binding.data.poll_status === 'invalid' || binding.data.poll_status === 'captcha_required');
-  const oaReady = binding.data !== undefined && !needsBinding;
-  const pendingDocs = useDeskOaPendingDocuments(1, oaReady);
+  // 待阅公文消费当前 OA Session，不依赖是否保存密码，因此始终按 desk 接口状态读取。
+  const pendingDocs = useDeskOaPendingDocuments(1);
   const neverSynced = sync !== undefined && synced === null;
   const syncFailed = sync !== undefined && (sync.status === 'failed' || sync.status === 'unsupported_scope');
   const readsSyncedAt = pendingDocs.data?.status === 'ok' ? pendingDocs.data.synced_at : null;
@@ -147,6 +147,7 @@ export function OaCard({ onAsk, size }: CardProps) {
     ? undefined
     : `${formatClock(Date.parse(effectiveSynced))} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
   const readCountText = pendingDocs.data?.status === 'ok' ? String(pendingDocs.data.total) : '–';
+  const todosReady = work.data !== undefined && !neverSynced && !needsBinding;
 
   return (
     <DeskCard
@@ -162,99 +163,97 @@ export function OaCard({ onAsk, size }: CardProps) {
       sub={sub}
       title="OA 办公"
     >
-      {needsBinding ? (
-        <CardState
-          action={<Link className="wb-btn wb-btn-sm" to="/settings/bindings">绑定账号</Link>}
-          icon="lock"
-          note="绑定后这里显示你的 OA 待办与待阅公文"
-          text={binding.data?.bound === true ? 'OA 登录已失效' : '还没有绑定 OA 账号'}
-        />
-      ) : (
-        <>
-          <div className={styles.kpis}>
-            <span>
-              <b className="wb-num">
-                {work.data !== undefined && !neverSynced
-                  ? `${countOaItems(work.data.items)}${work.data.limit_exceeded ? '+' : ''}`
-                  : '–'}
-              </b>
-              待办
-            </span>
-            <span>
-              <b className="wb-num">{readCountText}</b>
-              待阅
-            </span>
-            <span
-              data-hot={
-                work.data !== undefined && !neverSynced
-                && groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length > 0
-                  ? 'true' : 'false'
+      <div className={styles.kpis}>
+        <span>
+          <b className="wb-num">
+            {todosReady
+              ? `${countOaItems(work.data.items)}${work.data.limit_exceeded ? '+' : ''}`
+              : '–'}
+          </b>
+          待办
+        </span>
+        <span>
+          <b className="wb-num">{readCountText}</b>
+          待阅
+        </span>
+        <span
+          data-hot={
+            todosReady
+            && groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length > 0
+              ? 'true' : 'false'
+          }
+        >
+          <b className="wb-num">
+            {todosReady
+              ? groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length
+              : '–'}
+          </b>
+          已超期
+        </span>
+      </div>
+
+      <div aria-label="OA 视图切换" className={styles.segInline} role="tablist">
+        <button
+          aria-selected={tab === 'todos'}
+          data-on={tab === 'todos' ? 'true' : 'false'}
+          onClick={() => setTab('todos')}
+          role="tab"
+          type="button"
+        >
+          待办流程
+        </button>
+        <button
+          aria-selected={tab === 'reads'}
+          data-on={tab === 'reads' ? 'true' : 'false'}
+          onClick={() => setTab('reads')}
+          role="tab"
+          type="button"
+        >
+          待阅公文
+        </button>
+      </div>
+
+      {tab === 'todos' ? (
+        needsBinding ? (
+          <CardState
+            action={<Link className="wb-btn wb-btn-sm" to="/settings/bindings">绑定账号</Link>}
+            icon="lock"
+            note="待办后台同步需绑定 OA 密码；待阅公文可切换右侧标签直接查看"
+            text={binding.data?.bound === true ? 'OA 登录已失效' : '还没有绑定 OA 账号'}
+          />
+        ) : (
+          <QueryBody
+            query={work}
+            render={(data) => {
+              if (neverSynced) {
+                return (
+                  <CardState
+                    action={<Link className="wb-btn wb-btn-sm" to="/work-objects">去工作事项刷新</Link>}
+                    icon={syncFailed ? 'alert' : 'clock'}
+                    note={binding.isError ? '也读不到 OA 账号的绑定状态' : undefined}
+                    text={syncFailed ? 'OA 数据没有同步成功' : '还没有取到 OA 数据'}
+                  />
+                );
               }
-            >
-              <b className="wb-num">
-                {work.data !== undefined && !neverSynced
-                  ? groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length
-                  : '–'}
-              </b>
-              已超期
-            </span>
-          </div>
-
-          <div aria-label="OA 视图切换" className={styles.segInline} role="tablist">
-            <button
-              aria-selected={tab === 'todos'}
-              data-on={tab === 'todos' ? 'true' : 'false'}
-              onClick={() => setTab('todos')}
-              role="tab"
-              type="button"
-            >
-              待办流程
-            </button>
-            <button
-              aria-selected={tab === 'reads'}
-              data-on={tab === 'reads' ? 'true' : 'false'}
-              onClick={() => setTab('reads')}
-              role="tab"
-              type="button"
-            >
-              待阅公文
-            </button>
-          </div>
-
-          {tab === 'todos' ? (
-            <QueryBody
-              query={work}
-              render={(data) => {
-                if (neverSynced) {
-                  return (
-                    <CardState
-                      action={<Link className="wb-btn wb-btn-sm" to="/work-objects">去工作事项刷新</Link>}
-                      icon={syncFailed ? 'alert' : 'clock'}
-                      note={binding.isError ? '也读不到 OA 账号的绑定状态' : undefined}
-                      text={syncFailed ? 'OA 数据没有同步成功' : '还没有取到 OA 数据'}
-                    />
-                  );
-                }
-                const recent = recentOaItems(data.items, now, 5);
-                return recent.length === 0 ? <p className={styles.note}>OA 里现在没有待办。</p> : recent.map((row) => (
-                  <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
-                    <span>{row.title}</span>
-                    <small className="wb-num">{row.when}</small>
-                  </Link>
-                ));
-              }}
-            />
-          ) : (
-            <QueryBody
-              query={pendingDocs}
-              render={(data) => (
-                data.status !== 'ok'
-                  ? oaErrorState(data.status, data.message, () => { void pendingDocs.refetch(); }, 'OA 待阅公文')
-                  : <PendingDocumentRows items={data.items.slice(0, 5)} />
-              )}
-            />
+              const recent = recentOaItems(data.items, now, 5);
+              return recent.length === 0 ? <p className={styles.note}>OA 里现在没有待办。</p> : recent.map((row) => (
+                <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
+                  <span>{row.title}</span>
+                  <small className="wb-num">{row.when}</small>
+                </Link>
+              ));
+            }}
+          />
+        )
+      ) : (
+        <QueryBody
+          query={pendingDocs}
+          render={(data) => (
+            data.status !== 'ok'
+              ? oaErrorState(data.status, data.message, () => { void pendingDocs.refetch(); }, 'OA 待阅公文')
+              : <PendingDocumentRows items={data.items.slice(0, 5)} />
           )}
-        </>
+        />
       )}
     </DeskCard>
   );
@@ -262,9 +261,7 @@ export function OaCard({ onAsk, size }: CardProps) {
 
 /** OA 待阅公文独立卡：展示总数、拟稿人、拟稿日期与卡内翻页。 */
 export function OaReadCard({ onAsk, size }: CardProps) {
-  const generation = useAuthStore((state) => state.generation);
   const [page, setPage] = useState(1);
-  useEffect(() => { setPage(1); }, [generation]);
 
   const query = useDeskOaPendingDocuments(page);
   const navigation = oaWorkbenchNavigation();
@@ -513,16 +510,7 @@ export function AppsCard({ onAsk, size }: CardProps) {
   const [entryError, setEntryError] = useState<string | null>(null);
 
   const openTarget = async (system: BusinessSystem, captcha?: U8CaptchaAnswer) => {
-    const href = systemHref(system.key);
-    const target = system.key === 'integrated'
-      ? 'zhyw'
-      : system.account.kind === 'password'
-        ? system.account.target
-        : null;
-    const sso = target === 'zhyw'
-      ? !zhywBinding.isError && zhywBinding.data?.configured === true
-      : target !== null && entries.data?.[target] === true;
-
+    const { href, target, sso } = resolveSystemEntry(system, entries.data, zhywBinding);
     if (!sso || target === null) {
       if (href !== null) {
         openSystem(href);
@@ -539,30 +527,16 @@ export function AppsCard({ onAsk, size }: CardProps) {
       setCaptchaOpen(true);
       return;
     }
-    const popup = window.open('about:blank', '_blank');
-    if (popup === null) {
-      setEntryError('浏览器拦截了新窗口，请允许本站弹窗后重试。');
-      return;
-    }
-    popup.opener = null;
     setBusyKey(system.key);
     setEntryError(null);
-    const current = () => useAuthStore.getState().generation === generation;
-    try {
-      const entry = await createSystemEntry(target, captcha);
-      if (!current()) { popup.close(); return; }
-      if (!popup.closed) popup.location.replace(entry.url);
+    const outcome = await launchSystemSso(target, generation, captcha);
+    if (outcome.kind === 'stale') return;
+    setBusyKey(null);
+    if (target === 'u8') setCaptchaRevision((v) => v + 1);
+    if (outcome.kind === 'opened') {
       setCaptchaOpen(false);
-    } catch (error) {
-      popup.close();
-      if (!current()) return;
-      setEntryError(target !== 'oa' ? systemEntryErrorMessage(error) : error instanceof ApiError
-        ? error.message : '暂时无法进入系统，请稍后再试。');
-    } finally {
-      if (current()) {
-        setBusyKey(null);
-        if (target === 'u8') setCaptchaRevision((v) => v + 1);
-      }
+    } else {
+      setEntryError(outcome.message);
     }
   };
 
@@ -576,16 +550,7 @@ export function AppsCard({ onAsk, size }: CardProps) {
     >
       <div className={styles.appTiles}>
         {SYSTEMS.map((system) => {
-          const href = systemHref(system.key);
-          const target = system.key === 'integrated'
-            ? 'zhyw'
-            : system.account.kind === 'password'
-              ? system.account.target
-              : null;
-          const sso = target === 'zhyw'
-            ? !zhywBinding.isError && zhywBinding.data?.configured === true
-            : target !== null && entries.data?.[target] === true;
-          const canEnter = sso || (target === 'oa' && entries.data !== undefined && href !== null);
+          const { canEnter } = resolveSystemEntry(system, entries.data, zhywBinding);
           const isBusy = busyKey === system.key;
 
           return (

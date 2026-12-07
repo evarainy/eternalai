@@ -104,6 +104,7 @@ class CredentialBindingView(BaseModel):
     poll_failure_count: int
     updated_at: datetime | None
     bound: bool
+    card_session_status: Literal["ready", "unavailable"] | None = None
 
 
 class BrowserBindingActivationRequest(PasswordBindingCredential):

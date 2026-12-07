@@ -1,12 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { createDeskU8Session } from '../../api/desk';
 import type { DeskU8Status, U8BudgetSnapshot } from '../../api/desk';
-import { createSystemEntry, systemEntryErrorMessage } from '../../api/systemEntry';
+import { systemEntryErrorMessage } from '../../api/systemEntry';
 import type { U8CaptchaAnswer } from '../../api/systemEntry';
+import { useIdentityUnconfirmed } from '../../app/identity';
 import { deskU8BudgetQueryKey } from '../../shared/systems/passwordAccounts';
+import { launchSystemSso } from '../../shared/systems/systems';
 import { U8EntryCaptcha } from '../../shared/systems/U8Captcha';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
@@ -52,20 +54,13 @@ function formatStaleSynced(raw: string | null): string {
   return [datePart, clockPart].filter(Boolean).join(' ') || '上次同步';
 }
 
-function useU8SessionRefresh() {
+function useU8SessionRefresh(unconfirmed: boolean) {
   const generation = useAuthStore((state) => state.generation);
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
-
-  useEffect(() => {
-    setOpen(false);
-    setBusy(false);
-    setError(null);
-    setRevision(0);
-  }, [generation]);
 
   const submit = async (answer: U8CaptchaAnswer) => {
     setBusy(true);
@@ -88,8 +83,8 @@ function useU8SessionRefresh() {
   };
 
   return {
-    openModal: () => { setError(null); setOpen(true); },
-    modal: open ? (
+    openModal: () => { if (!unconfirmed) { setError(null); setOpen(true); } },
+    modal: open && !unconfirmed ? (
       <U8EntryCaptcha
         busy={busy}
         description="填写下图验证码以刷新服务端保活会话并同步最新预算数据（不影响原 U8 浏览器登录态）。"
@@ -107,45 +102,23 @@ function useU8SessionRefresh() {
 /** 独立的 U8 浏览器免登入口：复用共享验证码弹窗，不回写卡片保活会话。 */
 function U8BrowserSsoLink() {
   const generation = useAuthStore((state) => state.generation);
+  const unconfirmed = useIdentityUnconfirmed();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
 
-  useEffect(() => {
-    setOpen(false);
-    setBusy(false);
-    setError(null);
-    setRevision(0);
-  }, [generation]);
-
   const enterBrowser = async (answer: U8CaptchaAnswer) => {
-    const popup = window.open('about:blank', '_blank');
-    if (popup === null) {
-      setError('浏览器拦截了新窗口，请允许本站弹窗后重试。');
-      return;
-    }
-    popup.opener = null;
     setBusy(true);
     setError(null);
-    const reqGen = generation;
-    try {
-      const entry = await createSystemEntry('u8', answer);
-      if (useAuthStore.getState().generation !== reqGen) {
-        popup.close();
-        return;
-      }
-      if (!popup.closed) popup.location.replace(entry.url);
+    const outcome = await launchSystemSso('u8', generation, answer);
+    if (outcome.kind === 'stale') return;
+    setBusy(false);
+    setRevision((v) => v + 1);
+    if (outcome.kind === 'opened') {
       setOpen(false);
-    } catch (err) {
-      popup.close();
-      if (useAuthStore.getState().generation !== reqGen) return;
-      setError(systemEntryErrorMessage(err));
-      setRevision((v) => v + 1);
-    } finally {
-      if (useAuthStore.getState().generation === reqGen) {
-        setBusy(false);
-      }
+    } else {
+      setError(outcome.message);
     }
   };
 
@@ -153,13 +126,14 @@ function U8BrowserSsoLink() {
     <>
       <button
         className={styles.moreBtn}
+        disabled={unconfirmed}
         onClick={() => { setError(null); setOpen(true); }}
         type="button"
       >
         打开财务系统
         <Icon name="open" size={15} />
       </button>
-      {open ? (
+      {open && !unconfirmed ? (
         <U8EntryCaptcha
           busy={busy}
           description="请填写下图验证码，使用已绑定的 U8 账号打开财务系统（与卡片会话相互独立）。"
@@ -244,6 +218,9 @@ function StaleBanner({
 }
 
 function U8DonutAndMonthly({ snapshot }: { snapshot: U8BudgetSnapshot }) {
+  if (snapshot.schemes.length === 0) {
+    return <CardState icon="file" text="当前账套暂无可用预算方案" />;
+  }
   const { summary, months, fiscal_year: fiscalYear } = snapshot;
   const pace = computePacePercent(fiscalYear);
   const execPct = Math.max(0, Math.min(100, summary.exec_rate));
@@ -434,9 +411,10 @@ function U8DonutAndMonthly({ snapshot }: { snapshot: U8BudgetSnapshot }) {
 
 /** 预算执行情况图卡（对应 v8 BLK.v8u8ring / LIB.u8exec）。 */
 export function U8ExecCard({ onAsk, size }: CardProps) {
+  const unconfirmed = useIdentityUnconfirmed();
   const query = useDeskU8Budget();
-  const refresh = useU8SessionRefresh();
-  const snapshot = query.data?.data ?? null;
+  const refresh = useU8SessionRefresh(unconfirmed);
+  const snapshot = !unconfirmed ? (query.data?.data ?? null) : null;
   const sub = snapshot !== null
     ? `${snapshot.fiscal_year} 年度 · ${snapshot.unit}`
     : undefined;
@@ -451,34 +429,41 @@ export function U8ExecCard({ onAsk, size }: CardProps) {
       sub={sub}
       title="预算执行情况"
     >
-      <QueryBody
-        query={query}
-        render={(res) => {
-          if (res.status === 'live' && res.data !== null) {
-            return <U8DonutAndMonthly snapshot={res.data} />;
-          }
-          if (res.status === 'stale_captcha_required' && res.data !== null) {
-            return (
-              <>
-                <StaleBanner onRefresh={refresh.openModal} syncedAt={res.synced_at ?? res.data.synced_at} />
-                <U8DonutAndMonthly snapshot={res.data} />
-              </>
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
+      ) : (
+        <QueryBody
+          query={query}
+          render={(res) => {
+            if (res.status === 'live' && res.data !== null) {
+              return <U8DonutAndMonthly snapshot={res.data} />;
+            }
+            if (res.status === 'stale_captcha_required' && res.data !== null) {
+              return (
+                <>
+                  <StaleBanner onRefresh={refresh.openModal} syncedAt={res.synced_at ?? res.data.synced_at} />
+                  <U8DonutAndMonthly snapshot={res.data} />
+                </>
+              );
+            }
+            return u8NonDataState(
+              res.status === 'live' || res.status === 'stale_captcha_required' ? 'protocol_error' : res.status,
+              res.message,
+              refresh.openModal,
+              () => { void query.refetch(); },
             );
-          }
-          return u8NonDataState(
-            res.status === 'live' || res.status === 'stale_captcha_required' ? 'protocol_error' : res.status,
-            res.message,
-            refresh.openModal,
-            () => { void query.refetch(); },
-          );
-        }}
-      />
+          }}
+        />
+      )}
       {refresh.modal}
     </DeskCard>
   );
 }
 
 function U8BudgetTableBody({ snapshot }: { snapshot: U8BudgetSnapshot }) {
+  if (snapshot.schemes.length === 0) {
+    return <CardState icon="file" text="当前账套暂无可用预算方案" />;
+  }
   const pace = computePacePercent(snapshot.fiscal_year);
   if (snapshot.rows.length === 0) {
     return <CardState icon="file" text="当前预算方案下暂无预算执行明细" />;
@@ -555,9 +540,10 @@ function U8BudgetTableBody({ snapshot }: { snapshot: U8BudgetSnapshot }) {
 
 /** 预算执行情况表卡（对应 v8 BLK.v8u8tbl / LIB.u8table）。 */
 export function U8TableCard({ onAsk, size }: CardProps) {
+  const unconfirmed = useIdentityUnconfirmed();
   const query = useDeskU8Budget();
-  const refresh = useU8SessionRefresh();
-  const snapshot = query.data?.data ?? null;
+  const refresh = useU8SessionRefresh(unconfirmed);
+  const snapshot = !unconfirmed ? (query.data?.data ?? null) : null;
   const sub = snapshot !== null
     ? `${snapshot.fiscal_year} 年度 · ${snapshot.unit}`
     : undefined;
@@ -572,28 +558,32 @@ export function U8TableCard({ onAsk, size }: CardProps) {
       sub={sub}
       title="预算执行情况表"
     >
-      <QueryBody
-        query={query}
-        render={(res) => {
-          if (res.status === 'live' && res.data !== null) {
-            return <U8BudgetTableBody snapshot={res.data} />;
-          }
-          if (res.status === 'stale_captcha_required' && res.data !== null) {
-            return (
-              <>
-                <StaleBanner onRefresh={refresh.openModal} syncedAt={res.synced_at ?? res.data.synced_at} />
-                <U8BudgetTableBody snapshot={res.data} />
-              </>
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
+      ) : (
+        <QueryBody
+          query={query}
+          render={(res) => {
+            if (res.status === 'live' && res.data !== null) {
+              return <U8BudgetTableBody snapshot={res.data} />;
+            }
+            if (res.status === 'stale_captcha_required' && res.data !== null) {
+              return (
+                <>
+                  <StaleBanner onRefresh={refresh.openModal} syncedAt={res.synced_at ?? res.data.synced_at} />
+                  <U8BudgetTableBody snapshot={res.data} />
+                </>
+              );
+            }
+            return u8NonDataState(
+              res.status === 'live' || res.status === 'stale_captcha_required' ? 'protocol_error' : res.status,
+              res.message,
+              refresh.openModal,
+              () => { void query.refetch(); },
             );
-          }
-          return u8NonDataState(
-            res.status === 'live' || res.status === 'stale_captcha_required' ? 'protocol_error' : res.status,
-            res.message,
-            refresh.openModal,
-            () => { void query.refetch(); },
-          );
-        }}
-      />
+          }}
+        />
+      )}
       {refresh.modal}
     </DeskCard>
   );

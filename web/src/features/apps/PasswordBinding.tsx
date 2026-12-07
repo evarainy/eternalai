@@ -12,6 +12,7 @@ import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import {
   deskU8BudgetQueryKey,
+  notifyU8BindingChanged,
   passwordBindingQueryKey,
   usePasswordBinding,
 } from './passwordAccounts';
@@ -115,11 +116,16 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
         const u8DeskKey = deskU8BudgetQueryKey(generation);
         await queryClient.cancelQueries({ queryKey: u8DeskKey });
         queryClient.removeQueries({ queryKey: u8DeskKey });
+        notifyU8BindingChanged();
       }
       if (!current()) return;
+      const u8SessionUnavailable = target === 'u8'
+        && (updated as { card_session_status?: 'ready' | 'unavailable' | null }).card_session_status === 'unavailable';
       setMessage({
         tone: 'ok',
-        text: bound ? '密码已更新。' : '已绑定。',
+        text: u8SessionUnavailable
+          ? `${bound ? '密码已更新' : '已绑定'}，但预算卡片会话暂未建立，请在首页卡片填写验证码刷新。`
+          : bound ? '密码已更新。' : '已绑定。',
       });
     } catch (error) {
       if (!current()) return;
@@ -148,6 +154,7 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
         const u8DeskKey = deskU8BudgetQueryKey(generation);
         await queryClient.cancelQueries({ queryKey: u8DeskKey });
         queryClient.removeQueries({ queryKey: u8DeskKey });
+        notifyU8BindingChanged();
       }
       if (!current()) return;
       setMessage({ tone: 'ok', text: '已解除绑定。' });

@@ -42,7 +42,6 @@ logging.getLogger("httpx2").addFilter(_CardTransportLogFilter())
 class U8Context:
     gsdm: str
     ztbh: str
-    ywrq: str
     kjnd: str
 
 
@@ -145,10 +144,10 @@ class U8Login:
         data = await self._card_post(token, "/pub/user/getContext", dict)
         gsdm, ztbh, ywrq = (_context_field(data.get(key)) for key in ("gsdm", "ZTBH", "ywrq"))
         try:
-            business_date = date.fromisoformat(ywrq).isoformat()
+            business_date = date.fromisoformat(ywrq)
         except ValueError:
             raise U8CardApiError("protocol_error") from None
-        return U8Context(gsdm, ztbh, business_date, business_date[:4])
+        return U8Context(gsdm, ztbh, business_date.isoformat()[:4])
 
     async def list_budget_schemes(self, token: SecretStr, ctx: U8Context) -> list[str]:
         data = await self._card_post(token, "/pubys/basic/basicinfodata", list, body={
@@ -160,17 +159,18 @@ class U8Login:
             if not isinstance(item, dict):
                 raise U8CardApiError("protocol_error")
             name = item.get("DMMC")
-            if isinstance(name, str) and name.strip():
-                schemes.append(name)
+            if not isinstance(name, str) or not name.strip():
+                raise U8CardApiError("protocol_error")
+            schemes.append(name)
         return schemes
 
     async def get_budget_component(
         self, token: SecretStr, ctx: U8Context, *,
-        bcname: Literal["YSZXJD", "YSZXQKB"], ysfa: str, showwy: Literal["0", "1"] = "1",
+        bcname: Literal["YSZXJD", "YSZXQKB"], ysfa: str,
     ) -> dict[str, Any]:
         data = await self._card_post(token, "/pubys/api/getZBBusinessComponentData", dict, body={
             "GSDM": ctx.gsdm, "KJND": ctx.kjnd, "ZTH": ctx.ztbh, "BCNAME": bcname,
-            "CONDITION": {"YSFA": ysfa, "SHOWWY": showwy},
+            "CONDITION": {"YSFA": ysfa, "SHOWWY": "1"},
         })
         if bcname == "YSZXJD":
             if not isinstance(data.get("TOTAL"), dict) or not isinstance(
@@ -181,13 +181,11 @@ class U8Login:
             raise U8CardApiError("protocol_error")
         return data
 
-    async def refresh_token(self, token: SecretStr) -> SecretStr:
+    async def request_refresh_token(self, token: SecretStr) -> SecretStr:
         data = await self._card_post(
             token, "/pub/user/refreshToken", str, body={"Authorization": token.get_secret_value()},
         )
-        candidate = SecretStr(data)
-        await self.get_context(candidate)
-        return candidate
+        return SecretStr(data)
 
     async def _card_post(
         self, token: SecretStr, path: str, expected: type[_CardData], *,

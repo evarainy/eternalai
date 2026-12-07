@@ -1363,12 +1363,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       const latestTime = latest ? (latest.timestamp ?? latest.receivedAt) : 0;
       const targetTime = source.timestamp ?? 0;
       const latestText = latest ? latest.card?.title || latest.text || latest.card?.description || '' : '';
-      const summary = latest && latestTime >= targetTime
-        ? latestText || source.notificationPreview || source.summary || ''
-        : source.notificationPreview || source.summary || latestText;
-      const rawLink = latest && latestTime >= targetTime
-        ? (latest.notificationLink ?? source.notificationLink)
-        : (source.notificationLink ?? latest?.notificationLink);
+      const useLatest = latest !== undefined && latestTime >= targetTime && Boolean(latestText);
+      const summary = useLatest ? latestText : (source.notificationPreview || source.summary || '');
+      const rawLink = useLatest ? latest.notificationLink : source.notificationLink;
       const timestamp = Math.max(targetTime, latestTime) || null;
       return {
         sourceKey: key,

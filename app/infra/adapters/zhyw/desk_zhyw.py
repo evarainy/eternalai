@@ -415,6 +415,8 @@ class DeskZhywReader:
             if isinstance(info, BaseException):
                 raise info
             metrics = _data(main)
+            if type(metrics.get("zc")) is not int or type(metrics.get("zy")) is not int:
+                raise _ReadError("protocol_error")
             totals = {key: metrics.get(key) for key in ZhywSummaryCounts.model_fields}
             totals["jyrs"] = _data(detention).get("jyrs")
             counts = ZhywSummaryCounts.model_validate(totals, strict=True)

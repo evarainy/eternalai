@@ -10,7 +10,7 @@ import random
 import secrets
 import time
 from collections.abc import AsyncIterator
-from typing import AsyncContextManager
+from typing import AsyncContextManager, Literal
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -46,11 +46,14 @@ class U8BindingScope(BaseModel):
 
 
 class _SessionPayload(U8BindingScope):
+    # Older encrypted sessions still include updated_at.
+    model_config = ConfigDict(extra="ignore")
+
     token: SecretStr = Field(min_length=1)
+    pending_token: SecretStr | None = Field(default=None, min_length=1)
     token_generation: str = Field(min_length=1)
     next_refresh_at: float = Field(allow_inf_nan=False)
     expire_seconds: int = Field(ge=300, le=86400)
-    updated_at: float = Field(allow_inf_nan=False)
 
     def scope(self) -> U8BindingScope:
         return U8BindingScope(
@@ -84,7 +87,7 @@ class U8CardSessionStore:
         )
         self._scan: AsyncIterator[bytes] | None = None
 
-    def _lock(self, tenant_id: str, ai_user_id: str) -> AsyncContextManager[bool]:
+    def poll_lock(self, tenant_id: str, ai_user_id: str) -> AsyncContextManager[bool]:
         return self._binding_store.poll_lock(ai_user_id, "u8", tenant_id=tenant_id)
 
     async def current_scope(self, tenant_id: str, ai_user_id: str) -> U8BindingScope | None:
@@ -107,15 +110,12 @@ class U8CardSessionStore:
         if encrypted is None:
             return None
         try:
-            payload = _SessionPayload.model_validate_json(self._session_cipher.decrypt(
+            return _SessionPayload.model_validate_json(self._session_cipher.decrypt(
                 encrypted[:12], encrypted[12:], key.encode(),
             ))
-            if payload.redis_key(_SESSION_PREFIX) == key:
-                return payload
         except (InvalidTag, ValueError):
-            pass
-        _LOG.warning("op=session status=invalid stage=cache_read")
-        return None
+            _LOG.warning("op=session status=invalid stage=cache_read")
+            return None
 
     async def get_snapshot(self, scope: U8BindingScope) -> U8BudgetSnapshot | None:
         key = scope.redis_key(_SNAPSHOT_PREFIX)
@@ -126,12 +126,10 @@ class U8CardSessionStore:
             payload = _SnapshotPayload.model_validate_json(self._snapshot_cipher.decrypt(
                 encrypted[:12], encrypted[12:], key.encode(),
             ))
-            if payload.redis_key(_SNAPSHOT_PREFIX) == key:
-                return payload.snapshot
+            return payload.snapshot
         except (InvalidTag, ValueError):
-            pass
-        _LOG.warning("op=budget status=invalid stage=cache_read")
-        return None
+            _LOG.warning("op=budget status=invalid stage=cache_read")
+            return None
 
     async def _write_session_locked(
         self, scope: U8BindingScope, token: SecretStr, expire_seconds: int, *,
@@ -141,39 +139,39 @@ class U8CardSessionStore:
         delay = (
             max(60.0, expire_seconds * 0.45) if expire_seconds < 2400 else random.uniform(960, 1200)
         )
-        key = scope.redis_key(_SESSION_PREFIX)
-        payload = {
-            **scope.model_dump(mode="json"),
-            "token": token.get_secret_value(),
-            "token_generation": secrets.token_hex(16),
-            "next_refresh_at": now + delay,
-            "expire_seconds": expire_seconds,
-            "updated_at": now,
-        }
+        session = _SessionPayload(
+            tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id, binding_id=scope.binding_id,
+            binding_revision=scope.binding_revision, token=token,
+            token_generation=secrets.token_hex(16),
+            next_refresh_at=now + delay, expire_seconds=expire_seconds,
+        )
+        await self._set_session_locked(session, new_scope=new_scope)
+
+    async def _set_session_locked(
+        self, session: _SessionPayload, *, new_scope: bool = False,
+    ) -> None:
+        key = session.redis_key(_SESSION_PREFIX)
+        payload = session.model_dump(mode="json", exclude={"token", "pending_token"})
+        payload["token"] = session.token.get_secret_value()
+        if session.pending_token is not None:
+            payload["pending_token"] = session.pending_token.get_secret_value()
         if not await self._redis.set(
             key, _encrypt(self._session_cipher, key, payload),
-            ex=min(max(expire_seconds, 1800), 86400), nx=new_scope,
+            ex=min(max(session.expire_seconds, 1800), 86400), nx=new_scope,
         ):
             raise SystemEntryError("entry_unavailable")
 
-    async def save_session(
-        self, scope: U8BindingScope, token: SecretStr, expire_seconds: int, *,
-        previous_generation: str | None,
+    async def save_session_locked(
+        self, scope: U8BindingScope, token: SecretStr, expire_seconds: int,
     ) -> None:
-        async with self._lock(scope.tenant_id, scope.ai_user_id) as acquired:
-            if not acquired:
-                raise SystemEntryError("entry_unavailable")
-            if await self.current_scope(scope.tenant_id, scope.ai_user_id) != scope:
-                raise SystemEntryError("entry_not_bound")
-            current = await self.get_session(scope)
-            if current is not None and current.token_generation != previous_generation:
-                raise SystemEntryError("entry_unavailable")
-            await self._write_session_locked(scope, token, expire_seconds)
+        if await self.current_scope(scope.tenant_id, scope.ai_user_id) != scope:
+            raise SystemEntryError("entry_not_bound")
+        await self._write_session_locked(scope, token, expire_seconds)
 
     async def publish_snapshot(
         self, scope: U8BindingScope, generation: str, snapshot: U8BudgetSnapshot,
     ) -> None:
-        async with self._lock(scope.tenant_id, scope.ai_user_id) as acquired:
+        async with self.poll_lock(scope.tenant_id, scope.ai_user_id) as acquired:
             if not acquired:
                 _LOG.warning("op=budget status=busy stage=cache_publish")
                 return
@@ -191,13 +189,25 @@ class U8CardSessionStore:
             ):
                 _LOG.warning("op=budget status=unavailable stage=cache_publish")
 
-    async def delete_session_if_matching(self, scope: U8BindingScope, generation: str) -> None:
-        async with self._lock(scope.tenant_id, scope.ai_user_id) as acquired:
+    async def delete_session_if_matching(
+        self, scope: U8BindingScope, generation: str,
+    ) -> tuple[Literal["deleted", "busy"], None] | tuple[Literal["rotated"], _SessionPayload]:
+        async with self.poll_lock(scope.tenant_id, scope.ai_user_id) as acquired:
             if not acquired:
                 _LOG.warning("op=budget status=busy stage=session_expiry")
-                return
-            if await self.current_scope(scope.tenant_id, scope.ai_user_id) == scope:
-                await self._delete_generation_locked(scope, generation)
+                return "busy", None
+            if await self.current_scope(scope.tenant_id, scope.ai_user_id) != scope:
+                return "deleted", None
+            current = await self.get_session(scope)
+            if current is None:
+                return "deleted", None
+            if current.pending_token is not None:
+                # The old token can be rejected while the new token awaits verification.
+                return "busy", None
+            if current.token_generation != generation:
+                return "rotated", current
+            await self._redis.delete(scope.redis_key(_SESSION_PREFIX))
+            return "deleted", None
 
     async def _delete_generation_locked(self, scope: U8BindingScope, generation: str) -> None:
         current = await self.get_session(scope)
@@ -225,10 +235,13 @@ class U8CardSessionStore:
             await self._write_session_locked(scope, token, expire_seconds, new_scope=True)
         finally:
             if previous_binding_id is not None and previous_binding_revision is not None:
-                await self.clear_binding_artifacts_locked(
-                    principal, binding_id=previous_binding_id,
-                    binding_revision=previous_binding_revision,
-                )
+                try:
+                    await self.clear_binding_artifacts_locked(
+                        principal, binding_id=previous_binding_id,
+                        binding_revision=previous_binding_revision,
+                    )
+                except (RedisError, SQLAlchemyError, CredentialStoreError):
+                    _LOG.warning("op=bind status=unavailable stage=old_session_cleanup")
 
     async def clear_binding_artifacts_locked(
         self, principal: Principal, *, binding_id: str, binding_revision: int,
@@ -271,7 +284,7 @@ class U8CardSessionStore:
 
     async def _keepalive_one(self, session: _SessionPayload) -> bool:
         scope = session.scope()
-        async with self._lock(scope.tenant_id, scope.ai_user_id) as acquired:
+        async with self.poll_lock(scope.tenant_id, scope.ai_user_id) as acquired:
             if not acquired:
                 return False
             active_scope = await self.current_scope(scope.tenant_id, scope.ai_user_id)
@@ -286,7 +299,13 @@ class U8CardSessionStore:
 
             started = time.monotonic()
             try:
-                token = await self._u8_login.refresh_token(current.token)
+                candidate = current.pending_token
+                if candidate is None:
+                    candidate = await self._u8_login.request_refresh_token(current.token)
+                    await self._set_session_locked(
+                        current.model_copy(update={"pending_token": candidate}),
+                    )
+                await self._u8_login.get_context(candidate)
             except U8CardApiError as exc:
                 _LOG.info("op=keepalive status=%s stage=refresh elapsed_ms=%d",
                           exc.kind, (time.monotonic() - started) * 1000)
@@ -300,7 +319,7 @@ class U8CardSessionStore:
             latest = await self.get_session(scope)
             if latest is None or latest.token_generation != current.token_generation:
                 return False
-            await self._write_session_locked(scope, token, current.expire_seconds)
+            await self._write_session_locked(scope, candidate, current.expire_seconds)
             _LOG.info("op=keepalive status=ready stage=refresh elapsed_ms=%d",
                       (time.monotonic() - started) * 1000)
             return True

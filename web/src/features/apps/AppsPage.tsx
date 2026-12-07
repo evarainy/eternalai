@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ApiError } from '../../api/mutator';
-import { createSystemEntry, getSystemEntryAvailability, systemEntryErrorMessage } from '../../api/systemEntry';
+import { getSystemEntryAvailability } from '../../api/systemEntry';
 import type { SystemEntryAvailability, U8CaptchaAnswer } from '../../api/systemEntry';
 import { useAuthStore } from '../../stores/authStore';
 import { Icon } from '../../shared/ui/Icon';
@@ -12,7 +11,7 @@ import { U8EntryCaptcha } from './U8Captcha';
 import { SystemAccountSettings } from './SystemAccountSettings';
 import { SystemLight } from './SystemStatus';
 import { useZhywBinding } from './zhywBindingState';
-import { SYSTEMS, openSystem, systemHref } from './systems';
+import { SYSTEMS, launchSystemSso, openSystem, resolveSystemEntry } from './systems';
 import type { BusinessSystem } from './systems';
 import styles from './Systems.module.css';
 
@@ -37,18 +36,13 @@ interface SystemCardProps {
 function SystemCard({ index, availability, availabilityFailed, onClose, onToggle, open, system }: SystemCardProps) {
   const card = useRef<HTMLElement>(null);
   const gear = useRef<HTMLButtonElement>(null);
-  const href = systemHref(system.key);
   const generation = useAuthStore((state) => state.generation);
   const [busy, setBusy] = useState(false);
   const [captchaOpen, setCaptchaOpen] = useState(false);
   const [captchaRevision, setCaptchaRevision] = useState(0);
   const [entryError, setEntryError] = useState<string | null>(null);
-  const target = system.key === 'integrated' ? 'zhyw'
-    : system.account.kind === 'password' ? system.account.target : null;
-  const zhywBinding = useZhywBinding(target === 'zhyw');
-  const sso = target === 'zhyw' ? !zhywBinding.isError && zhywBinding.data?.configured === true
-    : target !== null && availability?.[target] === true;
-  const canEnter = sso || (target === 'oa' && availability !== undefined && href !== null);
+  const zhywBinding = useZhywBinding(system.key === 'integrated');
+  const { href, target, sso, canEnter } = resolveSystemEntry(system, availability, zhywBinding);
   const hint = target === null || target === 'zhyw' ? null
     : availabilityFailed ? '读不到免登入口状态，请刷新重试'
     : availability === undefined ? '正在读取入口'
@@ -69,30 +63,16 @@ function SystemCard({ index, availability, availabilityFailed, onClose, onToggle
       setCaptchaOpen(true);
       return;
     }
-    const popup = window.open('about:blank', '_blank');
-    if (popup === null) {
-      setEntryError('浏览器拦截了新窗口，请允许本站弹窗后重试。');
-      return;
-    }
-    popup.opener = null;
     setBusy(true);
     setEntryError(null);
-    const current = () => useAuthStore.getState().generation === generation;
-    try {
-      const entry = await createSystemEntry(target, captcha);
-      if (!current()) { popup.close(); return; }
-      if (!popup.closed) popup.location.replace(entry.url);
+    const outcome = await launchSystemSso(target, generation, captcha);
+    if (outcome.kind === 'stale') return;
+    setBusy(false);
+    if (target === 'u8') setCaptchaRevision((value) => value + 1);
+    if (outcome.kind === 'opened') {
       setCaptchaOpen(false);
-    } catch (error) {
-      popup.close();
-      if (!current()) return;
-      setEntryError(target !== 'oa' ? systemEntryErrorMessage(error) : error instanceof ApiError
-        ? error.message : '暂时无法进入系统，请稍后再试。');
-    } finally {
-      if (current()) {
-        setBusy(false);
-        if (target === 'u8') setCaptchaRevision((value) => value + 1);
-      }
+    } else {
+      setEntryError(outcome.message);
     }
   };
 

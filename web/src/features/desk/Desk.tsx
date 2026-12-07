@@ -1,8 +1,9 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, DragEvent, ReactNode } from 'react';
+import { Modal } from 'antd';
 import { Link } from 'react-router-dom';
+import { useIdentityUnconfirmed } from '../../app/identity';
 import { Icon } from '../../shared/ui/Icon';
-import { useAuthStore } from '../../stores/authStore';
 import {
   countByHandlingAction,
   countNextSevenDays,
@@ -10,6 +11,7 @@ import {
   summarizeCompleted,
   summarizeSent,
   useCompletedWork,
+  useDeskBindingBroadcastSync,
   useDeskZhywSummary,
   useMinuteNow,
   useOpenWork,
@@ -402,13 +404,14 @@ interface Stat {
 }
 
 function useStats(): Stat[] {
+  const unconfirmed = useIdentityUnconfirmed();
   const open = useOpenWork();
   const completed = useCompletedWork();
   const zhyw = useDeskZhywSummary();
   const now = useMinuteNow();
   return useMemo(() => {
-    const groups = open.data === undefined ? null : groupByDue(open.data.items, now);
-    const zhywCounts = zhyw.data?.status === 'ok' ? zhyw.data.counts : null;
+    const groups = unconfirmed || open.data === undefined ? null : groupByDue(open.data.items, now);
+    const zhywCounts = !unconfirmed && zhyw.data?.status === 'ok' ? zhyw.data.counts : null;
     const custodyStats: Stat[] = [];
     if (zhywCounts !== null) {
       if (zhywCounts.zy !== null) {
@@ -448,14 +451,14 @@ function useStats(): Stat[] {
     if (personalStats.length + custodyStats.length < 5) {
       personalStats.push({
         label: '近 30 天办结',
-        value: completed.data?.items.length ?? null,
+        value: unconfirmed ? null : (completed.data?.items.length ?? null),
         hot: false,
         ask: '最近 30 天我办结了哪些事？',
         group: 'personal',
       });
     }
     return [...personalStats, ...custodyStats].slice(0, 5);
-  }, [open.data, completed.data, zhyw.data, now]);
+  }, [unconfirmed, open.data, completed.data, zhyw.data, now]);
 }
 
 /** 数字从旧值滚到新值。精简动效或系统要求减少动效时直接显示。 */
@@ -510,7 +513,7 @@ function Stats({ onAsk }: { onAsk: Ask }) {
   );
 }
 
-/** 分类卡片库弹窗（对齐 v8 样板，无背景模糊）。 */
+/** 分类卡片库弹窗（复用 antd Modal 焦点锁定、Esc 与关闭后焦点恢复，无背景模糊）。 */
 function CardLibraryModal({
   targetColumn,
   placed,
@@ -526,114 +529,97 @@ function CardLibraryModal({
 }) {
   const [category, setCategory] = useState<'全部' | CardCategory>('全部');
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
-
   const shown = CARD_IDS.filter(
     (id) => category === '全部' || CARD_META[id].category === category,
   );
 
   return (
-    <>
-      <div aria-hidden="true" className={styles.libScrim} onClick={onClose} />
-      <div
-        aria-label="卡片库"
-        aria-modal="true"
-        className={styles.libDialog}
-        role="dialog"
-      >
-        <header className={styles.libHead}>
-          <div>
-            <h3>卡片库</h3>
-            <small>
-              共 {CARD_IDS.length} 张真实数据卡片 · 当前添加至第 {targetColumn + 1} 列
-            </small>
-          </div>
-          <button
-            aria-label="关闭卡片库"
-            className="wb-btn wb-btn-sm wb-btn-quiet"
-            onClick={onClose}
-            type="button"
-          >
-            <Icon name="close" size={16} />
-            关闭
-          </button>
-        </header>
-        <div className={styles.libBody}>
-          <nav aria-label="卡片分类" className={styles.libNav}>
-            {CARD_LIBRARY_CATEGORIES.map((cat) => {
-              const count = cat === '全部'
-                ? CARD_IDS.length
-                : CARD_IDS.filter((id) => CARD_META[id].category === cat).length;
-              return (
-                <button
-                  aria-current={category === cat ? 'true' : undefined}
-                  data-on={category === cat ? 'true' : 'false'}
-                  key={cat}
-                  onClick={() => setCategory(cat)}
-                  type="button"
-                >
-                  <span>{cat}</span>
-                  <i className="wb-num">{count}</i>
-                </button>
-              );
-            })}
-          </nav>
-          <div className={styles.libGrid}>
-            {shown.map((id) => {
-              const meta = CARD_META[id];
-              const isPlaced = placed.has(id);
-              return (
-                <article className={styles.libItem} key={id}>
-                  <div className={styles.libItemHead}>
-                    {meta.mono !== undefined ? (
-                      <span
-                        aria-hidden="true"
-                        className={styles.cardMono}
-                        style={{ '--c': meta.mono[1] } as CSSProperties}
-                      >
-                        {meta.mono[0]}
-                      </span>
-                    ) : null}
-                    <b>{CARD_TITLES[id]}</b>
-                    <span className={styles.libSizeTag}>{CARD_SIZE_LABELS[DEFAULT_SIZES[id]]}卡</span>
-                  </div>
-                  <p className={styles.libItemDesc}>{CARD_NOTES[id]}</p>
-                  <div className={styles.libItemFoot}>
-                    <span className={styles.libSource}>{meta.source}</span>
-                    {isPlaced ? (
-                      <button
-                        className={`wb-btn wb-btn-sm ${styles.libBtnPlaced}`}
-                        onClick={() => onRemove(id)}
-                        title="点击移出首页"
-                        type="button"
-                      >
-                        <Icon name="check" size={14} strokeWidth={2.3} />
-                        已在首页
-                      </button>
-                    ) : (
-                      <button
-                        className={`wb-btn wb-btn-sm ${styles.libBtnAdd}`}
-                        onClick={() => onAdd(id)}
-                        type="button"
-                      >
-                        <Icon name="plus" size={14} strokeWidth={2.3} />
-                        添加
-                      </button>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
+    <Modal
+      centered
+      destroyOnHidden
+      footer={null}
+      onCancel={onClose}
+      open
+      styles={{ body: { padding: 0 } }}
+      title={(
+        <div className={styles.libModalTitle}>
+          <span>卡片库</span>
+          <small>
+            共 {CARD_IDS.length} 张真实数据卡片 · 当前添加至第 {targetColumn + 1} 列
+          </small>
+        </div>
+      )}
+      width={1020}
+    >
+      <div className={styles.libBody}>
+        <nav aria-label="卡片分类" className={styles.libNav}>
+          {CARD_LIBRARY_CATEGORIES.map((cat) => {
+            const count = cat === '全部'
+              ? CARD_IDS.length
+              : CARD_IDS.filter((id) => CARD_META[id].category === cat).length;
+            return (
+              <button
+                aria-current={category === cat ? 'true' : undefined}
+                data-on={category === cat ? 'true' : 'false'}
+                key={cat}
+                onClick={() => setCategory(cat)}
+                type="button"
+              >
+                <span>{cat}</span>
+                <i className="wb-num">{count}</i>
+              </button>
+            );
+          })}
+        </nav>
+        <div className={styles.libGrid}>
+          {shown.map((id) => {
+            const meta = CARD_META[id];
+            const isPlaced = placed.has(id);
+            return (
+              <article className={styles.libItem} key={id}>
+                <div className={styles.libItemHead}>
+                  {meta.mono !== undefined ? (
+                    <span
+                      aria-hidden="true"
+                      className={styles.cardMono}
+                      style={{ '--c': meta.mono[1] } as CSSProperties}
+                    >
+                      {meta.mono[0]}
+                    </span>
+                  ) : null}
+                  <b>{CARD_TITLES[id]}</b>
+                  <span className={styles.libSizeTag}>{CARD_SIZE_LABELS[DEFAULT_SIZES[id]]}卡</span>
+                </div>
+                <p className={styles.libItemDesc}>{CARD_NOTES[id]}</p>
+                <div className={styles.libItemFoot}>
+                  <span className={styles.libSource}>{meta.source}</span>
+                  {isPlaced ? (
+                    <button
+                      className={`wb-btn wb-btn-sm ${styles.libBtnPlaced}`}
+                      onClick={() => onRemove(id)}
+                      title="点击移出首页"
+                      type="button"
+                    >
+                      <Icon name="check" size={14} strokeWidth={2.3} />
+                      已在首页
+                    </button>
+                  ) : (
+                    <button
+                      className={`wb-btn wb-btn-sm ${styles.libBtnAdd}`}
+                      onClick={() => onAdd(id)}
+                      type="button"
+                    >
+                      <Icon name="plus" size={14} strokeWidth={2.3} />
+                      添加
+                    </button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
         </div>
       </div>
-    </>
+    </Modal>
   );
 }
 
@@ -648,7 +634,7 @@ export const Desk = memo(function Desk({
   onAsk: Ask;
   oldNotifications?: OldNotificationsSnapshot;
 }) {
-  const generation = useAuthStore((state) => state.generation);
+  useDeskBindingBroadcastSync();
   const columns = useHomeLayoutStore((state) => state.columns);
   const customizing = useHomeLayoutStore((state) => state.customizing);
   const place = useHomeLayoutStore((state) => state.place);
@@ -664,11 +650,6 @@ export const Desk = memo(function Desk({
   useEffect(() => {
     if (!customizing) { setDragging(null); setDrop(null); setLibraryColumn(null); }
   }, [customizing]);
-
-  // 切换账号时立刻关闭下钻抽屉，不跨身份保留人员明细视图。
-  useEffect(() => {
-    setDrilldown(null);
-  }, [generation]);
 
   /** 鼠标在这一列的哪两张卡片之间：按各卡片的中线判断。 */
   const dropIndex = (event: DragEvent<HTMLDivElement>): number => {

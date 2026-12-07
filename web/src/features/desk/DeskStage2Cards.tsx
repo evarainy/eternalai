@@ -13,10 +13,8 @@ import type {
   ZhywMetricKey,
   ZhywSummaryCounts,
 } from '../../api/desk';
-import {
-  createSystemEntry,
-  systemEntryErrorMessage,
-} from '../../api/systemEntry';
+import { useIdentityUnconfirmed } from '../../app/identity';
+import { launchSystemSso } from '../../shared/systems/systems';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import {
@@ -114,38 +112,18 @@ function zhywErrorState(
 /** 复用现有综合业务平台 SSO 免登入口。 */
 function ZhywSsoLink({ label = '打开综合业务平台' }: { label?: string }) {
   const generation = useAuthStore((state) => state.generation);
+  const unconfirmed = useIdentityUnconfirmed();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setBusy(false);
-    setError(null);
-  }, [generation]);
-
   const handleOpen = async () => {
-    const popup = window.open('about:blank', '_blank');
-    if (popup === null) {
-      setError('浏览器拦截了新窗口，请允许本站弹窗后重试。');
-      return;
-    }
-    popup.opener = null;
+    if (unconfirmed) return;
     setBusy(true);
     setError(null);
-    const current = () => useAuthStore.getState().generation === generation;
-    try {
-      const entry = await createSystemEntry('zhyw');
-      if (!current()) {
-        popup.close();
-        return;
-      }
-      if (!popup.closed) popup.location.replace(entry.url);
-    } catch (err) {
-      popup.close();
-      if (!current()) return;
-      setError(systemEntryErrorMessage(err));
-    } finally {
-      if (current()) setBusy(false);
-    }
+    const outcome = await launchSystemSso('zhyw', generation);
+    if (outcome.kind === 'stale') return;
+    setBusy(false);
+    if (outcome.kind === 'error') setError(outcome.message);
   };
 
   return (
@@ -153,7 +131,7 @@ function ZhywSsoLink({ label = '打开综合业务平台' }: { label?: string })
       <button
         aria-busy={busy}
         className={styles.moreBtn}
-        disabled={busy}
+        disabled={busy || unconfirmed}
         onClick={() => { void handleOpen(); }}
         type="button"
       >
@@ -181,13 +159,15 @@ function buildCustodyNote(c: ZhywSummaryCounts): string {
 
 /** 押犯态势卡（对应 v8 BLK.v8custody）。 */
 export function ZhywCustodyCard({ onAsk, size, onDrilldown }: CardProps) {
+  const unconfirmed = useIdentityUnconfirmed();
   const query = useDeskZhywSummary();
-  const scopeLabel = query.data?.status === 'ok' ? query.data.scope_label : null;
-  const sub = query.data?.status === 'ok'
+  const scopeLabel = !unconfirmed && query.data?.status === 'ok' ? query.data.scope_label : null;
+  const sub = !unconfirmed && query.data?.status === 'ok'
     ? formatSyncSub(query.data.scope_label, query.data.synced_at)
     : undefined;
 
   const openMetric = (metricKey: ZhywMetricKey, label: string, count: number | null) => {
+    if (unconfirmed) return;
     onDrilldown?.({ metricKey, label, count, scopeLabel });
   };
 
@@ -201,8 +181,11 @@ export function ZhywCustodyCard({ onAsk, size, onDrilldown }: CardProps) {
       sub={sub}
       title="押犯态势"
     >
-      <QueryBody
-        query={query}
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
+      ) : (
+        <QueryBody
+          query={query}
         render={(data) => {
           if (data.status !== 'ok' || data.counts === null) {
             return zhywErrorState(
@@ -344,20 +327,23 @@ export function ZhywCustodyCard({ onAsk, size, onDrilldown }: CardProps) {
             </>
           );
         }}
-      />
+        />
+      )}
     </DeskCard>
   );
 }
 
 /** 释放预警卡（对应 v8 BLK.v8release）。 */
 export function ZhywReleaseCard({ onAsk, size, onDrilldown }: CardProps) {
+  const unconfirmed = useIdentityUnconfirmed();
   const query = useDeskZhywSummary();
-  const scopeLabel = query.data?.status === 'ok' ? query.data.scope_label : null;
-  const sub = query.data?.status === 'ok'
+  const scopeLabel = !unconfirmed && query.data?.status === 'ok' ? query.data.scope_label : null;
+  const sub = !unconfirmed && query.data?.status === 'ok'
     ? formatSyncSub(query.data.scope_label, query.data.synced_at)
     : undefined;
 
   const openMetric = (metricKey: ZhywMetricKey, label: string, count: number | null) => {
+    if (unconfirmed) return;
     onDrilldown?.({ metricKey, label, count, scopeLabel });
   };
 
@@ -371,8 +357,11 @@ export function ZhywReleaseCard({ onAsk, size, onDrilldown }: CardProps) {
       sub={sub}
       title="释放预警"
     >
-      <QueryBody
-        query={query}
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
+      ) : (
+        <QueryBody
+          query={query}
         render={(data) => {
           if (data.status !== 'ok' || data.counts === null) {
             return zhywErrorState(
@@ -474,22 +463,25 @@ export function ZhywReleaseCard({ onAsk, size, onDrilldown }: CardProps) {
             </>
           );
         }}
-      />
+        />
+      )}
     </DeskCard>
   );
 }
 
 /** 重点罪犯卡（对应 v8 BLK.v8key）。 */
 export function ZhywKeyCard({ onAsk, size, onDrilldown }: CardProps) {
+  const unconfirmed = useIdentityUnconfirmed();
   const query = useDeskZhywSummary();
-  const scopeLabel = query.data?.status === 'ok' ? query.data.scope_label : null;
-  const sub = query.data?.status === 'ok' && query.data.counts !== null
+  const scopeLabel = !unconfirmed && query.data?.status === 'ok' ? query.data.scope_label : null;
+  const sub = !unconfirmed && query.data?.status === 'ok' && query.data.counts !== null
     ? query.data.counts.zc !== null
       ? `占在册 ${fmtNum(query.data.counts.zc)} 比`
       : formatSyncSub(query.data.scope_label, query.data.synced_at)
     : undefined;
 
   const openMetric = (metricKey: ZhywMetricKey, label: string, count: number | null) => {
+    if (unconfirmed) return;
     onDrilldown?.({ metricKey, label, count, scopeLabel });
   };
 
@@ -503,8 +495,11 @@ export function ZhywKeyCard({ onAsk, size, onDrilldown }: CardProps) {
       sub={sub}
       title="重点罪犯"
     >
-      <QueryBody
-        query={query}
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
+      ) : (
+        <QueryBody
+          query={query}
         render={(data) => {
           if (data.status !== 'ok' || data.counts === null) {
             return zhywErrorState(
@@ -536,12 +531,10 @@ export function ZhywKeyCard({ onAsk, size, onDrilldown }: CardProps) {
           const pills: { key: ZhywMetricKey; label: string; value: number | null; hot?: boolean }[] = [
             { key: 'sh', label: '死缓', value: c.sh, hot: (c.sh ?? 0) > 0 },
             { key: 'wq', label: '无期', value: c.wq },
+            { key: 'zc_nan_wcn', label: '男未成年', value: c.zc_nan_wcn },
           ];
           if (c.zc_nv_wcn !== null && c.zc_nv_wcn > 0) {
-            pills.push({ key: 'zc_nan_wcn', label: '男未成年', value: c.zc_nan_wcn });
             pills.push({ key: 'zc_nv_wcn', label: '女未成年', value: c.zc_nv_wcn });
-          } else {
-            pills.push({ key: 'zc_nan_wcn', label: '未成年', value: c.zc_nan_wcn });
           }
 
           return (
@@ -596,25 +589,25 @@ export function ZhywKeyCard({ onAsk, size, onDrilldown }: CardProps) {
             </>
           );
         }}
-      />
+        />
+      )}
     </DeskCard>
   );
 }
 
 /** 综合业务待办卡：展示权威 total 与当前页列表，不将本页切片伪造成全量统计。 */
 export function ZhywTodoCard({ onAsk, size }: CardProps) {
-  const generation = useAuthStore((state) => state.generation);
+  const unconfirmed = useIdentityUnconfirmed();
   const [page, setPage] = useState(1);
-  useEffect(() => { setPage(1); }, [generation]);
 
   const query = useDeskZhywTodos(page, 20);
-  const sub = query.data?.status === 'ok'
+  const sub = !unconfirmed && query.data?.status === 'ok'
     ? [
       `共 ${fmtNum(query.data.total)} 件`,
       query.data.synced_at ? formatClock(Date.parse(query.data.synced_at)) : null,
     ].filter(Boolean).join(' · ')
     : undefined;
-  const pageCount = query.data?.status === 'ok' ? query.data.page_count : 0;
+  const pageCount = !unconfirmed && query.data?.status === 'ok' ? query.data.page_count : 0;
 
   return (
     <DeskCard
@@ -651,8 +644,11 @@ export function ZhywTodoCard({ onAsk, size }: CardProps) {
       sub={sub}
       title="综合业务待办"
     >
-      <QueryBody
-        query={query}
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
+      ) : (
+        <QueryBody
+          query={query}
         render={(data) => {
           if (data.status !== 'ok') {
             return zhywErrorState(data.status, data.message, () => { void query.refetch(); });
@@ -724,14 +720,16 @@ export function ZhywTodoCard({ onAsk, size }: CardProps) {
             </>
           );
         }}
-      />
+        />
+      )}
     </DeskCard>
   );
 }
 
-/** 罪犯快查卡（POST 正文查询；关键词与结果仅驻留当前页面内存，换号立刻清空；问 AI 不拼任何个体 PII）。 */
+/** 罪犯快查卡（POST 正文查询；关键词与结果仅驻留当前页面内存，身份待确认时立即遮盖并中止在途请求；问 AI 不拼任何个体 PII）。 */
 export function ZhywSearchCard({ onAsk, size }: CardProps) {
   const generation = useAuthStore((state) => state.generation);
+  const unconfirmed = useIdentityUnconfirmed();
   const [inputValue, setInputValue] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
   const [page, setPage] = useState(1);
@@ -744,22 +742,17 @@ export function ZhywSearchCard({ onAsk, size }: CardProps) {
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setInputValue('');
-    setSubmittedQuery('');
-    setPage(1);
-    setItems([]);
-    setHasMore(false);
-    setScopeLabel(null);
-    setStatus(null);
-    setErrorMessage(null);
-    setLoading(false);
-  }, [generation]);
+    if (unconfirmed) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setLoading(false);
+    }
+  }, [unconfirmed]);
 
   useEffect(() => () => { abortRef.current?.abort(); }, []);
 
   const runSearch = async (queryText: string, nextPage: number, append: boolean) => {
+    if (unconfirmed) return;
     const trimmed = queryText.trim();
     if (!trimmed) return;
     abortRef.current?.abort();
@@ -838,10 +831,14 @@ export function ZhywSearchCard({ onAsk, size }: CardProps) {
       mono={ZHYW_MONO}
       onAsk={onAsk}
       size={size}
-      sub={scopeLabel ?? '按本人账号权限'}
+      sub={unconfirmed ? undefined : (scopeLabel ?? '按本人账号权限')}
       title="罪犯快查"
     >
-      <form className={styles.v8SearchForm} onSubmit={handleSubmit}>
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
+      ) : (
+        <>
+          <form className={styles.v8SearchForm} onSubmit={handleSubmit}>
         <label className={styles.v8SearchField} data-focus-ring="host">
           <Icon name="search" size={16} />
           <input
@@ -932,11 +929,13 @@ export function ZhywSearchCard({ onAsk, size }: CardProps) {
       <p className={styles.note}>
         按当前账号权限实时检索，证件号脱敏，不留本地历史。打开档案需先在浏览器免登综合业务平台。
       </p>
+        </>
+      )}
     </DeskCard>
   );
 }
 
-/** 综合业务右侧只读下钻抽屉：仅接受服务端白名单 metricKey，不保留跨号缓存，问 AI 仅带聚合指标。 */
+/** 综合业务右侧只读下钻抽屉：仅接受服务端白名单 metricKey，不保留跨号缓存，身份待确认时立即隐藏，问 AI 仅带聚合指标。 */
 export function ZhywDrilldownDrawer({
   target,
   onClose,
@@ -947,15 +946,16 @@ export function ZhywDrilldownDrawer({
   onAsk: Ask;
 }) {
   const generation = useAuthStore((state) => state.generation);
+  const unconfirmed = useIdentityUnconfirmed();
   const [page, setPage] = useState(1);
   const metricKey = target?.metricKey ?? null;
 
-  useEffect(() => { setPage(1); }, [metricKey, generation]);
+  useEffect(() => { setPage(1); }, [metricKey]);
 
   const query = useQuery({
     queryKey: ['desk', generation, 'zhyw-drilldown', metricKey, page] as const,
     queryFn: ({ signal }) => drilldownDeskZhyw(metricKey!, page, 20, signal),
-    enabled: metricKey !== null,
+    enabled: metricKey !== null && !unconfirmed,
     staleTime: 0,
     gcTime: 0,
     retry: false,
@@ -970,9 +970,11 @@ export function ZhywDrilldownDrawer({
   const hasNext = data?.status === 'ok'
     ? (pageCount !== null ? page < pageCount : data.has_more)
     : false;
-  const showReleaseCol = useMemo(
-    () => data?.status === 'ok' && data.items.some((item) => item.release_date !== null),
-    [data],
+  // 仅预计释放分支（排除已释分支 sf_bysf）确认显示“预计释放”日期，避免语义错标。
+  const showPredictedReleaseDate = useMemo(
+    () => metricKey !== null && metricKey !== 'sf_bysf' && data?.status === 'ok'
+      && data.items.some((item) => item.release_date !== null),
+    [data, metricKey],
   );
 
   const askAggregate = () => {
@@ -997,7 +999,7 @@ export function ZhywDrilldownDrawer({
         </div>
       )}
       onClose={onClose}
-      open={target !== null}
+      open={target !== null && !unconfirmed}
       size={560}
       title={target === null ? '' : (
         <div className={styles.drawerTitle}>
@@ -1037,7 +1039,7 @@ export function ZhywDrilldownDrawer({
                       {stateText ? <span className={styles.tagMute}>{stateText}</span> : null}
                     </span>
                     {meta ? <span className={`${styles.listSub} wb-num`}>{meta}</span> : null}
-                    {showReleaseCol && item.release_date ? (
+                    {showPredictedReleaseDate && item.release_date ? (
                       <span className={`${styles.listSub} wb-num`}>预计释放：{item.release_date}</span>
                     ) : null}
                   </div>

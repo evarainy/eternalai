@@ -60,7 +60,7 @@ class DeskOAReader:
         tenant_id: str,
         identity_mapping: IdentityMappingPort,
         secret_provider: SecretProviderPort,
-        provider: LiveOAReadProvider | None,
+        provider: LiveOAReadProvider,
         session_renewal: OASessionRenewalPort | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -121,9 +121,7 @@ class DeskOAReader:
         failure: Callable[[DeskOAStatus], _Result],
     ) -> _Result:
         started = monotonic()
-        if self._provider is None:
-            result = failure("not_configured")
-        elif principal.org_ctx.tenant_id != self._tenant_id:
+        if principal.org_ctx.tenant_id != self._tenant_id:
             result = failure("permission_denied")
         else:
             try:
@@ -184,11 +182,11 @@ class DeskOAReader:
                 decision = await self._renew(renewal, principal, observed, credential, error)
             except Exception:
                 decision = "upstream_error"
+            if decision == "upstream_error":
+                raise OALiveRequestError("OA Session renewal is unavailable") from None
             if decision != "retry":
                 if binding_id is None or decision == "unchanged":
                     raise
-                if decision == "upstream_error":
-                    raise OALiveRequestError("OA Session renewal is unavailable") from None
                 raise OALiveIdentityExpired("OA Session could not be renewed") from None
 
         # Recheck the current binding after recovery before reading it once more.
@@ -210,6 +208,8 @@ class DeskOAReader:
         )
         if binding.bind_status == "expired":
             return None
+        if binding.bind_status == "verification_failed":
+            raise OALiveRequestError("OA binding verification failed")
         if binding.bind_status != "active" or binding.binding_id is None:
             raise OALiveIdentityUnbound("OA binding is unavailable")
         return binding.binding_id

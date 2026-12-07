@@ -65,32 +65,45 @@ class DeskU8Reader:
         if session is None:
             return await self._captcha_result(scope)
 
-        stage = "context"
-        try:
-            ctx = await self._u8_login.get_context(session.token)
-            stage = "schemes"
-            schemes = await self._u8_login.list_budget_schemes(session.token, ctx)
-            ysfa = ",".join(schemes)
-            stage = "components"
-            chart, table = await asyncio.gather(
-                self._u8_login.get_budget_component(
-                    session.token, ctx, bcname="YSZXJD", ysfa=ysfa, showwy="1",
-                ),
-                self._u8_login.get_budget_component(
-                    session.token, ctx, bcname="YSZXQKB", ysfa=ysfa, showwy="1",
-                ),
-            )
-            stage = "normalization"
-            snapshot = _normalize(ctx.kjnd, schemes, chart, table)
-        except U8CardApiError as exc:
-            _LOG.info("op=budget status=%s stage=%s", exc.kind, stage)
-            if exc.kind != "captcha_required":
-                return U8BudgetResult(status=exc.kind)
+        retried = False
+        while True:
+            if session.pending_token is not None:
+                return U8BudgetResult(status="upstream_error")
+            stage = "context"
             try:
-                await self._sessions.delete_session_if_matching(scope, session.token_generation)
-            except _STORAGE_ERRORS:
-                _LOG.warning("op=budget status=unavailable stage=session_expiry")
-            return await self._captcha_result(scope)
+                ctx = await self._u8_login.get_context(session.token)
+                stage = "schemes"
+                schemes = await self._u8_login.list_budget_schemes(session.token, ctx)
+                if schemes:
+                    ysfa = ",".join(schemes)
+                    stage = "components"
+                    chart, table = await asyncio.gather(
+                        self._u8_login.get_budget_component(
+                            session.token, ctx, bcname="YSZXJD", ysfa=ysfa,
+                        ),
+                        self._u8_login.get_budget_component(
+                            session.token, ctx, bcname="YSZXQKB", ysfa=ysfa,
+                        ),
+                    )
+                    stage = "normalization"
+                    snapshot = _normalize(ctx.kjnd, schemes, chart, table)
+                else:
+                    snapshot = _empty_budget(ctx.kjnd)
+                break
+            except U8CardApiError as exc:
+                _LOG.info("op=budget status=%s stage=%s", exc.kind, stage)
+                if exc.kind != "captcha_required":
+                    return U8BudgetResult(status=exc.kind)
+                expiry = await self._sessions.delete_session_if_matching(
+                    scope, session.token_generation,
+                )
+                if expiry[0] == "busy":
+                    return U8BudgetResult(status="upstream_error")
+                if expiry[0] == "rotated" and not retried:
+                    session = expiry[1]
+                    retried = True
+                    continue
+                return await self._captcha_result(scope)
 
         try:
             await self._sessions.publish_snapshot(scope, session.token_generation, snapshot)
@@ -130,26 +143,39 @@ class DeskU8Reader:
         user_id = principal.ai_user_id
         started = time.monotonic()
         try:
-            scope = await self._sessions.current_scope(tenant_id, user_id)
-            if scope is None:
-                raise SystemEntryError("entry_not_bound")
-            previous = await self._sessions.get_session(scope)
-            credential = await self._password_reader.load_password_for_entry(
-                user_id, "u8", tenant_id=tenant_id,
-            )
-            token, expire_seconds = await self._u8_login.login_with_session(
-                credential, captcha=captcha,
-            )
-            await self._sessions.save_session(
-                scope, token, expire_seconds,
-                previous_generation=previous.token_generation if previous else None,
-            )
+            async with self._sessions.poll_lock(tenant_id, user_id) as acquired:
+                if not acquired:
+                    raise SystemEntryError("entry_unavailable")
+                scope = await self._sessions.current_scope(tenant_id, user_id)
+                if scope is None:
+                    raise SystemEntryError("entry_not_bound")
+                credential = await self._password_reader.load_password_for_entry(
+                    user_id, "u8", tenant_id=tenant_id,
+                )
+                token, expire_seconds = await self._u8_login.login_with_session(
+                    credential, captcha=captcha,
+                )
+                await self._sessions.save_session_locked(scope, token, expire_seconds)
         except _STORAGE_ERRORS:
             _LOG.warning("op=session status=unavailable stage=cache_or_binding")
             raise SystemEntryError("entry_unavailable") from None
         _LOG.info("op=session status=ready stage=cache_write elapsed_ms=%d",
                   (time.monotonic() - started) * 1000)
         return U8SessionCreateResult()
+
+
+def _empty_budget(fiscal_year: str) -> U8BudgetSnapshot:
+    return U8BudgetSnapshot(
+        fiscal_year=fiscal_year, schemes=[], months=[], rows=[],
+        summary=U8BudgetSummary(
+            total_amount=0.0, exec_amount=0.0, remaining_amount=0.0,
+            exec_rate=0.0, remaining_rate=0.0,
+        ),
+        total_row=U8BudgetTotalRow(
+            budget_amount=0.0, exec_amount=0.0, remaining_amount=0.0, exec_rate=None,
+        ),
+        synced_at=datetime.now(UTC).isoformat(),
+    )
 
 
 def _number(value: object) -> Decimal:
