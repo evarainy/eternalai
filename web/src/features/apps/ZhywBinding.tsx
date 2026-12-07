@@ -39,8 +39,8 @@ function BindingForm({ generation }: { generation: number }) {
       queryClient.setQueryData(zhywBindingKey(generation), updated);
       await queryClient.cancelQueries({ queryKey: deskZhywSummaryQueryKey(generation) });
       await queryClient.cancelQueries({ queryKey: deskZhywTodosQueryPrefix(generation) });
-      void queryClient.invalidateQueries({ queryKey: deskZhywSummaryQueryKey(generation) });
-      void queryClient.invalidateQueries({ queryKey: deskZhywTodosQueryPrefix(generation) });
+      void queryClient.resetQueries({ queryKey: deskZhywSummaryQueryKey(generation) });
+      void queryClient.resetQueries({ queryKey: deskZhywTodosQueryPrefix(generation) });
       notifyZhywBindingChanged();
       form.reset();
       setMessage({ tone: 'ok', text: binding.data?.bound ? '绑定已更新。' : '已绑定，可以点击卡片登录。' });

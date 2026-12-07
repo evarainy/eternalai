@@ -984,10 +984,12 @@ export function ZhywDrilldownDrawer({
     onClose();
   };
 
+  const visible = target !== null && !unconfirmed;
+
   return (
     <Drawer
       destroyOnHidden
-      extra={(
+      extra={visible ? (
         <div className={styles.drawerActions}>
           <button className="wb-btn wb-btn-sm" onClick={askAggregate} type="button">
             <Icon name="sparkle" size={15} />
@@ -997,11 +999,11 @@ export function ZhywDrilldownDrawer({
             关闭
           </button>
         </div>
-      )}
+      ) : null}
       onClose={onClose}
-      open={target !== null && !unconfirmed}
+      open={visible}
       size={560}
-      title={target === null ? '' : (
+      title={!visible ? '' : (
         <div className={styles.drawerTitle}>
           <span>{target.label}</span>
           {effectiveTotal !== null ? <small className="wb-num">共 {fmtNum(effectiveTotal)} 人</small> : null}
@@ -1009,7 +1011,7 @@ export function ZhywDrilldownDrawer({
         </div>
       )}
     >
-      {query.isPending ? (
+      {!visible ? null : query.isPending ? (
         <CardSkeleton />
       ) : query.isError ? (
         <CardState

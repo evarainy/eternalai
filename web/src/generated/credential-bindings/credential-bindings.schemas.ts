@@ -4,6 +4,8 @@
  * EternalAI
  * OpenAPI spec version: 0.1.0
  */
+export type CredentialBindingViewCardSessionStatus = 'ready' | 'unavailable' | null;
+
 export type CredentialBindingViewPollStatus = typeof CredentialBindingViewPollStatus[keyof typeof CredentialBindingViewPollStatus];
 
 
@@ -33,6 +35,7 @@ export type CredentialBindingViewUpdatedAt = string | null;
  */
 export interface CredentialBindingView {
   bound: boolean;
+  card_session_status?: CredentialBindingViewCardSessionStatus;
   poll_failure_count: number;
   poll_status: CredentialBindingViewPollStatus;
   target_system: CredentialBindingViewTargetSystem;

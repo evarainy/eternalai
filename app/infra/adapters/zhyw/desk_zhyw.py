@@ -415,7 +415,8 @@ class DeskZhywReader:
             if isinstance(info, BaseException):
                 raise info
             metrics = _data(main)
-            if type(metrics.get("zc")) is not int or type(metrics.get("zy")) is not int:
+            main_fields = tuple(k for k in ZhywSummaryCounts.model_fields if k != "jyrs")
+            if not any(type(metrics.get(k)) is int for k in main_fields):
                 raise _ReadError("protocol_error")
             totals = {key: metrics.get(key) for key in ZhywSummaryCounts.model_fields}
             totals["jyrs"] = _data(detention).get("jyrs")

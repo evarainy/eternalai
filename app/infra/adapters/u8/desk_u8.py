@@ -99,7 +99,9 @@ class DeskU8Reader:
                 )
                 if expiry[0] == "busy":
                     return U8BudgetResult(status="upstream_error")
-                if expiry[0] == "rotated" and not retried:
+                if expiry[0] == "rotated":
+                    if retried:
+                        return U8BudgetResult(status="upstream_error")
                     session = expiry[1]
                     retried = True
                     continue

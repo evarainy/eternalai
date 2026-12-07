@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
-from typing import Annotated, NoReturn, TypeVar
+from typing import NoReturn, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field, SecretStr, WrapSerializer
+from pydantic import BaseModel, Field, SecretStr
 
 from app.api.v1.auth import PrincipalDependency
 from app.api.v1.system_entry import system_entry_failure
@@ -58,13 +58,6 @@ _BROWSER_ACTIVATION_BODY = {
     }
 }
 BindingRequest = TypeVar("BindingRequest", bound=BaseModel)
-
-
-# Keep the existing nullable timestamp in responses that omit the new optional status.
-_BindingResponse = Annotated[
-    CredentialBindingView,
-    WrapSerializer(lambda view, handler: {"updated_at": None, **handler(view)}),
-]
 
 
 class CredentialBindingService:
@@ -277,7 +270,7 @@ def make_router(
         return service
 
     @router.get(
-        "/{target_system}", response_model=_BindingResponse, response_model_exclude_none=True,
+        "/{target_system}", response_model=CredentialBindingView, response_model_exclude_unset=True,
     )
     async def get_binding(
         target_system: CredentialTargetSystem,
@@ -287,8 +280,8 @@ def make_router(
 
     @router.put(
         "/{target_system}",
-        response_model=_BindingResponse,
-        response_model_exclude_none=True,
+        response_model=CredentialBindingView,
+        response_model_exclude_unset=True,
         openapi_extra=_BINDING_REQUEST_BODY,
     )
     async def bind_password(
@@ -306,7 +299,7 @@ def make_router(
         return await configured().bind(principal, target_system, credential, u8_captcha=captcha)
 
     @router.delete(
-        "/{target_system}", response_model=_BindingResponse, response_model_exclude_none=True,
+        "/{target_system}", response_model=CredentialBindingView, response_model_exclude_unset=True,
     )
     async def unbind_password(
         target_system: CredentialTargetSystem,

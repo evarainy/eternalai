@@ -11,7 +11,6 @@ import {
   summarizeCompleted,
   summarizeSent,
   useCompletedWork,
-  useDeskBindingBroadcastSync,
   useDeskZhywSummary,
   useMinuteNow,
   useOpenWork,
@@ -513,14 +512,16 @@ function Stats({ onAsk }: { onAsk: Ask }) {
   );
 }
 
-/** 分类卡片库弹窗（复用 antd Modal 焦点锁定、Esc 与关闭后焦点恢复，无背景模糊）。 */
+/** 分类卡片库弹窗（常驻挂载由 open 驱动显隐，确保 antd Modal 正常执行关闭后的焦点恢复，无背景模糊）。 */
 function CardLibraryModal({
+  open,
   targetColumn,
   placed,
   onAdd,
   onRemove,
   onClose,
 }: {
+  open: boolean;
   targetColumn: number;
   placed: ReadonlySet<CardId>;
   onAdd: (id: CardId) => void;
@@ -539,7 +540,7 @@ function CardLibraryModal({
       destroyOnHidden
       footer={null}
       onCancel={onClose}
-      open
+      open={open}
       styles={{ body: { padding: 0 } }}
       title={(
         <div className={styles.libModalTitle}>
@@ -634,7 +635,6 @@ export const Desk = memo(function Desk({
   onAsk: Ask;
   oldNotifications?: OldNotificationsSnapshot;
 }) {
-  useDeskBindingBroadcastSync();
   const columns = useHomeLayoutStore((state) => state.columns);
   const customizing = useHomeLayoutStore((state) => state.customizing);
   const place = useHomeLayoutStore((state) => state.place);
@@ -642,13 +642,17 @@ export const Desk = memo(function Desk({
   const remove = useHomeLayoutStore((state) => state.remove);
   const [dragging, setDragging] = useState<CardId | null>(null);
   const [drop, setDrop] = useState<{ column: number; index: number } | null>(null);
-  const [libraryColumn, setLibraryColumn] = useState<number | null>(null);
+  const [libraryState, setLibraryState] = useState<{ open: boolean; column: number }>({ open: false, column: 0 });
   const [drilldown, setDrilldown] = useState<ZhywDrilldownTarget | null>(null);
   const placed = useMemo(() => new Set(columns.flat().map((slot) => slot.id)), [columns]);
 
   // 退出自定义时把拖放和卡片库的临时状态清掉。
   useEffect(() => {
-    if (!customizing) { setDragging(null); setDrop(null); setLibraryColumn(null); }
+    if (!customizing) {
+      setDragging(null);
+      setDrop(null);
+      setLibraryState((current) => (current.open ? { ...current, open: false } : current));
+    }
   }, [customizing]);
 
   /** 鼠标在这一列的哪两张卡片之间：按各卡片的中线判断。 */
@@ -702,7 +706,7 @@ export const Desk = memo(function Desk({
                       event.dataTransfer.effectAllowed = 'move';
                       event.dataTransfer.setData('text/plain', slot.id);
                       setDragging(slot.id);
-                      setLibraryColumn(null);
+                      setLibraryState((current) => (current.open ? { ...current, open: false } : current));
                     } : undefined}
                     style={style}
                   >
@@ -740,9 +744,9 @@ export const Desk = memo(function Desk({
             {customizing ? (
               <div className={styles.addWrap}>
                 <button
-                  aria-expanded={libraryColumn === columnIndex}
+                  aria-expanded={libraryState.open && libraryState.column === columnIndex}
                   className={styles.add}
-                  onClick={() => setLibraryColumn(columnIndex)}
+                  onClick={() => setLibraryState({ open: true, column: columnIndex })}
                   type="button"
                 >
                   <Icon name="plus" size={17} />
@@ -753,18 +757,17 @@ export const Desk = memo(function Desk({
           </div>
         ))}
       </div>
-      {customizing && libraryColumn !== null ? (
-        <CardLibraryModal
-          onAdd={(id) => {
-            const targetSlots = columns[libraryColumn] ?? [];
-            place(id, libraryColumn, targetSlots.length, DEFAULT_SIZES[id]);
-          }}
-          onClose={() => setLibraryColumn(null)}
-          onRemove={(id) => remove(id)}
-          placed={placed}
-          targetColumn={libraryColumn}
-        />
-      ) : null}
+      <CardLibraryModal
+        onAdd={(id) => {
+          const targetSlots = columns[libraryState.column] ?? [];
+          place(id, libraryState.column, targetSlots.length, DEFAULT_SIZES[id]);
+        }}
+        onClose={() => setLibraryState((current) => ({ ...current, open: false }))}
+        onRemove={(id) => remove(id)}
+        open={customizing && libraryState.open}
+        placed={placed}
+        targetColumn={libraryState.column}
+      />
       <ZhywDrilldownDrawer
         onAsk={onAsk}
         onClose={() => setDrilldown(null)}

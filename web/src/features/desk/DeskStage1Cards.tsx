@@ -6,6 +6,7 @@ import type { DeskOAStatus, OAPendingDocumentItem } from '../../api/desk';
 import { getSystemEntryAvailability } from '../../api/systemEntry';
 import type { U8CaptchaAnswer } from '../../api/systemEntry';
 import { oaLinkNavigation, oaWorkbenchNavigation } from '../../contracts/runtimeProjection';
+import { useIdentityUnconfirmed } from '../../app/identity';
 import { getBindingApiV1CredentialBindingsTargetSystemGet as getBinding } from '../../generated/credential-bindings/credential-bindings';
 import { Icon } from '../../shared/ui/Icon';
 import {
@@ -125,11 +126,13 @@ function PendingDocumentRows({ items }: { items: readonly OAPendingDocumentItem[
 /** 升级后的 OA 办公卡：待办 / 待阅 / 已超期三联 + 卡内 [待办流程 | 待阅公文] 切换。 */
 export function OaCard({ onAsk, size }: CardProps) {
   const generation = useAuthStore((state) => state.generation);
+  const unconfirmed = useIdentityUnconfirmed();
   const [tab, setTab] = useState<'todos' | 'reads'>('todos');
   const work = useOpenWork();
   const binding = useQuery({
     queryKey: ['credential-binding', generation, 'oa'] as const,
     queryFn: () => getBinding('oa'),
+    enabled: !unconfirmed,
   });
   const navigation = oaWorkbenchNavigation();
   const now = useMinuteNow();
@@ -143,16 +146,16 @@ export function OaCard({ onAsk, size }: CardProps) {
   const syncFailed = sync !== undefined && (sync.status === 'failed' || sync.status === 'unsupported_scope');
   const readsSyncedAt = pendingDocs.data?.status === 'ok' ? pendingDocs.data.synced_at : null;
   const effectiveSynced = synced ?? readsSyncedAt;
-  const sub = effectiveSynced === null
+  const sub = unconfirmed || effectiveSynced === null
     ? undefined
     : `${formatClock(Date.parse(effectiveSynced))} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
-  const readCountText = pendingDocs.data?.status === 'ok' ? String(pendingDocs.data.total) : '–';
-  const todosReady = work.data !== undefined && !neverSynced && !needsBinding;
+  const readCountText = !unconfirmed && pendingDocs.data?.status === 'ok' ? String(pendingDocs.data.total) : '–';
+  const todosReady = !unconfirmed && work.data !== undefined && !neverSynced && !needsBinding;
 
   return (
     <DeskCard
       ask="OA 里有哪些急件待办和未读待阅公文？"
-      foot={navigation.kind === 'allowed' ? (
+      foot={!unconfirmed && navigation.kind === 'allowed' ? (
         <a className={styles.more} href={navigation.href} rel="noopener noreferrer" target="_blank">
           打开 OA 办公<Icon name="open" size={15} />
         </a>
@@ -163,97 +166,103 @@ export function OaCard({ onAsk, size }: CardProps) {
       sub={sub}
       title="OA 办公"
     >
-      <div className={styles.kpis}>
-        <span>
-          <b className="wb-num">
-            {todosReady
-              ? `${countOaItems(work.data.items)}${work.data.limit_exceeded ? '+' : ''}`
-              : '–'}
-          </b>
-          待办
-        </span>
-        <span>
-          <b className="wb-num">{readCountText}</b>
-          待阅
-        </span>
-        <span
-          data-hot={
-            todosReady
-            && groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length > 0
-              ? 'true' : 'false'
-          }
-        >
-          <b className="wb-num">
-            {todosReady
-              ? groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length
-              : '–'}
-          </b>
-          已超期
-        </span>
-      </div>
-
-      <div aria-label="OA 视图切换" className={styles.segInline} role="tablist">
-        <button
-          aria-selected={tab === 'todos'}
-          data-on={tab === 'todos' ? 'true' : 'false'}
-          onClick={() => setTab('todos')}
-          role="tab"
-          type="button"
-        >
-          待办流程
-        </button>
-        <button
-          aria-selected={tab === 'reads'}
-          data-on={tab === 'reads' ? 'true' : 'false'}
-          onClick={() => setTab('reads')}
-          role="tab"
-          type="button"
-        >
-          待阅公文
-        </button>
-      </div>
-
-      {tab === 'todos' ? (
-        needsBinding ? (
-          <CardState
-            action={<Link className="wb-btn wb-btn-sm" to="/settings/bindings">绑定账号</Link>}
-            icon="lock"
-            note="待办后台同步需绑定 OA 密码；待阅公文可切换右侧标签直接查看"
-            text={binding.data?.bound === true ? 'OA 登录已失效' : '还没有绑定 OA 账号'}
-          />
-        ) : (
-          <QueryBody
-            query={work}
-            render={(data) => {
-              if (neverSynced) {
-                return (
-                  <CardState
-                    action={<Link className="wb-btn wb-btn-sm" to="/work-objects">去工作事项刷新</Link>}
-                    icon={syncFailed ? 'alert' : 'clock'}
-                    note={binding.isError ? '也读不到 OA 账号的绑定状态' : undefined}
-                    text={syncFailed ? 'OA 数据没有同步成功' : '还没有取到 OA 数据'}
-                  />
-                );
-              }
-              const recent = recentOaItems(data.items, now, 5);
-              return recent.length === 0 ? <p className={styles.note}>OA 里现在没有待办。</p> : recent.map((row) => (
-                <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
-                  <span>{row.title}</span>
-                  <small className="wb-num">{row.when}</small>
-                </Link>
-              ));
-            }}
-          />
-        )
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
       ) : (
-        <QueryBody
-          query={pendingDocs}
-          render={(data) => (
-            data.status !== 'ok'
-              ? oaErrorState(data.status, data.message, () => { void pendingDocs.refetch(); }, 'OA 待阅公文')
-              : <PendingDocumentRows items={data.items.slice(0, 5)} />
+        <>
+          <div className={styles.kpis}>
+            <span>
+              <b className="wb-num">
+                {todosReady
+                  ? `${countOaItems(work.data.items)}${work.data.limit_exceeded ? '+' : ''}`
+                  : '–'}
+              </b>
+              待办
+            </span>
+            <span>
+              <b className="wb-num">{readCountText}</b>
+              待阅
+            </span>
+            <span
+              data-hot={
+                todosReady
+                && groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length > 0
+                  ? 'true' : 'false'
+              }
+            >
+              <b className="wb-num">
+                {todosReady
+                  ? groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length
+                  : '–'}
+              </b>
+              已超期
+            </span>
+          </div>
+
+          <div aria-label="OA 视图切换" className={styles.segInline} role="tablist">
+            <button
+              aria-selected={tab === 'todos'}
+              data-on={tab === 'todos' ? 'true' : 'false'}
+              onClick={() => setTab('todos')}
+              role="tab"
+              type="button"
+            >
+              待办流程
+            </button>
+            <button
+              aria-selected={tab === 'reads'}
+              data-on={tab === 'reads' ? 'true' : 'false'}
+              onClick={() => setTab('reads')}
+              role="tab"
+              type="button"
+            >
+              待阅公文
+            </button>
+          </div>
+
+          {tab === 'todos' ? (
+            needsBinding ? (
+              <CardState
+                action={<Link className="wb-btn wb-btn-sm" to="/settings/bindings">绑定账号</Link>}
+                icon="lock"
+                note="待办后台同步需绑定 OA 密码；待阅公文可切换右侧标签直接查看"
+                text={binding.data?.bound === true ? 'OA 登录已失效' : '还没有绑定 OA 账号'}
+              />
+            ) : (
+              <QueryBody
+                query={work}
+                render={(data) => {
+                  if (neverSynced) {
+                    return (
+                      <CardState
+                        action={<Link className="wb-btn wb-btn-sm" to="/work-objects">去工作事项刷新</Link>}
+                        icon={syncFailed ? 'alert' : 'clock'}
+                        note={binding.isError ? '也读不到 OA 账号的绑定状态' : undefined}
+                        text={syncFailed ? 'OA 数据没有同步成功' : '还没有取到 OA 数据'}
+                      />
+                    );
+                  }
+                  const recent = recentOaItems(data.items, now, 5);
+                  return recent.length === 0 ? <p className={styles.note}>OA 里现在没有待办。</p> : recent.map((row) => (
+                    <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
+                      <span>{row.title}</span>
+                      <small className="wb-num">{row.when}</small>
+                    </Link>
+                  ));
+                }}
+              />
+            )
+          ) : (
+            <QueryBody
+              query={pendingDocs}
+              render={(data) => (
+                data.status !== 'ok'
+                  ? oaErrorState(data.status, data.message, () => { void pendingDocs.refetch(); }, 'OA 待阅公文')
+                  : <PendingDocumentRows items={data.items.slice(0, 5)} />
+              )}
+            />
           )}
-        />
+        </>
       )}
     </DeskCard>
   );
@@ -261,14 +270,15 @@ export function OaCard({ onAsk, size }: CardProps) {
 
 /** OA 待阅公文独立卡：展示总数、拟稿人、拟稿日期与卡内翻页。 */
 export function OaReadCard({ onAsk, size }: CardProps) {
+  const unconfirmed = useIdentityUnconfirmed();
   const [page, setPage] = useState(1);
 
   const query = useDeskOaPendingDocuments(page);
   const navigation = oaWorkbenchNavigation();
-  const sub = query.data?.status === 'ok'
+  const sub = !unconfirmed && query.data?.status === 'ok'
     ? `共 ${query.data.total} 份待阅`
     : undefined;
-  const pageCount = query.data?.status === 'ok' ? query.data.page_count : 0;
+  const pageCount = !unconfirmed && query.data?.status === 'ok' ? query.data.page_count : 0;
 
   return (
     <DeskCard
@@ -385,10 +395,11 @@ function OldImNoticeSection({ snapshot }: { snapshot: OldNotificationsSnapshot |
 
 /** 通知与消息卡：OA 系统消息首屏 + 旧 IM 通知摘要（仅读 store，绝不挂载 NotificationPane 或触发 markOldRead）。 */
 export function NoticesCard({ onAsk, size, oldNotifications }: CardProps) {
+  const unconfirmed = useIdentityUnconfirmed();
   const [sourceFilter, setSourceFilter] = useState<'all' | 'oa' | 'im'>('all');
   const oaMessages = useDeskOaSystemMessages();
-  const oaCount = oaMessages.data?.status === 'ok' ? oaMessages.data.items.length : null;
-  const imUnread = oldNotifications?.unreadTotal ?? 0;
+  const oaCount = !unconfirmed && oaMessages.data?.status === 'ok' ? oaMessages.data.items.length : null;
+  const imUnread = !unconfirmed ? (oldNotifications?.unreadTotal ?? 0) : 0;
   const subParts = [
     oaCount !== null ? `OA ${oaCount} 条` : null,
     imUnread > 0 ? `旧 IM ${imUnread} 未读` : null,
@@ -403,7 +414,11 @@ export function NoticesCard({ onAsk, size, oldNotifications }: CardProps) {
       sub={subParts.length > 0 ? subParts.join(' · ') : undefined}
       title="通知与消息"
     >
-      <div aria-label="通知来源筛选" className={styles.segInline} role="tablist">
+      {unconfirmed ? (
+        <CardState icon="lock" text="正在核对当前账号身份…" />
+      ) : (
+        <>
+          <div aria-label="通知来源筛选" className={styles.segInline} role="tablist">
         <button
           aria-selected={sourceFilter === 'all'}
           data-on={sourceFilter === 'all' ? 'true' : 'false'}
@@ -491,6 +506,8 @@ export function NoticesCard({ onAsk, size, oldNotifications }: CardProps) {
           <OldImNoticeSection snapshot={oldNotifications} />
         </section>
       ) : null}
+        </>
+      )}
     </DeskCard>
   );
 }

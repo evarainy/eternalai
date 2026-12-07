@@ -115,12 +115,12 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
       if (target === 'u8') {
         const u8DeskKey = deskU8BudgetQueryKey(generation);
         await queryClient.cancelQueries({ queryKey: u8DeskKey });
-        queryClient.removeQueries({ queryKey: u8DeskKey });
+        await queryClient.resetQueries({ queryKey: u8DeskKey });
         notifyU8BindingChanged();
       }
       if (!current()) return;
       const u8SessionUnavailable = target === 'u8'
-        && (updated as { card_session_status?: 'ready' | 'unavailable' | null }).card_session_status === 'unavailable';
+        && updated.card_session_status === 'unavailable';
       setMessage({
         tone: 'ok',
         text: u8SessionUnavailable
@@ -153,7 +153,7 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
       if (target === 'u8') {
         const u8DeskKey = deskU8BudgetQueryKey(generation);
         await queryClient.cancelQueries({ queryKey: u8DeskKey });
-        queryClient.removeQueries({ queryKey: u8DeskKey });
+        await queryClient.resetQueries({ queryKey: u8DeskKey });
         notifyU8BindingChanged();
       }
       if (!current()) return;

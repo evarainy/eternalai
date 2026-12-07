@@ -1,6 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { ZhywMetricKey } from '../../api/desk';
+import { useIdentityUnconfirmed } from '../../app/identity';
 import { Icon } from '../../shared/ui/Icon';
 import type { IconName } from '../../shared/ui/Icon';
 import type { OldNotificationsSnapshot } from './deskData';
@@ -60,6 +61,10 @@ export function QueryBody<T>({
   query: UseQueryResult<T>;
   render: (data: T) => ReactNode;
 }): ReactNode {
+  const unconfirmed = useIdentityUnconfirmed();
+  if (unconfirmed) {
+    return <CardState icon="lock" text="正在核对当前账号身份…" />;
+  }
   if (query.data !== undefined) return render(query.data);
   if (query.isError) {
     return (
