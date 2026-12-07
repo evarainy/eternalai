@@ -389,7 +389,7 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
                   const periodText = data.period === 'month' ? '本月' : '今日';
                   const totalIn = data.person_in_total + data.vehicle_in_total;
                   const totalOut = data.person_out_total + data.vehicle_out_total;
-                  const passInPrison = Math.max(0, data.person_in_prison_total - data.inmate_in_prison);
+                  const passInPrison = data.person_in_prison_total - data.inmate_in_prison;
 
                   return (
                     <>
@@ -605,22 +605,24 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                         </div>
                       </div>
 
-                      <div
-                        aria-label="在监通行人员构成占比（不含罪犯）"
-                        className={styles.v8Strip}
-                      >
-                        {stripBase > 0 ? stripItems.map((c) => {
-                          const pct = ((c.total / stripBase) * 100).toFixed(1);
-                          return (
-                            <i
-                              className={styles.mjStripSeg}
-                              key={c.code}
-                              style={{ width: `${pct}%`, background: categoryColor(c.code) }}
-                              title={`${c.name} ${fmtNum(c.total)} 人（占非罪犯在监人员 ${pct}%）`}
-                            />
-                          );
-                        }) : null}
-                      </div>
+                      {stripBase > 0 && stripBase === data.staff_and_visitor_total ? (
+                        <div
+                          aria-label="在监通行人员构成占比（不含罪犯）"
+                          className={styles.v8Strip}
+                        >
+                          {stripItems.map((c) => {
+                            const pct = ((c.total / stripBase) * 100).toFixed(1);
+                            return (
+                              <i
+                                className={styles.mjStripSeg}
+                                key={c.code}
+                                style={{ width: `${pct}%`, background: categoryColor(c.code) }}
+                                title={`${c.name} ${fmtNum(c.total)} 人（占非罪犯在监人员 ${pct}%）`}
+                              />
+                            );
+                          })}
+                        </div>
+                      ) : null}
 
                       {alarms.length > 0 ? (
                         <div className={styles.mjAlarm}>
@@ -748,8 +750,8 @@ function buildDetailRows(item: MenjinAccessRecordItem): Array<{ label: string; v
   if (verifier) rows.push({ label: '核验人', value: verifier });
 
   const approvers = buildPairText(
-    item.in_approvers.map((s) => s.trim()).filter(Boolean).join('、') || null,
-    item.out_approvers.map((s) => s.trim()).filter(Boolean).join('、') || null,
+    item.in_approvers.join('、'),
+    item.out_approvers.join('、'),
   );
   if (approvers) rows.push({ label: '审批人', value: approvers });
 

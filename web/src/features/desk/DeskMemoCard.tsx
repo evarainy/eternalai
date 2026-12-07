@@ -251,10 +251,18 @@ export function MemoCard({ onAsk, size }: CardProps) {
     }
   };
 
+  const getEditLimitWarning = (rawContent: string, rawTag: string): string | null => {
+    if (codePointLength(rawContent.trim()) > MEMO_MAX_LENGTH) {
+      return `备忘内容最多 ${MEMO_MAX_LENGTH} 字`;
+    }
+    if (codePointLength(rawTag.trim()) > MEMO_TAG_MAX_LENGTH) {
+      return `备忘标签最多 ${MEMO_TAG_MAX_LENGTH} 字`;
+    }
+    return null;
+  };
+
   const isCurrentEditOverLimit = () =>
-    editingId !== null
-    && (codePointLength(editingValue.trim()) > MEMO_MAX_LENGTH
-      || codePointLength(editingTag.trim()) > MEMO_TAG_MAX_LENGTH);
+    editingId !== null && getEditLimitWarning(editingValue, editingTag) !== null;
 
   const startEdit = (item: DeskMemoItem, focusTarget: 'content' | 'tag' = 'content') => {
     if (unconfirmed || busyIds.has(item.id) || clearingDone) return;
@@ -385,7 +393,11 @@ export function MemoCard({ onAsk, size }: CardProps) {
 
     const doneIds = new Set(doneItems.map((item) => item.id));
     if (editingId !== null && doneIds.has(editingId)) {
-      if (isCurrentEditOverLimit()) return;
+      const limitWarning = getEditLimitWarning(editingValue, editingTag);
+      if (limitWarning !== null) {
+        void message.warning(limitWarning);
+        return;
+      }
       cancelEdit();
     }
 

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import re
 import ssl
 import time
 from collections.abc import Callable, Iterable
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger("uvicorn.error.desk_menjin")
 _CHINA_TZ = timezone(timedelta(hours=8))
+_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 _IN_MENJIN_TRANSPORT = ContextVar("in_desk_menjin_transport", default=False)
 _VEHICLE_CODES = {"I", "O"}
 _ITEM_CODES = {"A", "T"}
@@ -341,7 +343,7 @@ def _parse_in_prison(value: object, synced_at: str, gate_id: str | None) -> Menj
 
 def _parse_timestamp(raw: str) -> datetime | None:
     text = raw.strip()
-    if not text:
+    if not _TIMESTAMP_RE.match(text):
         return None
     if text.endswith(("Z", "z")):
         text = f"{text[:-1]}+00:00"
