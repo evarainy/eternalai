@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Coroutine
-from typing import Any
+from typing import Annotated, Any, Self
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    model_validator,
+)
 
 from app.api.v1.auth import PrincipalDependency
 from app.api.v1.system_entry import system_entry_failure
@@ -26,9 +35,90 @@ from app.ports.desk import (
     ZhywSummaryResult,
     ZhywTodosResult,
 )
+from app.ports.desk_memos import (
+    DESK_MEMO_CONTENT_MAX_LEN,
+    DESK_MEMO_TAG_MAX_LEN,
+    DeskMemoItem,
+    DeskMemoLimitError,
+    DeskMemoStoreError,
+    DeskMemoStorePort,
+)
 from app.ports.system_entry import SystemEntryError, U8CaptchaAnswer
 
 DESK_RESPONSE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+_MEMO_LOG = logging.getLogger("uvicorn.error.desk_memos")
+
+_MemoContent = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=DESK_MEMO_CONTENT_MAX_LEN),
+]
+_MemoTag = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=DESK_MEMO_TAG_MAX_LEN),
+]
+
+
+class DeskMemoListResponse(BaseModel):
+    items: list[DeskMemoItem]
+
+
+class CreateDeskMemoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: _MemoContent
+    tag: _MemoTag = ""
+
+
+class UpdateDeskMemoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: _MemoContent | None = None
+    tag: _MemoTag | None = None
+    done: bool | None = None
+
+    @model_validator(mode="after")
+    def require_change(self) -> Self:
+        if self.content is None and self.tag is None and self.done is None:
+            raise ValueError("At least one memo field is required.")
+        return self
+
+
+def _memo_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=404,
+        detail={"code": "desk_memo_not_found", "message": "未找到该备忘录。"},
+    )
+
+
+class _DeskMemoRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original = super().get_route_handler()
+
+        async def handler(request: Request) -> Response:
+            try:
+                response = await original(request)
+            except RequestValidationError:
+                raise HTTPException(status_code=422, detail="备忘录请求无效。") from None
+            except DeskMemoStoreError as exc:
+                _MEMO_LOG.warning(
+                    "desk_memos op=%s result=unavailable error=%s", self.name, type(exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "desk_memo_store_unavailable", "message": "备忘录服务暂不可用。",
+                    },
+                ) from None
+            except DeskMemoLimitError:
+                _MEMO_LOG.info("desk_memos op=%s result=limit_reached", self.name)
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "desk_memo_limit_reached", "message": "备忘录条数已达上限。"},
+                ) from None
+            if request.method != "GET":
+                _MEMO_LOG.info("desk_memos op=%s result=ok", self.name)
+            return response
+
+        return handler
 
 
 class ZhywInmateSearchRequest(BaseModel):
@@ -64,6 +154,7 @@ def make_router(
     desk_oa: DeskOAReaderPort | None, require_principal: PrincipalDependency,
     desk_zhyw: DeskZhywReaderPort | None = None,
     desk_u8: DeskU8ReaderPort | None = None,
+    desk_memos: DeskMemoStorePort | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -161,4 +252,45 @@ def make_router(
             page_size=payload.page_size,
         )
 
+    memo_router = APIRouter(route_class=_DeskMemoRoute)
+
+    def memo_store() -> DeskMemoStorePort:
+        if desk_memos is None:
+            raise DeskMemoStoreError("not_configured")
+        return desk_memos
+
+    @memo_router.get("/memos")
+    async def list_memos(
+        principal: Principal = Depends(require_principal),
+    ) -> DeskMemoListResponse:
+        return DeskMemoListResponse(items=await memo_store().list_memos(principal))
+
+    @memo_router.post("/memos", status_code=201)
+    async def create_memo(
+        payload: CreateDeskMemoRequest, principal: Principal = Depends(require_principal),
+    ) -> DeskMemoItem:
+        return await memo_store().create_memo(principal, content=payload.content, tag=payload.tag)
+
+    @memo_router.patch("/memos/{memo_id}")
+    async def update_memo(
+        memo_id: UUID,
+        payload: UpdateDeskMemoRequest,
+        principal: Principal = Depends(require_principal),
+    ) -> DeskMemoItem:
+        memo = await memo_store().update_memo(
+            principal, memo_id, content=payload.content, tag=payload.tag, done=payload.done,
+        )
+        if memo is None:
+            raise _memo_not_found()
+        return memo
+
+    @memo_router.delete("/memos/{memo_id}", status_code=204, response_class=Response)
+    async def delete_memo(
+        memo_id: UUID, principal: Principal = Depends(require_principal),
+    ) -> Response:
+        if not await memo_store().delete_memo(principal, memo_id):
+            raise _memo_not_found()
+        return Response(status_code=204)
+
+    router.include_router(memo_router)
     return router

@@ -5,6 +5,7 @@ import {
   getDeskU8Budget,
   getDeskZhywSummary,
   getDeskZhywTodos,
+  listDeskMemos,
 } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { listWorkObjectsApiV1WorkObjectsGet as listWorkObjects } from '../../generated/work-objects/work-objects';
@@ -110,6 +111,19 @@ export function useDeskU8Budget(enabled = true) {
   return useDeskQuery(
     'u8-budget',
     ({ signal }) => getDeskU8Budget(signal),
+    { enabled, retry: false },
+  );
+}
+
+export function deskMemosQueryKey(generation: number) {
+  return ['desk', generation, 'memos'] as const;
+}
+
+/** 案头备忘录（服务端持久化，按登录代次隔离）。 */
+export function useDeskMemos(enabled = true) {
+  return useDeskQuery(
+    'memos',
+    ({ signal }) => listDeskMemos(signal),
     { enabled, retry: false },
   );
 }

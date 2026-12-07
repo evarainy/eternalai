@@ -29,6 +29,7 @@ import {
   ZhywTodoCard,
 } from './DeskStage2Cards';
 import { U8ExecCard, U8TableCard } from './DeskStage3Cards';
+import { MemoCard } from './DeskMemoCard';
 import {
   CARD_IDS,
   CARD_SIZES,
@@ -64,6 +65,7 @@ const CARD_TITLES: Record<CardId, string> = {
   zhyw_search: '罪犯快查',
   u8_exec: '预算执行情况',
   u8_table: '预算执行情况表',
+  memo: '备忘录',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -84,6 +86,7 @@ const CARD_NOTES: Record<CardId, string> = {
   zhyw_search: '按本人账号权限实时检索罪犯，证件号脱敏不落本地历史',
   u8_exec: 'U8 财务圆环执行率、序时进度刻度与 1–12 月趋势图',
   u8_table: '按项目列出预算、已执行、结余、执行率与合计行',
+  memo: '随手记。直接改、点圆圈划掉；也可以把某一条交给 AI 去办',
 };
 
 const DEFAULT_SIZES: Record<CardId, CardSize> = {
@@ -103,6 +106,7 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   zhyw_search: 'M',
   u8_exec: 'M',
   u8_table: 'L',
+  memo: 'M',
 };
 
 type CardCategory = '办公' | '业务系统' | '监管业务' | '财务';
@@ -132,6 +136,7 @@ const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?:
   zhyw_search: { category: '监管业务', source: '综合业务 · 快捷查询', mono: ['综', '#0f7b7b'] },
   u8_exec: { category: '财务', source: 'U8 财务 · 预算执行图', mono: ['财', '#b06a12'] },
   u8_table: { category: '财务', source: 'U8 财务 · 预算执行表', mono: ['财', '#b06a12'] },
+  memo: { category: '办公', source: '本人录入' },
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -392,6 +397,7 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   zhyw_search: ZhywSearchCard,
   u8_exec: U8ExecCard,
   u8_table: U8TableCard,
+  memo: MemoCard,
 };
 
 interface Stat {

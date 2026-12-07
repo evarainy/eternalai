@@ -85,6 +85,7 @@ export function QueryBody<T>({
 export function DeskCard({
   ask,
   children,
+  className,
   foot,
   mono,
   onAsk,
@@ -94,6 +95,7 @@ export function DeskCard({
 }: {
   ask: string;
   children: ReactNode;
+  className?: string;
   foot?: ReactNode;
   mono?: readonly [string, string];
   onAsk: Ask;
@@ -103,7 +105,11 @@ export function DeskCard({
 }) {
   const unconfirmed = useIdentityUnconfirmed();
   return (
-    <article aria-label={title} className={styles.card} data-size={size}>
+    <article
+      aria-label={title}
+      className={className ? `${styles.card} ${className}` : styles.card}
+      data-size={size}
+    >
       <header className={styles.cardHead}>
         {mono === undefined ? null : (
           <span

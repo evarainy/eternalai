@@ -55,6 +55,7 @@ const deskMock = vi.hoisted(() => ({
   drilldownDeskZhyw: vi.fn(),
   getDeskU8Budget: vi.fn(),
   createDeskU8Session: vi.fn(),
+  listDeskMemos: vi.fn(),
 }));
 vi.mock('../../api/desk', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/desk')>(),
@@ -66,6 +67,7 @@ vi.mock('../../api/desk', async (importOriginal) => ({
   drilldownDeskZhyw: deskMock.drilldownDeskZhyw,
   getDeskU8Budget: deskMock.getDeskU8Budget,
   createDeskU8Session: deskMock.createDeskU8Session,
+  listDeskMemos: deskMock.listDeskMemos,
 }));
 vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../generated/work-objects/work-objects')>(),
@@ -354,6 +356,7 @@ beforeEach(() => {
     status: 'unbound', data: null, synced_at: null, message: null,
   });
   deskMock.createDeskU8Session.mockResolvedValue({ status: 'ready' });
+  deskMock.listDeskMemos.mockResolvedValue({ items: [] });
   identityMock.readMe.mockReset();
   identityMock.readMe.mockResolvedValue({
     authenticated: true,

@@ -138,6 +138,7 @@ from app.infra.persistence.capability_registry.repository import (
     PostgreSQLCapabilityRegistry,
 )
 from app.infra.persistence.chat_history import PostgreSQLConversationHistory
+from app.infra.persistence.desk_memos import PostgreSQLDeskMemoStore
 from app.infra.persistence.file_artifacts import build_file_artifact_service
 from app.infra.persistence.im_context import PostgreSQLIMAccountBindingStore
 from app.infra.persistence.mcp.repository import PostgreSQLMcpStore
@@ -205,6 +206,7 @@ from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.credential_binding import CredentialBindingVerifierPort, OASessionRenewalPort
 from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
+from app.ports.desk_memos import DeskMemoStorePort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
@@ -303,6 +305,7 @@ class ProductionComponents:
     desk_oa: DeskOAReaderPort | None = None
     desk_zhyw: DeskZhywReaderPort | None = None
     desk_u8: DeskU8ReaderPort | None = None
+    desk_memos: DeskMemoStorePort | None = None
 
 
 def build_user_skill_service(
@@ -1760,6 +1763,7 @@ def build_production_components(
         diagnostic_checks=dict(readonly_checks.diagnostics),
         user_profile=user_profile,
         user_preferences=PostgreSQLUserPreferencesStore(session_factory),
+        desk_memos=PostgreSQLDeskMemoStore(session_factory),
         user_skills=user_skills,
         chat_history=chat_history,
         user_memories=user_memories,

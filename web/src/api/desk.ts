@@ -221,6 +221,30 @@ export interface U8SessionCreateResult {
   status: 'ready';
 }
 
+export interface DeskMemoItem {
+  id: string;
+  content: string;
+  tag: string;
+  done: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeskMemoListResult {
+  items: DeskMemoItem[];
+}
+
+export interface DeskMemoCreateInput {
+  content: string;
+  tag?: string;
+}
+
+export interface DeskMemoUpdateInput {
+  content?: string;
+  tag?: string;
+  done?: boolean;
+}
+
 export function getDeskOaPendingDocuments(
   page = 1,
   signal?: AbortSignal,
@@ -315,6 +339,53 @@ export function createDeskU8Session(
     url: '/api/v1/desk/u8/session',
     method: 'POST',
     data: answer,
+    signal,
+  });
+}
+
+/** 案头备忘录列表（按当前登录用户隔离）。 */
+export function listDeskMemos(
+  signal?: AbortSignal,
+): Promise<DeskMemoListResult> {
+  return customInstance({
+    url: '/api/v1/desk/memos',
+    method: 'GET',
+    signal,
+  });
+}
+
+export function createDeskMemo(
+  payload: DeskMemoCreateInput,
+  signal?: AbortSignal,
+): Promise<DeskMemoItem> {
+  return customInstance({
+    url: '/api/v1/desk/memos',
+    method: 'POST',
+    data: payload,
+    signal,
+  });
+}
+
+export function updateDeskMemo(
+  memoId: string,
+  payload: DeskMemoUpdateInput,
+  signal?: AbortSignal,
+): Promise<DeskMemoItem> {
+  return customInstance({
+    url: `/api/v1/desk/memos/${encodeURIComponent(memoId)}`,
+    method: 'PATCH',
+    data: payload,
+    signal,
+  });
+}
+
+export function deleteDeskMemo(
+  memoId: string,
+  signal?: AbortSignal,
+): Promise<null> {
+  return customInstance({
+    url: `/api/v1/desk/memos/${encodeURIComponent(memoId)}`,
+    method: 'DELETE',
     signal,
   });
 }

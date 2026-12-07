@@ -94,6 +94,7 @@ from app.ports.browser_gateway import BrowserGatewayRegistration
 from app.ports.browser_screen import BrowserScreenPort
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
+from app.ports.desk_memos import DeskMemoStorePort
 from app.ports.runtime import RuntimePort
 from app.ports.user_memories import UserMemoryStore
 from app.ports.user_preferences import UserPreferencesPort
@@ -125,6 +126,7 @@ def create_app(
     desk_oa: DeskOAReaderPort | None = None,
     desk_zhyw: DeskZhywReaderPort | None = None,
     desk_u8: DeskU8ReaderPort | None = None,
+    desk_memos: DeskMemoStorePort | None = None,
     system_entry_service: SystemEntryService | None = None,
     close_system_entry: Callable[[], Awaitable[None]] | None = None,
     user_profile: UserProfilePort | None = None,
@@ -296,7 +298,10 @@ def create_app(
         make_mcp_router(mcp_service, csrf_protected_principal), prefix="/api/v1/mcp"
     )
     application.include_router(
-        make_desk_router(desk_oa, csrf_protected_principal, desk_zhyw=desk_zhyw, desk_u8=desk_u8),
+        make_desk_router(
+            desk_oa, csrf_protected_principal, desk_zhyw=desk_zhyw, desk_u8=desk_u8,
+            desk_memos=desk_memos,
+        ),
         prefix=_DESK_PREFIX,
     )
     resolved_diagnostics = dict(diagnostic_checks or {})
@@ -638,6 +643,7 @@ def create_production_app(
         desk_oa=components.desk_oa,
         desk_zhyw=components.desk_zhyw,
         desk_u8=components.desk_u8,
+        desk_memos=components.desk_memos,
         close_system_entry=components.close_system_entry,
         user_profile=components.user_profile,
         user_preferences=components.user_preferences,

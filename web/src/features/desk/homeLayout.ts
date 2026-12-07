@@ -34,6 +34,7 @@ export const CARD_IDS = [
   'zhyw_search',
   'u8_exec',
   'u8_table',
+  'memo',
 ] as const;
 
 export type CardId = (typeof CARD_IDS)[number];
@@ -49,7 +50,7 @@ export type HomeColumns = readonly (readonly CardSlot[])[];
 export const DEFAULT_COLUMNS: HomeColumns = [
   [{ id: 'todo', size: 'L' }, { id: 'types', size: 'S' }],
   [{ id: 'tasks', size: 'M' }, { id: 'week', size: 'M' }],
-  [{ id: 'oa', size: 'M' }, { id: 'done', size: 'M' }],
+  [{ id: 'oa', size: 'M' }, { id: 'memo', size: 'M' }],
 ];
 
 export type HomePresetId = 'leader' | 'ward' | 'general';
@@ -86,7 +87,7 @@ export const HOME_PRESETS: readonly HomePreset[] = [
     columns: [
       [{ id: 'todo', size: 'L' }, { id: 'apps', size: 'S' }],
       [{ id: 'oa', size: 'M' }, { id: 'oa_read', size: 'M' }],
-      [{ id: 'notices', size: 'M' }, { id: 'tasks', size: 'M' }],
+      [{ id: 'notices', size: 'M' }, { id: 'memo', size: 'M' }],
     ],
   },
 ];
