@@ -148,11 +148,13 @@ class ZhywDrilldownRequest(BaseModel):
 class MenjinAccessSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = Field(repr=False)
+    name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64),
+    ] = Field(repr=False)
     range: MenjinSearchRange = "today"
     gate_id: str | None = Field(default=None, max_length=64)
     page: int = Field(1, ge=1)
-    page_size: int = Field(20, ge=1)
+    page_size: int = Field(20, ge=1, le=50)
 
 
 class _ZhywSearchRoute(APIRoute):

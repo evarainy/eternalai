@@ -136,29 +136,47 @@ function menjinErrorState(
 
 function MenjinGateSelect({
   allLabel,
+  failed,
   gates,
   onChange,
+  onRetry,
   value,
 }: {
   allLabel: string;
+  failed?: boolean;
   gates: readonly MenjinGateItem[];
   onChange: (nextGateId: string) => void;
+  onRetry?: () => void;
   value: string;
 }) {
+  const hasSelected = value !== '' && !gates.some((gate) => gate.id === value);
   return (
-    <select
-      aria-label="筛选门岗"
-      className={styles.mjSelect}
-      onChange={(event) => onChange(event.target.value)}
-      value={value}
-    >
-      <option value="">{allLabel}</option>
-      {gates.map((gate) => (
-        <option key={gate.id} value={gate.id}>
-          {gate.name}
-        </option>
-      ))}
-    </select>
+    <span className={styles.mjGateWrap}>
+      <select
+        aria-label="筛选门岗"
+        className={styles.mjSelect}
+        onChange={(event) => onChange(event.target.value)}
+        value={value}
+      >
+        <option value="">{allLabel}</option>
+        {hasSelected ? <option value={value}>已选门岗</option> : null}
+        {gates.map((gate) => (
+          <option key={gate.id} value={gate.id}>
+            {gate.name}
+          </option>
+        ))}
+      </select>
+      {failed && onRetry ? (
+        <button
+          className={styles.mjGateRetry}
+          onClick={onRetry}
+          title="门岗清单读取失败，点击重试"
+          type="button"
+        >
+          门岗重试
+        </button>
+      ) : null}
+    </span>
   );
 }
 
@@ -218,8 +236,12 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
   const gatesQuery = useDeskMenjinGates();
   const query = useDeskMenjinStats(period, gateId || undefined);
 
+  const gatesFailed = !unconfirmed
+    && (gatesQuery.isError || (gatesQuery.data !== undefined && gatesQuery.data.status !== 'ok'));
   const gates = !unconfirmed && gatesQuery.data?.status === 'ok' ? gatesQuery.data.items : [];
-  const selectedGateName = gates.find((g) => g.id === gateId)?.name ?? '全狱汇总';
+  const selectedGateName = gateId
+    ? (gates.find((g) => g.id === gateId)?.name ?? '已选门岗')
+    : '全狱汇总';
   const sub = !unconfirmed && query.data?.status === 'ok'
     ? [selectedGateName, period === 'today' ? '今日' : '本月', formatSyncClock(query.data.synced_at)]
       .filter(Boolean)
@@ -265,14 +287,28 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
               </div>
               <MenjinGateSelect
                 allLabel="全狱汇总"
+                failed={gatesFailed}
                 gates={gates}
                 onChange={setGateId}
+                onRetry={() => { void gatesQuery.refetch(); }}
                 value={gateId}
               />
             </div>
-            <div aria-hidden="true" className={styles.mjLeg}>
-              <span><i className={styles.mjLegIn} />进门</span>
-              <span><i className={styles.mjLegOut} />出门</span>
+            <div className={styles.mjBarRight}>
+              <div aria-hidden="true" className={styles.mjLeg}>
+                <span><i className={styles.mjLegIn} />进门</span>
+                <span><i className={styles.mjLegOut} />出门</span>
+              </div>
+              <button
+                aria-label="刷新进出分类统计"
+                className={styles.mjRefreshBtn}
+                disabled={query.isFetching}
+                onClick={() => { void query.refetch(); }}
+                title="重新读取统计数据"
+                type="button"
+              >
+                <Icon name="retry" size={13} />
+              </button>
             </div>
           </div>
 
@@ -388,8 +424,12 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
   const gatesQuery = useDeskMenjinGates();
   const query = useDeskMenjinInPrison(gateId || undefined);
 
+  const gatesFailed = !unconfirmed
+    && (gatesQuery.isError || (gatesQuery.data !== undefined && gatesQuery.data.status !== 'ok'));
   const gates = !unconfirmed && gatesQuery.data?.status === 'ok' ? gatesQuery.data.items : [];
-  const selectedGateName = gates.find((g) => g.id === gateId)?.name ?? '全狱汇总';
+  const selectedGateName = gateId
+    ? (gates.find((g) => g.id === gateId)?.name ?? '已选门岗')
+    : '全狱汇总';
   const sub = !unconfirmed && query.data?.status === 'ok'
     ? [selectedGateName, formatSyncClock(query.data.synced_at)].filter(Boolean).join(' · ')
     : undefined;
@@ -414,11 +454,22 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
           <div className={styles.mjBar}>
             <MenjinGateSelect
               allLabel="全狱汇总"
+              failed={gatesFailed}
               gates={gates}
               onChange={setGateId}
+              onRetry={() => { void gatesQuery.refetch(); }}
               value={gateId}
             />
-            <span className={styles.mjBarHint}>实时在监统计</span>
+            <button
+              className={styles.mjRefreshBtn}
+              disabled={query.isFetching}
+              onClick={() => { void query.refetch(); }}
+              title="重新读取当前在监人数与车辆"
+              type="button"
+            >
+              <Icon name="retry" size={13} />
+              {query.isFetching ? '刷新中…' : '刷新'}
+            </button>
           </div>
 
           {isLoadingView ? (
@@ -444,7 +495,7 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                       <div className={styles.mjHero2}>
                         <div
                           className={`${styles.mjHbox} ${styles.mjHboxPeople}`}
-                          title={`当前在监人员 ${fmtNum(data.person_total)} 人：内部 ${fmtNum(data.internal_person_total)} · 外部 ${fmtNum(data.external_person_total)}`}
+                          title={`当前在监人员 ${fmtNum(data.person_total)} 人：内部人员（民警/职工） ${fmtNum(data.internal_person_total)} · 其他人员 ${fmtNum(data.external_person_total)}`}
                         >
                           <div className={styles.mjHboxTop}>
                             <b className="wb-num">{fmtNum(data.person_total)}</b>
@@ -452,7 +503,7 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
                           </div>
                           <span className={styles.mjLbl}>当前在监人员</span>
                           <small className="wb-num">
-                            内部 {fmtNum(data.internal_person_total)} · 外部 {fmtNum(data.external_person_total)}
+                            内部人员 {fmtNum(data.internal_person_total)} · 其他人员 {fmtNum(data.external_person_total)}
                           </small>
                         </div>
                         <div
@@ -564,10 +615,6 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
   );
 }
 
-function objectKeyOf(item: MenjinAccessRecordItem): string {
-  return item.object_id || `${item.name}|${item.type_code}|${item.person_code ?? ''}`;
-}
-
 function buildGuiderText(item: MenjinAccessRecordItem): string | null {
   const inG = item.in_guider?.trim() || '';
   const outG = item.out_guider?.trim() || '';
@@ -599,6 +646,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
   const resetSearchState = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    composingRef.current = false;
     setInputValue('');
     setSubmittedQuery('');
     setPage(1);
@@ -621,8 +669,12 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
 
   useEffect(() => () => { abortRef.current?.abort(); }, []);
 
+  const gatesFailed = !unconfirmed
+    && (gatesQuery.isError || (gatesQuery.data !== undefined && gatesQuery.data.status !== 'ok'));
   const gates = !unconfirmed && gatesQuery.data?.status === 'ok' ? gatesQuery.data.items : [];
-  const selectedGateName = gates.find((g) => g.id === gateId)?.name ?? null;
+  const selectedGateName = gateId
+    ? (gates.find((g) => g.id === gateId)?.name ?? '已选门岗')
+    : null;
 
   const runSearch = async (
     nameText: string,
@@ -725,12 +777,11 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
     if (!result || result.status !== 'ok') return [];
     const map = new Map<string, string>();
     for (const item of result.items) {
-      const key = objectKeyOf(item);
-      if (!map.has(key)) {
+      if (!map.has(item.object_id)) {
         const label = [item.name, item.type_label || item.type_code, item.person_code || item.org_name]
           .filter(Boolean)
           .join(' · ');
-        map.set(key, label);
+        map.set(item.object_id, label);
       }
     }
     return Array.from(map, ([id, label]) => ({ id, label }));
@@ -739,7 +790,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
   const visibleItems = useMemo(() => {
     if (!result || result.status !== 'ok') return [];
     if (!selectedObjectId) return result.items;
-    return result.items.filter((item) => objectKeyOf(item) === selectedObjectId);
+    return result.items.filter((item) => item.object_id === selectedObjectId);
   }, [result, selectedObjectId]);
 
   const sub = unconfirmed
@@ -843,8 +894,10 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
             </div>
             <MenjinGateSelect
               allLabel="全部门岗"
+              failed={gatesFailed}
               gates={gates}
               onChange={handleGateChange}
+              onRetry={() => { void gatesQuery.refetch(); }}
               value={gateId}
             />
           </div>

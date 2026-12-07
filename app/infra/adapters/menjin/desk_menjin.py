@@ -196,8 +196,7 @@ def _window(today: date, period: MenjinSearchRange) -> dict[str, str]:
 
 
 def _category_code(value: object) -> str:
-    code = _required_text(value).upper()
-    return "O" if code == "0" else code
+    return _required_text(value).upper()
 
 
 def _group(code: str) -> Literal["person", "vehicle"]:
@@ -299,11 +298,15 @@ def _parse_in_prison(value: object, synced_at: str, gate_id: str | None) -> Menj
     )
 
 
-def _parse_search(value: object, synced_at: str) -> MenjinAccessSearchResult:
+def _parse_search(value: object, synced_at: str, *, query_name: str) -> MenjinAccessSearchResult:
     payload = _object(value)
     records: dict[str, MenjinAccessRecordItem] = {}
+    needle = query_name.casefold()
     for row in _rows(payload.get("list")):
         object_id = _required_text(row.get("id"))
+        person_name = _required_text(row.get("name"))
+        if needle not in person_name.casefold():
+            raise _ReadError("protocol_error")
         in_record_fk = _text(row.get("inverifyrecordfk"))
         out_record_fk = _text(row.get("outverifyrecordfk"))
         in_time = _text(row.get("inverifytime"))
@@ -318,7 +321,7 @@ def _parse_search(value: object, synced_at: str) -> MenjinAccessSearchResult:
             or (_text(voucher.get("note")) if isinstance(voucher, dict) else None)
         )
         records[key] = MenjinAccessRecordItem(
-            record_key=key, object_id=object_id, name=_required_text(row.get("name")),
+            record_key=key, object_id=object_id, name=person_name,
             type_code=code, type_label=_CATEGORY_NAMES.get(code, code),
             person_code=_text(row.get("personcode")),
             org_name=_text(row.get("ouname")) or _text(row.get("unit")),
@@ -390,7 +393,8 @@ class DeskMenjinReader:
             "access_search", "/inout/verify/listforverifyobject",
             {"page": page, "limit": page_size, "name": name,
              **_window(datetime.now(_CHINA_TZ).date(), search_range), **_gate_filter(gate_id)},
-            MenjinAccessSearchResult(status="ok", page=page, page_size=page_size), _parse_search,
+            MenjinAccessSearchResult(status="ok", page=page, page_size=page_size),
+            lambda value, synced_at: _parse_search(value, synced_at, query_name=name),
         )
 
     async def _read[R: _ReadResult](
@@ -458,10 +462,11 @@ class DeskMenjinReader:
                 "/login", {"username": self._settings.username,
                            "password": self._settings.password_md5},
             )
-            expire = _nonnegative_int(payload.get("expire", 3600))
-            token = (
-                _required_text(payload.get("token")), time.monotonic() + max(60, expire - 300),
-            )
+            expire = _nonnegative_int(payload.get("expire"))
+            if expire == 0:
+                raise _ReadError("protocol_error")
+            ttl = max(1, expire - 300) if expire > 300 else expire
+            token = (_required_text(payload.get("token")), time.monotonic() + ttl)
             self._token = token
             return token
 
