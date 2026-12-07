@@ -201,9 +201,10 @@ export function ZhywCustodyCard({ onAsk, size, onDrilldown }: CardProps) {
           const c = data.counts;
           const zyVal = c.zy ?? 0;
           const bzyVal = c.bzy ?? 0;
+          const hasRatio = c.zy !== null && c.bzy !== null && zyVal + bzyVal > 0;
           const total = zyVal + bzyVal;
-          const pctZy = total > 0 ? (zyVal / total) * 100 : 100;
-          const pctBzy = total > 0 ? (bzyVal / total) * 100 : 0;
+          const pctZy = hasRatio ? (zyVal / total) * 100 : 0;
+          const pctBzy = hasRatio ? (bzyVal / total) * 100 : 0;
 
           const awayFields: readonly { key: ZhywMetricKey; label: string; value: number | null }[] = [
             { key: 'zy_jwjz', label: '监外就诊', value: c.zy_jwjz },
@@ -261,26 +262,30 @@ export function ZhywCustodyCard({ onAsk, size, onDrilldown }: CardProps) {
                 </span>
               </div>
 
-              <div className={styles.v8Strip}>
-                <button
-                  aria-label={`在押 ${fmtNum(c.zy)} 人，点击下钻`}
-                  className={styles.v8StripSeg}
-                  onClick={() => openMetric('zy', '在押', c.zy)}
-                  style={{ width: `${pctZy}%`, background: '#0f7b7b' }}
-                  title={`在押 ${fmtNum(c.zy)} 人 · 点击下钻名单`}
-                  type="button"
-                />
-                {bzyVal > 0 ? (
-                  <button
-                    aria-label={`不在押 ${fmtNum(c.bzy)} 人，点击下钻`}
-                    className={styles.v8StripSeg}
-                    onClick={() => openMetric('bzy', '不在押', c.bzy)}
-                    style={{ width: `${pctBzy}%`, background: 'var(--text-3)' }}
-                    title={`不在押 ${fmtNum(c.bzy)} 人 · 点击下钻名单`}
-                    type="button"
-                  />
-                ) : null}
-              </div>
+              {hasRatio ? (
+                <div className={styles.v8Strip}>
+                  {zyVal > 0 ? (
+                    <button
+                      aria-label={`在押 ${fmtNum(c.zy)} 人，点击下钻`}
+                      className={styles.v8StripSeg}
+                      onClick={() => openMetric('zy', '在押', c.zy)}
+                      style={{ width: `${pctZy}%`, background: '#0f7b7b' }}
+                      title={`在押 ${fmtNum(c.zy)} 人 · 点击下钻名单`}
+                      type="button"
+                    />
+                  ) : null}
+                  {bzyVal > 0 ? (
+                    <button
+                      aria-label={`不在押 ${fmtNum(c.bzy)} 人，点击下钻`}
+                      className={styles.v8StripSeg}
+                      onClick={() => openMetric('bzy', '不在押', c.bzy)}
+                      style={{ width: `${pctBzy}%`, background: 'var(--text-3)' }}
+                      title={`不在押 ${fmtNum(c.bzy)} 人 · 点击下钻名单`}
+                      type="button"
+                    />
+                  ) : null}
+                </div>
+              ) : null}
 
               {nonZeroAway.length > 0 ? (
                 <div className={styles.v8AwayWarn}>
