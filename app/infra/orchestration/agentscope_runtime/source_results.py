@@ -151,6 +151,7 @@ def _branch(
     item: LedgerExecution,
     branch_id: str,
     source: str,
+    *, selected_memo: bool = False,
 ) -> SourceBranch:
     definition = LOCAL_READS.get(item.capability_id)
     if (
@@ -169,6 +170,10 @@ def _branch(
         status = "stale"
     elif item.execution.status == "completed":
         status = "completed"
+        if (item.capability_id == "knowledge.fixed_documents" and view.data is not None
+                and view.data.get("outcome") != "answered"):
+            status = "not_run"
+            error = "source_target_not_answered"
     elif item.execution.status == "timeout":
         status = "timeout"
     elif error in _BLOCKED or item.execution.status in {"binding_required", "denied"}:
@@ -192,7 +197,8 @@ def _branch(
         data=view.data,
         coverage=view.coverage,
         actions=view.actions,
-        retention=source_retention(item.capability_id),
+        retention="temporary" if selected_memo and item.capability_id == "desk.list_memos"
+        else source_retention(item.capability_id),
     )
 
 
@@ -392,6 +398,28 @@ def _budget_goal_branch(
     return (branch, None) if overrun["completion"] == "complete" else (None, branch)
 
 
+def _oa_pending_branch(
+    goal: ReadTarget, branches: list[SourceBranch], digests: Mapping[str | None, dict[str, str]],
+) -> SourceBranch | None:
+    unsuccessful = None
+    for branch in branches:
+        if not goal.matches(branch.capability_id or "", digests.get(branch.id, {})):
+            continue
+        if branch.status != "completed":
+            unsuccessful = unsuccessful or branch
+            continue
+        data = branch.data or {}
+        if goal.oa_pending_fact == "items" and isinstance(data.get("workflows"), list):
+            return branch
+        total = _size(data.get("authoritative_count"))
+        if goal.oa_pending_fact == "count" and total is not None:
+            total_text = f"本人 OA 待办总数 {total} 件"
+            if total_text not in branch.summary:
+                branch.summary = f"{branch.summary}\n{total_text}"
+            return branch
+    return unsuccessful
+
+
 def _goal_branches(
     ledger: TurnLedger, actual: list[SourceBranch], source_by_capability: Mapping[str, str],
 ) -> tuple[list[SourceBranch], list[SourceBranch], str | None]:
@@ -418,14 +446,14 @@ def _goal_branches(
     next_id = ledger.read_branch_count + 1
     for goal in goals:
         partial_budget = None
-        matching = next(
-            (
+        if goal.oa_pending_fact is not None:
+            matching = _oa_pending_branch(goal, actual, payload_by_branch)
+        else:
+            matching = next((
                 branch for branch in remaining
                 if not _budget_projection_target(branch, goal)
                 and goal.matches(branch.capability_id or "", payload_by_branch.get(branch.id, {}))
-            ),
-            None,
-        )
+            ), None)
         if matching is None:
             matching, partial_budget = _budget_goal_branch(goal, actual, payload_by_branch)
         if (
@@ -466,9 +494,13 @@ def source_projection(
     *,
     temporary: bool,
     source_by_capability: Mapping[str, str],
+    selected_memo: bool = False,
 ) -> MultiSourceResult | None:
     branches = [
-        _branch(item, item.branch_id, source_by_capability[item.capability_id])
+        _branch(
+            item, item.branch_id, source_by_capability[item.capability_id],
+            selected_memo=selected_memo,
+        )
         for item in ledger.executions
         if item.branch_id is not None and item.capability_id in source_by_capability
     ]
@@ -485,6 +517,7 @@ def source_projection(
     if (
         len(branches) == 1 and not ledger.compound_read and not multi_goal
         and (goal is None or goal.capability_id in {None, branches[0].capability_id})
+        and (goal is None or goal.oa_pending_fact != "count" or branches[0].status != "completed")
         and clarify is None and branches[0].source == "oa"
         and branches[0].capability_id not in LOCAL_READS
         and len(ledger.executions) == 1 and len(ledger.selected_sources) <= 1

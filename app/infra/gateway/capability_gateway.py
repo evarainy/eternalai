@@ -860,6 +860,9 @@ class CapabilityGateway:
             execution_context["chat_read_cache"] = request.snapshots
             execution_context["chat_read_started_at"] = request.started_at
             execution_context["chat_read_session"] = request.session_id
+            if (capability_id in {"desk.list_memos", "platform.action_entry"}
+                    and request.selected_memo is not None):
+                execution_context["chat_read_memo"] = request.selected_memo
             execution_context["trace_id"] = trace_id
         if "mock_error_mode" in arguments:
             execution_context["mock_error_mode"] = arguments["mock_error_mode"]

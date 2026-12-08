@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
@@ -13,6 +15,7 @@ from app.admin.leader_roster import AdminLeaderRosterError, AdminLeaderRosterSer
 from app.admin.registry import AdminRequestContext
 from app.background_jobs import BackgroundJobService
 from app.chat_sources import SourceAction, SourceCoverage, SourceReadView
+from app.conversation_paging import decode_history_cursor, encode_history_cursor
 from app.file_artifacts import FileArtifactService
 from app.im_deliveries import IMDeliveryService
 from app.infra.adapters.chat_reads import AdditionalRead, SourceReadUnavailable
@@ -21,7 +24,7 @@ from app.ports.auth import Principal
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.browser_chat import BrowserChatError, BrowserRunAccessPort
 from app.ports.conversation_history import ConversationHistoryError, ConversationHistoryPort
-from app.ports.desk_memos import DeskMemoStorePort
+from app.ports.desk_memos import DeskMemoItem, DeskMemoStorePort
 from app.ports.file_artifacts import ChatAttachmentError, FileArtifactError
 from app.ports.im_deliveries import IMDeliveryError
 from app.ports.organization_directory import OrganizationDirectoryReadError
@@ -40,6 +43,8 @@ if TYPE_CHECKING:
     from app.api.v1.work_objects import WorkObjectService, WorkObjectView
 
 _SELF = {"kind": "self"}
+_HISTORY_SESSION = re.compile(r"sid_v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_MESSAGE_CURSOR = re.compile(r"messages-([1-9][0-9]{0,8})-([0-9a-f]{16})")
 _WORK_ACTIONS = frozenset(
     {
         "change_work_status",
@@ -557,7 +562,8 @@ class PlatformChatReads:
             for row in records[: args.get("limit", 20)]
         ]
         result = _listed("本人送核记录", rows, total=len(records))
-        result.actions = [_handoff("打开送核记录", "im_deliveries", ref)]
+        reviewed_id = str(records[0].delivery_id) if ref and records else None
+        result.actions = [_handoff("打开送核记录", "im_deliveries", reviewed_id)]
         return result
 
     async def delivery_recipients(
@@ -714,16 +720,48 @@ class PlatformChatReads:
         )
         limit = args.get("limit", 20)
         ref = args.get("conversation_id")
+        cursor = args.get("cursor")
         if ref:
-            conversation = await self.history.messages(owner, str(UUID(ref)))
+            try:
+                ref = ref if _HISTORY_SESSION.fullmatch(ref) else str(UUID(ref))
+            except ValueError:
+                raise _blocked(
+                    "session_not_found", "该会话引用无效，请从本人历史列表选择。",
+                ) from None
+            conversation = await self.history.messages(owner, ref)
             if conversation is None:
                 raise _blocked("session_not_found", "在本人的保存记录中找不到该会话。")
+            scope = sha256(ref.encode()).hexdigest()[:16]
+            before_message = _MESSAGE_CURSOR.fullmatch(cursor) if cursor is not None else None
+            end = int(before_message[1]) if before_message else len(conversation.messages)
+            if cursor is not None and (
+                before_message is None
+                or before_message[2] != scope
+                or end > len(conversation.messages)
+            ):
+                raise _blocked(
+                    "conversation_cursor_invalid", "该消息页位置已失效，请重新打开会话。",
+                )
+            start = max(0, end - limit)
             rows = [
                 {"role": row.role, "text": row.text, "created_at": row.created_at.isoformat()}
-                for row in conversation.messages[-limit:]
+                for row in conversation.messages[start:end]
             ]
-            return _listed("本人的指定会话历史", rows, total=len(conversation.messages))
-        conversations = await self.history.list(owner, None, limit + 1)
+            return _listed(
+                "本人的指定会话历史", rows, total=len(conversation.messages),
+                has_more=start > 0, cursor=f"messages-{start}-{scope}" if start > 0 else None,
+            )
+        try:
+            before = None if cursor is None else decode_history_cursor(cursor)
+        except ValueError:
+            raise _blocked(
+                "conversation_cursor_invalid", "会话列表页位置无效，请重新查询。",
+            ) from None
+        conversations = await self.history.list(owner, before, limit + 1)
+        next_cursor = None
+        if len(conversations) > limit:
+            last = conversations[limit - 1]
+            next_cursor = encode_history_cursor(last.summary.updated_at, last.id)
         return _listed(
             "本人的历史会话",
             [
@@ -734,7 +772,7 @@ class PlatformChatReads:
                 }
                 for row in conversations[:limit]
             ],
-            has_more=len(conversations) > limit,
+            has_more=next_cursor is not None, cursor=next_cursor,
         )
 
     async def memories(
@@ -808,11 +846,12 @@ class PlatformChatReads:
         return await self.material_answer(principal, ref, args.get("question"))
 
     async def action_entry(
-        self, principal: Principal, args: dict[str, Any], _: dict[str, Any]
+        self, principal: Principal, args: dict[str, Any], context: dict[str, Any],
     ) -> SourceReadView:
         operation = args["operation"]
         resource = args.get("resource_id")
         destination = operation
+        data = {"operation": operation}
         if operation in _WORK_ACTIONS:
             if not resource or await self.work.get_for_principal(resource, principal) is None:
                 raise _blocked("work_object_not_found", "请指定本人可见的工作事项。")
@@ -829,19 +868,29 @@ class PlatformChatReads:
             role = "initiator" if operation == "confirm_delivery" else "recipient"
             if receipt.viewer_role != role:
                 raise _blocked("im_delivery_role_denied", "当前送核记录没有此操作权限。")
+            resource = str(receipt.delivery_id)
+            data["viewer_role"] = receipt.viewer_role
             destination = "im_deliveries"
         elif operation == "prepare_delivery":
             if self.deliveries is None:
                 raise SourceReadUnavailable("not_configured")
             destination = "im_deliveries"
+            resource = None
         elif operation in {"create_memo", "edit_memo", "complete_memo", "remove_memo"}:
-            if operation != "create_memo" and (
-                not resource
-                or not any(
-                    str(item.id) == resource for item in await self.memos.list_memos(principal)
-                )
-            ):
-                raise _blocked("desk_memo_not_found", "请指定本人的备忘录。")
+            if operation == "create_memo":
+                resource = None
+            else:
+                selected = context.get("chat_read_memo")
+                if isinstance(selected, DeskMemoItem):
+                    if resource is not None and resource != str(selected.id):
+                        raise _blocked("desk_memo_not_found", "请使用此次选中的本人备忘。")
+                    resource = str(selected.id)
+                memo = next((
+                    row for row in await self.memos.list_memos(principal) if str(row.id) == resource
+                ), None)
+                if memo is None:
+                    raise _blocked("desk_memo_not_found", "请指定本人的备忘录。")
+                resource = str(memo.id)
             destination = "desk_memos"
         elif operation == "assign_work":
             await self.work.dispatch.list_dispatch_options(principal, kind="user", limit=1)
@@ -851,6 +900,6 @@ class PlatformChatReads:
             resource = None
         return SourceReadView(
             summary="请从对应页面办理，沿用该页面的权限、参数和确认规则。",
-            data={"operation": operation},
+            data=data,
             actions=[_handoff("打开办理入口", destination, resource)],
         )

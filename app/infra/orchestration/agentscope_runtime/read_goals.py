@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 
 from app.chat_sources import ZHYW_METRIC_LABELS, BudgetOverrunScope
 from app.infra.orchestration.agentscope_runtime.catalog import CatalogTool
@@ -17,7 +17,7 @@ MAX_READ_TARGETS = 12
 # Clause and list boundaries apply across domains; registered facts can also
 # make an elliptical clause an independent target.
 _BOUNDARY = re.compile(
-    r"(\s*(?:[，,、；;。！？!?\r\n]+|以及|还有|并且|同时(?=查|看|列)|"
+    r"(\s*(?:[，,、；;。！？!?＋+\r\n]+|以及|还有|并且|同时(?=查|看|列)|"
     r"然后|接着|另外|顺便|再(?=查|看|列|问)|和|与)\s*)"
 )
 _MORE_PREDICATE = re.compile(
@@ -31,6 +31,7 @@ _INDEPENDENT_QUESTION = re.compile(
 _INHERITED_COUNT = re.compile(r"^(?:多少|几)[个名位人辆条件项笔天次份张本家元]?[了呢吗么]?$")
 _SUFFIX = re.compile(r"^(?:请按|按|以|仅限|只限|截止|截至|不含|排除|从中|其中|格式|排序)")
 _FILLER = re.compile(r"^(?:您好|你好|请问|麻烦|帮我|请帮我|谢谢|麻烦你了)$")
+_FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "制度", "规范", "手册", "条款")
 
 # The U8 discovery and display terms correspond to distinct snapshot projections.
 _U8_BUDGET = "u8.get_budget"
@@ -44,6 +45,15 @@ _BUDGET_ROW_REFERENTS = ("指标", "科目", "项目", "部门")
 _FISCAL_YEAR = re.compile(r"(?<![0-9])([0-9]{4})\s*年")
 _BUDGET_PAGE = re.compile(r"第\s*([1-9][0-9]{0,3})\s*页")
 _CUSTODY_COUNT_NAMES = tuple(f"{label}人数" for label in ZHYW_METRIC_LABELS.values())
+_OA_PENDING = "oa.list_pending_workflows"
+_OA_PENDING_COUNT = re.compile(r"总数|多少|几[条件项笔]")
+_OWN_OA_INBOX = re.compile(r"(?:我的|本人(?:的)?)oa(?:待办|待审批)")
+_OA_SCOPED = re.compile(
+    r"部门|科室|单位|团队|今日|今天|昨天|本[周月年]|近[一二三四五六七八九十0-9]+|[0-9]+[年月日]"
+)
+_SAME_INBOX_COUNT = re.compile(
+    r"(?:这些|上述|这份列表的)(?:待办|待审批事项)?的?(?:总数|有多少|有几[条件项笔])"
+)
 
 
 def _digest(value: Any) -> str:
@@ -80,7 +90,18 @@ def _budget_mentions(phrase: str, *, in_budget: bool) -> dict[str, int]:
     return mentions
 
 
-def _original_parts(message: str, read_labels: tuple[str, ...]) -> tuple[str, ...]:
+def references_fixed_material(phrase: str) -> bool:
+    reference = phrase.lstrip().startswith("按") or any(
+        cue in phrase for cue in ("根据", "依据", "参照", "原文", "出处", "这份", "查阅")
+    )
+    if reference and any(term in phrase for term in (*_FIXED_MATERIAL_TERMS, "文档", "资料")):
+        return True
+    return any(term in phrase for term in _FIXED_MATERIAL_TERMS) and any(
+        cue in phrase for cue in ("请问", "查", "解释", "怎么", "如何", "规定", "哪一条")
+    )
+
+
+def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tuple[str, ...]:
     parts: list[str] = []
     pieces = _BOUNDARY.split(message.strip())
     for index in range(0, len(pieces), 2):
@@ -98,6 +119,7 @@ def _original_parts(message: str, read_labels: tuple[str, ...]) -> tuple[str, ..
                     _INDEPENDENT_QUESTION.search(left)
                     or any(label in normalized for label in read_labels)
                     or _budget_mentions(left, in_budget=_budget_context(f"{left} {piece}"))
+                    or _OWN_OA_INBOX.search(normalized)
                 )
             )
         ):
@@ -118,6 +140,7 @@ class ReadTarget:
     filters: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     budget_overrun: BudgetOverrunScope | None = None
     ambiguous_scope: bool = False
+    oa_pending_fact: Literal["items", "count"] | None = None
 
     def matches(self, capability_id: str, digests: Mapping[str, str]) -> bool:
         return not self.ambiguous_scope and self.capability_id == capability_id and all(
@@ -156,11 +179,30 @@ def _budget_targets(parts: tuple[str, ...]) -> dict[int, tuple[ReadTarget, ...]]
     return targets
 
 
+def _pending_targets(parts: tuple[str, ...]) -> dict[int, tuple[ReadTarget, ...]]:
+    targets: dict[int, tuple[ReadTarget, ...]] = {}
+    for part, phrase in enumerate(parts, 1):
+        text = "".join(phrase.casefold().split())
+        owns_inbox = _OWN_OA_INBOX.search(text) and not _OA_SCOPED.search(text)
+        if not owns_inbox and not (part - 1 in targets and _SAME_INBOX_COUNT.fullmatch(text)):
+            continue
+        count = _OA_PENDING_COUNT.search(text)
+        goals = []
+        if not count or any(label in text for label in ("列表", "清单", "明细")):
+            goals.append(ReadTarget(part, capability_id=_OA_PENDING, oa_pending_fact="items"))
+        if count:
+            goals.append(ReadTarget(part, capability_id=_OA_PENDING, oa_pending_fact="count"))
+        targets[part] = tuple(goals)
+    return targets
+
+
 @dataclass(slots=True)
 class ReadTargetPlan:
     parts: tuple[str, ...] = field(repr=False)
     tools: dict[str, CatalogTool] = field(repr=False)
     budget_targets: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict, repr=False)
+    document_parts: frozenset[int] = field(default_factory=frozenset)
+    pending_targets: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict, repr=False)
     bindings: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict)
     overflow: bool = False
 
@@ -173,11 +215,19 @@ class ReadTargetPlan:
         }
         reads = [tool for tool in admitted.values() if tool.name in read_sources]
         labels = tuple(label for tool in reads if len(label := _catalog_label(tool)) >= 4)
-        parts = _original_parts(message, (*labels, *_CUSTODY_COUNT_NAMES))
+        parts = original_read_parts(message, (*labels, *_CUSTODY_COUNT_NAMES))
         budget_discovered = any(tool.capability_id == _U8_BUDGET for tool in reads)
+        pending_discovered = any(tool.capability_id == _OA_PENDING for tool in reads)
         return cls(
             parts[:MAX_READ_TARGETS], admitted,
             budget_targets=_budget_targets(parts[:MAX_READ_TARGETS]) if budget_discovered else {},
+            document_parts=frozenset(
+                part for part, phrase in enumerate(parts[:MAX_READ_TARGETS], 1)
+                if references_fixed_material(phrase)
+            ),
+            pending_targets=(
+                _pending_targets(parts[:MAX_READ_TARGETS]) if pending_discovered else {}
+            ),
             overflow=len(parts) > MAX_READ_TARGETS,
         )
 
@@ -223,6 +273,20 @@ class ReadTargetPlan:
 
     def _targets_for_part(self, part: int, phrase: str) -> tuple[ReadTarget, ...]:
         declared = self.bindings.get(part, ())
+        if pending := self.pending_targets.get(part):
+            matching = [target for target in declared if target.capability_id == _OA_PENDING]
+            return tuple(replace(target, filters=matching[0].filters) for target in pending) if (
+                len(matching) == 1
+            ) else pending
+        if part in self.document_parts:
+            tool = next((tool for tool in self.tools.values()
+                         if tool.capability_id == "knowledge.fixed_documents"), None)
+            if tool is None:
+                return (ReadTarget(part),)
+            materials = tuple(
+                target for target in declared if target.capability_id == tool.capability_id
+            )
+            return materials or (ReadTarget(part, capability_id=tool.capability_id),)
         known = self.budget_targets.get(part)
         if known is None:
             return declared or (self._literal_target(part, phrase),)

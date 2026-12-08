@@ -589,7 +589,7 @@ class ToolExecutor:
                 tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id,
                 event_type="intent_parsed", status="ok", attributes=attributes,
             )
-            outcome = await self._run_task(
+            outcome = await self._run_with_read_deadline(
                 ledger.task_id, ledger.trace_id, ledger.response_id, snapshot, arguments
             )
         except Exception:
@@ -639,7 +639,9 @@ class ToolExecutor:
                 event_type="task_created", status="ok",
                 attributes={"turn_task_id": ledger.task_id, "turn_id": current_turn_id()},
             )
-            outcome = await self._run_task(task_id, trace_id, str(uuid4()), snapshot, arguments)
+            outcome = await self._run_with_read_deadline(
+                task_id, trace_id, str(uuid4()), snapshot, arguments,
+            )
         except asyncio.CancelledError:
             execution = outcome.execution if outcome else _failed("internal_error", trace_id)
             closing = close_once(
@@ -677,10 +679,12 @@ class ToolExecutor:
         """Keep a completed ordinary-chat read for a later save; never affects the call."""
 
         service, scope = self._deps.user_skills, self._scope
+        request = chat_read_request.get()
         data = outcome.envelope.data
         if (
             service is None
             or scope.im_source is not None
+            or (request is not None and request.selected_memo is not None)
             or "cursor" in arguments
             or source_retention(self._binding.capability_id) == "temporary"
             or (
@@ -769,7 +773,10 @@ class ToolExecutor:
         error_code: ErrorCode,
         text: str,
     ) -> _TaskOutcome:
-        execution = _failed(error_code, trace_id)
+        execution = (
+            ExecutionResult(status="timeout", error_code=error_code, trace_id=trace_id)
+            if error_code == "adapter_timeout" else _failed(error_code, trace_id)
+        )
         envelope = self._deps.orchestration.build_response(
             context=self._context(response_id, task_id, trace_id),
             execution=execution,
@@ -782,6 +789,22 @@ class ToolExecutor:
             response_id=response_id, task_id=task_id, session_id=self._scope.session_id,
             trace_id=trace_id, capability_id=self._binding.capability_id,
         )
+
+    async def _run_with_read_deadline(
+        self, task_id: str, trace_id: str, response_id: str, snapshot: CallSnapshot,
+        arguments: dict[str, Any],
+    ) -> _TaskOutcome:
+        remaining = turn_seconds_remaining()
+        if self._name not in self._ledger.read_sources or remaining is None:
+            return await self._run_task(task_id, trace_id, response_id, snapshot, arguments)
+        # Settle the source's task and ledger before the work deadline cancels the batch.
+        try:
+            async with asyncio.timeout(max(0.0, remaining - min(1.0, remaining / 5))):
+                return await self._run_task(task_id, trace_id, response_id, snapshot, arguments)
+        except TimeoutError:
+            return self._failed_outcome(
+                task_id, trace_id, response_id, "adapter_timeout", "来源查询超时。",
+            )
 
     async def _run_task(
         self,
@@ -930,6 +953,7 @@ class ToolExecutor:
         )
         context = self._context(response_id, task_id, trace_id)
         definition = LOCAL_READS.get(capability_id)
+        branch_id = self._ledger.read_call_order.get(current_tool_call_id.get() or "continuation")
         try:
             if definition is not None and execution.data is not None:
                 view = SourceReadView.model_validate(execution.data)
@@ -938,6 +962,7 @@ class ToolExecutor:
                     await self._issue_actions(
                         current_request, capability, arguments, view, ref_binding, cursor=cursor,
                         budget_overrun=self._budget_overrun_scope(capability_id, arguments, view),
+                        branch_id=branch_id,
                     )
                 envelope = deps.response_builder.build_message(
                     response_id, task_id, scope.session_id, view.summary, view.summary, trace_id,
@@ -981,14 +1006,13 @@ class ToolExecutor:
         ):
             coverage = mcp_page_coverage(model_data)
             if coverage and coverage.has_more and coverage.page and coverage.page < 100000:
-                reference = await current_request.continuations.issue(
-                    current_request.login, current_request.session_id,
+                reference = await current_request.issue_continuation(
                     SourceContinuation(
                         capability_id=capability_id, version=capability.version,
                         fingerprint=self._binding.fingerprint,
                         arguments={**arguments, "page": coverage.page + 1},
                     ),
-                    ref_binding,
+                    ref_binding, branch_id=branch_id, action="next_page",
                 )
                 if reference is not None:
                     envelope = envelope.model_copy(update={
@@ -1017,6 +1041,7 @@ class ToolExecutor:
         request: ChatReadRequest, capability: CapabilitySpec, arguments: dict[str, Any],
         view: SourceReadView, binding_version: str, *, cursor: Any = None,
         budget_overrun: BudgetOverrunScope | None = None,
+        branch_id: str | None = None,
     ) -> None:
         store = request.continuations
         assert store is not None
@@ -1040,8 +1065,8 @@ class ToolExecutor:
                 capability_id=capability.capability_id, version=capability.version,
                 arguments=next_input, budget_overrun="page" if budget_overrun else None,
             )
-            ref = await store.issue(
-                request.login, request.session_id, continuation, binding_version
+            ref = await request.issue_continuation(
+                continuation, binding_version, branch_id=branch_id, action="next_page",
             )
             if ref is not None:
                 view.actions.append(
@@ -1053,8 +1078,8 @@ class ToolExecutor:
                     capability_id=capability.capability_id, version=capability.version,
                     arguments=arguments, budget_overrun=budget_overrun,
                 )
-                action.reference = await store.issue(
-                    request.login, request.session_id, continuation, binding_version,
+                action.reference = await request.issue_continuation(
+                    continuation, binding_version, branch_id=branch_id, action="u8_verify",
                 )
 
     def _log(

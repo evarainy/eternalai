@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, Self, get_args
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -19,6 +20,7 @@ from app.ports.auth import (
 )
 from app.ports.capability_registry import CapabilitySpec, CapabilityTargetSystem
 from app.ports.desk import ZhywMetricKey
+from app.ports.desk_memos import DeskMemoItem
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
 from app.ports.response_projection_contract import canonical_schema_digest
 
@@ -94,6 +96,13 @@ class SourceContinuation(BaseModel):
     budget_overrun: BudgetOverrunScope | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    request_id: str | None = Field(default=None, repr=False)
+    branch_id: str | None = None
+    action_kind: Literal["next_page", "u8_verify"] | None = None
+
+
+class SourceContinuationUnavailable(RuntimeError):
+    """The short-lived source index could not be read."""
 
 
 class SourceContinuationPort(Protocol):
@@ -115,6 +124,14 @@ class SourceContinuationPort(Protocol):
         session_id: str,
         reference: str,
     ) -> SourceContinuation | None: ...
+
+    async def publish(
+        self, login: AuthenticatedSessionContext, session_id: str, references: tuple[str, ...],
+    ) -> bool: ...
+
+    async def available_pages(
+        self, login: AuthenticatedSessionContext, session_id: str,
+    ) -> tuple[str, ...]: ...
 
 
 DeskCardId = Literal[
@@ -161,6 +178,18 @@ DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "mj_in": ("menjin.get_in_prison", "menjin.list_gates"),
     "mj_search": ("menjin.search_access", "menjin.list_gates"),
 }
+_CARD_ZHYW_METRICS: dict[DeskCardId, frozenset[str]] = {
+    "zhyw_custody": frozenset({
+        "zy", "zc", "jyrs", "jrsy", "bzy", "zy_jwjz", "zy_jwzy", "zy_ljtq", "zy_txljtq",
+        "bzy_zyjwzx", "bzy_jhzs", "bzy_tt",
+    }),
+    "zhyw_release": frozenset({
+        "sf_0", "sf_7", "sf_30", "sf_60", "sf_90", "sf_180", "sf_bysf", "sf_bywsf", "sf_xy",
+    }),
+    "zhyw_key": frozenset({
+        "sfsd", "slzf", "se", "shei", "sfsq", "xjf", "gj", "sh", "wq", "zc_nan_wcn", "zc_nv_wcn",
+    }),
+}
 
 
 class DeskChatContext(BaseModel):
@@ -168,6 +197,7 @@ class DeskChatContext(BaseModel):
 
     version: Literal[1]
     card_id: DeskCardId
+    memo_id: UUID | None = None
     metric: ZhywMetricKey | None = None
     gate_id: str | None = Field(
         default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$"
@@ -177,11 +207,9 @@ class DeskChatContext(BaseModel):
 
     @model_validator(mode="after")
     def validate_card_controls(self) -> Self:
-        if self.metric is not None and self.card_id not in {
-            "zhyw_custody",
-            "zhyw_release",
-            "zhyw_key",
-        }:
+        if self.memo_id is not None and self.card_id != "memo":
+            raise ValueError("memo_id is only available on the memo card")
+        if self.metric is not None and self.metric not in _CARD_ZHYW_METRICS.get(self.card_id, ()):
             raise ValueError("metric is not a control on this card")
         if self.gate_id is not None and self.card_id not in {"mj_stats", "mj_in", "mj_search"}:
             raise ValueError("gate is not a control on this card")
@@ -222,6 +250,22 @@ class ChatReadRequest:
     temporary: bool = False
     discovering: bool = False
     invalidated: bool = False
+    selected_memo: DeskMemoItem | None = field(default=None, repr=False)
+    receipt_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
+
+    async def issue_continuation(
+        self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,
+        action: Literal["next_page", "u8_verify"],
+    ) -> str | None:
+        if self.continuations is None or branch_id is None:
+            return None
+        return await self.continuations.issue(
+            self.login, self.session_id,
+            continuation.model_copy(update={
+                "request_id": self.receipt_id, "branch_id": branch_id, "action_kind": action,
+            }),
+            binding_version,
+        )
 
     async def active(self) -> bool:
         if (
@@ -524,6 +568,10 @@ _UUID = {
     "type": "string",
     "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
 }
+_HISTORY_ID = {
+    "type": "string", "minLength": 1, "maxLength": 256,
+    "pattern": rf"^(?:sid_v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|{_UUID['pattern'][1:-1]})$",
+}
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 300, "pattern": r"\S"}
 _CURSOR = {"type": "string", "minLength": 1, "maxLength": 2048}
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 30}
@@ -623,7 +671,11 @@ PLATFORM_READS = (
     ),
     _platform_read(
         "history.conversations", "本人对话历史", "查看本人的历史会话或已保存的指定会话内容。",
-        {"conversation_id": _UUID, "limit": _LIMIT},
+        {
+            "conversation_id": _HISTORY_ID,
+            "limit": _LIMIT,
+            "cursor": {"type": "string", "minLength": 1, "maxLength": 128},
+        },
     ),
     _platform_read(
         "history.memories", "本人记忆", "按类别查看本人的已保存记忆。",

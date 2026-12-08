@@ -378,6 +378,7 @@ def create_app(
             session_revocations=session_revocations,
             chat_progress=chat_progress,
             chat_continuations=chat_continuations,
+            desk_memos=desk_memos,
         ),
         prefix="/api/v1/runtime",
     )

@@ -23,7 +23,10 @@ from app.chat_sources import (
     ChatReadRequestConflict,
     ChatRequestProgressPort,
     DeskChatContext,
+    MultiSourceResult,
+    SourceClarification,
     SourceContinuationPort,
+    SourceContinuationUnavailable,
     chat_read_request,
     history_projection,
 )
@@ -42,6 +45,7 @@ from app.ports.conversation_history import (
     ConversationHistoryPort,
     continuable_client_session_id,
 )
+from app.ports.desk_memos import DeskMemoStoreError, DeskMemoStorePort
 from app.ports.file_artifacts import ChatAttachmentDescriptor, ChatAttachmentError
 from app.ports.im_context import IMContextError, IMContextPort
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
@@ -64,6 +68,9 @@ from app.user_skills.definition import NAME_MAX
 _HISTORY_LOG = logging.getLogger("uvicorn.error.chat_history")
 _PRIVATE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 _PROGRESS_ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
+_TEXT_SOURCE_PAGE = re.compile(
+    r"(?:请\s*)?(?:继续(?:查|查看|查询)?\s*)?(?:下一页|下页|翻页)[。！.!]?"
+)
 _ATTACHMENT_MESSAGES = {
     "chat_attachment_invalid": "附件已失效或不属于当前会话，请移除后重新上传。",
     "chat_attachment_unsupported": "当前模式不支持附件，请移除附件后再发送。",
@@ -262,7 +269,10 @@ async def _drive_request(
     work: Coroutine[Any, Any, ResponseEnvelope], progress: ChatRequestProgressPort | None,
 ) -> ResponseEnvelope | None:
     if progress is None:
-        return await work
+        try:
+            return await work
+        except ChatReadCancelled:
+            return None
     runtime = asyncio.create_task(work)
     watcher = asyncio.create_task(progress.wait_cancelled())
     try:
@@ -277,12 +287,39 @@ async def _drive_request(
         await asyncio.gather(runtime, watcher, return_exceptions=True)
 
 
-def _cancelled(session_id: str) -> ResponseEnvelope:
+def _cancelled(session_id: str, consumed_ref: str | None = None) -> ResponseEnvelope:
     text = "本轮查询已取消。"
     return ResponseEnvelope(
         response_id=str(uuid4()), task_id=str(uuid4()), session_id=session_id,
         status="cancelled", message=text, fallback_text=text, trace_id=str(uuid4()),
         ui=UIComponent(component_type="none"),
+        data={"invalidated_source_action_ref": consumed_ref} if consumed_ref is not None else None,
+    )
+
+
+def _page_notice(session_id: str, *, ambiguous: bool) -> ResponseEnvelope:
+    text = (
+        "有多个来源可以续查，请从对应结果卡片选择继续查询下一页。" if ambiguous else
+        "当前没有可通过文字继续的来源，请从结果卡片续查或重新发起查询。"
+    )
+    return ResponseEnvelope(
+        response_id=str(uuid4()), task_id=str(uuid4()), session_id=session_id,
+        status="completed" if ambiguous else "blocked", message=text, fallback_text=text,
+        trace_id=str(uuid4()), ui=UIComponent(component_type="none"),
+        data=MultiSourceResult(
+            completion="none", branches=[], retention="temporary",
+            clarification=SourceClarification(question=text),
+        ).model_dump(mode="json") if ambiguous else None,
+    )
+
+
+def _source_references(result: ResponseEnvelope) -> tuple[str, ...]:
+    if result.data is None or result.data.get("kind") != "multi_source_result":
+        return ()
+    projected = MultiSourceResult.model_validate(result.data)
+    return tuple(
+        action.reference for branch in projected.branches for action in branch.actions
+        if action.reference is not None and action.kind in {"next_page", "u8_verify"}
     )
 
 
@@ -298,6 +335,7 @@ def make_router(
     session_revocations: SessionRevocationStorePort | None = None,
     chat_progress: ChatProgressStorePort | None = None,
     chat_continuations: SourceContinuationPort | None = None,
+    desk_memos: DeskMemoStorePort | None = None,
 ) -> APIRouter:
     router = APIRouter()
     handle_router = APIRouter(route_class=_PrivateHandleRoute)
@@ -516,36 +554,92 @@ def make_router(
             )
         read_scope_token = chat_read_request.set(read_scope)
         try:
-            if body.source_action_ref is not None:
+            if body.desk_context is not None and body.desk_context.memo_id is not None:
+                if read_scope is None or desk_memos is None:
+                    raise HTTPException(503, {"code": "desk_memo_unavailable"})
+                if not await read_scope.active():
+                    raise HTTPException(401, {"code": "chat_session_invalid"})
+                try:
+                    memos = await desk_memos.list_memos(principal)
+                except DeskMemoStoreError:
+                    raise HTTPException(503, {"code": "desk_memo_unavailable"}) from None
+                if not await read_scope.active():
+                    raise HTTPException(401, {"code": "chat_session_invalid"})
+                memo_id = body.desk_context.memo_id
+                selected = next((memo for memo in memos if memo.id == memo_id), None)
+                if selected is None:
+                    raise HTTPException(404, {"code": "desk_memo_not_found"})
+                read_scope.selected_memo = selected
+                read_scope.temporary = True
+            action_ref = body.source_action_ref
+            consumed_ref = None
+            page_notice = None
+            text_page = (
+                ordinary_web and action_ref is None and not body.attachment_ids
+                and body.desk_context is None and _TEXT_SOURCE_PAGE.fullmatch(body.message.strip())
+            )
+            if text_page:
                 if read_scope is None or chat_continuations is None:
                     raise HTTPException(503, {"code": "source_reference_unavailable"})
+                if not await read_scope.active():
+                    raise HTTPException(401, {"code": "chat_session_invalid"})
+                choices = await chat_continuations.available_pages(read_scope.login, session_id)
+                if len(choices) == 1:
+                    action_ref = choices[0]
+                else:
+                    read_scope.temporary = True
+                    page_notice = _page_notice(session_id, ambiguous=len(choices) > 1)
+            if action_ref is not None:
+                if read_scope is None or chat_continuations is None:
+                    raise HTTPException(503, {"code": "source_reference_unavailable"})
+                if not await read_scope.active():
+                    raise HTTPException(401, {"code": "chat_session_invalid"})
+                if progress is not None:
+                    await progress.start()
                 read_scope.continuation = await chat_continuations.resolve(
-                    read_scope.login, session_id, body.source_action_ref,
+                    read_scope.login, session_id, action_ref,
                 )
                 if read_scope.continuation is None:
+                    if progress is not None:
+                        await progress.finish()
+                        await progress.emit("finished", status="failed")
                     raise HTTPException(409, {"code": "source_reference_stale"})
+                consumed_ref = action_ref
             if body.source_refs:
                 if im_context is None:
                     raise IMContextError("im_not_enabled", 503)
                 source = await im_context.revalidate(principal, session_id, tuple(body.source_refs))
                 im_source_context.set(source)
-            result = await _drive_request(
-                bound_runtime.handle_user_message(
-                    channel=body.channel, principal=principal, session_id=session_id,
-                    message=body.message, client_capabilities=body.client_capabilities,
-                ),
-                progress,
-            )
+            result: ResponseEnvelope | None
+            if page_notice is not None:
+                if progress is not None:
+                    await progress.start()
+                result = page_notice
+            else:
+                result = await _drive_request(
+                    bound_runtime.handle_user_message(
+                        channel=body.channel, principal=principal, session_id=session_id,
+                        message=body.message, client_capabilities=body.client_capabilities,
+                    ),
+                    progress,
+                )
             if read_scope is not None and not await read_scope.active():
                 raise HTTPException(401, {"code": "chat_session_invalid"})
+            progress_state = None
             if progress is not None:
                 progress_state = await progress.finish()
-                if result is None or progress_state == "cancelled":
-                    result = _cancelled(session_id)
+            if result is None or progress_state == "cancelled":
+                result = _cancelled(session_id, consumed_ref)
+                if progress is not None:
                     await progress.emit("cancelled", status="cancelled")
-                else:
+            else:
+                if (read_scope is not None and chat_continuations is not None
+                        and progress_state in {None, "finished", "missing"}):
+                    await chat_continuations.publish(
+                        read_scope.login, session_id, _source_references(result),
+                    )
+                if progress is not None:
                     await progress.emit("finished", status=result.status)
-            assert result is not None
             if body.source_refs:
                 assert im_context is not None
                 await im_context.revalidate(principal, session_id, tuple(body.source_refs))
@@ -556,7 +650,7 @@ def make_router(
                     and not result.data
                 )
                 stored_message, stored_result = history_projection(
-                    "继续此来源查询" if body.source_action_ref is not None else body.message,
+                    "继续此来源查询" if consumed_ref is not None else body.message,
                     result, temporary=unknown_sensitive or (
                         read_scope is not None and read_scope.temporary
                     ),
@@ -576,6 +670,8 @@ def make_router(
             return result
         except ChatReadRequestConflict:
             raise HTTPException(409, {"code": "chat_progress_id_already_used"}) from None
+        except SourceContinuationUnavailable:
+            raise HTTPException(503, {"code": "source_reference_unavailable"}) from None
         except IMContextError as error:
             detail = {"code": error.code}
             if error.code == "user_skill_ref_not_allowed":

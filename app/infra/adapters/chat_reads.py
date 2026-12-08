@@ -25,7 +25,7 @@ from app.ports.desk import (
     U8BudgetResult,
     ZhywMetricKey,
 )
-from app.ports.desk_memos import DeskMemoStoreError, DeskMemoStorePort
+from app.ports.desk_memos import DeskMemoItem, DeskMemoStoreError, DeskMemoStorePort
 from app.ports.desk_menjin import DeskMenjinReaderPort, MenjinPeriod, MenjinSearchRange
 from app.ports.error_codes import ErrorCode
 from app.ports.work_object_dispatch import WorkDispatchError
@@ -382,7 +382,7 @@ class DeskChatReadAdapter:
         if source == "desk":
             if operation == "list_applications":
                 return "ok", await self._applications(principal)
-            return "ok", await self._memo_view(principal, arguments)
+            return "ok", await self._memo_view(principal, arguments, context.get("chat_read_memo"))
         return "not_configured", None
 
     async def _oa_documents(
@@ -621,8 +621,10 @@ class DeskChatReadAdapter:
             scope={**scope, "range": search_range},
         )
 
-    async def _memo_view(self, principal: Principal, arguments: dict[str, Any]) -> SourceReadView:
-        records = await self._memos.list_memos(principal)
+    async def _memo_view(
+        self, principal: Principal, arguments: dict[str, Any], selected: DeskMemoItem | None = None,
+    ) -> SourceReadView:
+        records = [selected] if selected is not None else await self._memos.list_memos(principal)
         items = [
             record.model_dump(
                 mode="json", include={"content", "tag", "done", "created_at", "updated_at"}
