@@ -18,10 +18,9 @@ A turn that also carries chat attachments gets the fixed ``propose_sheet_fill`` 
 valid mapping proposal ends the turn on a confirmation card (no job until the user
 confirms); an invalid one returns a fixed, recoverable text (at most three attempts).
 
-An MCP authorization placeholder has no executor. A model response that calls
-one is replaced, before any of its tool calls is dispatched, by the terminal
-answer: the whole response is dropped and the turn ends on the authorization
-outcome, so no business call of that response runs.
+An MCP authorization placeholder never invokes the provider. A single selection
+keeps the original authorization card. An admitted compound read records only
+the MCP source as blocked and allows the other independent reads to finish.
 """
 
 from __future__ import annotations
@@ -61,13 +60,20 @@ from app.background_jobs import (
     BackgroundJobService,
     oa_pending_report_key,
 )
-from app.chat_sources import LOCAL_READS, ChatReadCancelled, chat_read_request
+from app.chat_sources import (
+    ChatReadCancelled,
+    SourceAction,
+    SourceBranch,
+    chat_read_request,
+    source_retention,
+)
 from app.infra.llm.agentscope_chat import (
     COMPOUND_READ_MAX_BATCH,
     ToolErrorKind,
     TurnLimits,
     current_turn_id,
     halt_tool_use,
+    tool_halt_reason,
 )
 from app.infra.orchestration.agentscope_read_tools import (
     AgentScopeRuntimeDependencies,
@@ -75,7 +81,7 @@ from app.infra.orchestration.agentscope_read_tools import (
     ToolExecutor,
     session_matches,
 )
-from app.infra.orchestration.agentscope_runtime.catalog import GROUP_RULES, ToolCatalog
+from app.infra.orchestration.agentscope_runtime.catalog import GROUP_RULES, CatalogTool, ToolCatalog
 from app.infra.orchestration.agentscope_runtime.ledger import (
     AuthorizationRequired,
     CallSnapshot,
@@ -223,13 +229,7 @@ async def build_turn_toolkit(
                 tools.append(SavedFlowTool(tool.name, tool.description, tool.input_schema))
                 continue
             if tool.kind == "authorization":
-                # Never a ToolExecutor: selecting it only ends the turn.
-                tools.append(
-                    AuthorizationPlaceholder(
-                        ledger, tool.name, tool.capability_id, tool.description,
-                        tool.input_schema,
-                    )
-                )
+                tools.append(AuthorizationPlaceholder(ledger, tool, authorization_recheck))
                 continue
             executor = ToolExecutor(scope, deps, ledger, tool.binding, tool.name, limits)
             tools.append(
@@ -238,7 +238,9 @@ async def build_turn_toolkit(
                     name=tool.name,
                     description=tool.description,
                     input_schema=tool.input_schema,
-                    is_concurrency_safe=ledger.parallel_reads and tool.name in ledger.read_sources,
+                    is_concurrency_safe=(
+                        ledger.parallel_reads and ledger.batch_read_source(tool.name) is not None
+                    ),
                     is_read_only=True,
                     is_state_injected=True,
                     permission=_ALLOW,
@@ -476,30 +478,52 @@ class _ControlTool(ToolBase):
 
 
 class AuthorizationPlaceholder(_ControlTool):
-    """MCP capability the current user has not authorized; selected, never run.
-
-    The middleware ends the turn before this is dispatched. Reaching ``call``
-    means that interception did not happen: the turn still ends, on the
-    denial path, and nothing is executed here.
-    """
+    """Emit a source-level authorization block only inside an admitted read turn."""
 
     def __init__(
         self,
         ledger: TurnLedger,
-        name: str,
-        capability_id: str,
-        description: str,
-        input_schema: dict[str, Any],
+        tool: CatalogTool,
+        recheck: Callable[[str], bool] | None,
     ) -> None:
         super().__init__(ledger)
-        self.name = name
-        self.description = description
-        self.input_schema = input_schema
-        self._capability_id = capability_id
+        self.name = tool.name
+        self.description = tool.description
+        self.input_schema = tool.input_schema
+        self.is_concurrency_safe = ledger.parallel_reads and tool.name in ledger.read_sources
+        self._tool = tool
+        self._recheck = recheck
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
-        if self._ledger.terminal is None:
-            self._ledger.terminal = AuthorizationRequired(self._capability_id, False)
+        ledger, tool = self._ledger, self._tool
+        call_id = current_tool_call_id.get()
+        snapshot = ledger.snapshot_for(call_id)
+        request = chat_read_request.get()
+        source = ledger.read_sources.get(tool.name)
+        if (
+            self.is_concurrency_safe and ledger.compound_read and source
+            and call_id is not None and snapshot is not None
+            and tool.name in snapshot.capability_fingerprints
+            and request is not None and await request.active()
+            and tool_halt_reason(_agent_state) is None
+        ):
+            passed = self._recheck is not None and self._recheck(tool.capability_id)
+            branch = SourceBranch(
+                id=ledger.branch_id(call_id), target="业务 MCP", source=source,
+                capability_id=tool.capability_id, capability_version=tool.binding.version,
+                status="blocked",
+                error_code="mcp_authorization_required" if passed else "policy_denied",
+                summary="需要先完成本人业务系统授权。" if passed else "当前登录无权查询此来源。",
+                retention=source_retention(tool.capability_id),
+                actions=[SourceAction(
+                    kind="open_source", label="打开业务连接入口", destination="mcp_connections",
+                )] if passed else [],
+            )
+            ledger.blocked_read_branches.append(branch)
+            await request.emit("settled", branch_id=branch.id, source=source, status="blocked")
+            return _error(branch.summary, branch.error_code or "policy_denied")
+        if ledger.terminal is None:
+            ledger.terminal = AuthorizationRequired(tool.capability_id, False)
         halt_tool_use(_agent_state, "turn_terminal")
         return _error("需要先完成业务系统授权。", "mcp_authorization_required")
 
@@ -800,9 +824,9 @@ class M1Middleware(MiddlewareBase):
                 type(value) is bool and (not value or key in ledger.pure_read_groups)
                 for key, value in requested.items()
             )
-        if any(name not in ledger.read_sources for name in names):
+        sources = {ledger.batch_read_source(name) for name in names}
+        if None in sources:
             return False
-        sources = {ledger.read_sources[name] for name in names}
         if len(sources) == len(names) and 1 < len(names) <= COMPOUND_READ_MAX_BATCH:
             ledger.compound_read = True
             return True
@@ -888,13 +912,9 @@ class M1Middleware(MiddlewareBase):
                             ledger.selected_sources.setdefault(
                                 ledger.read_sources[block.name], None
                             )
-                    definition = LOCAL_READS.get(ledger.business_tools.get(block.name, ""))
+                    capability_id = ledger.business_tools.get(block.name, "")
                     request = chat_read_request.get()
-                    if (
-                        request is not None
-                        and definition is not None
-                        and definition.retention == "temporary"
-                    ):
+                    if request is not None and source_retention(capability_id) == "temporary":
                         request.temporary = True
                     if (
                         block.name == "browser__form__fill_stop"
@@ -932,8 +952,20 @@ class M1Middleware(MiddlewareBase):
                     finished_reason=FinishedReason.COMPLETED,
                 )
             selected = next((name for name in names if name in ledger.authorization_tools), None)
+            if selected is not None and ledger.parallel_reads and (
+                ledger.compound_read or len(names) > 1
+                or (ledger.executions and len(ledger.selected_sources) > 1)
+            ):
+                calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
+                if (
+                    len(names) == 1 and ledger.batch_read_source(names[0]) is not None
+                    and names[0] in digests
+                ):
+                    ledger.compound_read = True
+                if self.admit_read_response(calls, frozenset(digests)):
+                    return response
             if selected is not None:
-                # Whole response: no call of it, business or control, is dispatched.
+                # The legacy single-authorization path dispatches no model calls.
                 capability_id = ledger.authorization_tools[selected]
                 recheck = self._authorization_recheck
                 passed = recheck is not None and recheck(capability_id)

@@ -71,6 +71,7 @@ from app.im_deliveries import IMDeliveryService
 from app.infra.adapters.business_mcp.adapter import BusinessMcpAdapter
 from app.infra.adapters.business_mcp.catalog import catalog as mcp_catalog
 from app.infra.adapters.business_mcp.catalog import workflow_definitions as mcp_definitions
+from app.infra.adapters.business_mcp.fixed_query_contracts import fixed_query_output_contracts
 from app.infra.adapters.business_mcp.fixed_read_profile import (
     QUERY_TOOLS as FIXED_QUERY_TOOLS,
 )
@@ -85,6 +86,8 @@ from app.infra.adapters.business_mcp.fixed_read_profile import (
     load_fixed_read_profile,
     prepare_fixed_read_definition,
 )
+from app.infra.adapters.chat_communication import CommunicationChatReads
+from app.infra.adapters.chat_mcp import McpChatReads
 from app.infra.adapters.chat_platform import PlatformChatReads
 from app.infra.adapters.chat_reads import DeskChatReadAdapter, SourceReadUnavailable
 from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
@@ -1023,9 +1026,13 @@ def build_production_components(
         if fixed_read_service is not None
         else None
     )
+    supplied_mcp_contracts = {
+        **(fixed_query_output_contracts() if fixed_read_service is not None else {}),
+        **(mcp_contracts or {}),
+    }
     fixed_query_contracts = {
         tool: contract
-        for (service, tool), contract in (mcp_contracts or {}).items()
+        for (service, tool), contract in supplied_mcp_contracts.items()
         if service == FIXED_READ_SERVICE_CONFIG_ID and tool in FIXED_QUERY_TOOLS
     }
     fixed_read = load_fixed_read_profile(
@@ -1107,19 +1114,23 @@ def build_production_components(
     governed_manifests = {
         key: value.policy for key, value in governed_definitions.items() if value.policy is not None
     }
+    def permits_mcp_candidate(
+        user: str, capability: str, context: RequestOrgContext,
+    ) -> bool:
+        parts = capability.split(".")
+        profile = mcp_profiles.get(parts[1]) if len(parts) >= 3 else None
+        if profile is None or not profile.enabled or profile.tenant_id != context.tenant_id:
+            return False
+        if fixed_read is not None:
+            return fixed_read.permits_candidate(
+                ai_user_id=user, capability_id=capability, request_context=context,
+            )
+        return profile.service_config_id != FIXED_READ_SERVICE_CONFIG_ID
+
     policy_guard = MinimalPolicyGuard(
         governed_outer_ids=governed_manifests,
         governed_leaf_ids=[policy.leaf_capability_id for policy in governed_manifests.values()],
-        mcp_candidate_allowed=(
-            lambda user, capability, context: (
-                fixed_read is not None
-                and fixed_read.permits_candidate(
-                    ai_user_id=user, capability_id=capability, request_context=context
-                )
-            )
-        )
-        if fixed_read is not None
-        else None,
+        mcp_candidate_allowed=permits_mcp_candidate,
     )
     gateway = CapabilityGateway(
         capability_registry=capability_registry,
@@ -1570,6 +1581,35 @@ def build_production_components(
             if source == "zhyw" and zhyw_entry is not None:
                 _, digest = await zhyw_entry.verify_and_digest_binding(principal)
                 return digest
+            if source in {"zulip", "emobile"}:
+                return await communication_chat.binding_version(principal, source)
+            if source.startswith("business_platform:"):
+                service = source.removeprefix("business_platform:")
+                profile = mcp_profiles.get(service)
+                session = authenticated_session.get()
+                if (
+                    profile is None or not profile.enabled or profile.tenant_id != tenant
+                    or session is None or session.principal != principal
+                ):
+                    return None
+                connection = await mcp_store.connection(
+                    tenant_id=tenant, user_id=user, service_config_id=service,
+                )
+                if (
+                    connection is None or connection.state != "ACTIVE"
+                    or connection.login_session_fingerprint != session.fingerprint.hex()
+                    or connection.service_config_version != profile.service_config_version
+                    or not connection.identity_evidence or connection.expires_at is None
+                    or connection.expires_at <= datetime.now(UTC)
+                ):
+                    return None
+                return (
+                    f"{connection.connection_id}:{connection.service_config_version}:"
+                    f"{connection.binding_epoch}:{connection.grant_epoch}"
+                )
+            if source in {"work", "directory", "files", "history"}:
+                # Reading the next page rechecks the bound login and the same resource ACL.
+                return "owner-scoped"
             if source == "menjin" and settings.menjin is not None:
                 return f"pilot:{tenant}"
         except (CredentialStoreError, SystemEntryError, RedisError, InvalidTag, ValueError):
@@ -1678,30 +1718,9 @@ def build_production_components(
             },
         )
 
-    async def read_notifications(principal: Principal) -> SourceReadView:
-        assert emobile is not None
-        status = await emobile.execute(principal, "status")
-        if status.get("phase") != "ready" or not isinstance(status.get("connection"), str):
-            raise SourceReadUnavailable("unbound")
-        listing = await emobile.execute(principal, "conversations", connection=status["connection"])
-        items = [
-            {
-                "title": item.get("title"), "summary": item.get("notificationPreview"),
-                "timestamp_ms": item.get("timestamp"), "unread": item.get("unread"),
-            }
-            for item in listing["items"] if item.get("isNotification") is True
-        ]
-        return SourceReadView(
-            summary=f"旧版消息当前页有 {len(items)} 个应用通知摘要",
-            data={"items": items},
-            scope={"kind": "self"},
-            coverage=SourceCoverage(
-                returned_count=len(items),
-                raw_count=len(listing["items"]),
-                has_more=listing.get("nextCursor") is not None,
-                has_more_basis="conversation_cursor",
-            ),
-        )
+    communication_chat = CommunicationChatReads(
+        im_client, emobile, zulip_origin=settings.zulip.origin if settings.zulip else None,
+    )
 
     user_profile = build_user_profile_port(
         settings=settings,
@@ -1840,7 +1859,7 @@ def build_production_components(
             data["answer"] = answer
         return SourceReadView(
             summary=(
-                "已按本人的有效资料授权读取代答" if "answer" in data
+                str(data["answer"]) if "answer" in data
                 else f"当前有效的资料授权匹配 {len(rows[:30])} 条"
             ),
             data=data, scope={"kind": "current_material_grant"},
@@ -1875,7 +1894,7 @@ def build_production_components(
                 summary=result.message,
             )
         return SourceReadView(
-            summary={"answered": "已找到有出处的资料答复"}.get(result.outcome, result.message),
+            summary=result.message,
             data={
                 "answer": result.message,
                 "version": result.version,
@@ -1906,11 +1925,72 @@ def build_production_components(
         deliveries=im_deliveries,
         material_answer=read_personal_material,
     )
+    mcp_service = McpApiService(
+        OAuthConnections(
+            mcp_profiles,
+            mcp_store,
+            BoundedOAuthHttp(tls_contexts=oauth_tls_contexts),
+            session_revocations,
+            fixed_read or mcp_identity_policy or PendingIdentityPolicy(),
+            cancel_authorization=mcp_store.cancel_authorization,
+            authorization_probe=(fixed_read.probe_authorization if fixed_read else None),
+            issuer_parameter_supported=(
+                {
+                    fixed_read.service.service_config_id: (
+                        fixed_read.approval.issuer_parameter_supported
+                    )
+                }
+                if fixed_read
+                else None
+            ),
+            authorization_allowed=(
+                lambda profile, session: fixed_read.permits_authorization(profile, session)
+            )
+            if fixed_read is not None
+            else (
+                lambda profile, session: (
+                    profile.service_config_id != FIXED_READ_SERVICE_CONFIG_ID
+                )
+            ),
+            # One lock and one attempt record, both owned by fixed_read.
+            authorization_lock=fixed_read.authorization_lock if fixed_read else None,
+            claim_authorization_attempt=(
+                fixed_read.claim_authorization_attempt if fixed_read else None
+            ),
+            authorization_transaction_attempt=(
+                fixed_read.authorization_transaction_attempt if fixed_read else None
+            ),
+        ),
+        governed_operations,
+        WorkflowEngineAdapter(workflow_engine),
+        bind_authorization_owner=(
+            partial(
+                fixed_read.bind_authorization_owner,
+                revocations=session_revocations,
+                store=mcp_store,
+            )
+            if fixed_read is not None
+            else None
+        ),
+        complete_authorization_owner=(
+            partial(
+                fixed_read.complete_authorization_owner,
+                store=mcp_store,
+                revocations=session_revocations,
+            )
+            if fixed_read is not None
+            else None
+        ),
+    )
     gateway.install_local_reads(DeskChatReadAdapter(
         oa=desk_oa, zhyw=desk_zhyw, menjin=desk_menjin, u8=desk_u8,
         memos=desk_memo_store, work=partial(query_desk_work, work_object_service),
-        applications=read_applications, notifications=read_notifications if emobile else None,
-        additional=platform_chat.handlers(),
+        applications=read_applications,
+        additional={
+            **platform_chat.handlers(),
+            **communication_chat.handlers(),
+            **McpChatReads(mcp_service).handlers(),
+        },
     ))
     return ProductionComponents(
         personal_agents=personal_agents,
@@ -1928,63 +2008,7 @@ def build_production_components(
         browser_intent_model=settings.llm_model,
         install_browser_handoff=install_browser_handoff,
         browser_credential_store=credential_store,
-        mcp_service=McpApiService(
-            OAuthConnections(
-                mcp_profiles,
-                mcp_store,
-                BoundedOAuthHttp(tls_contexts=oauth_tls_contexts),
-                session_revocations,
-                fixed_read or mcp_identity_policy or PendingIdentityPolicy(),
-                cancel_authorization=mcp_store.cancel_authorization,
-                authorization_probe=(fixed_read.probe_authorization if fixed_read else None),
-                issuer_parameter_supported=(
-                    {
-                        fixed_read.service.service_config_id: (
-                            fixed_read.approval.issuer_parameter_supported
-                        )
-                    }
-                    if fixed_read
-                    else None
-                ),
-                authorization_allowed=(
-                    lambda profile, session: fixed_read.permits_authorization(profile, session)
-                )
-                if fixed_read is not None
-                else (
-                    lambda profile, session: (
-                        profile.service_config_id != FIXED_READ_SERVICE_CONFIG_ID
-                    )
-                ),
-                # One lock and one attempt record, both owned by fixed_read.
-                authorization_lock=fixed_read.authorization_lock if fixed_read else None,
-                claim_authorization_attempt=(
-                    fixed_read.claim_authorization_attempt if fixed_read else None
-                ),
-                authorization_transaction_attempt=(
-                    fixed_read.authorization_transaction_attempt if fixed_read else None
-                ),
-            ),
-            governed_operations,
-            WorkflowEngineAdapter(workflow_engine),
-            bind_authorization_owner=(
-                partial(
-                    fixed_read.bind_authorization_owner,
-                    revocations=session_revocations,
-                    store=mcp_store,
-                )
-                if fixed_read is not None
-                else None
-            ),
-            complete_authorization_owner=(
-                partial(
-                    fixed_read.complete_authorization_owner,
-                    store=mcp_store,
-                    revocations=session_revocations,
-                )
-                if fixed_read is not None
-                else None
-            ),
-        ),
+        mcp_service=mcp_service,
         validate_workflows=validate_workflows,
         runtime=runtime,
         admin_registry_service=admin_registry_service,

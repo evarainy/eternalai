@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from app.chat_sources import LOCAL_READS, SourceContinuation
+from app.chat_sources import LOCAL_READS, SourceContinuation, mcp_paging_service
 from app.ports.auth import AuthenticatedSessionContext, Principal
 
 _LOG = logging.getLogger("uvicorn.error.chat_sources")
@@ -54,9 +54,11 @@ class ChatContinuationStore:
         capability_id: str,
     ) -> str | None:
         definition = LOCAL_READS.get(capability_id)
-        if definition is None:
-            return None
-        return await self._version_for(login.principal, definition.source)
+        if definition is not None:
+            return await self._version_for(login.principal, definition.source)
+        if service := mcp_paging_service(capability_id):
+            return await self._version_for(login.principal, f"business_platform:{service}")
+        return None
 
     async def issue(
         self,
@@ -98,7 +100,10 @@ class ChatContinuationStore:
             _LOG.warning("chat_read_reference stage=resolve status=unavailable")
             return None
         definition = LOCAL_READS.get(continuation.capability_id)
-        if definition is None or definition.spec.version != continuation.version:
+        if definition is not None:
+            if definition.spec.version != continuation.version:
+                return None
+        elif not (mcp_paging_service(continuation.capability_id) and continuation.fingerprint):
             return None
         return (
             continuation.model_copy(update={"binding_version": saved_version})

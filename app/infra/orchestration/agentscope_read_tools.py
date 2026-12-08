@@ -35,6 +35,9 @@ from app.chat_sources import (
     SourceContinuation,
     SourceReadView,
     chat_read_request,
+    mcp_page_coverage,
+    mcp_paging_service,
+    source_retention,
 )
 from app.evaluator import TerminalBusinessStatus, TerminalEvaluator
 from app.evaluator.overview import OverviewPostconditionEvaluator, evaluate_required_postconditions
@@ -469,7 +472,10 @@ class ToolExecutor:
             self._log("duplicate", "duplicate_success_call", 0.0)
             return _chunk(_DUPLICATE_TEXT, error_code="duplicate_success_call")
         if not reserve_tool_execution(
-            state, self._limits, compound_read=source is not None and ledger.compound_read,
+            state, self._limits,
+            compound_read=(
+                ledger.compound_read and ledger.batch_read_source(self._name) is not None
+            ),
         ):
             return self._reject(call_id, "tool_execution_budget_exceeded", _HALTED_TEXT)
         if not self._session_matches():
@@ -671,13 +677,11 @@ class ToolExecutor:
         if (
             service is None
             or scope.im_source is not None
+            or source_retention(self._binding.capability_id) == "temporary"
             or (
                 self._binding.capability_id in LOCAL_READS
-                and (
-                    LOCAL_READS[self._binding.capability_id].retention == "temporary"
-                    or LOCAL_READS[self._binding.capability_id].spec.execution_identity
-                    != "user_delegated"
-                )
+                and LOCAL_READS[self._binding.capability_id].spec.execution_identity
+                != "user_delegated"
             )
             or outcome.execution.status != "completed"
             or not isinstance(data, dict)
@@ -858,7 +862,7 @@ class ToolExecutor:
         continuation = current_request.continuation if current_request is not None else None
         if (
             current_request is not None and current_request.continuations is not None
-            and capability_id in LOCAL_READS
+            and (capability_id in LOCAL_READS or mcp_paging_service(capability_id))
         ):
             ref_binding = await current_request.continuations.binding_version(
                 current_request.login, capability_id,
@@ -924,9 +928,10 @@ class ToolExecutor:
         try:
             if definition is not None and execution.data is not None:
                 view = SourceReadView.model_validate(execution.data)
+                cursor = view.data.pop("next_cursor", None) if view.data is not None else None
                 if current_request is not None and ref_binding is not None:
                     await self._issue_actions(
-                        current_request, capability, arguments, view, ref_binding,
+                        current_request, capability, arguments, view, ref_binding, cursor=cursor,
                     )
                 envelope = deps.response_builder.build_message(
                     response_id, task_id, scope.session_id, view.summary, view.summary, trace_id,
@@ -946,6 +951,7 @@ class ToolExecutor:
             )
         # The model sees the builder-sanitized message, never fallback text.
         model_data = envelope.data
+        model_message = envelope.message
         if (
             definition is not None
             and definition.retention == "temporary"
@@ -955,29 +961,59 @@ class ToolExecutor:
                 key: value for key, value in model_data.items()
                 if key in {"coverage", "observed_at", "read_at", "stale"}
             }
+            if execution.status == "completed":
+                model_message = "来源已返回仅供本人临时浏览的结果，详情见来源分支。"
         elif definition is not None and model_data is not None:
             model_data = {key: value for key, value in model_data.items() if key != "actions"}
         text = _model_text(
-            execution, envelope.message, model_data, capability_id, allowed=self._allowed
+            execution, model_message, model_data, capability_id, allowed=self._allowed
         )
+        if (
+            current_request is not None and current_request.continuations is not None
+            and ref_binding is not None and execution.status == "completed"
+            and model_data is not None and mcp_paging_service(capability_id)
+        ):
+            coverage = mcp_page_coverage(model_data)
+            if coverage and coverage.has_more and coverage.page and coverage.page < 100000:
+                reference = await current_request.continuations.issue(
+                    current_request.login, current_request.session_id,
+                    SourceContinuation(
+                        capability_id=capability_id, version=capability.version,
+                        fingerprint=self._binding.fingerprint,
+                        arguments={**arguments, "page": coverage.page + 1},
+                    ),
+                    ref_binding,
+                )
+                if reference is not None:
+                    envelope = envelope.model_copy(update={
+                        "data": {**model_data, "source_page_reference": reference},
+                    })
         return _TaskOutcome(execution, raw_execution, verification, envelope, text)
 
     @staticmethod
     async def _issue_actions(
         request: ChatReadRequest, capability: CapabilitySpec, arguments: dict[str, Any],
-        view: SourceReadView, binding_version: str,
+        view: SourceReadView, binding_version: str, *, cursor: Any = None,
     ) -> None:
         store = request.continuations
         assert store is not None
         coverage = view.coverage
-        if (
-            coverage is not None and coverage.has_more and 0 < (coverage.page or 0) < 1000
-            and "page" in capability.input_schema["properties"] and not view.stale
-        ):
-            assert coverage.page is not None
+        properties = capability.input_schema["properties"]
+        next_input = None
+        if not view.stale and coverage is not None and coverage.has_more:
+            if (
+                isinstance(cursor, str) and "cursor" in properties
+                and cursor != arguments.get("cursor")
+            ):
+                next_input = {**arguments, "cursor": cursor}
+            elif type(cursor) is int and "after_version" in properties:
+                next_input = {**arguments, "after_version": cursor}
+            elif coverage.page is not None and 0 < coverage.page < 1000 and "page" in properties:
+                next_input = {**arguments, "page": coverage.page + 1}
+        if next_input is not None:
             continuation = SourceContinuation(
                 capability_id=capability.capability_id, version=capability.version,
-                arguments={**arguments, "page": coverage.page + 1},
+                arguments=next_input,
             )
             ref = await store.issue(
                 request.login, request.session_id, continuation, binding_version

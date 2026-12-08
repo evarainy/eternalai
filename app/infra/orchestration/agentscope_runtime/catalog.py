@@ -70,6 +70,7 @@ LOCAL_GROUP_BY_SOURCE = {
     "delivery": "delivery_query", "browser_runs": "browser_runs_query",
     "files": "files_query", "history": "history_query",
     "knowledge": "knowledge_query", "platform": "platform_entry",
+    "zulip": "zulip_query", "mcp_status": "mcp_status_query",
 }
 # Workflow capabilities only; a write tool never joins a read group.
 WRITE_GROUP_BY_TARGET: dict[str | None, str] = {
@@ -105,7 +106,9 @@ _GROUP_PURPOSES: dict[str, str] = {
     "menjin_query": "智能门禁门岗、期间进出人次、当前在内人数和车辆、人员进出记录。",
     "desk_query": "案头备忘录、常用应用与本人的绑定状态。",
     "work_query": "工作台事项的到期、超期、办理方式、交办情况、办结和周期。",
-    "emobile_query": "旧版消息系统当前应用通知的最新摘要。",
+    "emobile_query": "本人已连接的旧版消息会话、联系人群组、历史、通知和附件。",
+    "zulip_query": "本人可见的新版消息会话、话题、消息搜索和附件。",
+    "mcp_status_query": "本人业务 MCP 连接与受控操作状态。",
     "directory_query": "组织快照、交办候选人员部门及有权领导名册。",
     "identity_query": "本人单位、科室、资料和账户绑定状态。",
     "delivery_query": "本人送核进度、核实和可选接收人。",
@@ -151,6 +154,7 @@ def _rules_digest() -> str:
     canonical = canonical_json(
         {
             "map": {str(key) if key else "none": value for key, value in GROUP_BY_TARGET.items()},
+            "local_map": LOCAL_GROUP_BY_SOURCE,
             "write_map": {
                 str(key) if key else "none": value for key, value in WRITE_GROUP_BY_TARGET.items()
             },

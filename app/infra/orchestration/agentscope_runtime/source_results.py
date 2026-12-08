@@ -14,6 +14,8 @@ from app.chat_sources import (
     SourceCoverage,
     SourceReadView,
     SourceRetention,
+    mcp_page_coverage,
+    source_retention,
 )
 from app.infra.orchestration.agentscope_runtime.ledger import LedgerExecution, TurnLedger
 
@@ -44,6 +46,8 @@ _SOURCE_LABELS = {
     "desk": "案头",
     "work": "工作事项",
     "emobile": "E-Mobile",
+    "zulip": "Zulip",
+    "business_platform": "业务 MCP",
 }
 _SOURCE_TARGETS = {
     "oa.list_pending_workflows": "OA 待办事宜",
@@ -93,6 +97,25 @@ def _oa_view(item: LedgerExecution) -> SourceReadView:
     )
 
 
+def _mcp_view(item: LedgerExecution) -> SourceReadView:
+    data = item.envelope.data if item.execution.status == "completed" else None
+    reference = data.get("source_page_reference") if data is not None else None
+    if data is not None and reference is not None:
+        data = {key: value for key, value in data.items() if key != "source_page_reference"}
+    actions: list[SourceAction] = []
+    if isinstance(reference, str):
+        actions.append(SourceAction(kind="next_page", label="继续查询下一页", reference=reference))
+    if item.execution.error_code in {"identity_unbound", "identity_expired", "identity_revoked"}:
+        actions.append(SourceAction(
+            kind="open_source", label="打开业务连接入口", destination="mcp_connections",
+        ))
+    return SourceReadView(
+        summary=item.envelope.message, data=data, read_at=item.read_at,
+        coverage=mcp_page_coverage(data) if data is not None else None,
+        scope={"kind": "current_business_grant"}, actions=actions,
+    )
+
+
 def _branch(
     item: LedgerExecution,
     branch_id: str,
@@ -105,6 +128,8 @@ def _branch(
         and "summary" in item.envelope.data
     ):
         view = SourceReadView.model_validate(item.envelope.data)
+    elif source == "business_platform":
+        view = _mcp_view(item)
     else:
         view = _oa_view(item)
     error = view.error_code or item.execution.error_code
@@ -136,7 +161,7 @@ def _branch(
         data=view.data,
         coverage=view.coverage,
         actions=view.actions,
-        retention=definition.retention if definition is not None else "normal",
+        retention=source_retention(item.capability_id),
     )
 
 
@@ -151,6 +176,7 @@ def source_projection(
         for item in ledger.executions
         if item.branch_id is not None and item.capability_id in source_by_capability
     ]
+    branches.extend(ledger.blocked_read_branches)
     if not branches:
         return None
     # Preserve the old single OA binding/card contract. Single new sources use
@@ -158,6 +184,7 @@ def source_projection(
     if (
         len(branches) == 1
         and not ledger.compound_read
+        and branches[0].source == "oa"
         and branches[0].capability_id not in LOCAL_READS
         and len(ledger.executions) == 1
         and len(ledger.selected_sources) <= 1

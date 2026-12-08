@@ -20,6 +20,7 @@ from app.ports.response_envelope import ResponseEnvelope
 from app.ports.runtime import StagedWaiting
 
 if TYPE_CHECKING:
+    from app.chat_sources import SourceBranch
     from app.infra.orchestration.agentscope_read_tools import TaskClose
 
 ExecutionMode = Literal["attach", "own"]
@@ -231,11 +232,17 @@ class TurnLedger:
     read_sources: dict[str, str] = field(default_factory=dict)
     pure_read_groups: dict[str, str] = field(default_factory=dict)
     selected_sources: dict[str, None] = field(default_factory=dict)
+    blocked_read_branches: list[SourceBranch] = field(default_factory=list)
     read_call_order: dict[str, str] = field(default_factory=dict)
     read_branch_count: int = 0
     read_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     compound_read: bool = False
     parallel_reads: bool = False
+
+    def batch_read_source(self, name: str) -> str | None:
+        if self.business_tools.get(name) == "platform.action_entry":
+            return None
+        return self.read_sources.get(name)
 
     def branch_id(self, call_id: str) -> str:
         return self.read_call_order[call_id]

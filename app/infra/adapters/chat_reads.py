@@ -239,7 +239,6 @@ class DeskChatReadAdapter:
         memos: DeskMemoStorePort,
         work: ReadWork,
         applications: ReadPersonal,
-        notifications: ReadPersonal | None,
         additional: dict[str, AdditionalRead] | None = None,
     ) -> None:
         self._oa = oa
@@ -249,7 +248,6 @@ class DeskChatReadAdapter:
         self._memos = memos
         self._work = work
         self._applications = applications
-        self._notifications = notifications
         self._additional = dict(additional or {})
 
     async def execute(
@@ -332,8 +330,6 @@ class DeskChatReadAdapter:
             if operation == "list_applications":
                 return "ok", await self._applications(principal)
             return "ok", await self._memo_view(principal, arguments)
-        if source == "emobile" and self._notifications is not None:
-            return "ok", await self._notifications(principal)
         return "not_configured", None
 
     async def _oa_documents(

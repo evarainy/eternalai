@@ -82,6 +82,7 @@ class SourceContinuation(BaseModel):
     version: str
     arguments: dict[str, Any] = Field(repr=False)
     binding_version: str | None = Field(default=None, repr=False)
+    fingerprint: str | None = Field(default=None, repr=False)
 
 
 class SourceContinuationPort(Protocol):
@@ -619,6 +620,72 @@ PLATFORM_READS = (
 )
 
 
+_ZULIP_SCOPE = {
+    "channel_id": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    "topic": _TEXT,
+    "peer_ids": {
+        "type": "array", "minItems": 1, "maxItems": 20,
+        "items": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    },
+}
+_IM_CURSOR = {"type": "string", "pattern": r"^[0-9]{1,20}$"}
+_EMOBILE_TARGET = {
+    "target_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "is_group": {"type": "boolean"},
+    "cursor": _IM_CURSOR,
+}
+
+INTEGRATION_READS = (
+    _platform_read(
+        "zulip.conversations", "Zulip 本人会话和话题",
+        "列出本人近期可见会话，或列出指定频道当前话题。",
+        {"channel_id": _ZULIP_SCOPE["channel_id"], "limit": _LIMIT, "cursor": _IM_CURSOR},
+    ),
+    _platform_read(
+        "zulip.history", "Zulip 会话历史与搜索",
+        "在本人可见的指定频道话题或私聊参与者范围内读取或搜索消息。选一种范围。",
+        {**_ZULIP_SCOPE, "query": _TEXT, "cursor": _IM_CURSOR, "limit": _LIMIT},
+    ),
+    _platform_read(
+        "zulip.attachments", "Zulip 会话附件",
+        "查找指定频道话题或私聊本人可见的附件，打开前由原文件服务再次验证。",
+        {**_ZULIP_SCOPE, "query": _TEXT, "cursor": _IM_CURSOR, "limit": _LIMIT},
+    ),
+    _platform_read(
+        "emobile.conversations", "E-Mobile 本人会话", "读取已连接的本人可见会话。",
+        {"cursor": _IM_CURSOR},
+    ),
+    _platform_read(
+        "emobile.contacts", "E-Mobile 联系人与群", "按名称搜索本人可见的联系人及群。",
+        {"query": _TEXT}, required=("query",),
+    ),
+    _platform_read(
+        "emobile.history", "E-Mobile 会话历史和页内搜索",
+        "对已可见的指定会话读取一页，按需匹配页内正文。",
+        {**_EMOBILE_TARGET, "query": _TEXT}, required=("target_id", "is_group"),
+    ),
+    _platform_read(
+        "emobile.notification_history", "E-Mobile 通知历史与卡片",
+        "读取已可见的指定应用通知及原通知卡片。可按消息编号查看当前页内详情。",
+        {"target_id": _EMOBILE_TARGET["target_id"], "cursor": _IM_CURSOR, "message_id": _ID},
+        required=("target_id",),
+    ),
+    _platform_read(
+        "emobile.attachments", "E-Mobile 会话附件",
+        "在已可见的指定会话读取一页附件资料，由原文件服务验证后打开。",
+        _EMOBILE_TARGET, required=("target_id", "is_group"),
+    ),
+    _platform_read(
+        "mcp_status.connections", "业务 MCP 本人连接",
+        "查看本人连接状态和本环境实际装配的服务。",
+    ),
+    _platform_read(
+        "mcp_status.operations", "业务 MCP 本人操作记录",
+        "读取本人已授权的受控操作状态，或查看一个操作的原办理入口。",
+        {"operation_id": _ID},
+    ),
+)
+
 LOCAL_READS = {
     item.spec.capability_id: item
     for item in (
@@ -773,9 +840,11 @@ LOCAL_READS = {
             "读取旧版 IM 应用通知的最新摘要。",
             source="emobile",
             target=None,
+            properties={"cursor": _IM_CURSOR},
             retention="temporary",
         ),
         *PLATFORM_READS,
+        *INTEGRATION_READS,
     )
 }
 
@@ -788,3 +857,45 @@ COMPOSITE_READ_SOURCES = {
 
 def expected_desk_chat_capabilities() -> tuple[CapabilitySpec, ...]:
     return tuple(read.spec.model_copy(deep=True) for read in LOCAL_READS.values())
+
+
+def source_retention(capability_id: str) -> SourceRetention:
+    declaration = LOCAL_READS.get(capability_id)
+    if declaration is not None:
+        return declaration.retention
+    if (
+        capability_id.startswith("business.")
+        and not capability_id.endswith(".business_context_get")
+    ):
+        return "temporary"
+    return "normal"
+
+
+def mcp_paging_service(capability_id: str) -> str | None:
+    sections = capability_id.split(".")
+    if len(sections) == 3 and sections[0] == "business" and sections[2] in {
+        "person_find", "talk_tasks_list",
+    }:
+        return sections[1]
+    return None
+
+
+def mcp_page_coverage(data: dict[str, Any]) -> SourceCoverage | None:
+    def count(value: Any) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    page, size, total = (
+        count(data.get("page")), count(data.get("pageSize")), count(data.get("total")),
+    )
+    rows = data.get("items", data.get("tasks"))
+    returned = len(rows) if isinstance(rows, list) else None
+    more = data.get("hasMore")
+    basis = "source_has_more" if isinstance(more, bool) else None
+    if basis is None and total is not None and page and size:
+        more, basis = page * size < total, "source_total"
+    if page is None and returned is None and total is None:
+        return None
+    return SourceCoverage(
+        page=page, page_size=size, total=total, returned_count=returned,
+        has_more=more if isinstance(more, bool) else None, has_more_basis=basis,
+    )

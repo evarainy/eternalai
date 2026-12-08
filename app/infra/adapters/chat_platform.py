@@ -846,6 +846,9 @@ class PlatformChatReads:
         elif operation == "assign_work":
             await self.work.dispatch.list_dispatch_options(principal, kind="user", limit=1)
             destination = "work_dispatch"
+        elif operation == "send_message":
+            # The original inbox chooses the recipient and validates sending.
+            resource = None
         return SourceReadView(
             summary="请从对应页面办理，沿用该页面的权限、参数和确认规则。",
             data={"operation": operation},

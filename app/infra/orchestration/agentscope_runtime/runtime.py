@@ -46,6 +46,8 @@ from app.chat_sources import (
     ChatReadRequest,
     MultiSourceResult,
     chat_read_request,
+    mcp_paging_service,
+    source_retention,
 )
 from app.contracts.sdui.models import UserAction
 from app.infra.llm.agentscope_chat import (
@@ -1096,9 +1098,13 @@ class AgentScopeRuntime:
         await self._open_turn_task(turn)
         definition = LOCAL_READS.get(capability_id)
         capability = await self._deps.capability_registry.get(capability_id)
-        if (
-            definition is None or capability != definition.spec or capability is None
-            or capability.version != continuation.version
+        if capability is None or capability.version != continuation.version or (
+            capability != definition.spec if definition is not None else (
+                not mcp_paging_service(capability_id)
+                or capability.status != "active" or capability.type != "query"
+                or capability.target_system != "business_platform"
+                or capability_fingerprint(capability) != continuation.fingerprint
+            )
         ):
             return _Outcome(
                 "source_reference_stale",
@@ -1112,11 +1118,12 @@ class AgentScopeRuntime:
             return await self._catalog_invalid(turn, catalog)
         tool = catalog.tools[0]
         ledger.business_tools = {tool.name: capability_id}
-        ledger.read_sources = {tool.name: definition.source}
+        source = definition.source if definition is not None else "business_platform"
+        ledger.read_sources = {tool.name: source}
         ledger.admit_branch("continuation")
         ledger.turn_task_claimed = True
-        ledger.selected_sources[definition.source] = None
-        request.temporary = definition.retention == "temporary"
+        ledger.selected_sources[source] = None
+        request.temporary = source_retention(capability_id) == "temporary"
         executor = ToolExecutor(
             turn.scope, self._deps, ledger, tool.binding, tool.name, self._limits
         )
@@ -1132,7 +1139,7 @@ class AgentScopeRuntime:
         try:
             async with asyncio.timeout_at(turn.deadline):
                 await request.emit(
-                    "reading", branch_id="b1", source=definition.source, status="running"
+                    "reading", branch_id="b1", source=source, status="running"
                 )
                 await executor.run_claimed(state, "continuation", snapshot, continuation.arguments)
         except TimeoutError:
@@ -1143,7 +1150,7 @@ class AgentScopeRuntime:
             )
         item = ledger.executions[0] if ledger.executions else None
         await request.emit(
-            "settled", branch_id="b1", source=definition.source,
+            "settled", branch_id="b1", source=source,
             status=item.execution.status if item is not None else "failed",
         )
         outcome = self._summarize(turn, ledger, catalog, (capability,), None)
@@ -1466,25 +1473,26 @@ class AgentScopeRuntime:
             turn.user_skill is None or turn.user_skill.takeover is None
         )
         if request is not None:
-            ledger.read_sources = {
-                tool.name: COMPOSITE_READ_SOURCES[tool.capability_id]
-                for tool in catalog.tools
-                if tool.kind == "read" and tool.capability_id in COMPOSITE_READ_SOURCES
-            }
+            for tool in catalog.tools:
+                if tool.kind == "read" and tool.capability_id in COMPOSITE_READ_SOURCES:
+                    source = COMPOSITE_READ_SOURCES[tool.capability_id]
+                    ledger.read_sources[tool.name] = (
+                        "business_platform" if source == "mcp_status" else source
+                    )
+                elif (
+                    tool.kind in {"read", "authorization"}
+                    and tool.binding.target_system == "business_platform"
+                    and tool.binding.capability_type == "query"
+                ):
+                    ledger.read_sources[tool.name] = "business_platform"
         if ordinary:
             ledger.parallel_reads = True
             for group in catalog.groups:
-                if not all(
-                    tool.kind == "read" for tool in catalog.tools if tool.group == group.name
-                ):
-                    continue
-                sources = {
-                    ledger.read_sources[name]
-                    for name in group.tool_names
-                    if name in ledger.read_sources
-                }
+                sources = {ledger.batch_read_source(name) for name in group.tool_names}
                 if len(sources) == 1:
-                    ledger.pure_read_groups[group.name] = sources.pop()
+                    source = sources.pop()
+                    if source is not None:
+                        ledger.pure_read_groups[group.name] = source
         if ledger.authorization_tools:
             _RUNTIME_LOGGER.info(
                 "agentscope_catalog authorization_placeholders=%s turn=%s",
@@ -1659,7 +1667,10 @@ class AgentScopeRuntime:
         request = chat_read_request.get()
         sources = source_projection(
             ledger, temporary=request.temporary if request is not None else False,
-            source_by_capability=COMPOSITE_READ_SOURCES,
+            source_by_capability={
+                ledger.business_tools[name]: source for name, source in ledger.read_sources.items()
+                if name in ledger.business_tools
+            },
         )
         if isinstance(terminal, BrowserSettled):
             # The coordinator's card or admission, never model text (§3.5 C').
