@@ -102,7 +102,15 @@ class SourceContinuation(BaseModel):
 
 
 class SourceContinuationUnavailable(RuntimeError):
-    """The short-lived source index could not be read."""
+    """The short-lived source index or binding service is temporarily unavailable."""
+
+
+class SourceContinuationStale(RuntimeError):
+    """The issued reference is no longer available for this source and login."""
+
+
+class SourceActionUnavailable(RuntimeError):
+    """The current runtime could not prepare an otherwise valid source action."""
 
 
 class SourceContinuationPort(Protocol):
@@ -119,6 +127,13 @@ class SourceContinuationPort(Protocol):
     ) -> str | None: ...
 
     async def resolve(
+        self,
+        login: AuthenticatedSessionContext,
+        session_id: str,
+        reference: str,
+    ) -> SourceContinuation | None: ...
+
+    async def peek(
         self,
         login: AuthenticatedSessionContext,
         session_id: str,
@@ -252,6 +267,8 @@ class ChatReadRequest:
     invalidated: bool = False
     selected_memo: DeskMemoItem | None = field(default=None, repr=False)
     receipt_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
+    continuation_reference: str | None = field(default=None, repr=False)
+    consumed_continuation_reference: str | None = field(default=None, repr=False)
 
     async def issue_continuation(
         self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,

@@ -32,6 +32,17 @@ _INHERITED_COUNT = re.compile(r"^(?:多少|几)[个名位人辆条件项笔天�
 _SUFFIX = re.compile(r"^(?:请按|按|以|仅限|只限|截止|截至|不含|排除|从中|其中|格式|排序)")
 _FILLER = re.compile(r"^(?:您好|你好|请问|麻烦|帮我|请帮我|谢谢|麻烦你了)$")
 _FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "制度", "规范", "手册", "条款")
+_MATERIAL_SUBJECT = "|".join((*_FIXED_MATERIAL_TERMS, "文档", "资料"))
+_MATERIAL_SCOPE_LEAD = r"(?:请问|请)?(?:根据|依据|参照|参考|按照|按|基于)"
+_MATERIAL_SCOPE = re.compile(
+    rf"^{_MATERIAL_SCOPE_LEAD}\s*"
+    r"(?:(?:上述|以上|前述|之前|此前|刚才|上面|这份|这本|该份|该|有关|相关|已提供)的?)?"
+    rf"(?:{_MATERIAL_SUBJECT}|《[^》]+》)(?:里|中)?的?(?:规定|内容|说明|要求)?$"
+)
+_DOCUMENT_REQUEST = re.compile(
+    rf"(?:查阅|查看|查找|查一下|阅读)\s*[^，。；]{{0,12}}(?:{_MATERIAL_SUBJECT})|"
+    r"解读|解释|原文|出处|哪一条|(?:怎么|如何|怎样|哪些)规定"
+)
 
 # The U8 discovery and display terms correspond to distinct snapshot projections.
 _U8_BUDGET = "u8.get_budget"
@@ -90,24 +101,41 @@ def _budget_mentions(phrase: str, *, in_budget: bool) -> dict[str, int]:
     return mentions
 
 
-def references_fixed_material(phrase: str) -> bool:
-    reference = phrase.lstrip().startswith("按") or any(
-        cue in phrase for cue in ("根据", "依据", "参照", "原文", "出处", "这份", "查阅")
-    )
-    if reference and any(term in phrase for term in (*_FIXED_MATERIAL_TERMS, "文档", "资料")):
+def requests_fixed_material(phrase: str) -> bool:
+    """Recognize a document answer request from the user's own question."""
+    phrase = phrase.strip()
+    if _MATERIAL_SCOPE.fullmatch(phrase):
+        return False
+    named_material = any(term in phrase for term in _FIXED_MATERIAL_TERMS)
+    specific_material = named_material or re.search(
+        r"(?:这份|上述|之前|该份|固定|这本).{0,8}(?:文档|资料)", phrase,
+    ) is not None
+    if _DOCUMENT_REQUEST.search(phrase) and (
+        specific_material or re.match(
+            r"^(?:请)?(?:查阅|查看|查找|查一下|阅读).{0,8}(?:文档|资料)", phrase,
+        )
+    ):
         return True
-    return any(term in phrase for term in _FIXED_MATERIAL_TERMS) and any(
-        cue in phrase for cue in ("请问", "查", "解释", "怎么", "如何", "规定", "哪一条")
+    return (
+        named_material and phrase.startswith("请问")
+        and re.match(_MATERIAL_SCOPE_LEAD, phrase) is None
     )
 
 
 def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tuple[str, ...]:
     parts: list[str] = []
+    qualifiers: list[str] = []
     pieces = _BOUNDARY.split(message.strip())
     for index in range(0, len(pieces), 2):
         piece = pieces[index]
         if not piece or _FILLER.fullmatch(piece):
             continue
+        if _MATERIAL_SCOPE.fullmatch(piece):
+            qualifiers.append(piece)
+            continue
+        if qualifiers:
+            piece = "，".join((*qualifiers, piece))
+            qualifiers.clear()
         left = parts[-1] if parts else ""
         normalized = "".join(left.casefold().split())
         if (
@@ -223,7 +251,7 @@ class ReadTargetPlan:
             budget_targets=_budget_targets(parts[:MAX_READ_TARGETS]) if budget_discovered else {},
             document_parts=frozenset(
                 part for part, phrase in enumerate(parts[:MAX_READ_TARGETS], 1)
-                if references_fixed_material(phrase)
+                if requests_fixed_material(phrase)
             ),
             pending_targets=(
                 _pending_targets(parts[:MAX_READ_TARGETS]) if pending_discovered else {}
@@ -262,6 +290,13 @@ class ReadTargetPlan:
             target
             for part, phrase in enumerate(self.parts, 1)
             for target in self._targets_for_part(part, phrase)
+        )
+
+    def is_material_read(self, read_capabilities: set[str]) -> bool:
+        """Restrict actions only when every original goal is a document or known read."""
+        return bool(self.document_parts) and not self.overflow and all(
+            target.part in self.document_parts or target.capability_id in read_capabilities
+            for target in self.ordered()
         )
 
     def budget_overrun_for(self, arguments: Mapping[str, Any]) -> BudgetOverrunScope | None:

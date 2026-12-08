@@ -9,7 +9,12 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import unquote, urlencode, urlsplit
 
-from app.chat_sources import SourceAction, SourceCoverage, SourceReadView
+from app.chat_sources import (
+    SourceAction,
+    SourceContinuationUnavailable,
+    SourceCoverage,
+    SourceReadView,
+)
 from app.emobile import EMobileService
 from app.im_client import IMClientService
 from app.infra.adapters.chat_reads import AdditionalRead, SourceReadUnavailable
@@ -167,8 +172,12 @@ class CommunicationChatReads:
                 epoch, generation = state.get("bindingEpoch"), state.get("generation")
                 if isinstance(epoch, str) and isinstance(generation, str):
                     return f"{epoch}:{generation}"
-        except (IMClientError, SourceReadUnavailable):
-            return None
+        except IMClientError as error:
+            if error.http_status >= 500:
+                raise SourceContinuationUnavailable from None
+        except SourceReadUnavailable as error:
+            if error.status in {"upstream_error", "timeout"}:
+                raise SourceContinuationUnavailable from None
         return None
 
     async def _zulip(

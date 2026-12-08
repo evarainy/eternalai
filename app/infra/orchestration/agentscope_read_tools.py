@@ -34,6 +34,7 @@ from app.chat_sources import (
     ChatReadRequest,
     SourceAction,
     SourceContinuation,
+    SourceContinuationUnavailable,
     SourceReadView,
     chat_read_request,
     mcp_page_coverage,
@@ -888,13 +889,21 @@ class ToolExecutor:
             )
         ref_binding = None
         continuation = current_request.continuation if current_request is not None else None
-        if (
+        if (continuation is not None and current_request is not None
+                and current_request.consumed_continuation_reference is not None):
+            # Claiming a reference already rechecked the live binding just before this read.
+            ref_binding = continuation.binding_version
+        elif (
             current_request is not None and current_request.continuations is not None
             and (capability_id in LOCAL_READS or mcp_paging_service(capability_id))
         ):
-            ref_binding = await current_request.continuations.binding_version(
-                current_request.login, capability_id,
-            )
+            try:
+                ref_binding = await current_request.continuations.binding_version(
+                    current_request.login, capability_id,
+                )
+            except SourceContinuationUnavailable:
+                # The source gateway still authorizes the current read. No pager is issued.
+                pass
         if continuation is not None and continuation.binding_version != ref_binding:
             return self._failed_outcome(
                 task_id, trace_id, response_id, "capability_candidate_stale",
@@ -929,14 +938,21 @@ class ToolExecutor:
         if (
             ref_binding is not None and current_request is not None
             and current_request.continuations is not None
-            and await current_request.continuations.binding_version(
-                current_request.login, capability_id,
-            ) != ref_binding
         ):
-            return self._failed_outcome(
-                task_id, trace_id, response_id, "capability_candidate_stale",
-                "来源绑定已改变，请重新查询。",
-            )
+            try:
+                live_binding = await current_request.continuations.binding_version(
+                    current_request.login, capability_id,
+                )
+            except SourceContinuationUnavailable:
+                return self._failed_outcome(
+                    task_id, trace_id, response_id, "adapter_error",
+                    "暂时无法复验来源绑定，请稍后重试。",
+                )
+            if live_binding != ref_binding:
+                return self._failed_outcome(
+                    task_id, trace_id, response_id, "capability_candidate_stale",
+                    "来源绑定已改变，请重新查询。",
+                )
         response_id, execution, confirmation = await self._stage_card(
             task_id, trace_id, response_id, capability, arguments, execution, manifest,
             snapshot, projection,

@@ -16,24 +16,29 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import ValidationError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.chat_sources import (
     LOCAL_READS,
     SourceContinuation,
     SourceContinuationUnavailable,
     mcp_paging_service,
-    source_retention,
 )
 from app.ports.auth import AuthenticatedSessionContext, Principal
 
 _LOG = logging.getLogger("uvicorn.error.chat_sources")
 _TTL_SECONDS = 300
+_PEEK = """
+if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return false end
+return redis.call('GET', KEYS[2])
+"""
 _CLAIM = """
 if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return false end
 local value = redis.call('GET', KEYS[2])
+if not value or value ~= ARGV[2] then return false end
 redis.call('ZREM', KEYS[1], ARGV[1])
-if value then redis.call('DEL', KEYS[2]) end
-return value
+redis.call('DEL', KEYS[2])
+return true
 """
 
 
@@ -45,6 +50,7 @@ class ChatContinuationStore:
         version_for: Callable[[Principal, str], Awaitable[str | None]],
     ) -> None:
         self._redis = redis
+        self._claim_active = redis.register_script(_CLAIM)
         key = hmac.digest(encryption_key, b"eternalai-chat-read-continuation-v1", "sha256")
         self._cipher = AESGCM(key)
         self._version_for = version_for
@@ -73,10 +79,14 @@ class ChatContinuationStore:
         capability_id: str,
     ) -> str | None:
         definition = LOCAL_READS.get(capability_id)
-        if definition is not None:
-            return await self._version_for(login.principal, definition.source)
-        if service := mcp_paging_service(capability_id):
-            return await self._version_for(login.principal, f"business_platform:{service}")
+        try:
+            if definition is not None:
+                return await self._version_for(login.principal, definition.source)
+            if service := mcp_paging_service(capability_id):
+                return await self._version_for(login.principal, f"business_platform:{service}")
+        except (RedisError, SQLAlchemyError, OSError, TimeoutError):
+            _LOG.warning("chat_read_reference stage=binding status=unavailable")
+            raise SourceContinuationUnavailable from None
         return None
 
     async def issue(
@@ -86,7 +96,10 @@ class ChatContinuationStore:
         continuation: SourceContinuation,
         binding_version: str,
     ) -> str | None:
-        if await self.binding_version(login, continuation.capability_id) != binding_version:
+        try:
+            if await self.binding_version(login, continuation.capability_id) != binding_version:
+                return None
+        except SourceContinuationUnavailable:
             return None
         ref = secrets.token_urlsafe(24)
         key = self._key(login, session_id, ref)
@@ -132,8 +145,7 @@ class ChatContinuationStore:
                 ref = raw.decode("ascii")
                 key = self._key(login, session_id, ref)
                 continuation = await self._decode(login, key, await self._redis.get(key))
-                if (continuation is not None and continuation.action_kind == "next_page"
-                        and source_retention(continuation.capability_id) == "temporary"):
+                if continuation is not None and continuation.action_kind == "next_page":
                     found.append(ref)
                     if len(found) == 2:
                         break
@@ -149,14 +161,40 @@ class ChatContinuationStore:
         reference: str,
     ) -> SourceContinuation | None:
         key = self._key(login, session_id, reference)
+        encrypted = await self._read_active(login, session_id, reference, key)
+        if encrypted is None:
+            return None
+        continuation = await self._decode(login, key, encrypted)
+        if continuation is None:
+            return None
         try:
-            encrypted = await cast(Awaitable[Any], self._redis.eval(
-                _CLAIM, 2, self._index(login, session_id), key, reference,
-            ))
+            claimed = await self._claim_active(
+                keys=(self._index(login, session_id), key), args=(reference, encrypted),
+            )
         except RedisError:
             _LOG.warning("chat_read_reference stage=claim status=unavailable")
-            return None
-        return await self._decode(login, key, encrypted)
+            raise SourceContinuationUnavailable from None
+        return continuation if claimed else None
+
+    async def peek(
+        self, login: AuthenticatedSessionContext, session_id: str, reference: str,
+    ) -> SourceContinuation | None:
+        key = self._key(login, session_id, reference)
+        return await self._decode(
+            login, key, await self._read_active(login, session_id, reference, key),
+        )
+
+    async def _read_active(
+        self, login: AuthenticatedSessionContext, session_id: str, reference: str, key: str,
+    ) -> bytes | None:
+        try:
+            encrypted = await cast(Awaitable[Any], self._redis.eval(
+                _PEEK, 2, self._index(login, session_id), key, reference,
+            ))
+        except RedisError:
+            _LOG.warning("chat_read_reference stage=read status=unavailable")
+            raise SourceContinuationUnavailable from None
+        return encrypted if isinstance(encrypted, bytes) else None
 
     async def _decode(
         self, login: AuthenticatedSessionContext, key: str, encrypted: object,

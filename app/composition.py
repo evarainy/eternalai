@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
-from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.admin.actions import (
@@ -1612,7 +1611,7 @@ def build_production_components(
                 return "owner-scoped"
             if source == "menjin" and settings.menjin is not None:
                 return f"pilot:{tenant}"
-        except (CredentialStoreError, SystemEntryError, RedisError, InvalidTag, ValueError):
+        except (CredentialStoreError, SystemEntryError, InvalidTag, ValueError):
             return None
         return None
 

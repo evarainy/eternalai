@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from app.infra.orchestration.agentscope_read_tools import ReadToolScope, TaskClose
 from app.infra.orchestration.agentscope_runtime.read_goals import (
     original_read_parts,
-    references_fixed_material,
+    requests_fixed_material,
 )
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.ports.capability_gateway import ExecutionResult
@@ -57,9 +57,10 @@ def document_question(
     ):
         return None
     question = text[len(_DOCUMENT_PREFIX) :].lstrip(_QUESTION_LEAD)
-    if len(original_read_parts(question)) != 1:
+    parts = original_read_parts(question)
+    if len(parts) != 1:
         return None
-    if explicit_material_required and not references_fixed_material(text):
+    if explicit_material_required and not requests_fixed_material(f"{_DOCUMENT_PREFIX}{parts[0]}"):
         return None
     return question
 

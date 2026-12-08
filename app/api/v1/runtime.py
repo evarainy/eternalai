@@ -24,8 +24,10 @@ from app.chat_sources import (
     ChatRequestProgressPort,
     DeskChatContext,
     MultiSourceResult,
+    SourceActionUnavailable,
     SourceClarification,
     SourceContinuationPort,
+    SourceContinuationStale,
     SourceContinuationUnavailable,
     chat_read_request,
     history_projection,
@@ -572,7 +574,6 @@ def make_router(
                 read_scope.selected_memo = selected
                 read_scope.temporary = True
             action_ref = body.source_action_ref
-            consumed_ref = None
             page_notice = None
             text_page = (
                 ordinary_web and action_ref is None and not body.attachment_ids
@@ -594,17 +595,7 @@ def make_router(
                     raise HTTPException(503, {"code": "source_reference_unavailable"})
                 if not await read_scope.active():
                     raise HTTPException(401, {"code": "chat_session_invalid"})
-                if progress is not None:
-                    await progress.start()
-                read_scope.continuation = await chat_continuations.resolve(
-                    read_scope.login, session_id, action_ref,
-                )
-                if read_scope.continuation is None:
-                    if progress is not None:
-                        await progress.finish()
-                        await progress.emit("finished", status="failed")
-                    raise HTTPException(409, {"code": "source_reference_stale"})
-                consumed_ref = action_ref
+                read_scope.continuation_reference = action_ref
             if body.source_refs:
                 if im_context is None:
                     raise IMContextError("im_not_enabled", 503)
@@ -625,6 +616,7 @@ def make_router(
                 )
             if read_scope is not None and not await read_scope.active():
                 raise HTTPException(401, {"code": "chat_session_invalid"})
+            consumed_ref = read_scope.consumed_continuation_reference if read_scope else None
             progress_state = None
             if progress is not None:
                 progress_state = await progress.finish()
@@ -670,8 +662,21 @@ def make_router(
             return result
         except ChatReadRequestConflict:
             raise HTTPException(409, {"code": "chat_progress_id_already_used"}) from None
-        except SourceContinuationUnavailable:
-            raise HTTPException(503, {"code": "source_reference_unavailable"}) from None
+        except (
+            SourceContinuationStale, SourceContinuationUnavailable, SourceActionUnavailable,
+        ) as error:
+            if progress is not None:
+                await progress.finish()
+                await progress.emit("finished", status="failed")
+            if isinstance(error, SourceContinuationStale):
+                raise HTTPException(
+                    409, {"code": "source_reference_stale"}, headers=_PRIVATE_HEADERS,
+                ) from None
+            code = (
+                "source_action_unavailable" if isinstance(error, SourceActionUnavailable)
+                else "source_reference_unavailable"
+            )
+            raise HTTPException(503, {"code": code}, headers=_PRIVATE_HEADERS) from None
         except IMContextError as error:
             detail = {"code": error.code}
             if error.code == "user_skill_ref_not_allowed":

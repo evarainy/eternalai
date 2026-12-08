@@ -242,11 +242,16 @@ class PostgreSQLConversationHistory:
         async with self._transaction() as session:
             rows = await session.execute(
                 text(
-                    "SELECT role, text FROM chat_messages m "
+                    "SELECT m.role, CASE WHEN m.role = 'assistant' "
+                    "AND m.envelope->'data'->>'kind' = 'fixed_document_qa' "
+                    "THEN :document_notice ELSE m.text END AS text FROM chat_messages m "
                     "JOIN chat_conversations c ON c.id = m.conversation_id "
                     "WHERE " + _SESSION + " AND " + _LIVE + " ORDER BY m.seq DESC LIMIT :limit"
                 ),
-                {**_session_params(owner, session_id), "limit": limit * 2},
+                {
+                    **_session_params(owner, session_id), "limit": limit * 2,
+                    "document_notice": "此前已回答固定资料问题。资料正文可在对话记录中查看。",
+                },
             )
             return [(row.role, row.text) for row in reversed(rows.all())]
 
