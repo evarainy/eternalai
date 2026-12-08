@@ -9,7 +9,13 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import Any, cast
 
-from app.chat_sources import ZHYW_METRIC_LABELS, SourceAction, SourceCoverage, SourceReadView
+from app.chat_sources import (
+    U8_BUDGET_VIEW_FIELDS,
+    ZHYW_METRIC_LABELS,
+    SourceAction,
+    SourceCoverage,
+    SourceReadView,
+)
 from app.ports.adapter import AdapterResult
 from app.ports.auth import Principal
 from app.ports.desk import (
@@ -187,11 +193,11 @@ def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceRea
     view = arguments.get("view", "summary")
     data: dict[str, Any] = {"fiscal_year": snapshot.fiscal_year, "schemes": snapshot.schemes}
     if view in {"summary", "all"}:
-        data["summary"] = snapshot.summary.model_dump()
+        data[U8_BUDGET_VIEW_FIELDS["summary"]] = snapshot.summary.model_dump()
     if view in {"months", "all"}:
-        data["months"] = [row.model_dump() for row in snapshot.months]
+        data[U8_BUDGET_VIEW_FIELDS["months"]] = [row.model_dump() for row in snapshot.months]
     if view in {"total", "rows", "all"}:
-        data["total_row"] = snapshot.total_row.model_dump()
+        data[U8_BUDGET_VIEW_FIELDS["total"]] = snapshot.total_row.model_dump()
     coverage = None
     summary = f"本账套 {snapshot.fiscal_year} 年预算执行率 {snapshot.summary.exec_rate:g}%"
     if view in {"rows", "all"}:
@@ -203,7 +209,7 @@ def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceRea
             rows.sort(key=lambda row: getattr(row, order_by), reverse=descending)
         page, size = arguments.get("page", 1), arguments.get("page_size", 20)
         page_rows = rows[(page - 1) * size : page * size]
-        data["items"] = [row.model_dump() for row in page_rows]
+        data[U8_BUDGET_VIEW_FIELDS["rows"]] = [row.model_dump() for row in page_rows]
         data["order_by"] = order_by
         data["descending"] = descending if order_by is not None else None
         coverage = _coverage(

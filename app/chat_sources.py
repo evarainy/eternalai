@@ -22,6 +22,13 @@ from app.ports.desk import ZhywMetricKey
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
 from app.ports.response_projection_contract import canonical_schema_digest
 
+U8_BUDGET_VIEW_FIELDS = {
+    "summary": "summary",
+    "months": "months",
+    "rows": "items",
+    "total": "total_row",
+}
+
 SourceRetention = Literal["normal", "temporary"]
 SourceBranchStatus = Literal[
     "completed", "stale", "blocked", "failed", "timeout", "cancelled", "not_run"

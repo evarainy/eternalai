@@ -7,6 +7,7 @@ from typing import Any
 
 from app.chat_sources import (
     LOCAL_READS,
+    U8_BUDGET_VIEW_FIELDS,
     MultiSourceResult,
     SourceAction,
     SourceBranch,
@@ -27,6 +28,9 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
 from app.infra.orchestration.agentscope_runtime.read_goals import ReadTarget, read_argument_digests
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
 
+_BUDGET_VIEW_DIGESTS = read_argument_digests({
+    view: view for view in (*U8_BUDGET_VIEW_FIELDS, "all")
+})
 _ACTIONS = {
     "identity_unbound": SourceAction(kind="bind_oa", label="去绑定 OA"),
     "identity_revoked": SourceAction(kind="bind_oa", label="查看 OA 绑定"),
@@ -176,7 +180,8 @@ def _branch(
 
 
 def _target_branch(
-    goal: ReadTarget, branch_id: str, source_by_capability: Mapping[str, str], *, needs_input: bool,
+    goal: ReadTarget, branch_id: str, source_by_capability: Mapping[str, str], *,
+    needs_input: bool, attempted: SourceBranch | None = None,
 ) -> SourceBranch:
     definition = LOCAL_READS.get(goal.capability_id or "")
     source = source_by_capability.get(goal.capability_id or "", "unknown")
@@ -184,7 +189,7 @@ def _target_branch(
         definition.spec.name if definition is not None else
         _SOURCE_TARGETS.get(goal.capability_id or "", f"问题第 {goal.part} 项")
     )
-    return SourceBranch(
+    branch = SourceBranch(
         id=branch_id, target=label, source=source,
         capability_id=goal.capability_id,
         capability_version=definition.spec.version if definition is not None else None,
@@ -197,29 +202,68 @@ def _target_branch(
             source_retention(goal.capability_id) if goal.capability_id is not None else "temporary"
         ),
     )
+    if attempted is not None and not needs_input:
+        branch.status = "failed"
+        branch.error_code = "adapter_payload_invalid"
+        branch.summary = "已读取本账套，但未返回该投影可核对的数据"
+        branch.scope = attempted.scope
+        branch.observed_at = attempted.observed_at
+        branch.read_at = attempted.read_at
+    return branch
+
+
+def _budget_projection_target(branch: SourceBranch, target: ReadTarget) -> bool:
+    return (
+        target.capability_id == "u8.get_budget"
+        and branch.capability_id == target.capability_id
+        and branch.status in {"completed", "stale"}
+        and any(key == "view" for key, _ in target.filters)
+    )
+
+
+def _budget_views_returned(branch: SourceBranch) -> set[str]:
+    if branch.data is None:
+        return set()
+    returned: set[str] = set()
+    for view, field in U8_BUDGET_VIEW_FIELDS.items():
+        value = branch.data.get(field)
+        if view in {"summary", "total"}:
+            if isinstance(value, dict) and value:
+                returned.add(view)
+        elif isinstance(value, list) and all(isinstance(row, dict) and row for row in value):
+            count = branch.coverage.returned_count if view == "rows" and branch.coverage else None
+            if count is None or count == len(value):
+                returned.add(view)
+    if len(returned) == len(U8_BUDGET_VIEW_FIELDS):
+        returned.add("all")
+    return returned
 
 
 def _budget_projection_matches(
-    branch: SourceBranch, target: ReadTarget, arguments: Mapping[str, str],
+    branch: SourceBranch, target: ReadTarget, arguments: Mapping[str, str], *,
+    attempted: bool = False,
 ) -> bool:
-    if (
-        target.capability_id != "u8.get_budget" or branch.capability_id != target.capability_id
-        or branch.status not in {"completed", "stale"} or branch.data is None
-        or not any(key == "view" for key, _ in target.filters)
-    ):
+    if not _budget_projection_target(branch, target):
         return False
-    data = branch.data
     verified = dict(arguments)
-    if "fiscal_year" in data:
-        verified.update(read_argument_digests({"fiscal_year": data["fiscal_year"]}))
-    for view, field in (
-        ("summary", "summary"), ("months", "months"), ("rows", "rows"), ("total", "total_row"),
-    ):
-        if field in data and target.matches(
-            branch.capability_id, {**verified, **read_argument_digests({"view": view})},
-        ):
-            return True
-    return False
+    if attempted:
+        invoked = next((
+            view for view, digest in _BUDGET_VIEW_DIGESTS.items()
+            if digest == arguments.get("view", _BUDGET_VIEW_DIGESTS["summary"])
+        ), "")
+        views = set(_BUDGET_VIEW_DIGESTS) if invoked == "all" else {invoked}
+        if invoked == "rows":
+            views.add("total")
+    else:
+        views = _budget_views_returned(branch)
+    if not attempted or "fiscal_year" not in verified:
+        # A returned projection needs the observed year, even when the call specified it.
+        fiscal_year = (branch.data or {}).get("fiscal_year")
+        verified.update(read_argument_digests({"fiscal_year": fiscal_year}))
+    return any(
+        target.matches("u8.get_budget", {**verified, "view": _BUDGET_VIEW_DIGESTS[view]})
+        for view in views if view in _BUDGET_VIEW_DIGESTS
+    )
 
 
 def _goal_branches(
@@ -248,9 +292,11 @@ def _goal_branches(
     next_id = ledger.read_branch_count + 1
     for goal in goals:
         matching = next(
-            (branch for branch in remaining if goal.matches(
-                branch.capability_id or "", payload_by_branch.get(branch.id, {}),
-            )),
+            (
+                branch for branch in remaining
+                if not _budget_projection_target(branch, goal)
+                and goal.matches(branch.capability_id or "", payload_by_branch.get(branch.id, {}))
+            ),
             None,
         )
         if matching is None:
@@ -268,8 +314,16 @@ def _goal_branches(
             matching = remaining[0]
         needs_input = isinstance(terminal, Clarify) and terminal.part == goal.part
         if matching is None:
+            attempt = next((
+                branch for branch in actual if _budget_projection_matches(
+                    branch, goal, payload_by_branch.get(branch.id, {}), attempted=True,
+                )
+            ), None)
+            if attempt is not None and attempt in remaining and not _budget_views_returned(attempt):
+                remaining.remove(attempt)
             matching = _target_branch(
-                goal, f"b{next_id}", source_by_capability, needs_input=needs_input,
+                goal, f"b{next_id}", source_by_capability,
+                needs_input=needs_input, attempted=attempt,
             )
             next_id += 1
         elif matching in remaining:

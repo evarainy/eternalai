@@ -16,9 +16,18 @@ MAX_READ_TARGETS = 12
 # Clause and list boundaries apply across all domains. Bindings come from the
 # current discovery catalog, not from a list of business words in this parser.
 _BOUNDARY = re.compile(
-    r"\s*(?:[，,、；;。！？!?\r\n]+|以及|还有|并且|同时(?=查|看|列)|"
-    r"然后|接着|另外|顺便|再(?=查|看|列|问)|和|与)\s*"
+    r"(\s*(?:[，,、；;。！？!?\r\n]+|以及|还有|并且|同时(?=查|看|列)|"
+    r"然后|接着|另外|顺便|再(?=查|看|列|问)|和|与)\s*)"
 )
+_MORE_PREDICATE = re.compile(
+    r"^(?:多少|几(?:[个名位人辆条件项笔天次份张本家元]|$)|哪些|没有|是否|能否)|[吗么]$"
+)
+_INDEPENDENT_QUESTION = re.compile(
+    r"多少|几[个名位人辆条件项笔天次份张本家元]|哪[个些位种条项]|"
+    r"什么|是否|能否|有没有|如何|怎么样|[吗么]$|"
+    r"^(?:请|帮我)?(?:查|看|列|统计).*(?:总览|汇总|明细|列表|名单|趋势|排行|详情|进度|待办|待阅)$"
+)
+_INHERITED_COUNT = re.compile(r"^(?:多少|几)[个名位人辆条件项笔天次份张本家元]?[了呢吗么]?$")
 _SUFFIX = re.compile(r"^(?:请按|按|以|仅限|只限|截止|截至|不含|排除|从中|其中|格式|排序)")
 _FILLER = re.compile(r"^(?:您好|你好|请问|麻烦|帮我|请帮我|谢谢|麻烦你了)$")
 
@@ -29,10 +38,20 @@ def _digest(value: Any) -> str:
 
 def _original_parts(message: str) -> tuple[str, ...]:
     parts: list[str] = []
-    for piece in _BOUNDARY.split(message.strip()):
+    pieces = _BOUNDARY.split(message.strip())
+    for index in range(0, len(pieces), 2):
+        piece = pieces[index]
         if not piece or _FILLER.fullmatch(piece):
             continue
-        if parts and _SUFFIX.match(piece):
+        # A quantity/state question can use “还有” as part of its predicate.
+        # A previous question or an explicit list boundary keeps a separate goal.
+        if (
+            parts and index >= 2 and pieces[index - 1].strip() == "还有"
+            and pieces[index - 2] and _MORE_PREDICATE.search(piece)
+            and (_INHERITED_COUNT.fullmatch(piece) or not _INDEPENDENT_QUESTION.search(parts[-1]))
+        ):
+            parts[-1] += pieces[index - 1] + piece
+        elif parts and _SUFFIX.match(piece):
             parts[-1] = f"{parts[-1]}，{piece}"
         else:
             parts.append(piece)
