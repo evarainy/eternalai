@@ -198,6 +198,12 @@ def _continues_read_view(current: str, fragment: str) -> bool:
     return False
 
 
+def _has_read_reference(fragment: str, read_labels: tuple[str, ...]) -> bool:
+    return _budget_context(fragment) or requests_fixed_material(fragment) or any(
+        label in _normalized(fragment) for label in read_labels
+    )
+
+
 def _continues_aggregate_view(
     current: str, fragment: str, reads: frozenset[str], read_labels: tuple[str, ...],
 ) -> bool:
@@ -214,11 +220,9 @@ def _continues_aggregate_view(
     if zhyw or gate in (GATE_STATS, GATE_CURRENT) and gate in reads:
         if value.removesuffix("展示") in _SNAPSHOT_PROJECTION_FIELDS:
             return True
-    if _budget_context(fragment) or requests_fixed_material(fragment) or any(
-        label in _normalized(fragment) for label in read_labels
-    ):
-        return False
-    return continues_gate_aggregate(current, fragment, reads)
+    return not _has_read_reference(fragment, read_labels) and continues_gate_aggregate(
+        current, fragment, reads,
+    )
 
 
 def _budget_context(phrase: str) -> bool:
@@ -309,7 +313,16 @@ def original_read_parts(
         left = parts[-1] if parts else ""
         normalized = "".join(left.casefold().split())
         separator = pieces[index - 1].strip() if index else ""
-        if (
+        if parts and read_capabilities and separator in _VIEW_CONTINUATIONS and (
+            _continues_aggregate_view(left, piece, read_capabilities, read_labels)
+        ):
+            parts[-1] = f"{left} {piece}"
+        elif parts and _has_read_reference(piece, read_labels) and _zhyw_summary_metrics(
+            left, named_overview=_ZHYW_SUMMARY in read_capabilities,
+        ):
+            # A named read takes precedence over the preceding view's loose continuations.
+            parts.append(piece)
+        elif (
             parts and separator == "还有"
             and pieces[index - 2] and _MORE_PREDICATE.search(piece)
             and (
@@ -324,10 +337,6 @@ def original_read_parts(
         ):
             # E.g. a location followed by its own quantity/state predicate.
             parts[-1] += pieces[index - 1] + piece
-        elif parts and read_capabilities and separator in _VIEW_CONTINUATIONS and (
-            _continues_aggregate_view(left, piece, read_capabilities, read_labels)
-        ):
-            parts[-1] = f"{left} {piece}"
         elif parts and (
             _continues_read_view(left, piece) or _SUFFIX.match(piece) and not (
                 requests_fixed_material(left) and re.match(_MATERIAL_REFERENCE, piece)

@@ -19,6 +19,7 @@ _ALL_GATE_LABELS = r"所有门岗|全部门岗|全门岗|全狱(?:汇总|合计)
 _ALL_GATES = re.compile(_ALL_GATE_LABELS)
 _GATE_DENIAL = r"(?:不(?:要|用|必|是|查)|请勿|别|排除)"
 _DENIED_ALL = re.compile(rf"{_GATE_DENIAL}.{{0,12}}(?:{_ALL_GATE_LABELS})")
+_GATE_EXCLUSION = re.compile(rf"{_GATE_DENIAL}|不含")
 _ACCESS = re.compile(r"(?:进出|出入)(?:门|岗)?(?:核验)?记录|过(?:门|岗)记录|门禁(?:核验)?记录")
 _ACCESS_COMMAND = re.compile(
     rf"(?:(?:请|帮我|查阅|查询|查一下|查看|查|看)\s*)*(?:{_ACCESS.pattern})"
@@ -136,6 +137,14 @@ def _named_gate(phrase: str) -> str | None:
         return quoted[1]
     match = _NAME.match(_LEAD.sub("", phrase.strip()))
     return match[1].strip() if match else None
+
+
+def _excludes_gate(phrase: str) -> bool:
+    for match in _GATE_EXCLUSION.finditer(phrase):
+        operand = phrase[match.end():].lstrip(" ：:")
+        if _GATE_ID.match(operand) or _named_gate(operand) is not None:
+            return True
+    return False
 
 
 def _access_person(remaining: str) -> str | None:
@@ -273,7 +282,7 @@ def gate_goals(
     else:
         gate_name, name, ambiguous = _named_gate(_ALL_GATES.sub("", phrase)), None, False
     all_gates = _ALL_GATES.search(phrase) is not None
-    if all_gates and (gate_id or gate_name):
+    if all_gates and (gate_id or gate_name or _excludes_gate(phrase)):
         return (MenjinGoal(capability_id, unsupported=True),)
     if gate_id is None and gate_name is None and not all_gates and card is not None:
         gate_id = card.gate_id
