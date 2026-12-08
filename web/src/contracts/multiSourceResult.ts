@@ -1,0 +1,315 @@
+export type SourceRetention = 'normal' | 'temporary';
+
+export type SourceCompletion = 'complete' | 'partial' | 'none';
+
+export type SourceBranchStatus =
+  | 'completed'
+  | 'stale'
+  | 'blocked'
+  | 'failed'
+  | 'timeout'
+  | 'cancelled'
+  | 'not_run';
+
+export type SourceActionKind =
+  | 'u8_verify'
+  | 'bind_oa'
+  | 'bind_zhyw'
+  | 'bind_u8'
+  | 'connect_emobile'
+  | 'clarify_scope'
+  | 'next_page';
+
+export interface SourceActionView {
+  readonly kind: SourceActionKind;
+  readonly label: string;
+  readonly reference: string | null;
+}
+
+export interface SourceCoverageView {
+  readonly page: number | null;
+  readonly pageSize: number | null;
+  readonly total: number | null;
+  readonly rawCount: number | null;
+  readonly distinctCount: number | null;
+  readonly returnedCount: number | null;
+  readonly hasMore: boolean | null;
+  readonly hasMoreBasis: string | null;
+  readonly truncated: boolean;
+}
+
+export interface SourceBranchView {
+  readonly id: string;
+  readonly target: string;
+  readonly source: string;
+  readonly capabilityId: string | null;
+  readonly capabilityVersion: string | null;
+  readonly status: SourceBranchStatus;
+  readonly errorCode: string | null;
+  readonly summary: string;
+  readonly scope: Record<string, unknown>;
+  readonly observedAt: string | null;
+  readonly readAt: string | null;
+  readonly data: Record<string, unknown> | null;
+  readonly coverage: SourceCoverageView | null;
+  readonly actions: readonly SourceActionView[];
+  readonly retention: SourceRetention;
+}
+
+export interface MultiSourceResultView {
+  readonly kind: 'multi_source_result';
+  readonly version: 1;
+  readonly completion: SourceCompletion;
+  readonly retention: SourceRetention;
+  readonly branches: readonly SourceBranchView[];
+  readonly hasConfirmationData: boolean;
+}
+
+export const SOURCE_ACTION_REF_PATTERN = /^[A-Za-z0-9_-]{32}$/;
+
+const COMPLETIONS = new Set<SourceCompletion>(['complete', 'partial', 'none']);
+const RETENTIONS = new Set<SourceRetention>(['normal', 'temporary']);
+const BRANCH_STATUSES = new Set<SourceBranchStatus>([
+  'completed',
+  'stale',
+  'blocked',
+  'failed',
+  'timeout',
+  'cancelled',
+  'not_run',
+]);
+const ACTION_KINDS = new Set<SourceActionKind>([
+  'u8_verify',
+  'bind_oa',
+  'bind_zhyw',
+  'bind_u8',
+  'connect_emobile',
+  'clarify_scope',
+  'next_page',
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function optionalInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) ? value : null;
+}
+
+function optionalString(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+function optionalBoolean(value: unknown): boolean | null {
+  return typeof value === 'boolean' ? value : null;
+}
+
+function parseCoverage(value: unknown): SourceCoverageView | null {
+  if (value === null || value === undefined) return null;
+  if (!isPlainRecord(value)) return null;
+  return {
+    page: optionalInt(value.page),
+    pageSize: optionalInt(value.page_size),
+    total: optionalInt(value.total),
+    rawCount: optionalInt(value.raw_count),
+    distinctCount: optionalInt(value.distinct_count),
+    returnedCount: optionalInt(value.returned_count),
+    hasMore: optionalBoolean(value.has_more),
+    hasMoreBasis: optionalString(value.has_more_basis),
+    truncated: value.truncated === true,
+  };
+}
+
+function parseActions(value: unknown, readOnly: boolean): readonly SourceActionView[] {
+  if (readOnly || !Array.isArray(value)) return [];
+  const actions: SourceActionView[] = [];
+  for (const item of value) {
+    if (!isPlainRecord(item)) continue;
+    if (typeof item.kind !== 'string' || !ACTION_KINDS.has(item.kind as SourceActionKind)) continue;
+    if (typeof item.label !== 'string' || !item.label.trim()) continue;
+    const kind = item.kind as SourceActionKind;
+    const rawRef = item.reference;
+    const reference =
+      typeof rawRef === 'string' && SOURCE_ACTION_REF_PATTERN.test(rawRef) ? rawRef : null;
+    // Per contract, next_page is only shown when it carries a valid opaque continuation reference.
+    if (kind === 'next_page' && reference === null) continue;
+    actions.push({
+      kind,
+      label: item.label.trim(),
+      reference,
+    });
+  }
+  return actions;
+}
+
+function parseBranch(value: unknown, readOnly: boolean): SourceBranchView | null {
+  if (!isPlainRecord(value)) return null;
+  if (
+    typeof value.id !== 'string' ||
+    !value.id.trim() ||
+    typeof value.target !== 'string' ||
+    typeof value.source !== 'string' ||
+    !value.source.trim() ||
+    typeof value.status !== 'string' ||
+    !BRANCH_STATUSES.has(value.status as SourceBranchStatus) ||
+    typeof value.summary !== 'string'
+  ) {
+    return null;
+  }
+  if (
+    value.capability_id !== null &&
+    value.capability_id !== undefined &&
+    typeof value.capability_id !== 'string'
+  ) {
+    return null;
+  }
+  if (
+    value.capability_version !== null &&
+    value.capability_version !== undefined &&
+    typeof value.capability_version !== 'string'
+  ) {
+    return null;
+  }
+  const retentionRaw = value.retention ?? 'normal';
+  if (typeof retentionRaw !== 'string' || !RETENTIONS.has(retentionRaw as SourceRetention)) {
+    return null;
+  }
+  const scope = isPlainRecord(value.scope) ? value.scope : {};
+  const data = isPlainRecord(value.data) ? value.data : null;
+  return {
+    id: value.id,
+    target: value.target,
+    source: value.source,
+    capabilityId: optionalString(value.capability_id),
+    capabilityVersion: optionalString(value.capability_version),
+    status: value.status as SourceBranchStatus,
+    errorCode: optionalString(value.error_code),
+    summary: value.summary,
+    scope,
+    observedAt: optionalString(value.observed_at),
+    readAt: optionalString(value.read_at),
+    data,
+    coverage: parseCoverage(value.coverage),
+    actions: parseActions(value.actions, readOnly),
+    retention: retentionRaw as SourceRetention,
+  };
+}
+
+export function parseMultiSourceResult(
+  value: unknown,
+  options?: { readonly readOnly?: boolean },
+): MultiSourceResultView | null {
+  if (!isPlainRecord(value)) return null;
+  if (value.kind !== 'multi_source_result' || value.version !== 1) return null;
+  if (
+    typeof value.completion !== 'string' ||
+    !COMPLETIONS.has(value.completion as SourceCompletion) ||
+    typeof value.retention !== 'string' ||
+    !RETENTIONS.has(value.retention as SourceRetention) ||
+    !Array.isArray(value.branches)
+  ) {
+    return null;
+  }
+  const readOnly = options?.readOnly === true;
+  const branches: SourceBranchView[] = [];
+  const seenIds = new Set<string>();
+  for (const rawBranch of value.branches) {
+    const parsed = parseBranch(rawBranch, readOnly);
+    if (parsed === null || seenIds.has(parsed.id)) return null;
+    seenIds.add(parsed.id);
+    branches.push(parsed);
+  }
+  return {
+    kind: 'multi_source_result',
+    version: 1,
+    completion: value.completion as SourceCompletion,
+    retention: value.retention as SourceRetention,
+    branches,
+    hasConfirmationData:
+      value.confirmation_data !== undefined &&
+      value.confirmation_data !== null &&
+      isPlainRecord(value.confirmation_data),
+  };
+}
+
+export function isTemporaryMultiSource(result: MultiSourceResultView | undefined): boolean {
+  if (result === undefined) return false;
+  return (
+    result.retention === 'temporary' ||
+    result.branches.some((branch) => branch.retention === 'temporary')
+  );
+}
+
+/**
+ * Merge a single-branch continuation response (`source_action_ref`) into the existing
+ * multi-source card in-place, preserving every other branch and the original order.
+ */
+export function mergeContinuationBranch(
+  existing: MultiSourceResultView,
+  incoming: MultiSourceResultView,
+  targetBranchId: string,
+): MultiSourceResultView | null {
+  const replacement = incoming.branches[0];
+  if (replacement === undefined) return null;
+  const index = existing.branches.findIndex((branch) => branch.id === targetBranchId);
+  if (index === -1) return null;
+  const updatedBranches = existing.branches.map((branch, idx) =>
+    idx === index ? { ...replacement, id: branch.id } : branch,
+  );
+  const complete = updatedBranches.every((branch) => branch.status === 'completed');
+  const usable = updatedBranches.some(
+    (branch) => branch.status === 'completed' || branch.status === 'stale',
+  );
+  const retention: SourceRetention =
+    existing.retention === 'temporary' ||
+    incoming.retention === 'temporary' ||
+    updatedBranches.some((branch) => branch.retention === 'temporary')
+      ? 'temporary'
+      : 'normal';
+  return {
+    ...existing,
+    completion: complete ? 'complete' : usable ? 'partial' : 'none',
+    retention,
+    branches: updatedBranches,
+  };
+}
+
+/**
+ * Strip temporary branches and every continuation reference before writing a reauth restore
+ * copy to sessionStorage (or when unsealing a restored copy).
+ */
+export function sanitizeMultiSourceForPersistence(
+  result: MultiSourceResultView,
+): MultiSourceResultView | null {
+  const normalBranches = result.branches
+    .filter((branch) => branch.retention === 'normal')
+    .map((branch) => ({
+      ...branch,
+      actions: branch.actions
+        .filter((action) => action.kind !== 'next_page')
+        .map((action) => ({ ...action, reference: null })),
+    }));
+  if (normalBranches.length === 0) return null;
+  const usable = normalBranches.some(
+    (branch) => branch.status === 'completed' || branch.status === 'stale',
+  );
+  const hadTemporary = isTemporaryMultiSource(result);
+  const complete = !hadTemporary && normalBranches.every((branch) => branch.status === 'completed');
+  return {
+    kind: 'multi_source_result',
+    version: 1,
+    completion: complete ? 'complete' : usable ? 'partial' : 'none',
+    retention: 'normal',
+    branches: normalBranches,
+    hasConfirmationData: false,
+  };
+}
+
+export function multiSourceSafeSummaryText(result: MultiSourceResultView): string {
+  const lines = result.branches.map((branch) => branch.summary.trim()).filter(Boolean);
+  return lines.length > 0 ? lines.join('\n') : '已返回来源查询结果。';
+}
+
+export function isValidSourceActionRef(value: unknown): value is string {
+  return typeof value === 'string' && SOURCE_ACTION_REF_PATTERN.test(value);
+}

@@ -14,6 +14,7 @@ import type {
   ZhywSummaryCounts,
 } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
+import { buildDeskChatContext } from '../../contracts/deskContext';
 import { launchSystemSso } from '../../shared/systems/systems';
 import {
   deskZhywDrilldownQueryPrefix,
@@ -172,12 +173,13 @@ export function ZhywCustodyCard({ onAsk, size, onDrilldown }: CardProps) {
 
   const openMetric = (metricKey: ZhywMetricKey, label: string, count: number | null) => {
     if (unconfirmed) return;
-    onDrilldown?.({ metricKey, label, count, scopeLabel });
+    onDrilldown?.({ cardId: 'zhyw_custody', metricKey, label, count, scopeLabel });
   };
 
   return (
     <DeskCard
       ask="今天在押、寄押和不在押人员情况怎么样？"
+      deskContext={{ card_id: 'zhyw_custody' }}
       foot={<ZhywSsoLink />}
       mono={ZHYW_MONO}
       onAsk={onAsk}
@@ -353,12 +355,13 @@ export function ZhywReleaseCard({ onAsk, size, onDrilldown }: CardProps) {
 
   const openMetric = (metricKey: ZhywMetricKey, label: string, count: number | null) => {
     if (unconfirmed) return;
-    onDrilldown?.({ metricKey, label, count, scopeLabel });
+    onDrilldown?.({ cardId: 'zhyw_release', metricKey, label, count, scopeLabel });
   };
 
   return (
     <DeskCard
       ask="今天和未来 7 天预计释放多少人？本月还剩多少待释？"
+      deskContext={{ card_id: 'zhyw_release' }}
       foot={<ZhywSsoLink />}
       mono={ZHYW_MONO}
       onAsk={onAsk}
@@ -491,12 +494,13 @@ export function ZhywKeyCard({ onAsk, size, onDrilldown }: CardProps) {
 
   const openMetric = (metricKey: ZhywMetricKey, label: string, count: number | null) => {
     if (unconfirmed) return;
-    onDrilldown?.({ metricKey, label, count, scopeLabel });
+    onDrilldown?.({ cardId: 'zhyw_key', metricKey, label, count, scopeLabel });
   };
 
   return (
     <DeskCard
       ask="目前三类罪犯和重点罪类的分布占比是多少？"
+      deskContext={{ card_id: 'zhyw_key' }}
       foot={<ZhywSsoLink />}
       mono={ZHYW_MONO}
       onAsk={onAsk}
@@ -621,6 +625,7 @@ export function ZhywTodoCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="综合业务平台里有哪些待办流程需要我处理？"
+      deskContext={{ card_id: 'zhyw_todo', page }}
       foot={(
         <>
           {pageCount > 1 ? (
@@ -849,6 +854,7 @@ export function ZhywSearchCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="综合业务平台里如何按本人权限检索罪犯信息？"
+      deskContext={{ card_id: 'zhyw_search', page }}
       foot={<ZhywSsoLink />}
       mono={ZHYW_MONO}
       onAsk={onAsk}
@@ -1002,7 +1008,10 @@ export function ZhywDrilldownDrawer({
   const askAggregate = () => {
     if (target === null) return;
     const countPhrase = effectiveTotal !== null ? `当前共 ${fmtNum(effectiveTotal)} 人` : '当前统计口径';
-    onAsk(`结合综合业务平台「${target.label}」（${countPhrase}），帮我梳理当前需要关注的重点工作。`);
+    onAsk(
+      `结合综合业务平台「${target.label}」（${countPhrase}），帮我梳理当前需要关注的重点工作。`,
+      buildDeskChatContext({ card_id: target.cardId, metric: target.metricKey, page }),
+    );
     onClose();
   };
 

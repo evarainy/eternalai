@@ -155,6 +155,7 @@ export function OaCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="OA 里有哪些急件待办和未读待阅公文？"
+      deskContext={{ card_id: 'oa' }}
       foot={navigation.kind === 'allowed' ? (
         <a className={styles.more} href={navigation.href} rel="noopener noreferrer" target="_blank">
           打开 OA 办公<Icon name="open" size={15} />
@@ -283,6 +284,7 @@ export function OaReadCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="我还有哪些待阅公文没看？先看哪几份？"
+      deskContext={{ card_id: 'oa_read', page }}
       foot={(
         <>
           {pageCount > 1 ? (
@@ -408,6 +410,7 @@ export function NoticesCard({ onAsk, size, oldNotifications }: CardProps) {
   return (
     <DeskCard
       ask="最近有哪些系统消息和通知我需要关注？"
+      deskContext={{ card_id: 'notices' }}
       foot={<Link className={styles.more} to="/messages">全部消息<Icon name="right" size={15} /></Link>}
       onAsk={onAsk}
       size={size}
@@ -560,6 +563,7 @@ export function AppsCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="我能用 AI 办哪些软件里的事？"
+      deskContext={{ card_id: 'apps' }}
       foot={<Link className={styles.more} to="/apps">全部软件<Icon name="right" size={15} /></Link>}
       onAsk={onAsk}
       size={size}

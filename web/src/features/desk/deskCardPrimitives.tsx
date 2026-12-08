@@ -1,6 +1,8 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { ZhywMetricKey } from '../../api/desk';
+import type { DeskChatContext, DeskChatContextCardId } from '../../generated/runtime/runtime.schemas';
+import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { Icon } from '../../shared/ui/Icon';
 import type { IconName } from '../../shared/ui/Icon';
@@ -8,9 +10,15 @@ import type { OldNotificationsSnapshot } from './deskData';
 import type { CardSize } from './homeLayout';
 import styles from './Desk.module.css';
 
-export type Ask = (question: string) => void;
+export type Ask = (question: string, deskContext?: DeskChatContext) => void;
+
+export type ZhywSummaryCardId = Extract<
+  DeskChatContextCardId,
+  'zhyw_custody' | 'zhyw_release' | 'zhyw_key'
+>;
 
 export interface ZhywDrilldownTarget {
+  cardId: ZhywSummaryCardId;
   metricKey: ZhywMetricKey;
   label: string;
   count: number | null;
@@ -86,6 +94,7 @@ export function DeskCard({
   ask,
   children,
   className,
+  deskContext,
   foot,
   mono,
   onAsk,
@@ -96,6 +105,7 @@ export function DeskCard({
   ask: string;
   children: ReactNode;
   className?: string;
+  deskContext?: DeskContextInput;
   foot?: ReactNode;
   mono?: readonly [string, string];
   onAsk: Ask;
@@ -126,7 +136,7 @@ export function DeskCard({
           <button
             aria-label={`就「${title}」问 AI`}
             className={styles.ask}
-            onClick={() => onAsk(ask)}
+            onClick={() => onAsk(ask, deskContext === undefined ? undefined : buildDeskChatContext(deskContext))}
             title="就这张卡片问 AI"
             type="button"
           >

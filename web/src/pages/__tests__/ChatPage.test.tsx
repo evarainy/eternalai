@@ -408,7 +408,7 @@ describe('ChatPage request boundary', () => {
     expect(url).toBe('/api/v1/runtime/handle');
     expect(JSON.parse(options.body)).toMatchObject({
       channel: 'web', message: '查询虚构记录 DEMO-731', client_request_id: SESSION_A,
-      client_capabilities: {},
+      client_capabilities: { chat_progress_v1: true },
     });
   });
 
@@ -522,7 +522,7 @@ describe('ChatPage request boundary', () => {
     expect(runtimeMock.handle).toHaveBeenCalledWith({
       channel: 'web',
       client_request_id: SESSION_A,
-      client_capabilities: {},
+      client_capabilities: { chat_progress_v1: true },
       message: '查询我的 OA 待办',
       session_id: SESSION_A,
     });
@@ -598,7 +598,7 @@ describe('ChatPage request boundary', () => {
     await sendMessage('只发送一次');
     expect(runtimeMock.handle).toHaveBeenCalledWith({
       channel: 'web', session_id: SESSION_A, client_request_id: SESSION_A,
-      message: '只发送一次', client_capabilities: {},
+      message: '只发送一次', client_capabilities: { chat_progress_v1: true },
     });
     expect(await screen.findByRole('status')).toHaveTextContent('正在办理');
     expect(screen.getByLabelText('办理请求')).toBeDisabled();
@@ -702,7 +702,7 @@ describe('ChatPage response projection', () => {
     expect(runtimeMock.handle.mock.calls[1]?.[0]).toEqual({
       channel: 'web',
       client_request_id: SESSION_A,
-      client_capabilities: {},
+      client_capabilities: { chat_progress_v1: true },
       message: '查询湖南账套的 U8-AP-0033 单据状态',
       session_id: SESSION_A,
     });

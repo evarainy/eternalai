@@ -5,6 +5,7 @@ import {
   type ParsedBrowserRunView,
 } from '../../contracts/browserRunProjection';
 import type { UserSkillRef } from '../../contracts/userSkill';
+import type { DeskChatContext } from '../../generated/runtime/runtime.schemas';
 
 const MAX_RESULT_BYTES = 1_048_576;
 const MAX_JSON_DEPTH = 32;
@@ -359,15 +360,21 @@ export async function submitOrdinaryBrowserCapableMessage(
   collection?: { readonly task_id: string; readonly version: number } | null,
   attachmentIds: readonly string[] = [],
   userSkillRef: UserSkillRef | null = null,
+  deskContext: DeskChatContext | null = null,
+  sourceActionRef: string | null = null,
+  enableChatProgress = false,
 ): Promise<unknown> {
   if (!isClientConversationId(sessionId) || !isClientConversationId(clientRequestId)
-      || !message.trim()) throw new Error('browser_request_invalid');
+      || (!message.trim() && sourceActionRef === null)) throw new Error('browser_request_invalid');
   return customInstance<unknown>({
     url: '/api/v1/runtime/handle', method: 'POST', signal,
     data: { channel: 'web', session_id: sessionId, message, client_request_id: clientRequestId,
-      client_capabilities: {}, ...(collection == null ? {} : { d_form_collection: collection }),
+      client_capabilities: enableChatProgress ? { chat_progress_v1: true } : {},
+      ...(collection == null ? {} : { d_form_collection: collection }),
       ...(attachmentIds.length === 0 ? {} : { attachment_ids: [...attachmentIds] }),
-      ...(userSkillRef === null ? {} : { user_skill_ref: userSkillRef }) },
+      ...(userSkillRef === null ? {} : { user_skill_ref: userSkillRef }),
+      ...(deskContext === null ? {} : { desk_context: deskContext }),
+      ...(sourceActionRef === null ? {} : { source_action_ref: sourceActionRef }) },
   });
 }
 

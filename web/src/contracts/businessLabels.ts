@@ -18,6 +18,8 @@ export const targetSystemLabels: Record<Exclude<UIComponentTargetSystem, null>, 
   u8: 'U8',
   hikvision_ivms: '海康 iVMS',
   business_platform: '业务平台',
+  zhyw: '综合业务',
+  menjin: '智能门禁',
 };
 
 export function fieldLabel(fieldName: string): string {

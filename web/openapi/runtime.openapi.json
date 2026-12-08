@@ -205,7 +205,9 @@
                   "oa",
                   "u8",
                   "hikvision_ivms",
-                  "business_platform"
+                  "business_platform",
+                  "zhyw",
+                  "menjin"
                 ],
                 "type": "string"
               },
@@ -256,7 +258,9 @@
                   "oa",
                   "u8",
                   "hikvision_ivms",
-                  "business_platform"
+                  "business_platform",
+                  "zhyw",
+                  "menjin"
                 ],
                 "type": "string"
               },
@@ -326,6 +330,141 @@
         "title": "DFormCollectionReference",
         "type": "object"
       },
+      "DeskChatContext": {
+        "additionalProperties": false,
+        "properties": {
+          "card_id": {
+            "enum": [
+              "todo",
+              "types",
+              "tasks",
+              "week",
+              "oa",
+              "done",
+              "oa_read",
+              "notices",
+              "apps",
+              "zhyw_custody",
+              "zhyw_release",
+              "zhyw_key",
+              "zhyw_todo",
+              "zhyw_search",
+              "u8_exec",
+              "u8_table",
+              "memo",
+              "mj_stats",
+              "mj_in",
+              "mj_search"
+            ],
+            "title": "Card Id",
+            "type": "string"
+          },
+          "gate_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.:-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gate Id"
+          },
+          "metric": {
+            "anyOf": [
+              {
+                "enum": [
+                  "zc",
+                  "zc_nan",
+                  "zc_nan_wcn",
+                  "zc_nv",
+                  "zc_nv_wcn",
+                  "sh",
+                  "wq",
+                  "slzf",
+                  "sfsd",
+                  "sfsq",
+                  "shei",
+                  "se",
+                  "xjf",
+                  "gj",
+                  "zy",
+                  "zy_gy",
+                  "zy_jwjz",
+                  "zy_jwzy",
+                  "zy_ljtq",
+                  "zy_txljtq",
+                  "bzy",
+                  "bzy_zyjwzx",
+                  "bzy_jhzs",
+                  "bzy_tt",
+                  "jrsy",
+                  "jrsy_xsy",
+                  "jrsy_ysdr",
+                  "sf_180",
+                  "sf_90",
+                  "sf_60",
+                  "sf_30",
+                  "sf_7",
+                  "sf_0",
+                  "sf_bysf",
+                  "sf_bywsf",
+                  "sf_xy",
+                  "jyrs"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metric"
+          },
+          "page": {
+            "anyOf": [
+              {
+                "maximum": 1000.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "enum": [
+                  "today",
+                  "7d",
+                  "month"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Period"
+          },
+          "version": {
+            "const": 1,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "card_id"
+        ],
+        "title": "DeskChatContext",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -389,6 +528,16 @@
               }
             ]
           },
+          "desk_context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeskChatContext"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "message": {
             "title": "Message",
             "type": "string"
@@ -396,6 +545,18 @@
           "session_id": {
             "title": "Session Id",
             "type": "string"
+          },
+          "source_action_ref": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9_-]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Action Ref"
           },
           "source_refs": {
             "items": {
@@ -642,7 +803,9 @@
                   "oa",
                   "u8",
                   "hikvision_ivms",
-                  "business_platform"
+                  "business_platform",
+                  "zhyw",
+                  "menjin"
                 ],
                 "type": "string"
               },

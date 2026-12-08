@@ -9,6 +9,8 @@ import type { PageContextDeclaration } from '../contracts/pageContext';
 import type { UserActionOutcome } from '../contracts/userActionOutcome';
 import { projectTextResponse } from '../contracts/runtimeProjection';
 import type { DFormCollectionReference, ProjectedResponse } from '../contracts/runtimeProjection';
+import type { MultiSourceResultView } from '../contracts/multiSourceResult';
+import type { DeskChatContext } from '../generated/runtime/runtime.schemas';
 
 export type AIDockMode = 'closed' | 'drawer' | 'pinned';
 type OpenAIDockMode = Exclude<AIDockMode, 'closed'>;
@@ -100,6 +102,8 @@ interface AIDockState {
   setIMSource: (source: AIDockState['imSource']) => void;
   contextNotice: string | null;
   draft: string;
+  /** Non-credential card controls attached to the next ordinary Chat question; consumed once. */
+  pendingDeskContext: DeskChatContext | null;
   /** Finished uploads of the current conversation that the next message will carry. */
   draftAttachments: ChatAttachment[];
   lastOpenMode: OpenAIDockMode;
@@ -142,6 +146,12 @@ interface AIDockState {
   attachReportJob: (entry: TranscriptEntry, jobId: string) => void;
   /** Settles a sheet fill plan card of the current transcript: accepted job or cancelled. */
   settleSheetFill: (responseId: string, outcome: { readonly jobId: string } | 'cancelled') => void;
+  /** Merges a single-branch continuation into an existing multi-source transcript entry in-place. */
+  updateMultiSourceEntry: (
+    entry: TranscriptEntry,
+    multiSource: MultiSourceResultView,
+    text: string,
+  ) => void;
   clearSession: () => void;
   clearPageContext: (expectedSurfaceId?: string) => void;
   closeDock: () => void;
@@ -152,6 +162,7 @@ interface AIDockState {
   restoreSession: (restored: RestoredDockSession) => void;
   setCollection: (collection: PendingCollection | null) => void;
   setDraft: (draft: string) => void;
+  setPendingDeskContext: (context: DeskChatContext | null) => void;
   setDraftAttachments: (attachments: ChatAttachment[]) => void;
   setMode: (mode: AIDockMode) => void;
   startNewSession: () => void;
@@ -196,6 +207,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
   setIMSource: (imSource) => set({ imSource }),
   contextNotice: null,
   draft: '',
+  pendingDeskContext: null,
   draftAttachments: [],
   lastOpenMode: 'drawer',
   mode: 'closed',
@@ -239,6 +251,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         imSource: null,
         contextNotice: null,
         draft: '',
+        pendingDeskContext: null,
         draftAttachments: [],
         pageContextDeclaration:
           state.pageContextDeclaration === null
@@ -269,11 +282,29 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             : { ...entry, reportJobId: outcome.jobId }
           : entry),
     })),
+  updateMultiSourceEntry: (target, multiSource, text) =>
+    set((state) => ({
+      transcript: state.transcript.map((item) =>
+        item === target && item.role === 'assistant'
+          ? {
+              ...item,
+              text,
+              presentationKind:
+                item.confirm !== null
+                  ? 'confirmation'
+                  : multiSource.completion === 'none'
+                    ? 'denied'
+                    : 'completed',
+              multiSource,
+            }
+          : item),
+    })),
   clearSession: () =>
     set((state) => ({
       conversationGeneration: state.conversationGeneration + 1,
       imSource: null,
       draft: '',
+      pendingDeskContext: null,
       draftAttachments: [],
       lastOpenMode: 'drawer',
       mode: 'closed',
@@ -357,6 +388,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             conversationGeneration: state.conversationGeneration + 1,
             contextNotice: '页面上下文已重新建立；已默认开始新的临时对话。',
             draft: '',
+            pendingDeskContext: null,
             draftAttachments: [],
             pageContextDeclaration: next,
             sessionId: null,
@@ -373,6 +405,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           conversationGeneration: state.conversationGeneration + 1,
           contextNotice: '权限或数据范围已切换；已默认开始新的临时对话。',
           draft: '',
+          pendingDeskContext: null,
           draftAttachments: [],
           pageContextDeclaration: next,
           restoredPageContext: null,
@@ -388,6 +421,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           conversationGeneration: state.conversationGeneration + 1,
           contextNotice: '页面对象或筛选已切换；已默认开始新的临时对话。',
           draft: '',
+          pendingDeskContext: null,
           draftAttachments: [],
           pageContextDeclaration: next,
           restoredPageContext: null,
@@ -432,6 +466,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
     }),
   setCollection: (collection) => set({ collection }),
   setDraft: (draft) => set({ draft }),
+  setPendingDeskContext: (pendingDeskContext) => set({ pendingDeskContext }),
   setDraftAttachments: (draftAttachments) => set({ draftAttachments }),
   setMode: (mode) =>
     set((state) => ({
@@ -444,6 +479,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       imSource: null,
       contextNotice: '已新建通用会话；当前上下文不带工作事项引用。',
       draft: '',
+      pendingDeskContext: null,
       draftAttachments: [],
       pageContextDeclaration:
         state.pageContextDeclaration === null

@@ -9,6 +9,10 @@ import {
 } from './userActionOutcome';
 import { parseSheetFillPlan, type SheetFillPlan } from './sheetFillPlan';
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
+import {
+  parseMultiSourceResult,
+  type MultiSourceResultView,
+} from './multiSourceResult';
 
 export const SAFE_INCOMPATIBLE_TEXT = '当前响应无法安全显示，请稍后重试。';
 
@@ -39,6 +43,8 @@ const generatedTargetSystemMembership = {
   u8: true,
   hikvision_ivms: true,
   business_platform: true,
+  zhyw: true,
+  menjin: true,
 } as const satisfies Record<GeneratedTargetSystem, true>;
 const confirmPayloadKeys = new Set([
   'capability_id',
@@ -133,6 +139,8 @@ export interface ProjectedResponse {
   sheetFillPlan?: SheetFillPlan;
   /** A personal saved flow card or result (`data.user_skill`). */
   userSkill?: UserSkillPayload;
+  /** Structured v1 multi-source read projection (`data.kind === 'multi_source_result'`). */
+  multiSource?: MultiSourceResultView;
   /** The user cancelled this plan card (kept with the transcript; never submitted). An
    * accepted plan instead keeps its job in `reportJobId`. */
   sheetFillCancelled?: true;
@@ -762,7 +770,45 @@ export function projectResponse(
     return { ...base, records: null, presentationKind: 'completed', sheetFillPlan: plan };
   }
 
+  if (isRecord(value.data) && value.data.kind === 'multi_source_result') {
+    const multiSource = parseMultiSourceResult(value.data);
+    if (multiSource === null) return incompatibleResponse();
+    if (status === 'waiting_user' && action === 'confirm') {
+      const confirm = projectConfirmCard(value.ui);
+      if (confirm === null) return incompatibleResponse();
+      return {
+        ...base,
+        records: null,
+        ...mcpRecoveryReference(value.data.confirmation_data),
+        presentationKind: 'confirmation',
+        confirm,
+        multiSource,
+      };
+    }
+    if (
+      (status === 'completed' || status === 'blocked') &&
+      (action === 'none' || action === null) &&
+      value.ui.component_type === 'none'
+    ) {
+      return {
+        ...base,
+        records: null,
+        presentationKind: status === 'completed' ? 'completed' : 'denied',
+        multiSource,
+      };
+    }
+    return incompatibleResponse();
+  }
+
   if (status === 'cancelled' || status === 'confirmation_invalidated') {
+    if (
+      status === 'cancelled' &&
+      (action === 'none' || action === null) &&
+      value.ui.component_type === 'none' &&
+      (value.data === null || value.data === undefined)
+    ) {
+      return { ...base, records: null, actionOutcome: null, presentationKind: 'cancelled' };
+    }
     if (
       (action !== 'none' && action !== null) ||
       value.ui.component_type !== 'none' ||
@@ -839,6 +885,7 @@ function historyDataSummary(data: Record<string, unknown>): string | undefined {
   if ('user_skill' in data) return '当时展示了「我的功能」卡片，这里只能查看。';
   if ('sheet_fill_plan' in data) return '当时给出了表格填写方案，这里只能查看。';
   if (data.kind === 'd_form_collection') return '当时在追问报修信息，这里不能继续填写。';
+  if (data.kind === 'multi_source_result') return undefined;
   return undefined;
 }
 
@@ -852,6 +899,10 @@ export function projectHistoryReply(
   navigationConfig: OaNavigationConfig | null = deployedOaNavigationConfig(),
 ): ProjectedResponse {
   if (reply === null) return { ...projectTextResponse(text, 'completed'), readOnly: true };
+  const multiSource =
+    isRecord(reply.data) && reply.data.kind === 'multi_source_result'
+      ? parseMultiSourceResult(reply.data, { readOnly: true }) ?? undefined
+      : undefined;
   const data = structuredData(reply.data, navigationConfig);
   const card = reply.ui.component_type;
   const waiting = reply.status === 'waiting_user' || reply.status === 'blocked';
@@ -871,9 +922,10 @@ export function projectHistoryReply(
     presentationKind,
     responseId: null,
     confirm: null,
-    records: data.records,
+    records: multiSource !== undefined ? null : data.records,
     actionOutcome: data.actionOutcome,
     readOnly: true,
+    ...(multiSource === undefined ? {} : { multiSource }),
     ...(cardSummary === undefined ? {} : { cardSummary }),
   };
 }

@@ -10,6 +10,7 @@ import {
 import type { DeskMemoItem, DeskMemoListResult, DeskMemoUpdateInput } from '../../api/desk';
 import { ApiError } from '../../api/mutator';
 import { useIdentityUnconfirmed } from '../../app/identity';
+import { buildDeskChatContext } from '../../contracts/deskContext';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import { deskMemosQueryKey, useDeskMemos } from './deskData';
@@ -589,6 +590,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
     <DeskCard
       ask={ask}
       className={styles.memoCard}
+      deskContext={{ card_id: 'memo' }}
       foot={foot}
       onAsk={onAsk}
       size={size}
@@ -703,7 +705,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
                         className={styles.memoTool}
                         onClick={(event) => {
                           event.stopPropagation();
-                          onAsk(`帮我办这件事：${item.content}`);
+                          onAsk(`帮我办这件事：${item.content}`, buildDeskChatContext({ card_id: 'memo' }));
                         }}
                         title="交给 AI 办"
                         type="button"

@@ -99,7 +99,7 @@ it('full_reload_with_a_different_scope_clears_the_copy_without_showing_it', () =
   expect(useAIDockStore.getState()).toMatchObject({ draft: '', sessionId: null, transcript: [] });
 });
 
-it('401_returns_the_message_to_the_input_and_late_old_generation_callbacks_change_nothing', async () => {
+it('401_drops_unclassified_inflight_message_and_late_old_generation_callbacks_change_nothing', async () => {
   vi.mocked(globalThis.fetch).mockImplementation(async (input) => String(input) === '/api/v1/runtime/handle'
     ? new Response(null, { status: 401 })
     : new Promise<Response>(() => {}));
@@ -110,19 +110,24 @@ it('401_returns_the_message_to_the_input_and_late_old_generation_callbacks_chang
   fireEvent.change(screen.getByLabelText('要 AI 帮什么'), { target: { value: 'please summarize' } });
   fireEvent.click(screen.getByRole('button', { name: /发\s*送/ }));
   await waitFor(() => { expect(useAuthStore.getState().status).toBe('unauthenticated'); });
-  await waitFor(() => { expect(stored()).toMatchObject({ dock: { draft: 'please summarize' } }); });
+  await waitFor(() => { expect(stored()).toMatchObject({ dock: { draft: '' } }); });
   const first = stored()!;
   const firstDock = first.dock as { sessionId: string; transcript: unknown[] };
-  const [requestId] = first.returned as string[];
   expect(firstDock.transcript).toEqual([]);
-  const withdrawn = { generation: 10, sessionId: firstDock.sessionId, requestId: requestId! };
+  expect(first.returned).toEqual([]);
+  expect(JSON.stringify(first)).not.toContain('please summarize');
+  const handleCall = vi.mocked(globalThis.fetch).mock.calls.find(
+    ([input]) => String(input) === '/api/v1/runtime/handle',
+  );
+  const requestId = (JSON.parse(String(handleCall?.[1]?.body)) as { client_request_id: string }).client_request_id;
+  const withdrawn = { generation: 10, sessionId: firstDock.sessionId, requestId };
   const beforeRepeat = window.sessionStorage.getItem(REAUTH_STORAGE_KEY);
   returnUnsentMessage(withdrawn, 'please summarize');
   expect(window.sessionStorage.getItem(REAUTH_STORAGE_KEY)).toBe(beforeRepeat);
   act(() => { useAIDockStore.getState().clearSession(); });
 
   signInWith('scope-a');
-  expect(screen.getByLabelText('要 AI 帮什么')).toHaveValue('please summarize');
+  expect(screen.getByLabelText('要 AI 帮什么')).toHaveValue('');
   expect(useAIDockStore.getState().transcript).toEqual([]);
 
   // The restored conversation ends again; a late 401 of the old generation must not edit it.

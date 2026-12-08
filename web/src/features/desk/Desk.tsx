@@ -3,6 +3,7 @@ import type { CSSProperties, DragEvent, ReactNode } from 'react';
 import { Modal } from 'antd';
 import { Link } from 'react-router-dom';
 import { useIdentityUnconfirmed } from '../../app/identity';
+import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
 import { Icon } from '../../shared/ui/Icon';
 import {
   countByHandlingAction,
@@ -198,6 +199,7 @@ function TodoCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="今天要办的事，先做哪件？"
+      deskContext={{ card_id: 'todo' }}
       foot={<Link className={styles.more} to="/work-objects">全部事项<Icon name="right" size={15} /></Link>}
       onAsk={onAsk}
       size={size}
@@ -232,6 +234,7 @@ function TypesCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="我的待办里哪类事情最多？"
+      deskContext={{ card_id: 'types' }}
       onAsk={onAsk}
       size={size}
       sub={query.data === undefined ? undefined : countText(query.data.items.length, query.data.limit_exceeded, '件')}
@@ -270,6 +273,7 @@ function TasksCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="我交办的事里哪些还没办完？"
+      deskContext={{ card_id: 'tasks' }}
       foot={<Link className={styles.more} to="/work-dispatch">全部交办<Icon name="right" size={15} /></Link>}
       onAsk={onAsk}
       size={size}
@@ -326,6 +330,7 @@ function WeekCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="未来一周哪天到期的事最多？"
+      deskContext={{ card_id: 'week' }}
       onAsk={onAsk}
       size={size}
       sub={query.data === undefined ? undefined : countText(total, query.data.limit_exceeded, '件')}
@@ -365,6 +370,7 @@ function DoneCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="最近 30 天我办结了哪些事？"
+      deskContext={{ card_id: 'done' }}
       onAsk={onAsk}
       size={size}
       sub="工作台内的事项"
@@ -422,6 +428,7 @@ interface Stat {
   value: number | null;
   hot: boolean;
   ask: string;
+  deskContext: DeskContextInput;
   group: 'personal' | 'custody';
 }
 
@@ -442,6 +449,7 @@ function useStats(): Stat[] {
           value: zhywCounts.zy,
           hot: false,
           ask: '今天在押、寄押和不在押人员情况怎么样？',
+          deskContext: { card_id: 'zhyw_custody', metric: 'zy' },
           group: 'custody',
         });
       }
@@ -451,6 +459,7 @@ function useStats(): Stat[] {
           value: zhywCounts.sf_0,
           hot: zhywCounts.sf_0 > 0,
           ask: '今天和未来 7 天预计释放多少人？',
+          deskContext: { card_id: 'zhyw_release', metric: 'sf_0' },
           group: 'custody',
         });
       }
@@ -463,12 +472,13 @@ function useStats(): Stat[] {
         value: groups.overdue.length,
         hot: true,
         ask: '已经超期的事有哪些？先处理哪件？',
+        deskContext: { card_id: 'todo' },
         group: 'personal',
       });
     }
     personalStats.push(
-      { label: '今日到期', value: groups?.today.length ?? null, hot: false, ask: '今天到期的事分别是什么？', group: 'personal' },
-      { label: '明天到期', value: groups?.tomorrow.length ?? null, hot: false, ask: '明天到期的有哪些？', group: 'personal' },
+      { label: '今日到期', value: groups?.today.length ?? null, hot: false, ask: '今天到期的事分别是什么？', deskContext: { card_id: 'todo' }, group: 'personal' },
+      { label: '明天到期', value: groups?.tomorrow.length ?? null, hot: false, ask: '明天到期的有哪些？', deskContext: { card_id: 'todo' }, group: 'personal' },
     );
     if (personalStats.length + custodyStats.length < 5) {
       personalStats.push({
@@ -476,6 +486,7 @@ function useStats(): Stat[] {
         value: unconfirmed ? null : (completed.data?.items.length ?? null),
         hot: false,
         ask: '最近 30 天我办结了哪些事？',
+        deskContext: { card_id: 'done' },
         group: 'personal',
       });
     }
@@ -523,7 +534,7 @@ function Stats({ onAsk }: { onAsk: Ask }) {
             data-group-start={groupStart ? 'true' : 'false'}
             data-hot={stat.hot ? 'true' : 'false'}
             key={stat.label}
-            onClick={() => onAsk(stat.ask)}
+            onClick={() => onAsk(stat.ask, buildDeskChatContext(stat.deskContext))}
             type="button"
           >
             <b className="wb-num">{stat.value === null ? '–' : <AnimatedNumber value={stat.value} />}</b>
