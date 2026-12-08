@@ -61,7 +61,9 @@ from app.background_jobs import (
     BackgroundJobService,
     oa_pending_report_key,
 )
+from app.chat_sources import LOCAL_READS, ChatReadCancelled, chat_read_request
 from app.infra.llm.agentscope_chat import (
+    COMPOUND_READ_MAX_BATCH,
     ToolErrorKind,
     TurnLimits,
     current_turn_id,
@@ -236,7 +238,7 @@ async def build_turn_toolkit(
                     name=tool.name,
                     description=tool.description,
                     input_schema=tool.input_schema,
-                    is_concurrency_safe=False,
+                    is_concurrency_safe=tool.name in ledger.read_sources,
                     is_read_only=True,
                     is_state_injected=True,
                     permission=_ALLOW,
@@ -353,9 +355,13 @@ class M1ResetTools(ResetTools):
             if any(key not in read_groups for key in kwargs):
                 return _error("存在未知的工具组。", "reset_unknown_group")
             target = [key for key, value in kwargs.items() if value]
-            if len(target) > self._limits.max_groups_per_reset:
+            sources = self._ledger.pure_read_groups
+            pure = bool(target) and all(key in sources for key in target)
+            compound = pure and len({sources[key] for key in target}) > 1
+            limit = COMPOUND_READ_MAX_BATCH if compound else self._limits.max_groups_per_reset
+            if len(target) > limit:
                 return _error(
-                    f"一次最多激活 {self._limits.max_groups_per_reset} 个工具组。",
+                    f"一次最多激活 {limit} 个工具组。",
                     "reset_too_many_groups",
                 )
             reply_id = _agent_state.reply_id
@@ -369,6 +375,11 @@ class M1ResetTools(ResetTools):
             _agent_state.middle_context[_RESET_COUNT_KEY] = {reply_id: count + 1}
             _agent_state.tool_context.activated_groups.clear()
             _agent_state.tool_context.activated_groups.extend(target)
+            if pure:
+                for key in target:
+                    self._ledger.selected_sources[sources[key]] = None
+            if compound:
+                self._ledger.compound_read = True
         activated = [group for group in self.groups if group.name in target]
         return ToolChunk(
             content=[TextBlock(text=Template(self.response_template).render(groups=activated))],
@@ -773,6 +784,30 @@ class M1Middleware(MiddlewareBase):
         self._fingerprints = {tool.name: tool.binding.fingerprint for tool in catalog.tools}
         self._call_index = 0
 
+    def admit_read_response(
+        self, calls: list[ToolCallBlock], exposed: frozenset[str],
+    ) -> bool:
+        ledger = self._ledger
+        names = [call.name for call in calls]
+        if not names or any(name not in exposed for name in names):
+            return False
+        if names == [RESET_TOOLS] and ledger.compound_read:
+            try:
+                requested = json.loads(calls[0].input)
+            except ValueError:
+                return False
+            return isinstance(requested, dict) and all(
+                type(value) is bool and (not value or key in ledger.pure_read_groups)
+                for key, value in requested.items()
+            )
+        if any(name not in ledger.read_sources for name in names):
+            return False
+        sources = {ledger.read_sources[name] for name in names}
+        if len(sources) == len(names) and 1 < len(names) <= COMPOUND_READ_MAX_BATCH:
+            ledger.compound_read = True
+            return True
+        return ledger.compound_read and len(names) == 1
+
     async def on_system_prompt(self, agent: Agent, current_prompt: str) -> str:
         active = agent.state.tool_context.activated_groups
         texts = [
@@ -847,12 +882,39 @@ class M1Middleware(MiddlewareBase):
                 if isinstance(block, ToolCallBlock):
                     ledger.call_of[block.id] = index
                     names.append(block.name)
+                    if block.name in ledger.read_sources:
+                        ledger.admit_branch(block.id)
+                        if block.name in digests:
+                            ledger.selected_sources.setdefault(
+                                ledger.read_sources[block.name], None
+                            )
+                    definition = LOCAL_READS.get(ledger.business_tools.get(block.name, ""))
+                    request = chat_read_request.get()
+                    if (
+                        request is not None
+                        and definition is not None
+                        and definition.retention == "temporary"
+                    ):
+                        request.temporary = True
                     if (
                         block.name == "browser__form__fill_stop"
                         and block.name in ledger.browser_tools
                     ):
                         _log_d_input_shape(block)
             ledger.response_tools[index] = tuple(names)
+            request = chat_read_request.get()
+            if (
+                request is not None
+                and request.progress is not None
+                and any(
+                    name in {EXPORT_OA_PENDING_REPORT, PROPOSE_SHEET_FILL, PROPOSE_USER_SKILL}
+                    or name in ledger.browser_tools
+                    or name in ledger.user_skill_tools
+                    for name in names
+                )
+                and not await request.progress.seal()
+            ):
+                raise ChatReadCancelled("chat_read_cancelled")
             user_skill_turn = self._user_skill_turn
             if user_skill_turn is not None and any(
                 name in ledger.user_skill_tools for name in names
@@ -895,14 +957,12 @@ class M1Middleware(MiddlewareBase):
         input_kwargs: dict[str, Any],
         next_handler: Callable[..., AsyncGenerator[Any, None]],
     ) -> AsyncGenerator[Any, None]:
-        # Tools run sequentially inside this iteration, in the same task.
-        previous = current_tool_call_id.get()
-        current_tool_call_id.set(input_kwargs["tool_call"].id)
+        token = current_tool_call_id.set(input_kwargs["tool_call"].id)
         try:
             async for item in next_handler(**input_kwargs):
                 yield item
         finally:
-            current_tool_call_id.set(previous)
+            current_tool_call_id.reset(token)
 
     def classify_tool_error(
         self,
@@ -916,6 +976,14 @@ class M1Middleware(MiddlewareBase):
         ledger = self._ledger
         code = metadata.get("error_code")
         if code in DISCOVERY_CODES or name == RESET_TOOLS:
+            return "discovery"
+        request = chat_read_request.get()
+        if (
+            code is not None
+            and name in ledger.read_sources
+            and (request is None or not request.invalidated)
+        ):
+            # A callable source can reject independently of its peers.
             return "discovery"
         if code is not None:
             # Executor or Gateway outcome; the executor already recorded it.

@@ -59,8 +59,13 @@ GROUP_BY_TARGET: dict[str | None, str] = {
     "oa": "oa_query",
     "business_platform": "business_query",
     "u8": "u8_query",
+    "zhyw": "zhyw_query",
+    "menjin": "menjin_query",
     "hikvision_ivms": "ivms_query",
     None: "general_query",
+}
+LOCAL_GROUP_BY_SOURCE = {
+    "desk": "desk_query", "work": "work_query", "emobile": "emobile_query",
 }
 # Workflow capabilities only; a write tool never joins a read group.
 WRITE_GROUP_BY_TARGET: dict[str | None, str] = {
@@ -91,7 +96,12 @@ FAMILY_KEY_RULE = "namespace+stem"
 _GROUP_PURPOSES: dict[str, str] = {
     "oa_query": "查询 OA 办公系统中当前用户本人的数据。",
     "business_query": "查询业务平台中的业务数据和平台信息。",
-    "u8_query": "查询 U8 系统中的业务数据。",
+    "u8_query": "本账套预算执行率、月度走势、预算指标排行及表合计。",
+    "zhyw_query": "综合业务的在押、在册、寄押、释放预警、本人待办和人员查询。",
+    "menjin_query": "智能门禁门岗、期间进出人次、当前在内人数和车辆、人员进出记录。",
+    "desk_query": "案头备忘录、常用应用与本人的绑定状态。",
+    "work_query": "工作台事项的到期、超期、办理方式、交办情况、办结和周期。",
+    "emobile_query": "旧版消息系统当前应用通知的最新摘要。",
     "ivms_query": "查询海康 iVMS 平台中的数据。",
     "general_query": "查询其他系统中的数据。",
     "oa_action": "在 OA 中发起需确认的流程。调用后只生成确认卡片，用户确认后才执行。",
@@ -314,6 +324,8 @@ def build_tool_catalog(
         group = (WRITE_GROUP_BY_TARGET if kind == "write" else GROUP_BY_TARGET).get(
             spec.target_system
         )
+        if kind == "read" and spec.target_system is None:
+            group = LOCAL_GROUP_BY_SOURCE.get(spec.capability_id.split(".", 1)[0], group)
         if group is None:
             _count(excluded, "group_unmapped")
             continue
@@ -372,7 +384,9 @@ def build_tool_catalog(
     }
     groups: list[CatalogGroup] = []
     grouped: list[CatalogTool] = []
-    primaries = (*GROUP_BY_TARGET.values(), *WRITE_GROUP_BY_TARGET.values())
+    primaries = (
+        *GROUP_BY_TARGET.values(), *LOCAL_GROUP_BY_SOURCE.values(), *WRITE_GROUP_BY_TARGET.values(),
+    )
     for primary in dict.fromkeys(primaries):
         members = [tool for tool in tools if tool.group == primary]
         for group_name, chunk in _split(primary, members, spec_names, excluded):

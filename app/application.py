@@ -2,6 +2,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import AsyncIterator
 
 from fastapi import FastAPI, Request, Response
@@ -53,6 +54,7 @@ from app.api.v1.work_objects import WorkObjectService
 from app.api.v1.work_objects import make_router as make_work_object_router
 from app.background_jobs import BackgroundJobService
 from app.browser_skill.supervisor import BrowserWorkerSupervisor
+from app.chat_sources import SourceContinuationPort
 from app.composition import ProductionComponents, build_production_components
 from app.config import ProductionSettings
 from app.credential_polling import CredentialPollingScheduler
@@ -73,6 +75,7 @@ from app.infra.browser.local_installation import (
     build_production_browser_vertical,
 )
 from app.infra.browser.multi_installation import BrowserVerticalCollection
+from app.infra.chat_progress import ChatProgressStore
 from app.infra.persistence.browser.chat_handoff import PostgreSQLBrowserIntentHandoff
 from app.mcp.models import McpFailure
 from app.organization_directory_sync import OrganizationDirectoryScheduler
@@ -102,6 +105,7 @@ from app.ports.user_preferences import UserPreferencesPort
 from app.ports.user_profile import UserProfilePort
 from app.system_entry.service import SystemEntryService
 from app.user_skills.service import UserSkillService
+from app.work_dispatch.desk_summary import query_desk_work
 from app.work_dispatch.recurrence import WorkObjectSeriesScheduler, WorkObjectSeriesService
 
 _EMPTY_CSRF_ALLOWED_ORIGINS: frozenset[str] = frozenset()
@@ -135,6 +139,8 @@ def create_app(
     user_preferences: UserPreferencesPort | None = None,
     user_skills: UserSkillService | None = None,
     chat_history: ConversationHistoryPort | None = None,
+    chat_progress: ChatProgressStore | None = None,
+    chat_continuations: SourceContinuationPort | None = None,
     user_memories: UserMemoryStore | None = None,
     authentication: AuthenticationPort | None = None,
     session_tokens: SessionTokenPort | None = None,
@@ -301,8 +307,15 @@ def create_app(
     )
     application.include_router(
         make_desk_router(
-            desk_oa, csrf_protected_principal, desk_zhyw=desk_zhyw, desk_u8=desk_u8,
-            desk_memos=desk_memos, desk_menjin=desk_menjin,
+            desk_oa,
+            csrf_protected_principal,
+            desk_zhyw=desk_zhyw,
+            desk_u8=desk_u8,
+            desk_memos=desk_memos,
+            desk_menjin=desk_menjin,
+            desk_work=partial(query_desk_work, work_object_service)
+            if work_object_service
+            else None,
         ),
         prefix=_DESK_PREFIX,
     )
@@ -362,6 +375,9 @@ def create_app(
             im_context=im_context,
             chat_attachments=file_artifact_service,
             chat_history=chat_history,
+            session_revocations=session_revocations,
+            chat_progress=chat_progress,
+            chat_continuations=chat_continuations,
         ),
         prefix="/api/v1/runtime",
     )
@@ -646,6 +662,8 @@ def create_production_app(
         desk_zhyw=components.desk_zhyw,
         desk_u8=components.desk_u8,
         desk_memos=components.desk_memos,
+        chat_progress=components.chat_progress,
+        chat_continuations=components.chat_continuations,
         desk_menjin=components.desk_menjin,
         close_system_entry=components.close_system_entry,
         user_profile=components.user_profile,

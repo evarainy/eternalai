@@ -524,7 +524,8 @@ class DeskZhywReader:
             total = None
         return ZhywInmateListResult(
             status="ok", items=items, total=total,
-            page=page, has_more=bool(rows), scope_label=scope, synced_at=_synced_at(),
+            page=page, has_more=bool(rows), raw_count=len(rows), scope_label=scope,
+            synced_at=_synced_at(),
         )
 
     async def drilldown(
@@ -551,5 +552,6 @@ class DeskZhywReader:
             return ZhywInmateListResult(status=exc.status, page=page, page_size=page_size)
         return ZhywInmateListResult(
             status="ok", items=items, total=total, page=page, page_size=page_size,
-            has_more=page * page_size < total, scope_label=scope, synced_at=_synced_at(),
+            has_more=page * page_size < total, raw_count=len(rows), scope_label=scope,
+            synced_at=_synced_at(),
         )

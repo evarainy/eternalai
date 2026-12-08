@@ -7,8 +7,9 @@ from typing import Literal, Protocol, TypeAlias
 from pydantic import BaseModel, ConfigDict
 
 from app.ports.capability_gateway import RequestOrgContext
+from app.ports.capability_registry import CapabilityTargetSystem
 
-TargetSystem: TypeAlias = Literal["oa", "u8", "hikvision_ivms", "business_platform"]
+TargetSystem: TypeAlias = CapabilityTargetSystem
 ExecutionIdentity: TypeAlias = Literal[
     "user_delegated",
     "system_scope",

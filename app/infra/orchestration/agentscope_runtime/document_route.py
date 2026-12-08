@@ -35,6 +35,8 @@ def document_question(
     owner: ConfirmationOwner,
     scope: ReadToolScope,
     message: str,
+    *,
+    explicit_material_required: bool = False,
 ) -> str | None:
     """The question of an explicit document request, or None for the ordinary route.
 
@@ -50,7 +52,13 @@ def document_question(
         or not service.permits(tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id)
     ):
         return None
-    return text[len(_DOCUMENT_PREFIX) :].lstrip(_QUESTION_LEAD)
+    question = text[len(_DOCUMENT_PREFIX) :].lstrip(_QUESTION_LEAD)
+    if explicit_material_required and (
+        not any(label in question for label in ("文档", "资料", "制度", "规范", "手册", "条款"))
+        or any(label in question for label in ("再查", "然后查", "同时查"))
+    ):
+        return None
+    return question
 
 
 def failure_reason(error: BaseException) -> str:

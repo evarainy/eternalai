@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from cryptography.exceptions import InvalidTag
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.admin.actions import (
@@ -39,6 +41,7 @@ from app.background_jobs import (
     build_oa_session_probe,
     oa_pending_report_kind,
 )
+from app.chat_sources import SourceCoverage, SourceReadView
 from app.config import (
     MCP_TLS_CA_OAUTH_ENDPOINTS,
     ProductionSettings,
@@ -81,6 +84,7 @@ from app.infra.adapters.business_mcp.fixed_read_profile import (
     load_fixed_read_profile,
     prepare_fixed_read_definition,
 )
+from app.infra.adapters.chat_reads import DeskChatReadAdapter, SourceReadUnavailable
 from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
 from app.infra.adapters.oa.adapter import OAReadAdapter
 from app.infra.adapters.oa.desk_oa import DeskOAReader
@@ -109,6 +113,8 @@ from app.infra.auth.postgresql import (
 from app.infra.auth.secret_provider import CredentialStoreSecretProvider
 from app.infra.auth.session_revocations import PostgreSQLSessionRevocationStore
 from app.infra.auth.u8 import U8Login
+from app.infra.chat_continuation import ChatContinuationStore
+from app.infra.chat_progress import ChatProgressStore
 from app.infra.communication.composition import build_im_delivery, build_personal_agents
 from app.infra.communication.emobile import EMobileConnector
 from app.infra.communication.zulip import ZulipCommunicationAdapter
@@ -194,8 +200,10 @@ from app.personal_agents import PersonalAgentService
 from app.ports.adapter import AdapterPort
 from app.ports.auth import (
     AuthenticationPort,
+    CredentialStoreError,
     CredentialStorePort,
     OASessionCredential,
+    Principal,
     SessionRevocationStorePort,
     SessionTokenPort,
     authenticated_session,
@@ -225,6 +233,7 @@ from app.ports.request_context import RequestOrgContext
 from app.ports.response_projection_contract import ApprovedResponseProjection
 from app.ports.runtime import RuntimePort
 from app.ports.structured_output import StructuredOutputPort
+from app.ports.system_entry import SystemEntryError
 from app.ports.task_store import DFormCollectionStorePort, SessionStorePort, TaskStorePort
 from app.ports.trace import TracePort, TraceQueryPort
 from app.ports.user_memories import UserMemoryStore
@@ -238,6 +247,7 @@ from app.system_entry.service import SystemEntryService
 from app.user_skills.runner import UserSkillRunner
 from app.user_skills.service import UserSkillService
 from app.work_dispatch.attachments import WorkObjectAttachmentService
+from app.work_dispatch.desk_summary import query_desk_work
 from app.work_dispatch.recurrence import WorkObjectSeriesScheduler, WorkObjectSeriesService
 from app.work_dispatch.service import WorkDispatchService
 from app.workflow.definitions import production_workflow_definitions
@@ -309,6 +319,8 @@ class ProductionComponents:
     desk_u8: DeskU8ReaderPort | None = None
     desk_memos: DeskMemoStorePort | None = None
     desk_menjin: DeskMenjinReaderPort | None = None
+    chat_progress: ChatProgressStore | None = None
+    chat_continuations: ChatContinuationStore | None = None
 
 
 def build_user_skill_service(
@@ -1533,11 +1545,46 @@ def build_production_components(
     desk_menjin = (
         DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
     )
+    chat_redis = (
+        make_entry_redis(settings.redis_url) if settings.runtime_engine == "agentscope" else None
+    )
+    chat_progress = ChatProgressStore(chat_redis) if chat_redis is not None else None
+
+    async def continuation_binding(principal: Principal, source: str) -> str | None:
+        tenant, user = principal.org_ctx.tenant_id, principal.ai_user_id
+        try:
+            if source == "u8" and u8_session_store is not None:
+                scope = await u8_session_store.current_scope(tenant, user)
+                return f"{scope.binding_id}:{scope.binding_revision}" if scope is not None else None
+            if source == "oa":
+                binding = await credential_store.snapshot(user, "oa", tenant_id=tenant)
+                return (
+                    f"{binding.binding_id}:{binding.binding_revision}"
+                    if not binding.absent
+                    else None
+                )
+            if source == "zhyw" and zhyw_entry is not None:
+                _, digest = await zhyw_entry.verify_and_digest_binding(principal)
+                return digest
+            if source == "menjin" and settings.menjin is not None:
+                return f"pilot:{tenant}"
+        except (CredentialStoreError, SystemEntryError, RedisError, InvalidTag, ValueError):
+            return None
+        return None
+
+    chat_continuations = (
+        ChatContinuationStore(chat_redis, settings.credential_encryption_key, continuation_binding)
+        if chat_redis is not None else None
+    )
 
     async def close_system_entry() -> None:
         try:
-            if oa_tickets is not None:
-                await oa_tickets.aclose()
+            try:
+                if oa_tickets is not None:
+                    await oa_tickets.aclose()
+            finally:
+                if chat_progress is not None:
+                    await chat_progress.aclose()
         finally:
             try:
                 if zhyw_redis is not None:
@@ -1588,6 +1635,75 @@ def build_production_components(
         u8_login=u8_login,
         u8_session_lifecycle=u8_session_store,
     )
+    desk_memo_store = PostgreSQLDeskMemoStore(session_factory)
+
+    async def read_applications(principal: Principal) -> SourceReadView:
+        oa, u8, zhyw = await asyncio.gather(
+            credential_binding_service.get(principal, "oa"),
+            credential_binding_service.get(principal, "u8"),
+            system_entry_service.zhyw_binding(principal),
+        )
+        configured = system_entry_service.availability()
+        return SourceReadView(
+            summary="已读取系统目录及本人的 OA、U8 和综合业务绑定状态",
+            scope={"kind": "self"},
+            data={
+                "items": [
+                    {
+                        "id": "oa",
+                        "name": "OA 办公",
+                        "entry_configured": configured["oa"],
+                        "bound": oa.bound,
+                    },
+                    {
+                        "id": "u8",
+                        "name": "财务系统",
+                        "entry_configured": configured["u8"],
+                        "bound": u8.bound,
+                        "card_session_status": u8.card_session_status,
+                    },
+                    {
+                        "id": "zhyw",
+                        "name": "综合业务平台",
+                        "entry_configured": zhyw.configured,
+                        "bound": zhyw.bound,
+                    },
+                    {"id": "data_platform", "name": "数据中台", "kind": "directory_entry"},
+                    {"id": "case_platform", "name": "执法办案平台", "kind": "directory_entry"},
+                ]
+            },
+        )
+
+    async def read_notifications(principal: Principal) -> SourceReadView:
+        assert emobile is not None
+        status = await emobile.execute(principal, "status")
+        if status.get("phase") != "ready" or not isinstance(status.get("connection"), str):
+            raise SourceReadUnavailable("unbound")
+        listing = await emobile.execute(principal, "conversations", connection=status["connection"])
+        items = [
+            {
+                "title": item.get("title"), "summary": item.get("notificationPreview"),
+                "timestamp_ms": item.get("timestamp"), "unread": item.get("unread"),
+            }
+            for item in listing["items"] if item.get("isNotification") is True
+        ]
+        return SourceReadView(
+            summary=f"旧版消息当前页有 {len(items)} 个应用通知摘要",
+            data={"items": items},
+            scope={"kind": "self"},
+            coverage=SourceCoverage(
+                returned_count=len(items),
+                raw_count=len(listing["items"]),
+                has_more=listing.get("nextCursor") is not None,
+                has_more_basis="conversation_cursor",
+            ),
+        )
+
+    gateway.install_local_reads(DeskChatReadAdapter(
+        oa=desk_oa, zhyw=desk_zhyw, menjin=desk_menjin, u8=desk_u8,
+        memos=desk_memo_store, work=partial(query_desk_work, work_object_service),
+        applications=read_applications, notifications=read_notifications if emobile else None,
+    ))
     user_profile = build_user_profile_port(
         settings=settings,
         credential_store=credential_store,
@@ -1756,6 +1872,8 @@ def build_production_components(
         desk_zhyw=desk_zhyw,
         desk_u8=desk_u8,
         desk_menjin=desk_menjin,
+        chat_progress=chat_progress,
+        chat_continuations=chat_continuations,
         close_system_entry=(
             close_system_entry
             if any(item is not None for item in (oa_tickets, zhyw_redis, u8_redis, desk_menjin))
@@ -1775,7 +1893,7 @@ def build_production_components(
         diagnostic_checks=dict(readonly_checks.diagnostics),
         user_profile=user_profile,
         user_preferences=PostgreSQLUserPreferencesStore(session_factory),
-        desk_memos=PostgreSQLDeskMemoStore(session_factory),
+        desk_memos=desk_memo_store,
         user_skills=user_skills,
         chat_history=chat_history,
         user_memories=user_memories,

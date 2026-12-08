@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Coroutine
-from typing import Annotated, Any, Self
+from collections.abc import Awaitable, Callable, Coroutine
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -21,6 +22,7 @@ from pydantic import (
 
 from app.api.v1.auth import PrincipalDependency
 from app.api.v1.system_entry import system_entry_failure
+from app.chat_sources import SourceReadView
 from app.ports.auth import Principal
 from app.ports.desk import (
     DeskOAReaderPort,
@@ -177,8 +179,20 @@ def make_router(
     desk_u8: DeskU8ReaderPort | None = None,
     desk_memos: DeskMemoStorePort | None = None,
     desk_menjin: DeskMenjinReaderPort | None = None,
+    desk_work: Callable[[Principal, str, datetime], Awaitable[SourceReadView]] | None = None,
 ) -> APIRouter:
     router = APIRouter()
+
+    @router.get("/work-summary")
+    async def work_summary(
+        view: Literal[
+            "list_assigned", "list_sent", "list_completed", "list_series"
+        ] = "list_assigned",
+        principal: Principal = Depends(require_principal),
+    ) -> SourceReadView:
+        if desk_work is None:
+            raise HTTPException(status_code=503, detail={"code": "source_not_configured"})
+        return await desk_work(principal, view, datetime.now(UTC))
 
     @router.get("/oa/pending-documents")
     async def pending_documents(

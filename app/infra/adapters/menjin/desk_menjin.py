@@ -447,10 +447,11 @@ def _person_num(value: object) -> int | None:
 
 def _parse_search(value: object, synced_at: str, *, query_name: str) -> MenjinAccessSearchResult:
     payload = _object(value)
+    rows = _rows(payload.get("list"))
     records: dict[str, MenjinAccessRecordItem] = {}
     needle = query_name.casefold()
     now = datetime.now(_CHINA_TZ)
-    for row in _rows(payload.get("list")):
+    for row in rows:
         object_id = _required_text(row.get("id"))
         person_name = _required_text(row.get("name"))
         if needle not in person_name.casefold():
@@ -506,7 +507,7 @@ def _parse_search(value: object, synced_at: str, *, query_name: str) -> MenjinAc
             car_use_type=_text(row.get("carusetype")),
         )
     return MenjinAccessSearchResult(
-        status="ok", synced_at=synced_at,
+        status="ok", synced_at=synced_at, raw_count=len(rows),
         items=sorted(
             records.values(), key=lambda item: max(item.out_time or "", item.in_time or ""),
             reverse=True,

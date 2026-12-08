@@ -184,6 +184,7 @@ class ZhywInmateListResult(BaseModel):
     page: int = 1
     page_size: int = 20
     has_more: bool = False
+    raw_count: int | None = None
     scope_label: str | None = None
     synced_at: str | None = None
     message: str | None = None
