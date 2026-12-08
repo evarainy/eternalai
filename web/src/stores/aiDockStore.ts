@@ -10,7 +10,43 @@ import type { UserActionOutcome } from '../contracts/userActionOutcome';
 import { projectTextResponse } from '../contracts/runtimeProjection';
 import type { DFormCollectionReference, ProjectedResponse } from '../contracts/runtimeProjection';
 import type { MultiSourceResultView } from '../contracts/multiSourceResult';
-import type { DeskChatContext } from '../generated/runtime/runtime.schemas';
+import { isPersistableNormalDeskContext } from '../contracts/deskContext';
+import type { DeskChatContext, DeskChatContextCardId } from '../generated/runtime/runtime.schemas';
+
+export type NormalDraftSource =
+  | 'normal_desk_card'
+  | 'normal_branch_clarify'
+  | 'restored_verified_normal';
+
+/**
+ * Explicit allowlist provenance for a draft eligible to survive re-authentication via
+ * sessionStorage. Any text edit, context switch, or session change clears this tag so
+ * unclassified free text never falls through into persistent storage.
+ */
+export interface VerifiedNormalDraft {
+  readonly text: string;
+  readonly source: NormalDraftSource;
+  readonly sessionId: string | null;
+  readonly conversationGeneration: number;
+  readonly deskCardId: DeskChatContextCardId | null;
+  readonly pageContextKey: string | null;
+}
+
+export function pageContextFingerprint(
+  context: PageContextDeclaration | null,
+): string | null {
+  if (context === null) return null;
+  return JSON.stringify({
+    surface_id: context.surface_id,
+    organization_scope: context.organization_scope,
+    visibility: context.visibility,
+    selected_metric: context.selected_metric,
+    work_object_refs: context.work_object_refs,
+    source_refs: context.source_refs,
+    filters: context.filters,
+    allowed_capabilities: context.allowed_capabilities,
+  });
+}
 
 export type AIDockMode = 'closed' | 'drawer' | 'pinned';
 type OpenAIDockMode = Exclude<AIDockMode, 'closed'>;
@@ -70,6 +106,10 @@ export function isViewOnlyConversation(
 /** A conversation brought back by a same-account re-login (see app/reauthRestore.ts). */
 export interface RestoredDockSession {
   draft: string;
+  /** True only when the snapshot carried a verified normal draft classification. */
+  draftVerified?: boolean;
+  /** Non-credential strictly-normal desk context restored alongside a verified card draft. */
+  pendingDeskContext?: DeskChatContext | null;
   sessionId: string | null;
   sessionContextMode: AIDockSessionContextMode;
   transcript: TranscriptEntry[];
@@ -102,6 +142,8 @@ interface AIDockState {
   setIMSource: (source: AIDockState['imSource']) => void;
   contextNotice: string | null;
   draft: string;
+  /** Provenance tag when `draft` came from a verified normal source and has not been edited. */
+  verifiedNormalDraft: VerifiedNormalDraft | null;
   /** Non-credential card controls attached to the next ordinary Chat question; consumed once. */
   pendingDeskContext: DeskChatContext | null;
   /** Finished uploads of the current conversation that the next message will carry. */
@@ -162,6 +204,12 @@ interface AIDockState {
   restoreSession: (restored: RestoredDockSession) => void;
   setCollection: (collection: PendingCollection | null) => void;
   setDraft: (draft: string) => void;
+  setVerifiedNormalDraft: (
+    draft: string,
+    source: NormalDraftSource,
+    deskContext?: DeskChatContext | null,
+  ) => void;
+  invalidateDraftClassification: () => void;
   setPendingDeskContext: (context: DeskChatContext | null) => void;
   setDraftAttachments: (attachments: ChatAttachment[]) => void;
   setMode: (mode: AIDockMode) => void;
@@ -204,9 +252,14 @@ function pageBindingChanged(
 
 export const useAIDockStore = create<AIDockState>((set, get) => ({
   imSource: null,
-  setIMSource: (imSource) => set({ imSource }),
+  setIMSource: (imSource) =>
+    set((state) => ({
+      imSource,
+      verifiedNormalDraft: imSource === null ? state.verifiedNormalDraft : null,
+    })),
   contextNotice: null,
   draft: '',
+  verifiedNormalDraft: null,
   pendingDeskContext: null,
   draftAttachments: [],
   lastOpenMode: 'drawer',
@@ -251,6 +304,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         imSource: null,
         contextNotice: null,
         draft: '',
+        verifiedNormalDraft: null,
         pendingDeskContext: null,
         draftAttachments: [],
         pageContextDeclaration:
@@ -304,6 +358,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       conversationGeneration: state.conversationGeneration + 1,
       imSource: null,
       draft: '',
+      verifiedNormalDraft: null,
       pendingDeskContext: null,
       draftAttachments: [],
       lastOpenMode: 'drawer',
@@ -325,11 +380,11 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       if (current === null && state.restoredPageContext !== null && (expectedSurfaceId === undefined
           || state.restoredPageContext.surface_id === expectedSurfaceId)) {
         // Left before the page declared again: the restored binding no longer applies.
-        return { restoredPageContext: null };
+        return { restoredPageContext: null, verifiedNormalDraft: null };
       }
       if (current === null) {
         return expectedSurfaceId === undefined && state.sessionContextMode === 'general'
-          ? { sessionContextMode: 'page' }
+          ? { sessionContextMode: 'page', verifiedNormalDraft: null }
           : state;
       }
       if (
@@ -342,6 +397,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         pageContextDeclaration: null,
         contextNotice: '页面上下文已移除；AI 不会继续读取离开的页面。',
         sessionContextMode: 'page',
+        verifiedNormalDraft: null,
       };
     }),
   closeDock: () => set({ mode: 'closed' }),
@@ -367,6 +423,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       set({
         contextNotice: '当前页面上下文不可用；AI 不会读取本页数据。',
         pageContextDeclaration: null,
+        verifiedNormalDraft: null,
       });
       return;
     }
@@ -388,6 +445,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             conversationGeneration: state.conversationGeneration + 1,
             contextNotice: '页面上下文已重新建立；已默认开始新的临时对话。',
             draft: '',
+            verifiedNormalDraft: null,
             pendingDeskContext: null,
             draftAttachments: [],
             pageContextDeclaration: next,
@@ -398,13 +456,14 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             savedConversation: null,
           };
         }
-        return { contextNotice: null, pageContextDeclaration: next };
+        return { contextNotice: null, pageContextDeclaration: next, verifiedNormalDraft: null };
       }
       if (authorityScopeChanged(previous, next)) {
         return {
           conversationGeneration: state.conversationGeneration + 1,
           contextNotice: '权限或数据范围已切换；已默认开始新的临时对话。',
           draft: '',
+          verifiedNormalDraft: null,
           pendingDeskContext: null,
           draftAttachments: [],
           pageContextDeclaration: next,
@@ -421,6 +480,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           conversationGeneration: state.conversationGeneration + 1,
           contextNotice: '页面对象或筛选已切换；已默认开始新的临时对话。',
           draft: '',
+          verifiedNormalDraft: null,
           pendingDeskContext: null,
           draftAttachments: [],
           pageContextDeclaration: next,
@@ -432,13 +492,22 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           savedConversation: null,
         };
       }
-      return { pageContextDeclaration: next, restoredPageContext: null };
+      const nextKey = pageContextFingerprint(next);
+      return {
+        pageContextDeclaration: next,
+        restoredPageContext: null,
+        verifiedNormalDraft:
+          state.verifiedNormalDraft !== null && state.verifiedNormalDraft.pageContextKey === nextKey
+            ? state.verifiedNormalDraft
+            : null,
+      };
     });
   },
   restoreSession: (restored) =>
     set((state) => {
-      const draft = state.draft.length === 0 ? { draft: restored.draft } : {};
-      if (state.sessionId !== null) return draft;
+      const applyDraft = state.draft.length === 0 && restored.draft.length > 0;
+      const draftUpdate = applyDraft ? { draft: restored.draft } : {};
+      if (state.sessionId !== null) return draftUpdate;
       const current = state.pageContextDeclaration;
       if (current !== null && (restored.pageContext === null
           || authorityScopeChanged(restored.pageContext, current)
@@ -449,9 +518,28 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       // The reference lands with the conversation it belongs to, or not at all.
       const collection = restored.collection !== null
         && restored.collection.sessionId === restored.sessionId ? restored.collection : null;
+      const nextConversationGeneration = state.conversationGeneration + 1;
+      const restoredCard =
+        applyDraft && restored.draftVerified === true
+        && isPersistableNormalDeskContext(restored.pendingDeskContext)
+          ? restored.pendingDeskContext
+          : null;
+      const verifiedNormalDraft: VerifiedNormalDraft | null =
+        applyDraft && restored.draftVerified === true && restored.draft.trim().length > 0
+          ? {
+              text: restored.draft,
+              source: restoredCard !== null ? 'normal_desk_card' : 'restored_verified_normal',
+              sessionId: restored.sessionId,
+              conversationGeneration: nextConversationGeneration,
+              deskCardId: restoredCard?.card_id ?? null,
+              pageContextKey: pageContextFingerprint(current ?? restored.pageContext),
+            }
+          : null;
       return {
-        ...draft,
-        conversationGeneration: state.conversationGeneration + 1,
+        ...draftUpdate,
+        verifiedNormalDraft,
+        pendingDeskContext: restoredCard,
+        conversationGeneration: nextConversationGeneration,
         sessionId: restored.sessionId,
         sessionContextMode: restored.sessionContextMode,
         transcript: restored.collectionLost && collection === null
@@ -464,10 +552,65 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         savedConversation: restored.savedConversation ?? null,
       };
     }),
-  setCollection: (collection) => set({ collection }),
-  setDraft: (draft) => set({ draft }),
-  setPendingDeskContext: (pendingDeskContext) => set({ pendingDeskContext }),
-  setDraftAttachments: (draftAttachments) => set({ draftAttachments }),
+  setCollection: (collection) =>
+    set((state) => ({
+      collection,
+      verifiedNormalDraft: collection === null ? state.verifiedNormalDraft : null,
+    })),
+  setDraft: (draft) =>
+    set((state) => ({
+      draft,
+      verifiedNormalDraft:
+        state.verifiedNormalDraft !== null && state.verifiedNormalDraft.text === draft
+          ? state.verifiedNormalDraft
+          : null,
+    })),
+  setVerifiedNormalDraft: (draft, source, deskContext) =>
+    set((state) => {
+      const nextDeskContext =
+        deskContext !== undefined ? deskContext : state.pendingDeskContext;
+      if (!draft.trim()) {
+        return { draft, pendingDeskContext: nextDeskContext, verifiedNormalDraft: null };
+      }
+      if (source === 'normal_desk_card' && !isPersistableNormalDeskContext(nextDeskContext)) {
+        return { draft, pendingDeskContext: nextDeskContext, verifiedNormalDraft: null };
+      }
+      const activePageContext = state.pageContextDeclaration ?? state.restoredPageContext;
+      return {
+        draft,
+        pendingDeskContext: nextDeskContext,
+        verifiedNormalDraft: {
+          text: draft,
+          source,
+          sessionId: state.sessionId,
+          conversationGeneration: state.conversationGeneration,
+          deskCardId:
+            source === 'normal_desk_card' && nextDeskContext !== null
+              ? nextDeskContext.card_id
+              : null,
+          pageContextKey: pageContextFingerprint(activePageContext),
+        },
+      };
+    }),
+  invalidateDraftClassification: () => set({ verifiedNormalDraft: null }),
+  setPendingDeskContext: (pendingDeskContext) =>
+    set((state) => {
+      const keepTag =
+        state.verifiedNormalDraft !== null &&
+        (state.verifiedNormalDraft.source !== 'normal_desk_card' ||
+          (pendingDeskContext !== null &&
+            pendingDeskContext.card_id === state.verifiedNormalDraft.deskCardId &&
+            isPersistableNormalDeskContext(pendingDeskContext)));
+      return {
+        pendingDeskContext,
+        verifiedNormalDraft: keepTag ? state.verifiedNormalDraft : null,
+      };
+    }),
+  setDraftAttachments: (draftAttachments) =>
+    set((state) => ({
+      draftAttachments,
+      verifiedNormalDraft: draftAttachments.length === 0 ? state.verifiedNormalDraft : null,
+    })),
   setMode: (mode) =>
     set((state) => ({
       lastOpenMode: mode === 'closed' ? state.lastOpenMode : mode,
@@ -479,6 +622,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       imSource: null,
       contextNotice: '已新建通用会话；当前上下文不带工作事项引用。',
       draft: '',
+      verifiedNormalDraft: null,
       pendingDeskContext: null,
       draftAttachments: [],
       pageContextDeclaration:

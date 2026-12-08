@@ -2,20 +2,36 @@ import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
 import type { SkillSelection } from '../features/my-skills/useSkillMention';
 import { getReturnPath } from '../pages/loginNavigation';
-import { useAIDockStore } from '../stores/aiDockStore';
+import {
+  pageContextFingerprint,
+  useAIDockStore,
+} from '../stores/aiDockStore';
 import type {
-  AIDockMode, ChatAttachment, PendingCollection, SavedConversation, TranscriptEntry,
+  AIDockMode,
+  ChatAttachment,
+  PendingCollection,
+  SavedConversation,
+  TranscriptEntry,
+  VerifiedNormalDraft,
 } from '../stores/aiDockStore';
 import { PAGE_CONTEXT_SENSITIVE_VALUE_PATTERNS, parsePageContext } from '../contracts/pageContext';
 import type { PageContextDeclaration } from '../contracts/pageContext';
-import { isSensitiveDeskContext } from '../contracts/deskContext';
+import {
+  buildDeskChatContext,
+  DESK_CARD_LABELS,
+  isPersistableNormalDeskContext,
+  isSensitiveDeskContext,
+} from '../contracts/deskContext';
 import {
   isTemporaryMultiSource,
   multiSourceSafeSummaryText,
   sanitizeMultiSourceForPersistence,
 } from '../contracts/multiSourceResult';
 import type { PresentationKind, ProjectedResponse } from '../contracts/runtimeProjection';
-import type { DeskChatContext } from '../generated/runtime/runtime.schemas';
+import type {
+  DeskChatContext,
+  DeskChatContextCardId,
+} from '../generated/runtime/runtime.schemas';
 import { useAuthStore } from '../stores/authStore';
 import { setBeforeInvalidate } from '../stores/sessionDraftStore';
 import type { InvalidateReason } from '../stores/sessionDraftStore';
@@ -43,6 +59,10 @@ type OpenDockMode = Exclude<AIDockMode, 'closed'>;
 
 interface DockSnapshot {
   draft: string;
+  /** Explicit provenance flag; old or unverified snapshots without `true` never unseal `draft`. */
+  draftVerified?: boolean;
+  /** Non-credential strictly-normal card context kept alongside a verified card draft. */
+  pendingDeskContext?: DeskChatContext | null;
   skillSelection?: SkillSelection;
   pageContext?: PageContextDeclaration | null;
   mode: AIDockMode;
@@ -101,25 +121,20 @@ const usePendingForms = create<{ forms: Record<string, unknown> }>(() => ({ form
 let notice: 'expired' | 'principal_changed' | 'logged_out' | null = null;
 // Unclassified in-flight chat request IDs; never persisted to sessionStorage before settlement.
 const inFlightRequests = new Set<string>();
+// Short-lived in-memory registry for verified-normal submissions; cleared on logout/reauth/pagehide.
+const verifiedNormalSubmissions = new Map<
+  string,
+  { generation: number; sessionId: string; text: string }
+>();
 
-const SENSITIVE_DRAFT_PATTERNS: readonly RegExp[] = [
-  ...PAGE_CONTEXT_SENSITIVE_VALUE_PATTERNS.map((pattern) => new RegExp(pattern, 'i')),
-  /(?:罪犯快查|检索罪犯|查罪犯|找罪犯|罪犯编号|犯人编号|押犯名单|在押人员名单|释放名单|下钻名单|人员名单|进出门(?:核验)?记录|门禁(?:核验)?记录|进出记录|门禁查询|人员进出门|旧\s*im|e-?mobile|私聊|聊天记录|身份证|证件号)/i,
-];
+/** Secondary defense-in-depth for credentials and ID numbers; never an allowlist gate. */
+const CREDENTIAL_OR_ID_PATTERNS: readonly RegExp[] =
+  PAGE_CONTEXT_SENSITIVE_VALUE_PATTERNS.map((pattern) => new RegExp(pattern, 'i'));
 
-const UNSUCCESSFUL_REAUTH_KINDS: ReadonlySet<PresentationKind> = new Set<PresentationKind>([
-  'cancelled',
-  'unconfirmed',
-  'denied',
-  'unavailable',
-  'failed',
-  'incompatible',
-  'csrf',
-  'session',
-  'validation',
-  'service',
-  'network',
-  'request_error',
+/** Legacy non-multiSource assistant states proven settled/normal and safe to survive reauth. */
+const SETTLED_LEGACY_NORMAL_KINDS: ReadonlySet<PresentationKind> = new Set<PresentationKind>([
+  'completed',
+  'confirmation',
 ]);
 
 export function markChatRequestInFlight(requestId: string): void {
@@ -128,25 +143,65 @@ export function markChatRequestInFlight(requestId: string): void {
 
 export function clearChatRequestInFlight(requestId: string): void {
   inFlightRequests.delete(requestId);
+  verifiedNormalSubmissions.delete(requestId);
+}
+
+function containsCredentialOrIdPattern(text: string): boolean {
+  if (!text.trim()) return false;
+  return CREDENTIAL_OR_ID_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 /**
- * Exclude sensitive or restricted-search drafts from sessionStorage persistence while
- * preserving ordinary known drafts.
+ * Strict allowlist gate for persisting `draft` into sessionStorage.
+ * Unclassified free text in blank Chat or AIDock never qualifies even when no sensitive
+ * keyword matches; only an active, unedited, context-matched verified normal classification
+ * outside a temporary-tainted thread may persist.
  */
-export function isSensitiveDraft(
-  draft: string,
-  deskContext: DeskChatContext | null | undefined = null,
-): boolean {
-  if (isSensitiveDeskContext(deskContext)) return true;
-  if (!draft.trim()) return false;
-  return SENSITIVE_DRAFT_PATTERNS.some((pattern) => pattern.test(draft));
+export function canPersistVerifiedNormalDraft(dock: {
+  readonly draft: string;
+  readonly verifiedNormalDraft: VerifiedNormalDraft | null;
+  readonly sessionId: string | null;
+  readonly conversationGeneration: number;
+  readonly pendingDeskContext: DeskChatContext | null;
+  readonly pageContextDeclaration: PageContextDeclaration | null;
+  readonly restoredPageContext: PageContextDeclaration | null;
+  readonly imSource: unknown;
+  readonly transcript: readonly TranscriptEntry[];
+}): boolean {
+  const tag = dock.verifiedNormalDraft;
+  if (tag === null || !dock.draft.trim() || tag.text !== dock.draft) return false;
+  if (dock.imSource !== null) return false;
+  if (
+    tag.sessionId !== dock.sessionId ||
+    tag.conversationGeneration !== dock.conversationGeneration
+  ) {
+    return false;
+  }
+  const activePageKey = pageContextFingerprint(
+    dock.pageContextDeclaration ?? dock.restoredPageContext,
+  );
+  if (tag.pageContextKey !== activePageKey) return false;
+  if (tag.source === 'normal_desk_card') {
+    if (
+      !isPersistableNormalDeskContext(dock.pendingDeskContext) ||
+      dock.pendingDeskContext.card_id !== tag.deskCardId
+    ) {
+      return false;
+    }
+  } else if (isSensitiveDeskContext(dock.pendingDeskContext)) {
+    return false;
+  }
+  const threadHasTemporary = dock.transcript.some(
+    (entry) => entry.role === 'assistant' && isTemporaryMultiSource(entry.multiSource),
+  );
+  if (threadHasTemporary) return false;
+  return !containsCredentialOrIdPattern(dock.draft);
 }
 
 function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedResponse | null {
   if (entry.multiSource !== undefined) {
     const safeMulti = sanitizeMultiSourceForPersistence(entry.multiSource);
-    if (safeMulti === null) return null;
+    if (safeMulti === null || safeMulti.completion === 'none') return null;
     const hadTemporary = isTemporaryMultiSource(entry.multiSource);
     return {
       ...entry,
@@ -155,13 +210,14 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
       multiSource: safeMulti,
     };
   }
-  if (entry.presentationKind === 'cancelled') return null;
+  if (entry.dFormCollection !== undefined) return entry;
+  if (!SETTLED_LEGACY_NORMAL_KINDS.has(entry.presentationKind)) return null;
   return entry;
 }
 
 /**
- * Strip unclassified in-flight turns, temporary branches, action short references, and
- * prompts of failed/empty/cancelled/restricted turns before writing or unsealing snapshots.
+ * Strip unclassified in-flight/unanswered user prompts, temporary branches, action short
+ * references, and failed/empty/cancelled/blocked turns before writing or unsealing snapshots.
  */
 function sanitizeTranscriptForReauth(transcript: TranscriptEntry[]): TranscriptEntry[] {
   const result: TranscriptEntry[] = [];
@@ -173,37 +229,36 @@ function sanitizeTranscriptForReauth(transcript: TranscriptEntry[]): TranscriptE
         continue;
       }
       const next = transcript[i + 1];
-      if (next !== undefined && next.role === 'assistant') {
-        i += 1;
-        if (next.multiSource !== undefined) {
-          const temporaryTurn = isTemporaryMultiSource(next.multiSource);
-          const emptyTurn = next.multiSource.completion === 'none';
-          const safeAssistant = sanitizeAssistantForPersistence(next);
-          if (!temporaryTurn && !emptyTurn && !isSensitiveDraft(entry.text, null)) {
-            result.push(entry);
-          }
-          if (
-            safeAssistant !== null &&
-            safeAssistant.multiSource !== undefined &&
-            safeAssistant.multiSource.completion !== 'none'
-          ) {
-            result.push(safeAssistant);
-          }
-          continue;
-        }
-        if (UNSUCCESSFUL_REAUTH_KINDS.has(next.presentationKind)) {
-          // Drop raw prompt of failed/cancelled/empty/unconfirmed turns so uncategorized inputs never leak.
-          continue;
-        }
-        if (!isSensitiveDraft(entry.text, null)) {
-          result.push(entry);
-        }
-        result.push(next);
+      // Unanswered user entries have never been classified by the backend and must not persist.
+      if (next === undefined || next.role !== 'assistant') {
         continue;
       }
-      if (!isSensitiveDraft(entry.text, null)) {
+      i += 1;
+      if (next.multiSource !== undefined) {
+        const temporaryTurn = isTemporaryMultiSource(next.multiSource);
+        const emptyTurn = next.multiSource.completion === 'none';
+        const safeAssistant = sanitizeAssistantForPersistence(next);
+        if (
+          !temporaryTurn &&
+          !emptyTurn &&
+          safeAssistant !== null &&
+          !containsCredentialOrIdPattern(entry.text)
+        ) {
+          result.push(entry);
+        }
+        if (safeAssistant !== null) {
+          result.push(safeAssistant);
+        }
+        continue;
+      }
+      const safeAssistant = sanitizeAssistantForPersistence(next);
+      if (safeAssistant === null) {
+        continue;
+      }
+      if (!containsCredentialOrIdPattern(entry.text)) {
         result.push(entry);
       }
+      result.push(safeAssistant);
       continue;
     }
     const safeAssistant = sanitizeAssistantForPersistence(entry);
@@ -281,18 +336,21 @@ function captureForReauth(
     usePendingForms.setState({ forms: {} });
     usePendingSkillSelection.setState({ pending: null });
   }
+  if (reason === 'pagehide') {
+    verifiedNormalSubmissions.clear();
+  }
   if (knownScope === null || knownScope.generation !== previous.generation) return;
   const dock = useAIDockStore.getState();
   const threadHasTemporary = dock.transcript.some(
     (entry) => entry.role === 'assistant' && isTemporaryMultiSource(entry.multiSource),
   );
-  const knownNormalCard =
-    dock.pendingDeskContext !== null && !isSensitiveDeskContext(dock.pendingDeskContext);
-  const dropDraft =
-    isSensitiveDraft(dock.draft, dock.pendingDeskContext) ||
-    (threadHasTemporary && !knownNormalCard);
-  const safeDraft = dropDraft ? '' : dock.draft;
-  const rawSelection = dropDraft
+  const persistDraft = canPersistVerifiedNormalDraft(dock);
+  const safeDraft = persistDraft ? dock.draft : '';
+  const safePendingDeskContext =
+    persistDraft && isPersistableNormalDeskContext(dock.pendingDeskContext)
+      ? dock.pendingDeskContext
+      : null;
+  const rawSelection = !persistDraft
     ? null
     : readSkillSelection !== null
       ? readSkillSelection(previous.generation)
@@ -306,6 +364,9 @@ function captureForReauth(
         : null;
   const skillSelection = storedSkillSelection(rawSelection, safeDraft);
   const safeTranscript = sanitizeTranscriptForReauth(dock.transcript);
+  const keepAttachments =
+    persistDraft ||
+    (!dock.draft.trim() && !threadHasTemporary && !isSensitiveDeskContext(dock.pendingDeskContext));
   writeStored({
     v: 1,
     scope: knownScope.scope,
@@ -313,6 +374,8 @@ function captureForReauth(
     path: getReturnPath({ from: `${window.location.pathname}${window.location.search}` }),
     dock: {
       draft: safeDraft,
+      draftVerified: persistDraft,
+      ...(safePendingDeskContext === null ? {} : { pendingDeskContext: safePendingDeskContext }),
       ...(skillSelection === null ? {} : { skillSelection }),
       pageContext: dock.pageContextDeclaration ?? dock.restoredPageContext,
       mode: dock.mode,
@@ -329,7 +392,7 @@ function captureForReauth(
           serverSessionId: dock.collection.serverSessionId,
           ownerKey: dock.collection.ownerKey,
         },
-      draftAttachments: dropDraft ? [] : dock.draftAttachments,
+      draftAttachments: keepAttachments ? dock.draftAttachments : [],
       savedConversation: dock.savedConversation,
     },
     forms,
@@ -353,6 +416,7 @@ export function discardReauthSnapshot(reason: 'logged_out' | 'principal_changed'
   knownScope = null;
   notice = reason;
   inFlightRequests.clear();
+  verifiedNormalSubmissions.clear();
   usePendingForms.setState({ forms: {} });
   usePendingSkillSelection.setState({ pending: null });
   removeStored();
@@ -381,7 +445,16 @@ export function returnUnsentMessage(
   identity: UnsentIdentity, message: string, attachments: readonly ChatAttachment[] = [],
   selection: SkillSelection | null = null,
 ): void {
-  if (inFlightRequests.has(identity.requestId) || isSensitiveDraft(message, null)) return;
+  if (inFlightRequests.has(identity.requestId) || containsCredentialOrIdPattern(message)) return;
+  const verified = verifiedNormalSubmissions.get(identity.requestId);
+  if (
+    verified === undefined ||
+    verified.generation !== identity.generation ||
+    verified.sessionId !== identity.sessionId ||
+    verified.text !== message
+  ) {
+    return;
+  }
   const snapshot = readStored();
   if (snapshot === null || snapshot.generation !== identity.generation
       || snapshot.dock.sessionId !== identity.sessionId
@@ -389,7 +462,7 @@ export function returnUnsentMessage(
   const index = snapshot.dock.transcript.findIndex((entry) =>
     entry.role === 'user' && entry.requestId === identity.requestId);
   if (index === -1) return;
-  const draft = snapshot.dock.draft;
+  const draft = snapshot.dock.draftVerified === true ? snapshot.dock.draft : '';
   const kept = storedSkillSelection(snapshot.dock.skillSelection, draft);
   const offset = message.length + 1;
   const skillSelection = storedSkillSelection(selection, message) ?? (
@@ -399,12 +472,14 @@ export function returnUnsentMessage(
   );
   const waiting = storedAttachments(snapshot.dock.draftAttachments);
   const returned = attachments.filter((attachment) =>
-    !waiting.some((kept) => kept.artifact_id === attachment.artifact_id));
+    !waiting.some((keptItem) => keptItem.artifact_id === attachment.artifact_id));
+  verifiedNormalSubmissions.delete(identity.requestId);
   writeStored({
     ...snapshot,
     dock: {
       ...snapshot.dock,
       draft: draft.length > 0 ? `${message}\n${draft}` : message,
+      draftVerified: true,
       skillSelection,
       transcript: snapshot.dock.transcript.filter((_, position) => position !== index),
       draftAttachments: [...returned, ...waiting].slice(0, MAX_DRAFT_ATTACHMENTS),
@@ -501,9 +576,26 @@ function endsOnCollectionCard(transcript: TranscriptEntry[]): boolean {
   return last !== undefined && last.role === 'assistant' && last.dFormCollection !== undefined;
 }
 
+function storedPendingDeskContext(value: unknown): DeskChatContext | null {
+  if (!isRecord(value) || value.version !== 1 || typeof value.card_id !== 'string') return null;
+  if (!Object.prototype.hasOwnProperty.call(DESK_CARD_LABELS, value.card_id)) return null;
+  const normalized = buildDeskChatContext({
+    card_id: value.card_id as DeskChatContextCardId,
+    metric: typeof value.metric === 'string' ? (value.metric as never) : null,
+    gate_id: typeof value.gate_id === 'string' ? value.gate_id : null,
+    period:
+      value.period === 'today' || value.period === '7d' || value.period === 'month'
+        ? value.period
+        : null,
+    page: typeof value.page === 'number' ? value.page : null,
+  });
+  return isPersistableNormalDeskContext(normalized) ? normalized : null;
+}
+
 function consumeSnapshot(scope: string | null, generation: number): void {
   const snapshot = readStored();
   removeStored();
+  verifiedNormalSubmissions.clear();
   const previousScope = knownScope;
   knownScope = scope === null ? null : { generation, scope };
   // Generations restart on a full reload, so only the account scope decides here.
@@ -519,12 +611,30 @@ function consumeSnapshot(scope: string | null, generation: number): void {
   const previousGeneration = current.conversationGeneration;
   const draftWasEmpty = current.draft.length === 0;
   const collection = storedCollection(snapshot.dock.collection);
-  const safeRestoredDraft = isSensitiveDraft(snapshot.dock.draft, null) ? '' : snapshot.dock.draft;
+  const snapshotHasTemporary = snapshot.dock.transcript.some(
+    (entry) => entry?.role === 'assistant' && isTemporaryMultiSource(entry.multiSource),
+  );
+  const hasStoredDeskContext =
+    snapshot.dock.pendingDeskContext !== undefined && snapshot.dock.pendingDeskContext !== null;
+  const safePendingDeskContext = hasStoredDeskContext
+    ? storedPendingDeskContext(snapshot.dock.pendingDeskContext)
+    : null;
+  const deskContextValid = !hasStoredDeskContext || safePendingDeskContext !== null;
+  // Fail closed: old or unverified snapshots without `draftVerified: true` never unseal `draft`.
+  const restoredDraftVerified =
+    snapshot.dock.draftVerified === true &&
+    deskContextValid &&
+    !snapshotHasTemporary &&
+    snapshot.dock.draft.trim().length > 0 &&
+    !containsCredentialOrIdPattern(snapshot.dock.draft);
+  const safeRestoredDraft = restoredDraftVerified ? snapshot.dock.draft : '';
   const safeRestoredTranscript = sanitizeTranscriptForReauth(
     transcriptWithCheckedAttachments(snapshot.dock.transcript),
   );
   current.restoreSession({
     draft: safeRestoredDraft,
+    draftVerified: restoredDraftVerified,
+    pendingDeskContext: restoredDraftVerified ? safePendingDeskContext : null,
     sessionId: snapshot.dock.sessionId,
     sessionContextMode: snapshot.dock.sessionContextMode === 'general' ? 'general' : 'page',
     transcript: safeRestoredTranscript,
@@ -534,14 +644,17 @@ function consumeSnapshot(scope: string | null, generation: number): void {
     collection: collection === null ? null : { ...collection, authGeneration: generation },
     // Never searched in the history: a card without its kept reference only says it expired.
     collectionLost: collection === null && endsOnCollectionCard(safeRestoredTranscript),
-    draftAttachments: safeRestoredDraft === '' && snapshot.dock.draft !== ''
-      ? [] : storedAttachments(snapshot.dock.draftAttachments),
+    draftAttachments:
+      restoredDraftVerified || (snapshot.dock.draft === '' && !snapshotHasTemporary)
+        ? storedAttachments(snapshot.dock.draftAttachments)
+        : [],
     savedConversation: storedSavedConversation(snapshot.dock.savedConversation),
   });
   const restored = useAIDockStore.getState();
   const sessionRestored = restored.conversationGeneration !== previousGeneration
     && restored.sessionId === snapshot.dock.sessionId;
-  const selection = sessionRestored && draftWasEmpty && restored.draft === safeRestoredDraft
+  const selection = restoredDraftVerified && sessionRestored && draftWasEmpty
+    && restored.draft === safeRestoredDraft
     ? storedSkillSelection(snapshot.dock.skillSelection, safeRestoredDraft)
     : null;
   usePendingSkillSelection.setState({ pending: selection === null ? null : {

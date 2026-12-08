@@ -530,7 +530,14 @@ export function AIDock({ suppressed = false }: AIDockProps) {
                       compact
                       disabled={busy || progress.active}
                       onClarifyScope={(branch) => {
-                        setDraft(`请补充「${branch.target}」的明确范围：`);
+                        const prompt = `请补充「${branch.target}」的明确范围：`;
+                        if (branch.retention === 'normal') {
+                          useAIDockStore
+                            .getState()
+                            .setVerifiedNormalDraft(prompt, 'normal_branch_clarify', null);
+                        } else {
+                          setDraft(prompt);
+                        }
                       }}
                       onContinueBranch={(branchId, reference) => {
                         if (currentSessionId === null || viewOnly || busy || progress.active) {

@@ -27,6 +27,30 @@ const PAGE_CARDS = new Set<DeskChatContextCardId>([
 const SENSITIVE_DESK_CARDS = new Set<DeskChatContextCardId>([
   'zhyw_search',
   'mj_search',
+  'notices',
+]);
+/**
+ * Cards whose backend capabilities are strictly `normal` retention and whose built-in
+ * prompt templates do not embed free-form user content (excludes `memo`, `notices`,
+ * search cards, and `zhyw_*` drilldowns).
+ */
+const PERSISTABLE_NORMAL_DESK_CARDS = new Set<DeskChatContextCardId>([
+  'todo',
+  'types',
+  'tasks',
+  'week',
+  'oa',
+  'done',
+  'oa_read',
+  'apps',
+  'zhyw_custody',
+  'zhyw_release',
+  'zhyw_key',
+  'zhyw_todo',
+  'u8_exec',
+  'u8_table',
+  'mj_stats',
+  'mj_in',
 ]);
 const GATE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
 
@@ -152,7 +176,23 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
 }
 
 export function isSensitiveDeskContext(context: DeskChatContext | null | undefined): boolean {
-  return context != null && SENSITIVE_DESK_CARDS.has(context.card_id);
+  if (context == null) return false;
+  if (SENSITIVE_DESK_CARDS.has(context.card_id)) return true;
+  if (METRIC_CARDS.has(context.card_id) && (context.metric != null || context.page != null)) {
+    return true;
+  }
+  return false;
+}
+
+export function isPersistableNormalDeskContext(
+  context: DeskChatContext | null | undefined,
+): context is DeskChatContext {
+  if (context == null) return false;
+  if (!PERSISTABLE_NORMAL_DESK_CARDS.has(context.card_id)) return false;
+  if (METRIC_CARDS.has(context.card_id) && (context.metric != null || context.page != null)) {
+    return false;
+  }
+  return true;
 }
 
 /** Safe display label for the composer chip; never includes user-entered search terms. */

@@ -234,9 +234,10 @@ export function parseMultiSourceResult(
 
 export function isTemporaryMultiSource(result: MultiSourceResultView | undefined): boolean {
   if (result === undefined) return false;
+  if (!Array.isArray(result.branches)) return true;
   return (
-    result.retention === 'temporary' ||
-    result.branches.some((branch) => branch.retention === 'temporary')
+    result.retention !== 'normal' ||
+    result.branches.some((branch) => branch?.retention !== 'normal')
   );
 }
 
@@ -281,13 +282,22 @@ export function mergeContinuationBranch(
 export function sanitizeMultiSourceForPersistence(
   result: MultiSourceResultView,
 ): MultiSourceResultView | null {
+  if (
+    result.kind !== 'multi_source_result' ||
+    result.version !== 1 ||
+    !Array.isArray(result.branches)
+  ) {
+    return null;
+  }
   const normalBranches = result.branches
-    .filter((branch) => branch.retention === 'normal')
+    .filter((branch) => branch !== null && typeof branch === 'object' && branch.retention === 'normal')
     .map((branch) => ({
       ...branch,
-      actions: branch.actions
-        .filter((action) => action.kind !== 'next_page')
-        .map((action) => ({ ...action, reference: null })),
+      actions: Array.isArray(branch.actions)
+        ? (branch.actions as readonly SourceActionView[])
+            .filter((action) => action.kind !== 'next_page')
+            .map((action) => ({ ...action, reference: null }))
+        : [],
     }));
   if (normalBranches.length === 0) return null;
   const usable = normalBranches.some(

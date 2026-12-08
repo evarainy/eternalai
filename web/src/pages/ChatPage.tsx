@@ -32,7 +32,7 @@ import {
 import { projectRequestError } from '../contracts/runtimeRequestError';
 import { userActionOutcomeMessages } from '../contracts/userActionOutcome';
 import { fieldLabel, targetSystemLabels } from '../contracts/businessLabels';
-import { describeDeskContext } from '../contracts/deskContext';
+import { describeDeskContext, isPersistableNormalDeskContext } from '../contracts/deskContext';
 import { isTemporaryMultiSource, type SourceBranchView } from '../contracts/multiSourceResult';
 import { compareBrowserRunUpdate } from '../contracts/browserRunProjection';
 import { continueSourceBranch } from '../features/chat-progress/continueSourceBranch';
@@ -663,8 +663,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // 首页上的数字、卡片和快捷指令把问题与（可选）卡片非凭据语境填进输入框，由用户自己发出去。
   const askFromDesk = useCallback((question: string, deskContext?: DeskChatContext) => {
-    setDraft(question);
-    setPendingDeskContext(deskContext ?? null);
+    if (isPersistableNormalDeskContext(deskContext)) {
+      useAIDockStore.getState().setVerifiedNormalDraft(question, 'normal_desk_card', deskContext);
+    } else {
+      setDraft(question);
+      setPendingDeskContext(deskContext ?? null);
+    }
     inputRef.current?.focus();
   }, [setDraft, setPendingDeskContext]);
   const { progress, beginProgress, stopProgress, cancelProgress } = useChatProgress(
@@ -691,13 +695,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   mentionRef.current = mention;
   // Switching the browser-skill mode voids a `$` check under way: the click was in the other mode.
   useEffect(() => { mentionRef.current.voidCheck(); }, [browserOptIn]);
-  // Non-ordinary modes cannot combine with desk_context; clear it proactively.
+  // Non-ordinary modes cannot combine with desk_context or persistable ordinary draft classification.
   useEffect(() => {
-    if (
-      pendingDeskContext !== null &&
-      (browserOptIn || draftAttachments.length > 0 || mention.binding !== null)
-    ) {
-      setPendingDeskContext(null);
+    if (browserOptIn || draftAttachments.length > 0 || mention.binding !== null) {
+      if (pendingDeskContext !== null) setPendingDeskContext(null);
+      useAIDockStore.getState().invalidateDraftClassification();
     }
   }, [pendingDeskContext, browserOptIn, draftAttachments.length, mention.binding, setPendingDeskContext]);
   const [browserTarget, setBrowserTarget] = useState<BrowserTarget | null>(null);
@@ -1642,7 +1644,14 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             onAction={submitConfirmation}
                             onClarifyScope={(branch) => {
                               setPendingDeskContext(null);
-                              setDraft(`请补充「${branch.target}」的明确范围：`);
+                              const prompt = `请补充「${branch.target}」的明确范围：`;
+                              if (branch.retention === 'normal') {
+                                useAIDockStore
+                                  .getState()
+                                  .setVerifiedNormalDraft(prompt, 'normal_branch_clarify', null);
+                              } else {
+                                setDraft(prompt);
+                              }
                               inputRef.current?.focus();
                             }}
                             onContinueBranch={(branchId, reference) => {
