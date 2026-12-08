@@ -643,6 +643,8 @@ def create_production_app(
         if components.agentscope_runtime is None:
             raise RuntimeError("runtime_engine_installation_invalid")
         runtime = components.agentscope_runtime
+    if components.platform_chat is not None and browser_vertical is not None:
+        components.platform_chat.browser = browser_vertical.submission
     logging.getLogger("uvicorn.error.runtime").info(
         "runtime_engine_selected engine=%s", resolved_settings.runtime_engine
     )

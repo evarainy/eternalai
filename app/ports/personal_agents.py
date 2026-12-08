@@ -139,6 +139,18 @@ class AuthorizedMaterial:
     material: MaterialView = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class ChatMaterialGrant:
+    agent_id: UUID
+    agent_display_name: str
+    grant_id: UUID = field(repr=False)
+    title: str
+    version: int
+    expires_at: datetime
+    digest: bytes = field(repr=False)
+    body: str | None = field(repr=False)
+
+
 @dataclass(frozen=True)
 class ReceiveResult:
     inbox_id: UUID | None

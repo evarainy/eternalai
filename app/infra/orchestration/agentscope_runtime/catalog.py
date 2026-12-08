@@ -66,6 +66,10 @@ GROUP_BY_TARGET: dict[str | None, str] = {
 }
 LOCAL_GROUP_BY_SOURCE = {
     "desk": "desk_query", "work": "work_query", "emobile": "emobile_query",
+    "directory": "directory_query", "identity": "identity_query",
+    "delivery": "delivery_query", "browser_runs": "browser_runs_query",
+    "files": "files_query", "history": "history_query",
+    "knowledge": "knowledge_query", "platform": "platform_entry",
 }
 # Workflow capabilities only; a write tool never joins a read group.
 WRITE_GROUP_BY_TARGET: dict[str | None, str] = {
@@ -102,6 +106,14 @@ _GROUP_PURPOSES: dict[str, str] = {
     "desk_query": "案头备忘录、常用应用与本人的绑定状态。",
     "work_query": "工作台事项的到期、超期、办理方式、交办情况、办结和周期。",
     "emobile_query": "旧版消息系统当前应用通知的最新摘要。",
+    "directory_query": "组织快照、交办候选人员部门及有权领导名册。",
+    "identity_query": "本人单位、科室、资料和账户绑定状态。",
+    "delivery_query": "本人送核进度、核实和可选接收人。",
+    "browser_runs_query": "本人浏览器任务状态和已获准产物。",
+    "files_query": "当前对话文件、表格列、报表和后台任务。",
+    "history_query": "本人历史对话、记忆、界面偏好和已发布个人功能。",
+    "knowledge_query": "获准文档、业务术语和已授权个人助手资料。",
+    "platform_entry": "进入工作事项、IM 送核、备忘录等原业务办理页。",
     "ivms_query": "查询海康 iVMS 平台中的数据。",
     "general_query": "查询其他系统中的数据。",
     "oa_action": "在 OA 中发起需确认的流程。调用后只生成确认卡片，用户确认后才执行。",

@@ -308,9 +308,12 @@ class SourceAction(BaseModel):
         "connect_emobile",
         "clarify_scope",
         "next_page",
+        "open_source",
     ]
     label: str
     reference: str | None = None
+    destination: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    resource_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SourceReadView(BaseModel):
@@ -479,6 +482,143 @@ def _read(
     )
 
 
+_ID = {"type": "string", "minLength": 1, "maxLength": 96, "pattern": "^[A-Za-z0-9_-]+$"}
+_UUID = {
+    "type": "string",
+    "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
+}
+_TEXT = {"type": "string", "minLength": 1, "maxLength": 300, "pattern": r"\S"}
+_CURSOR = {"type": "string", "minLength": 1, "maxLength": 2048}
+_LIMIT = {"type": "integer", "minimum": 1, "maximum": 30}
+_ACTION_DESTINATIONS = {
+    "assign_work", "change_work_status", "edit_work_remark", "manage_work_attachment",
+    "manage_work_series", "create_memo", "edit_memo", "complete_memo", "remove_memo",
+    "prepare_delivery", "confirm_delivery", "verify_delivery", "publish_artifact",
+    "manage_memory", "manage_history", "manage_preferences", "manage_skill",
+    "manage_assistant", "send_message",
+}
+
+
+def _platform_read(
+    capability_id: str,
+    label: str,
+    description: str,
+    properties: dict[str, Any] | None = None,
+    *,
+    required: tuple[str, ...] = (),
+    retention: SourceRetention = "temporary",
+) -> SourceReadDefinition:
+    return _read(
+        capability_id, label, description, target=None,
+        source=capability_id.split(".", 1)[0], properties=properties,
+        required=required, retention=retention,
+    )
+
+
+PLATFORM_READS = (
+    _platform_read(
+        "work.item_detail", "工作事项详情", "查看本人有权事项、期限和当前可用办理动作。",
+        {"work_object_id": _ID, "query": _TEXT},
+    ),
+    _platform_read(
+        "work.item_history", "事项流转和备注", "读取指定事项的事件、当前备注与备注历史。",
+        {"work_object_id": _ID, "query": _TEXT, "limit": _LIMIT, "cursor": _CURSOR,
+         "after_version": {"type": "integer", "minimum": 0},
+         "view": {"type": "string", "enum": ["events", "remark", "remark_history"]}},
+    ),
+    _platform_read(
+        "work.item_attachments", "事项附件", "查看指定获准事项的附件元数据和下载入口。",
+        {"work_object_id": _ID, "query": _TEXT},
+    ),
+    _platform_read(
+        "work.series_history", "周期事项历史", "查询本人周期安排的变更和已发生事项。",
+        {"series_id": _UUID, "limit": _LIMIT, "cursor": _CURSOR,
+         "view": {"type": "string", "enum": ["history", "occurrences"]}},
+        required=("series_id",),
+    ),
+    _platform_read(
+        "directory.dispatch_candidates", "任务交办候选", "按本人交办权限查询可选部门、监区和人员。",
+        {"kind": {"type": "string", "enum": ["department", "person", "prison_area"]},
+         "query": _TEXT, "department_id": _ID, "cursor": _CURSOR, "limit": _LIMIT},
+        required=("kind",),
+    ),
+    _platform_read(
+        "directory.snapshot_status", "组织目录快照", "已配置租户的目录版本、取数时间和新鲜度。",
+        retention="normal",
+    ),
+    _platform_read(
+        "directory.dispatch_leaders", "交办领导名册", "按现有管理权限查询交办领导名单。",
+    ),
+    _platform_read(
+        "identity.self_profile", "本人组织和资料", "本人单位、科室、OA资料状态和头像可用性。",
+    ),
+    _platform_read(
+        "identity.bindings", "本人连接绑定状态", "查看本人账号及浏览器绑定状态。",
+        {"target": {"type": "string", "enum": ["oa", "u8", "zhyw", "browser"]}},
+        retention="normal",
+    ),
+    _platform_read(
+        "delivery.records", "IM 送核记录", "查看本人发起或收到的送核及核实结果。",
+        {"delivery_id": _UUID, "limit": _LIMIT},
+    ),
+    _platform_read(
+        "delivery.recipients", "送核候选接收人", "查看原送核服务当前允许的接收人。",
+    ),
+    _platform_read(
+        "browser_runs.current", "浏览器任务状态", "读取本人当前对话的指定浏览器任务和值守状态。",
+        {"task_id": _ID, "run_id": _ID}, required=("task_id", "run_id"),
+    ),
+    _platform_read(
+        "browser_runs.artifacts", "浏览器任务产物", "查看指定本人浏览器运行的获准产物。",
+        {"task_id": _ID, "run_id": _ID}, required=("task_id", "run_id"),
+    ),
+    _platform_read(
+        "files.chat_artifacts", "当前对话文件", "查看已选或有引用的本会话文件，继续访问原件。",
+        {"artifact_id": _UUID},
+    ),
+    _platform_read(
+        "files.sheet_intake", "对话表格结构", "查看当前附件的表名、尺寸及允许的首行列名。",
+        {"artifact_id": _UUID},
+    ),
+    _platform_read(
+        "files.jobs_status", "我的后台任务", "本人后台任务及已生成报表的状态、行数和下载入口。",
+        {"job_id": _UUID, "limit": _LIMIT, "reports_only": {"type": "boolean"}},
+    ),
+    _platform_read(
+        "history.conversations", "本人对话历史", "查看本人的历史会话或已保存的指定会话内容。",
+        {"conversation_id": _UUID, "limit": _LIMIT},
+    ),
+    _platform_read(
+        "history.memories", "本人记忆", "按类别查看本人的已保存记忆。",
+        {"category": _TEXT, "limit": _LIMIT},
+    ),
+    _platform_read(
+        "history.preferences", "本人工作台偏好", "读取本人的工作台布局和外观设置。",
+    ),
+    _platform_read(
+        "knowledge.fixed_documents", "固定文档查阅", "按有权资料回答指定制度问题并给出核验出处。",
+        {"question": _TEXT}, required=("question",),
+    ),
+    _platform_read(
+        "knowledge.basic_terms", "基础业务术语", "查业务术语、适用限制或规范名称。",
+        {"question": _TEXT}, required=("question",), retention="normal",
+    ),
+    _platform_read(
+        "knowledge.assistant_material", "已授权个人助手资料", "按当前读者有效授权查看发布资料。",
+        {"agent_id": _UUID, "question": _TEXT},
+    ),
+    _platform_read(
+        "history.my_skills", "我的已保存功能", "查看本人已发布功能、版本及启用状态。",
+    ),
+    _platform_read(
+        "platform.action_entry", "在原页面办理", "定位已有安全操作入口，仍由原表单和确认规则办理。",
+        {"operation": {"type": "string", "enum": sorted(_ACTION_DESTINATIONS)},
+         "resource_id": _ID},
+        required=("operation",),
+    ),
+)
+
+
 LOCAL_READS = {
     item.spec.capability_id: item
     for item in (
@@ -635,6 +775,7 @@ LOCAL_READS = {
             target=None,
             retention="temporary",
         ),
+        *PLATFORM_READS,
     )
 }
 

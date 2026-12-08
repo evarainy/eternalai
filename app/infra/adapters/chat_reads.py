@@ -69,13 +69,16 @@ _SOURCE_ERRORS: dict[str, tuple[str, ErrorCode, str]] = {
 
 ReadWork = Callable[[Principal, str, datetime], Awaitable[SourceReadView]]
 ReadPersonal = Callable[[Principal], Awaitable[SourceReadView]]
+AdditionalRead = Callable[[Principal, dict[str, Any], dict[str, Any]], Awaitable[SourceReadView]]
 
 
 class SourceReadUnavailable(Exception):
     """Controlled failure from a platform-side reader, without provider values."""
 
-    def __init__(self, status: str) -> None:
+    def __init__(self, status: str, *, code: str | None = None, summary: str | None = None) -> None:
         self.status = status
+        self.code = code
+        self.summary = summary
         super().__init__(status)
 
 
@@ -99,7 +102,7 @@ def _read_outcome(
     )
     if view is None:
         view = SourceReadView(summary=summary)
-    view.error_code = source_error
+    view.error_code = view.error_code or source_error
     if action is not None:
         view.actions = [action]
     view.read_at = datetime.now(UTC).isoformat()
@@ -237,6 +240,7 @@ class DeskChatReadAdapter:
         work: ReadWork,
         applications: ReadPersonal,
         notifications: ReadPersonal | None,
+        additional: dict[str, AdditionalRead] | None = None,
     ) -> None:
         self._oa = oa
         self._zhyw = zhyw
@@ -246,6 +250,7 @@ class DeskChatReadAdapter:
         self._work = work
         self._applications = applications
         self._notifications = notifications
+        self._additional = dict(additional or {})
 
     async def execute(
         self,
@@ -267,7 +272,11 @@ class DeskChatReadAdapter:
                 execution_context,
             )
         except SourceReadUnavailable as error:
-            status, view = error.status, None
+            status = error.status
+            view = (
+                SourceReadView(summary=error.summary, error_code=error.code)
+                if error.summary is not None else None
+            )
         except DeskMemoStoreError:
             status, view = "upstream_error", None
         if view is not None:
@@ -291,6 +300,9 @@ class DeskChatReadAdapter:
         arguments: dict[str, Any],
         context: dict[str, Any],
     ) -> tuple[str, SourceReadView | None]:
+        additional = self._additional.get(f"{source}.{operation}")
+        if additional is not None:
+            return "ok", await additional(principal, arguments, context)
         if source == "oa":
             return await self._oa_documents(principal, arguments)
         if source == "zhyw":

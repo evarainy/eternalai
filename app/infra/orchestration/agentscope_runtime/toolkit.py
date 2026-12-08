@@ -238,7 +238,7 @@ async def build_turn_toolkit(
                     name=tool.name,
                     description=tool.description,
                     input_schema=tool.input_schema,
-                    is_concurrency_safe=tool.name in ledger.read_sources,
+                    is_concurrency_safe=ledger.parallel_reads and tool.name in ledger.read_sources,
                     is_read_only=True,
                     is_state_injected=True,
                     permission=_ALLOW,

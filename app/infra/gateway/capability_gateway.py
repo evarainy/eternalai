@@ -859,6 +859,8 @@ class CapabilityGateway:
             execution_context["chat_read_principal"] = request.login.principal
             execution_context["chat_read_cache"] = request.snapshots
             execution_context["chat_read_started_at"] = request.started_at
+            execution_context["chat_read_session"] = request.session_id
+            execution_context["trace_id"] = trace_id
         if "mock_error_mode" in arguments:
             execution_context["mock_error_mode"] = arguments["mock_error_mode"]
 

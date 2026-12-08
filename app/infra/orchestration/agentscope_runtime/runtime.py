@@ -1465,12 +1465,14 @@ class AgentScopeRuntime:
         ordinary = request is not None and not turn.attachments and (
             turn.user_skill is None or turn.user_skill.takeover is None
         )
-        if ordinary:
+        if request is not None:
             ledger.read_sources = {
                 tool.name: COMPOSITE_READ_SOURCES[tool.capability_id]
                 for tool in catalog.tools
                 if tool.kind == "read" and tool.capability_id in COMPOSITE_READ_SOURCES
             }
+        if ordinary:
+            ledger.parallel_reads = True
             for group in catalog.groups:
                 if not all(
                     tool.kind == "read" for tool in catalog.tools if tool.group == group.name
@@ -1561,8 +1563,10 @@ class AgentScopeRuntime:
                 [kit.middleware, memory_prompt] if memory_prompt is not None else [kit.middleware]
             ),
             classify_tool_error=kit.middleware.classify_tool_error,
-            compound_read_active=(lambda: ledger.compound_read) if ledger.read_sources else None,
-            admit_read_response=kit.middleware.admit_read_response if ledger.read_sources else None,
+            compound_read_active=(lambda: ledger.compound_read)
+            if ledger.parallel_reads and ledger.read_sources else None,
+            admit_read_response=kit.middleware.admit_read_response
+            if ledger.parallel_reads and ledger.read_sources else None,
         )
         progress.agent = agent
         # A reply parked by an earlier proposal is interrupted first; the

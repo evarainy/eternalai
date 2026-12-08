@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import logging
 from datetime import UTC, datetime, timedelta
+from heapq import nlargest
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
 from pydantic import TypeAdapter
 from sqlalchemy import bindparam
@@ -25,6 +27,8 @@ from app.infra.persistence.work_object.authorization import (
 from app.ports.work_object import (
     DISPATCH_RECORD_FIELDS,
     WORK_OBJECT_LIST_FETCH_LIMIT,
+    DeskOARecentWork,
+    DeskOASnapshotSummary,
     DispatchReceipt,
     InternalWorkObjectRecord,
     OAObservation,
@@ -556,6 +560,7 @@ class PostgreSQLWorkObjectStore:
         history_from: datetime | None = None,
         history_to: datetime | None = None,
         cursor: str | None = None,
+        include_desk_oa: bool = False,
     ) -> WorkObjectReadBatch:
         async with self._session_factory() as session:
             await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
@@ -590,7 +595,56 @@ class PostgreSQLWorkObjectStore:
                     last_success_at=None,
                     failure_code=None,
                 )
-            return WorkObjectReadBatch(records=records, oa_sync=view)
+            desk_oa = (
+                await self._desk_oa_snapshot(session, scope)
+                if include_desk_oa and scope.principal_tenant_id == "default"
+                else None
+            )
+            return WorkObjectReadBatch(records=records, oa_sync=view, desk_oa=desk_oa)
+
+    @staticmethod
+    async def _desk_oa_snapshot(
+        session: AsyncSession, scope: AuthorizedWorkObjectScope,
+    ) -> DeskOASnapshotSummary:
+        # Same pending observation and owner predicates as the active work list,
+        # with no due-date or general list limit. The enclosing read is repeatable.
+        _, source = _observed_source(scope)
+        rows = (await session.execute(
+            sql_text(
+                "SELECT work_object_id, source_title, source_received_at FROM " + source
+                + " WHERE state_authority='external_snapshot' AND source_system='oa' "
+                "AND source_kind='pending_workflow' "
+                "AND assignee_ai_user_id=:principal_ai_user_id "
+                "AND obs_pending_state IS DISTINCT FROM 'unconfirmed' "
+                "AND (status IS NULL OR status NOT IN ('completed','withdrawn'))"
+            ),
+            {
+                "principal_tenant_id": scope.principal_tenant_id,
+                "principal_ai_user_id": scope.principal_ai_user_id,
+            },
+        )).all()
+        zone = ZoneInfo("Asia/Shanghai")
+        dated = []
+        for row in rows:
+            try:
+                received = datetime.fromisoformat(row.source_received_at)
+            except ValueError:
+                continue
+            dated.append(
+                (received.replace(tzinfo=zone) if received.tzinfo is None else received, row)
+            )
+        recent = nlargest(5, dated, key=lambda pair: (pair[0], pair[1].work_object_id))
+        recheck_scope(scope)
+        return DeskOASnapshotSummary(
+            total=len(rows),
+            recent=[
+                DeskOARecentWork(
+                    id=row.work_object_id, title=row.source_title,
+                    source_received_at=row.source_received_at,
+                )
+                for _, row in recent
+            ],
+        )
 
     async def _get_record(
         self,

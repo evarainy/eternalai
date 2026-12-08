@@ -235,6 +235,7 @@ class TurnLedger:
     read_branch_count: int = 0
     read_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     compound_read: bool = False
+    parallel_reads: bool = False
 
     def branch_id(self, call_id: str) -> str:
         return self.read_call_order[call_id]

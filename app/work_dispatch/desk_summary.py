@@ -113,6 +113,7 @@ async def query_desk_work(
                 "completed": sum(relation.status == "submitted" for relation in item.relations),
                 "assigned": len(item.relations),
                 "status": item.status,
+                "is_overdue": item.due_at is not None and item.due_at < now,
             }
             for item in sent
         ]
@@ -125,9 +126,13 @@ async def query_desk_work(
             ),
             data={"items": rows, "active": len(rows), "overdue": overdue, "due_today": due_today},
             scope=scope,
+            read_at=now.isoformat(),
             coverage=_coverage(response),
         )
-    response = await service.list_for_principal(principal, completion="active")
+    response = await service.list_for_principal(
+        principal, completion="active", include_desk_oa=True,
+    )
+    oa = response.desk_oa
     dated = sorted(
         ((item.due_at, item) for item in response.items if item.due_at is not None),
         key=lambda pair: pair[0],
@@ -160,7 +165,10 @@ async def query_desk_work(
                 for action, count in counts.most_common()
             ],
             "oa_sync": response.oa_sync.model_dump(mode="json", exclude={"last_error"}),
+            "oa_total": oa.total if oa is not None else None,
+            "oa_recent": [item.model_dump() for item in oa.recent] if oa is not None else [],
         },
         scope=scope,
+        read_at=now.isoformat(),
         coverage=_coverage(response),
     )

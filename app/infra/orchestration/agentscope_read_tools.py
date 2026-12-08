@@ -890,6 +890,10 @@ class ToolExecutor:
             )
         except VersionBindingMismatchError:
             execution = _failed("internal_error", trace_id)
+        if current_request is not None and not await current_request.active():
+            return self._failed_outcome(
+                task_id, trace_id, response_id, "policy_denied", _SESSION_INVALID_TEXT,
+            )
         if (
             ref_binding is not None and current_request is not None
             and current_request.continuations is not None

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
 from redis.exceptions import RedisError
@@ -84,6 +85,7 @@ from app.infra.adapters.business_mcp.fixed_read_profile import (
     load_fixed_read_profile,
     prepare_fixed_read_definition,
 )
+from app.infra.adapters.chat_platform import PlatformChatReads
 from app.infra.adapters.chat_reads import DeskChatReadAdapter, SourceReadUnavailable
 from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
 from app.infra.adapters.oa.adapter import OAReadAdapter
@@ -150,6 +152,7 @@ from app.infra.persistence.file_artifacts import build_file_artifact_service
 from app.infra.persistence.im_context import PostgreSQLIMAccountBindingStore
 from app.infra.persistence.mcp.repository import PostgreSQLMcpStore
 from app.infra.persistence.mcp.workflow_repository import PostgreSQLWorkflowStore
+from app.infra.persistence.personal_agents import PostgreSQLPersonalAgentStore
 from app.infra.persistence.task_store.postgresql import (
     PostgreSQLSessionStore,
     PostgreSQLTaskStore,
@@ -321,6 +324,7 @@ class ProductionComponents:
     desk_menjin: DeskMenjinReaderPort | None = None
     chat_progress: ChatProgressStore | None = None
     chat_continuations: ChatContinuationStore | None = None
+    platform_chat: PlatformChatReads | None = None
 
 
 def build_user_skill_service(
@@ -1699,11 +1703,6 @@ def build_production_components(
             ),
         )
 
-    gateway.install_local_reads(DeskChatReadAdapter(
-        oa=desk_oa, zhyw=desk_zhyw, menjin=desk_menjin, u8=desk_u8,
-        memos=desk_memo_store, work=partial(query_desk_work, work_object_service),
-        applications=read_applications, notifications=read_notifications if emobile else None,
-    ))
     user_profile = build_user_profile_port(
         settings=settings,
         credential_store=credential_store,
@@ -1784,6 +1783,135 @@ def build_production_components(
     ) if im_deliveries is not None else None
     if im_deliveries is not None:
         im_deliveries.set_agent_replies(personal_agents)
+    personal_store = PostgreSQLPersonalAgentStore(session_factory)
+
+    async def read_personal_material(
+        principal: Principal, agent_id: UUID | None, question: str | None,
+    ) -> SourceReadView:
+        wants_answer = agent_id is not None and question is not None
+        rows = await personal_store.chat_materials(principal, agent_id, with_body=wants_answer)
+        if agent_id is not None and not rows:
+            raise SourceReadUnavailable(
+                "permission_denied", code="personal_agent_grant_unavailable",
+                summary="当前登录没有有效的该资料授权。授权过期、撤回或换绑后需重新取得授权。",
+            )
+        data: dict[str, Any] = {
+            "items": [
+                {
+                    "agent_id": str(item.agent_id),
+                    "agent_name": item.agent_display_name,
+                    "title": item.title,
+                    "version": item.version,
+                    "expires_at": item.expires_at.isoformat(),
+                }
+                for item in rows[:30]
+            ],
+        }
+        if wants_answer and len(rows) == 1:
+            if settings.runtime_engine != "agentscope" or settings.personal_agents is None:
+                raise SourceReadUnavailable(
+                    "not_configured", code="personal_agent_runtime_unavailable",
+                    summary="存在有效授权，但此试点暂未装配资料问答运行时。",
+                )
+            from app.infra.orchestration.agentscope_runtime.personal_agent import (
+                AgentScopePersonalAgentRuntime,
+            )
+            from app.ports.personal_agent_runtime import PersonalAgentRuntimeError
+
+            material = rows[0]
+            assert question is not None and material.body is not None
+            try:
+                answer = await AgentScopePersonalAgentRuntime(chat_model_factory).answer_material(
+                    question, material.body, deadline=asyncio.get_running_loop().time() + 40,
+                )
+            except PersonalAgentRuntimeError as error:
+                raise SourceReadUnavailable(
+                    "upstream_error", code=error.code, summary="未能取得资料代答。",
+                ) from None
+            current = await personal_store.chat_materials(principal, agent_id, with_body=False)
+            if not any(
+                (item.grant_id, item.version, item.digest)
+                == (material.grant_id, material.version, material.digest) for item in current
+            ):
+                raise SourceReadUnavailable(
+                    "permission_denied", code="personal_agent_grant_changed",
+                    summary="查询期间资料授权已失效。",
+                )
+            data["answer"] = answer
+        return SourceReadView(
+            summary=(
+                "已按本人的有效资料授权读取代答" if "answer" in data
+                else f"当前有效的资料授权匹配 {len(rows[:30])} 条"
+            ),
+            data=data, scope={"kind": "current_material_grant"},
+            coverage=SourceCoverage(
+                returned_count=len(rows[:30]), has_more=len(rows) > 30,
+                has_more_basis="bounded_grant_list",
+            ),
+        )
+
+    async def read_fixed_document(
+        principal: Principal, args: dict[str, Any], context: dict[str, Any]
+    ) -> SourceReadView:
+        if document_qa is None:
+            raise SourceReadUnavailable("not_configured")
+        tenant, user = principal.org_ctx.tenant_id, principal.ai_user_id
+        if not document_qa.permits(tenant_id=tenant, ai_user_id=user):
+            raise SourceReadUnavailable(
+                "permission_denied", code="document_scope_denied",
+                summary="本登录未获准读取固定资料。",
+            )
+        result = await document_qa.answer(
+            question=args["question"],
+            tenant_id=tenant,
+            ai_user_id=user,
+            deadline=asyncio.get_running_loop().time() + 35,
+            trace_id=context["trace_id"],
+        )
+        if result.outcome == "failed":
+            raise SourceReadUnavailable(
+                "timeout" if result.error_code == "adapter_timeout" else "upstream_error",
+                code=result.reason,
+                summary=result.message,
+            )
+        return SourceReadView(
+            summary={"answered": "已找到有出处的资料答复"}.get(result.outcome, result.message),
+            data={
+                "answer": result.message,
+                "version": result.version,
+                "outcome": result.outcome,
+                "citations": list(result.verbatim),
+            },
+            scope={"kind": "authorized_document"},
+        )
+
+    user_preferences = PostgreSQLUserPreferencesStore(session_factory)
+    platform_chat = PlatformChatReads(
+        work=work_object_service,
+        profile=user_profile,
+        credentials=credential_binding_service,
+        entries=system_entry_service,
+        directory=directory_sync_state,
+        directory_max_age=settings.organization_directory_max_age_s,
+        leaders=leader_roster_admin_service,
+        history=chat_history,
+        memory=user_memories,
+        preferences=user_preferences,
+        files=file_artifacts,
+        jobs=background_jobs,
+        memos=desk_memo_store,
+        knowledge=BasicKnowledge(static_items=knowledge_items),
+        fixed_document=read_fixed_document,
+        skills=user_skills,
+        deliveries=im_deliveries,
+        material_answer=read_personal_material,
+    )
+    gateway.install_local_reads(DeskChatReadAdapter(
+        oa=desk_oa, zhyw=desk_zhyw, menjin=desk_menjin, u8=desk_u8,
+        memos=desk_memo_store, work=partial(query_desk_work, work_object_service),
+        applications=read_applications, notifications=read_notifications if emobile else None,
+        additional=platform_chat.handlers(),
+    ))
     return ProductionComponents(
         personal_agents=personal_agents,
         im_deliveries=im_deliveries,
@@ -1819,9 +1947,7 @@ def build_production_components(
                     else None
                 ),
                 authorization_allowed=(
-                    lambda profile, session: fixed_read.permits_authorization(
-                        profile, session
-                    )
+                    lambda profile, session: fixed_read.permits_authorization(profile, session)
                 )
                 if fixed_read is not None
                 else (
@@ -1874,9 +2000,13 @@ def build_production_components(
         desk_menjin=desk_menjin,
         chat_progress=chat_progress,
         chat_continuations=chat_continuations,
+        platform_chat=platform_chat,
         close_system_entry=(
             close_system_entry
-            if any(item is not None for item in (oa_tickets, zhyw_redis, u8_redis, desk_menjin))
+            if any(
+                item is not None
+                for item in (oa_tickets, zhyw_redis, u8_redis, desk_menjin, chat_progress)
+            )
             else None
         ),
         credential_polling_job_queue=credential_polling_job_queue,
@@ -1892,7 +2022,7 @@ def build_production_components(
         organization_directory_scheduler=directory_scheduler,
         diagnostic_checks=dict(readonly_checks.diagnostics),
         user_profile=user_profile,
-        user_preferences=PostgreSQLUserPreferencesStore(session_factory),
+        user_preferences=user_preferences,
         desk_memos=desk_memo_store,
         user_skills=user_skills,
         chat_history=chat_history,

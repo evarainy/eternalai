@@ -514,9 +514,21 @@ WorkObjectRecord: TypeAlias = Annotated[
 ]
 
 
+class DeskOARecentWork(_OAStrictModel):
+    id: str
+    title: str
+    source_received_at: str
+
+
+class DeskOASnapshotSummary(_OAStrictModel):
+    total: int
+    recent: list[DeskOARecentWork]
+
+
 class WorkObjectReadBatch(_OAStrictModel):
     records: list[WorkObjectRecord]
     oa_sync: OASyncStatusView
+    desk_oa: DeskOASnapshotSummary | None = None
 
 
 class WorkObjectStorePort(WorkDispatchStorePort, Protocol):
@@ -562,6 +574,7 @@ class WorkObjectStorePort(WorkDispatchStorePort, Protocol):
         history_from: datetime | None = None,
         history_to: datetime | None = None,
         cursor: str | None = None,
+        include_desk_oa: bool = False,
     ) -> WorkObjectReadBatch: ...
 
     async def upsert_oa_pending_workflows(
