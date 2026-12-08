@@ -9,6 +9,7 @@ from typing import Any, Literal, TypedDict
 from app.chat_sources import (
     LOCAL_READS,
     U8_BUDGET_VIEW_FIELDS,
+    ZHYW_METRIC_LABELS,
     BudgetOverrunScope,
     MultiSourceResult,
     SourceAction,
@@ -239,6 +240,8 @@ def _target_branch(
         branch.scope = attempted.scope
         branch.observed_at = attempted.observed_at
         branch.read_at = attempted.read_at
+    if goal.oa_pending_pages and not needs_input:
+        branch.summary = f"本人 OA 待办的{'、'.join(goal.oa_pending_pages)}尚未核对。"
     return branch
 
 
@@ -413,15 +416,24 @@ def _oa_pending_branch(
             unsuccessful = unsuccessful or branch
             continue
         data = branch.data or {}
-        if goal.oa_pending_fact == "items" and isinstance(data.get("workflows"), list):
-            return branch
+        has_items = goal.oa_pending_fact == "items" and isinstance(data.get("workflows"), list)
         total = _size(data.get("authoritative_count"))
-        if goal.oa_pending_fact == "count" and total is not None:
+        has_count = goal.oa_pending_fact == "count" and total is not None
+        if not has_items and not has_count:
+            continue
+        if total is not None and (has_count or goal.oa_pending_pages):
             total_text = f"本人 OA 待办总数 {total} 件"
             if total_text not in branch.summary:
                 branch.summary = f"{branch.summary}\n{total_text}"
-            return branch
+        return branch
     return unsuccessful
+
+
+def _missing_zhyw_values(goal: ReadTarget, branch: SourceBranch) -> tuple[str, ...]:
+    counts = (branch.data or {}).get("counts")
+    if not isinstance(counts, dict):
+        return goal.zhyw_metrics
+    return tuple(key for key in goal.zhyw_metrics if type(counts.get(key)) is not int)
 
 
 def _gate_branch_matches(
@@ -436,7 +448,7 @@ def _gate_branch_matches(
 
 def _goal_branches(
     ledger: TurnLedger, actual: list[SourceBranch], source_by_capability: Mapping[str, str],
-) -> tuple[list[SourceBranch], list[SourceBranch], str | None]:
+) -> tuple[list[SourceBranch], list[SourceBranch], str | None, bool]:
     plan = ledger.read_targets
     assert plan is not None
     remaining = actual.copy()
@@ -468,18 +480,20 @@ def _goal_branches(
     if plan.overflow:
         goals.append(ReadTarget(len(plan.parts) + 1))
     clarification_branch = None
+    projections_verified = True
     next_id = ledger.read_branch_count + 1
     for goal in goals:
         partial_budget = None
         if goal.oa_pending_fact is not None:
             matching = _oa_pending_branch(goal, actual, payload_by_branch)
         elif goal.zhyw_metrics:
-            matching = next((
+            received = [
                 branch for branch in actual
                 if branch.capability_id == goal.capability_id and branch.status == "completed"
-                and isinstance(counts := (branch.data or {}).get("counts"), dict)
-                and all(key in counts for key in goal.zhyw_metrics)
-            ), None)
+            ]
+            matching = min(
+                received, key=lambda branch: len(_missing_zhyw_values(goal, branch)), default=None,
+            )
             if matching is None:
                 matching = next((
                     branch for branch in remaining
@@ -530,11 +544,27 @@ def _goal_branches(
             next_id += 1
         elif matching in remaining:
             remaining.remove(matching)
+        if matching.status == "completed":
+            if goal.oa_pending_pages:
+                # The OA Reader's complete collection no longer contains native page boundaries.
+                pages = "、".join(goal.oa_pending_pages)
+                matching.summary += f"\n已取得待办清单，原生分页边界未保留，{pages}尚未核对。"
+                projections_verified = False
+            if goal.zhyw_metrics and (missing := _missing_zhyw_values(goal, matching)):
+                names = "、".join(
+                    label for key, label in ZHYW_METRIC_LABELS.items() if key in missing
+                )
+                total = len(goal.zhyw_metrics)
+                obtained = total - len(missing)
+                matching.summary += (
+                    f"\n所问 {total} 项取得 {obtained} 项数值，{names}仍缺值。"
+                )
+                projections_verified = False
         if needs_input and (clarification_branch is None or matching.status == "not_run"):
             clarification_branch = matching.id
         if matching not in ordered:
             ordered.append(matching)
-    return ordered + remaining, ordered, clarification_branch
+    return ordered + remaining, ordered, clarification_branch, projections_verified
 
 
 def source_projection(
@@ -558,7 +588,9 @@ def source_projection(
     goals = plan.ordered() if plan is not None else ()
     multi_goal = plan is not None and (len(goals) > 1 or plan.overflow)
     clarify = ledger.terminal if isinstance(ledger.terminal, Clarify) else None
-    scope_required = any(goal.menjin is not None or goal.zhyw_metrics for goal in goals)
+    scope_required = any(
+        goal.menjin is not None or goal.zhyw_metrics or goal.oa_pending_pages for goal in goals
+    )
     if not branches and not (
         scope_required or (temporary and goals) or (multi_goal and ledger.selected_sources)
     ):
@@ -570,7 +602,7 @@ def source_projection(
         len(branches) == 1 and not ledger.compound_read and not multi_goal
         and (goal is None or goal.capability_id in {None, branches[0].capability_id})
         and (goal is None or goal.oa_pending_fact != "count" or branches[0].status != "completed")
-        and (goal is None or not goal.oa_handling_classes)
+        and (goal is None or not (goal.oa_handling_classes or goal.oa_pending_pages))
         and clarify is None and branches[0].source == "oa"
         and branches[0].capability_id not in LOCAL_READS
         and len(ledger.executions) == 1 and len(ledger.selected_sources) <= 1
@@ -578,18 +610,19 @@ def source_projection(
         return None
 
     if plan is not None:
-        branches, requested, question_branch = _goal_branches(
+        branches, requested, question_branch, projections_verified = _goal_branches(
             ledger, branches, source_by_capability,
         )
     else:
         requested, question_branch = branches, None
+        projections_verified = True
     question = (
         SourceClarification(
             question=sanitize_response_data(clarify.question), branch_id=question_branch,
         )
         if clarify is not None else None
     )
-    complete = bool(requested) and question is None and all(
+    complete = projections_verified and bool(requested) and question is None and all(
         branch.status == "completed" for branch in requested
     )
     if any(goal.oa_handling_classes for goal in goals):

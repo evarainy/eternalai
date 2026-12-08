@@ -121,7 +121,9 @@ _OA_SCOPED = re.compile(
 _SAME_INBOX_COUNT = re.compile(
     r"(?:这些|上述|这份列表的)(?:待办|待审批事项)?的?(?:总数|有多少|有几[条件项笔])"
 )
-_OA_PAGE_VIEW = re.compile(r"(?:第\s*\d+\s*页|首屏|首页)(?:列表|清单|明细)?")
+_OA_PAGE_VIEW = re.compile(
+    r"(?P<page>第\s*(?:\d+|[一二三四五六七八九十百]+)\s*页|首屏|首页)(?:列表|清单|明细)?"
+)
 _OA_HANDLING_CLASS = r"待?(?:审批|办理)(?:类|流程)?"
 _OA_HANDLING_CLASSES = re.compile(
     rf"{_OA_HANDLING_CLASS}(?:[，、,/\s]+{_OA_HANDLING_CLASS})?(?:分类|分组)?"
@@ -295,6 +297,7 @@ class ReadTarget:
     budget_overrun: BudgetOverrunScope | None = None
     ambiguous_scope: bool = False
     oa_pending_fact: Literal["items", "count"] | None = None
+    oa_pending_pages: tuple[str, ...] = ()
     oa_handling_classes: bool = False
     zhyw_metrics: tuple[str, ...] = ()
     zhyw_drilldown_info: bool = False
@@ -345,14 +348,15 @@ def _pending_targets(parts: tuple[str, ...]) -> dict[int, tuple[ReadTarget, ...]
         if not owns_inbox and not (part - 1 in targets and _SAME_INBOX_COUNT.fullmatch(text)):
             continue
         count = _OA_PENDING_COUNT.search(text)
+        pages = tuple(dict.fromkeys(match["page"] for match in _OA_PAGE_VIEW.finditer(text)))
         handling_classes = _OA_HANDLING_SPLIT.search(text) is not None
         goals = []
-        if not count or handling_classes or _OA_PAGE_VIEW.search(text) or any(
+        if not count or handling_classes or pages or any(
             label in text for label in ("列表", "清单", "明细")
         ):
             goals.append(ReadTarget(
                 part, capability_id=_OA_PENDING, oa_pending_fact="items",
-                oa_handling_classes=handling_classes,
+                oa_pending_pages=pages, oa_handling_classes=handling_classes,
             ))
         if count:
             goals.append(ReadTarget(part, capability_id=_OA_PENDING, oa_pending_fact="count"))
