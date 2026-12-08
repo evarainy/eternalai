@@ -10,6 +10,7 @@ import {
 import { parseSheetFillPlan, type SheetFillPlan } from './sheetFillPlan';
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
 import {
+  multiSourceSafeSummaryText,
   parseMultiSourceResult,
   type MultiSourceResultView,
 } from './multiSourceResult';
@@ -773,16 +774,20 @@ export function projectResponse(
   if (isRecord(value.data) && value.data.kind === 'multi_source_result') {
     const multiSource = parseMultiSourceResult(value.data);
     if (multiSource === null) return incompatibleResponse();
+    const sourceBase = {
+      ...base,
+      text: multiSource.clarification === undefined ? text : multiSourceSafeSummaryText(multiSource),
+      records: null,
+      multiSource,
+    };
     if (status === 'waiting_user' && action === 'confirm') {
       const confirm = projectConfirmCard(value.ui);
       if (confirm === null) return incompatibleResponse();
       return {
-        ...base,
-        records: null,
+        ...sourceBase,
         ...mcpRecoveryReference(value.data.confirmation_data),
         presentationKind: 'confirmation',
         confirm,
-        multiSource,
       };
     }
     if (
@@ -791,10 +796,8 @@ export function projectResponse(
       value.ui.component_type === 'none'
     ) {
       return {
-        ...base,
-        records: null,
+        ...sourceBase,
         presentationKind: status === 'completed' ? 'completed' : 'denied',
-        multiSource,
       };
     }
     return incompatibleResponse();

@@ -40,6 +40,7 @@ const SOURCE_LABELS: Record<string, string> = {
   history: '历史与偏好',
   knowledge: '知识与资料',
   platform: '平台入口',
+  unknown: '来源待明确',
 };
 
 const COMPLETION_LABELS: Record<MultiSourceResultView['completion'], string> = {
@@ -984,6 +985,7 @@ export function MultiSourceResultCard({
   const [busyBranchIds, setBusyBranchIds] = useState<ReadonlySet<string>>(() => new Set());
   const [branchNotices, setBranchNotices] = useState<Record<string, string>>({});
   const [staleBranchIds, setStaleBranchIds] = useState<ReadonlySet<string>>(() => new Set());
+  const clarification = readOnly ? undefined : result.clarification;
 
   useEffect(() => {
     setU8Modal(null);
@@ -1229,6 +1231,10 @@ export function MultiSourceResultCard({
 
                 <p className={styles.summary}>{branch.summary}</p>
 
+                {clarification?.branchId === branch.id ? (
+                  <p className={styles.summary}>{clarification.question}</p>
+                ) : null}
+
                 {errorDetail !== null && !branch.summary.includes(errorDetail) ? (
                   <p className={styles.errorHint}>{errorDetail}</p>
                 ) : null}
@@ -1249,6 +1255,10 @@ export function MultiSourceResultCard({
           })}
         </div>
       )}
+
+      {clarification?.branchId === null ? (
+        <p className={styles.summary}>{clarification.question}</p>
+      ) : null}
 
       {u8Modal !== null && !readOnly ? (
         <U8EntryCaptcha

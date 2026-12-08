@@ -59,12 +59,19 @@ export interface SourceBranchView {
   readonly retention: SourceRetention;
 }
 
+interface SourceClarificationView {
+  readonly version: 1;
+  readonly question: string;
+  readonly branchId: string | null;
+}
+
 export interface MultiSourceResultView {
   readonly kind: 'multi_source_result';
   readonly version: 1;
   readonly completion: SourceCompletion;
   readonly retention: SourceRetention;
   readonly branches: readonly SourceBranchView[];
+  readonly clarification?: SourceClarificationView;
   readonly hasConfirmationData: boolean;
 }
 
@@ -212,6 +219,24 @@ function parseBranch(value: unknown, readOnly: boolean): SourceBranchView | null
   };
 }
 
+function parseClarification(
+  value: unknown,
+  branchIds: ReadonlySet<string>,
+): SourceClarificationView | undefined {
+  if (!isPlainRecord(value) || value.version !== 1 || typeof value.question !== 'string') {
+    return undefined;
+  }
+  const question = value.question.trim();
+  if (!question || [...value.question].length > 200) return undefined;
+  return {
+    version: 1,
+    question,
+    branchId: typeof value.branch_id === 'string' && branchIds.has(value.branch_id)
+      ? value.branch_id
+      : null,
+  };
+}
+
 export function parseMultiSourceResult(
   value: unknown,
   options?: { readonly readOnly?: boolean },
@@ -236,12 +261,14 @@ export function parseMultiSourceResult(
     seenIds.add(parsed.id);
     branches.push(parsed);
   }
+  const clarification = readOnly ? undefined : parseClarification(value.clarification, seenIds);
   return {
     kind: 'multi_source_result',
     version: 1,
     completion: value.completion as SourceCompletion,
-    retention: value.retention as SourceRetention,
+    retention: value.clarification != null ? 'temporary' : value.retention as SourceRetention,
     branches,
+    ...(clarification === undefined ? {} : { clarification }),
     hasConfirmationData:
       value.confirmation_data !== undefined &&
       value.confirmation_data !== null &&
@@ -253,6 +280,7 @@ export function isTemporaryMultiSource(result: MultiSourceResultView | undefined
   if (result === undefined) return false;
   if (!Array.isArray(result.branches)) return true;
   return (
+    result.clarification !== undefined ||
     result.retention !== 'normal' ||
     result.branches.some((branch) => branch?.retention !== 'normal')
   );
@@ -310,7 +338,7 @@ export function sanitizeMultiSourceForPersistence(
     .filter((branch) => branch !== null && typeof branch === 'object' && branch.retention === 'normal')
     .map((branch) => ({
       ...branch,
-      actions: Array.isArray(branch.actions)
+      actions: result.clarification === undefined && Array.isArray(branch.actions)
         ? (branch.actions as readonly SourceActionView[])
             .filter(
               (action) =>

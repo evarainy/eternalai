@@ -207,6 +207,9 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
       ...entry,
       text: hadTemporary ? multiSourceSafeSummaryText(safeMulti) : entry.text,
       confirm: hadTemporary ? null : entry.confirm,
+      ...(entry.multiSource.clarification === undefined
+        ? {}
+        : { responseId: null, mcpRecoveryPath: undefined }),
       multiSource: safeMulti,
     };
   }
