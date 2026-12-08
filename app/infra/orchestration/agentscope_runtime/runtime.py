@@ -121,6 +121,7 @@ from app.infra.orchestration.agentscope_runtime.proposal import (
     ProposalCoordinator,
     start_abandon,
 )
+from app.infra.orchestration.agentscope_runtime.read_goals import ReadTargetPlan
 from app.infra.orchestration.agentscope_runtime.session import (
     SessionCoordinator,
     SessionKey,
@@ -198,9 +199,15 @@ if TYPE_CHECKING:
 
 # m2-3: per-response tool-call limit rule (user decision 2026-12-03).
 M1_PROMPT_VERSION = "m2-3"
-ORDINARY_READ_PROMPT_VERSION = "m3-1"
+ORDINARY_READ_PROMPT_VERSION = "m3-2"
 _ORDINARY_READ_PROMPT = (
-    "普通对话要逐项分解原问，对照完整工具组目录，按原问顺序为每项选源，"
+    "普通对话先逐项核对完整目录。第一次调用 reset_tools 时，"
+    "用 read_goals 登记原问每一项目标的编号和具体工具，"
+    "包括要留待后续查询的项；激活哪些组与登记目标互不替代。"
+    "没有 read_parts 时整条原问是第1项。编号下有多个独立查询时可逐个登记，并填写原文子片段。"
+    "filters 只填用户明确给出的、必须区分的实际工具参数，如视图、指标或指定时间范围。"
+    "无法确定项的工具时保留原项，不用其他项的结果代替。如果需要补充条件，ask_user 带对应 part。"
+    "同一词在不同系统的口径分开，"
     "同一词在不同系统的口径分开；在押在综合业务，当前在内和期间人次在门禁，预算在 U8。"
     "只有独立的纯查询可一次激活四组，且同一次模型回复最多调用四个已曝光的不同来源读工具；"
     "其他回复遵守普通两工具上限。重选组时显式保留继续使用的已有组。"
@@ -1036,9 +1043,11 @@ class AgentScopeRuntime:
         )
         model_message = message
         takeover = turn.user_skill.takeover if turn.user_skill is not None else None
+        plan = ledger.read_targets
         if (
             turn.scope.im_source is not None or turn.attachments or takeover is not None
             or request is not None and request.card_context is not None
+            or (plan is not None and len(plan.parts) > 1)
         ):
             data: dict[str, object] = {}
             if turn.attachments:
@@ -1073,6 +1082,10 @@ class AgentScopeRuntime:
                 data["untrusted_card_context"] = request.card_context.model_dump(
                     mode="json", exclude_none=True,
                 )
+            if plan is not None and len(plan.parts) > 1:
+                data["read_parts"] = [
+                    {"part": index, "text": part[:200]} for index, part in enumerate(plan.parts, 1)
+                ]
             data["user_instruction"] = message
             model_message = json.dumps(data, ensure_ascii=False)
         final = await self._drive(turn, agent, proposals, model_message, ledger, progress)
@@ -1486,13 +1499,16 @@ class AgentScopeRuntime:
                 ):
                     ledger.read_sources[tool.name] = "business_platform"
         if ordinary:
+            ledger.read_targets = ReadTargetPlan.from_message(
+                message, catalog.tools, ledger.read_sources,
+            )
             ledger.parallel_reads = True
             for group in catalog.groups:
                 sources = {ledger.batch_read_source(name) for name in group.tool_names}
                 if len(sources) == 1:
-                    source = sources.pop()
-                    if source is not None:
-                        ledger.pure_read_groups[group.name] = source
+                    batch_source = sources.pop()
+                    if batch_source is not None:
+                        ledger.pure_read_groups[group.name] = batch_source
         if ledger.authorization_tools:
             _RUNTIME_LOGGER.info(
                 "agentscope_catalog authorization_placeholders=%s turn=%s",
@@ -1672,6 +1688,17 @@ class AgentScopeRuntime:
                 if name in ledger.business_tools
             },
         )
+        if sources is not None:
+            if sources.retention == "temporary" and request is not None:
+                request.temporary = True
+            if ledger.read_targets is not None:
+                _RUNTIME_LOGGER.info(
+                    "agentscope_read_coverage original_parts=%d unqueried=%d "
+                    "clarification=%d completion=%s",
+                    len(ledger.read_targets.parts),
+                    sum(branch.status == "not_run" for branch in sources.branches),
+                    int(sources.clarification is not None), sources.completion,
+                )
         if isinstance(terminal, BrowserSettled):
             # The coordinator's card or admission, never model text (§3.5 C').
             return _Outcome("browser_settled", terminal.envelope, terminal.close)
@@ -1741,9 +1768,7 @@ class AgentScopeRuntime:
         attach = next((item for item in ledger.executions if item.mode == "attach"), None)
         capability_id = attach.capability_id if attach is not None else None
         if sources is not None:
-            return self._source_outcome(
-                turn, sources, terminal if isinstance(terminal, Clarify) else None
-            )
+            return self._source_outcome(turn, sources)
         if isinstance(ledger.terminal, BindingCard):  # R1
             item = ledger.executions[ledger.terminal.execution_index]
             envelope = self._rebind(turn, item.envelope, None)
@@ -1851,14 +1876,12 @@ class AgentScopeRuntime:
                 label = "数据时点" if branch.observed_at is not None else "读取时间"
                 line += f"（{label} {timestamp}）"
             lines.append(line)
+        if sources.clarification is not None:
+            lines.append(sources.clarification.question)
         return "\n".join(lines)
 
-    def _source_outcome(
-        self, turn: _Turn, sources: MultiSourceResult, clarify: Clarify | None,
-    ) -> _Outcome:
+    def _source_outcome(self, turn: _Turn, sources: MultiSourceResult) -> _Outcome:
         fallback = self._source_text(sources)
-        if clarify is not None and sources.retention == "normal":
-            fallback = f"{fallback}\n{clarify.question}"
         complete = sources.completion == "complete"
         empty = sources.completion == "none"
         status: Literal["blocked", "completed"] = "blocked" if empty else "completed"
@@ -1869,7 +1892,15 @@ class AgentScopeRuntime:
         first_error = next(
             (branch.error_code for branch in sources.branches if branch.error_code), None
         )
-        code = None if complete else _error_code(first_error or "capability_not_found")
+        reason_by_code: dict[str, ErrorCode] = {
+            "source_target_not_answered": "capability_not_found",
+            "source_target_clarification_required": "needs_binding_scope",
+            "u8_fiscal_year_unavailable": "adapter_error",
+            "u8_budget_no_scheme": "adapter_error",
+        }
+        code = None if complete else reason_by_code.get(
+            first_error or "", _error_code(first_error or "capability_not_found"),
+        )
         close_status: ExecutionStatus = "completed" if complete else "failed"
         return _Outcome(
             "multi_source_complete" if complete else "multi_source_incomplete", envelope,

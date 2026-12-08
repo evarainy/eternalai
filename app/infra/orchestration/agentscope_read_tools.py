@@ -60,6 +60,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     TurnLedger,
     current_tool_call_id,
 )
+from app.infra.orchestration.agentscope_runtime.read_goals import read_argument_digests
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.knowledge import BasicKnowledge
 from app.knowledge.capability_selection import (
@@ -481,6 +482,8 @@ class ToolExecutor:
         if not self._session_matches():
             return self._reject(call_id, "internal_error", _SESSION_INVALID_TEXT)
         if source is not None and request is not None:
+            if ledger.read_targets is not None:
+                ledger.read_argument_digests[call_id] = read_argument_digests(arguments)
             branch_id = ledger.branch_id(call_id)
             await request.emit("reading", branch_id=branch_id, source=source, status="running")
             # Read branches own their query tasks. The turn task stays available
@@ -677,6 +680,7 @@ class ToolExecutor:
         if (
             service is None
             or scope.im_source is not None
+            or "cursor" in arguments
             or source_retention(self._binding.capability_id) == "temporary"
             or (
                 self._binding.capability_id in LOCAL_READS

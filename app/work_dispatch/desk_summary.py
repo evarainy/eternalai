@@ -49,6 +49,7 @@ async def query_desk_work(
     principal: Principal,
     operation: str,
     now: datetime,
+    cursor: str | None = None,
 ) -> SourceReadView:
     local = now.astimezone(_BUSINESS_ZONE)
     today = local.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -56,7 +57,7 @@ async def query_desk_work(
     scope: dict[str, Any] = {"kind": "self", "business_date": today.date().isoformat()}
     if operation == "list_series":
         assert service.series is not None
-        series = await service.series.list(principal)
+        series = await service.series.list(principal, cursor=cursor)
         rows = [
             {
                 **item.model_dump(
@@ -68,7 +69,10 @@ async def query_desk_work(
         ]
         return SourceReadView(
             summary=f"当前页有 {len(rows)} 个周期事项",
-            data={"items": rows},
+            data={
+                "items": rows,
+                **({"next_cursor": series.next_cursor} if series.next_cursor is not None else {}),
+            },
             scope=scope,
             coverage=SourceCoverage(
                 total=None,

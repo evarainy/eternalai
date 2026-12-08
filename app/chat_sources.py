@@ -353,6 +353,16 @@ class SourceBranch(BaseModel):
     retention: SourceRetention = "normal"
 
 
+class SourceClarification(BaseModel):
+    """One current-login question, optionally attached to an original target."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    question: str = Field(min_length=1, max_length=200)
+    branch_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class MultiSourceResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -361,6 +371,9 @@ class MultiSourceResult(BaseModel):
     completion: Literal["complete", "partial", "none"]
     branches: list[SourceBranch]
     retention: SourceRetention
+    clarification: SourceClarification | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     confirmation_data: dict[str, Any] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -379,7 +392,9 @@ def history_projection(
         data = None
     else:
         projected = MultiSourceResult.model_validate(result.data)
-        temporary = temporary or projected.retention == "temporary"
+        temporary = (
+            temporary or projected.retention == "temporary" or projected.clarification is not None
+        )
         if not temporary:
             safe = [
                 branch.model_copy(
@@ -409,6 +424,7 @@ def history_projection(
                 "branches": branches,
                 "completion": "partial" if branches else "none",
                 "confirmation_data": None,
+                "clarification": None,
             }
         ).model_dump(mode="json")
     return "受限来源查询", result.model_copy(
@@ -649,7 +665,10 @@ INTEGRATION_READS = (
     _platform_read(
         "zulip.attachments", "Zulip 会话附件",
         "查找指定频道话题或私聊本人可见的附件，打开前由原文件服务再次验证。",
-        {**_ZULIP_SCOPE, "query": _TEXT, "cursor": _IM_CURSOR, "limit": _LIMIT},
+        {
+            **_ZULIP_SCOPE, "query": _TEXT, "limit": _LIMIT,
+            "cursor": {"type": "string", "pattern": r"^[0-9]{1,20}(?::[0-9]{1,20}:[0-9]{1,7})?$"},
+        },
     ),
     _platform_read(
         "emobile.conversations", "E-Mobile 本人会话", "读取已连接的本人可见会话。",
@@ -833,6 +852,7 @@ LOCAL_READS = {
             "查看本人可见的周期计划与下次到期时间。",
             source="work",
             target=None,
+            properties={"cursor": _CURSOR},
         ),
         _read(
             "emobile.latest_notifications",

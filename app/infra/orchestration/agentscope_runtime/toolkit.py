@@ -92,6 +92,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Unsupported,
     current_tool_call_id,
 )
+from app.infra.orchestration.agentscope_runtime.read_goals import MAX_READ_TARGETS
 from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
     PROPOSE_USER_SKILL,
     ProposeUserSkill,
@@ -328,6 +329,29 @@ def _error(text: str, code: str) -> ToolChunk:
     )
 
 
+_GOALS_FIELD = "read_goals"
+_GOALS_SCHEMA = {
+    "type": "array",
+    "maxItems": MAX_READ_TARGETS,
+    "description": "原问各项独立目标（按 read_parts 编号），不由本次激活哪些组决定。"
+                   "同时登记尚需澄清或计划后续再查的项。tool 填目录内的具体工具名。",
+    "items": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["part", "tool"],
+        "properties": {
+            "part": {"type": "integer", "minimum": 1, "maximum": MAX_READ_TARGETS},
+            "tool": {"type": "string", "minLength": 1, "maxLength": 120},
+            "phrase": {"type": "string", "maxLength": 200, "description": "可选的本项原文子片段"},
+            "filters": {
+                "type": "object", "maxProperties": 6,
+                "description": "从原问确定、能区分本项目标的查询参数。缺项或未知字段不要填。",
+            },
+        },
+    },
+}
+
+
 class M1ResetTools(ResetTools):
     """reset_tools with sequential execution and checks before any state change."""
 
@@ -349,9 +373,23 @@ class M1ResetTools(ResetTools):
         self._limits = limits
         self._model = model
 
+    @property
+    def input_schema(self) -> dict[str, Any]:  # type: ignore[override]
+        # AgentScope ResetTools exposes this as a computed property.
+        schema = super().input_schema
+        if self._ledger.read_targets is not None:
+            schema["properties"][_GOALS_FIELD] = _GOALS_SCHEMA
+        return schema
+
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
         read_groups = {group.name for group in self.groups if group.name != "basic"}
         async with self._ledger.reset_lock:
+            plan = self._ledger.read_targets
+            goals = kwargs.pop(_GOALS_FIELD, []) if plan is not None else []
+            try:
+                pending = plan.prepare(goals) if plan is not None else {}
+            except ValueError:
+                return _error("请按原问编号和目录内的具体工具重新登记目标。", "reset_invalid_input")
             if any(not isinstance(value, bool) for value in kwargs.values()):
                 return _error("参数必须是布尔值。", "reset_invalid_input")
             if any(key not in read_groups for key in kwargs):
@@ -377,6 +415,9 @@ class M1ResetTools(ResetTools):
             _agent_state.middle_context[_RESET_COUNT_KEY] = {reply_id: count + 1}
             _agent_state.tool_context.activated_groups.clear()
             _agent_state.tool_context.activated_groups.extend(target)
+            if plan is not None:
+                for part, goals_for_part in pending.items():
+                    plan.bindings.setdefault(part, goals_for_part)
             if pure:
                 for key in target:
                     self._ledger.selected_sources[sources[key]] = None
@@ -571,12 +612,20 @@ class AskUser(_ControlTool):
         "一般回答、解释、闲聊和拒绝不合规请求都直接用文字，不要调用；"
         "不要和业务工具或 report_unsupported 同时调用。身份替换请求不要调用本工具。"
     )
-    input_schema: dict[str, Any] = {  # fixed, code-owned schema
-        "type": "object",
-        "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 200}},
-        "required": ["question"],
-        "additionalProperties": False,
-    }
+    def __init__(self, ledger: TurnLedger) -> None:
+        super().__init__(ledger)
+        properties: dict[str, Any] = {
+            "question": {"type": "string", "minLength": 1, "maxLength": 200},
+        }
+        if ledger.read_targets is not None:
+            properties["part"] = {
+                "type": "integer", "minimum": 1, "maximum": len(ledger.read_targets.parts),
+                "description": "需要用户补充条件的原问编号；不明确时省略。",
+            }
+        self.input_schema: dict[str, Any] = {
+            "type": "object", "properties": properties, "required": ["question"],
+            "additionalProperties": False,
+        }
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
         # Unlike report_unsupported, allowed after completed executions
@@ -591,7 +640,12 @@ class AskUser(_ControlTool):
             call_id = current_tool_call_id.get() or "none"
             ledger.record_pre_exec(call_id, self.name, "tool_input_rejected", "schema_invalid")
             return _error("question 不能为空。", "tool_input_rejected")
-        ledger.terminal = Clarify(question)
+        selected_part = kwargs.get("part")
+        part = int(selected_part) if selected_part is not None else None
+        ledger.terminal = Clarify(question, part)
+        request = chat_read_request.get()
+        if request is not None and ledger.read_targets is not None:
+            request.temporary = True
         halt_tool_use(_agent_state, "turn_terminal")
         return ToolChunk(
             content=[TextBlock(text="已向用户提问，本轮结束。")],
@@ -820,10 +874,17 @@ class M1Middleware(MiddlewareBase):
                 requested = json.loads(calls[0].input)
             except ValueError:
                 return False
-            return isinstance(requested, dict) and all(
+            if not isinstance(requested, dict):
+                return False
+            if ledger.read_targets is not None:
+                requested.pop(_GOALS_FIELD, None)
+            return all(
                 type(value) is bool and (not value or key in ledger.pure_read_groups)
                 for key, value in requested.items()
             )
+        if names == [ASK_USER] and ledger.compound_read and ledger.executions:
+            # One terminal question may use the remaining read turn to preserve partial results.
+            return True
         sources = {ledger.batch_read_source(name) for name in names}
         if None in sources:
             return False
@@ -843,6 +904,23 @@ class M1Middleware(MiddlewareBase):
         if texts:
             block = "\n".join(texts)
             prompt = f"{prompt}\n<tool-instructions>\n{block}\n</tool-instructions>"
+        ledger = self._ledger
+        plan = ledger.read_targets
+        if plan is not None and ledger.executions:
+            outstanding = sorted({
+                target.part for target in plan.ordered()
+                if not any(
+                    target.matches(
+                        item.capability_id, ledger.read_argument_digests.get(item.call_id, {}),
+                    )
+                    for item in ledger.executions
+                )
+            })
+            if outstanding:
+                prompt += (
+                    f"\n原问下列编号尚无对应读取记录：{outstanding}。"
+                    "在已有预算内补查能确定的项；缺必填条件时用 ask_user，不用其他来源结果替代。"
+                )
         if self._knowledge:
             payload = json.dumps(
                 {"semantic_system_knowledge": list(self._knowledge)},

@@ -19,6 +19,7 @@ from app.ports.im_client import IMClientError, IMClientRequest
 _ZULIP_UPLOAD = re.compile(r"/user_uploads/(?:download/)?[1-9]\d*/[^?#]+")
 _EMOBILE_REFERENCE = re.compile(r"[0-9a-f]{64}")
 _IM_RESULT_LIMIT = 1_048_576
+_ZULIP_ATTACHMENT_LIMIT = 12
 
 
 class _ZulipFiles(HTMLParser):
@@ -228,6 +229,7 @@ class CommunicationChatReads:
         narrow: list[dict[str, Any]],
         *,
         apply_markdown: bool = False,
+        include_anchor: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None, bool | None]:
         anchor = args.get("cursor")
         provider_anchor = int(anchor) if anchor is not None else "newest"
@@ -236,8 +238,8 @@ class CommunicationChatReads:
             "/messages",
             {
                 "anchor": provider_anchor,
-                "include_anchor": "false",
-                "num_before": args.get("limit", 20),
+                "include_anchor": "true" if include_anchor else "false",
+                "num_before": args.get("limit", 20) - int(include_anchor),
                 "num_after": 0,
                 "apply_markdown": "true" if apply_markdown else "false",
                 "narrow": json.dumps(narrow, ensure_ascii=False, separators=(",", ":")),
@@ -252,7 +254,10 @@ class CommunicationChatReads:
             if (
                 oldest is False
                 and minimum is not None
-                and (not isinstance(provider_anchor, int) or minimum < provider_anchor)
+                and (
+                    not isinstance(provider_anchor, int) or minimum < provider_anchor
+                    or (include_anchor and minimum == provider_anchor)
+                )
             )
             else None
         )
@@ -333,60 +338,85 @@ class CommunicationChatReads:
             narrow.append({"operator": "search", "operand": query})
         if attachments:
             narrow.append({"operator": "has", "operand": "attachment"})
-        raw, cursor, oldest = await self._zulip_messages(
-            principal,
-            args,
-            narrow,
-            apply_markdown=attachments,
+            return await self._zulip_attachment_page(principal, args, narrow)
+        raw, cursor, oldest = await self._zulip_messages(principal, args, narrow)
+        items = [
+            {
+                **_project(row, "id", "stream_id", "subject", "sender_full_name", "timestamp"),
+                "text": row["content"][:800],
+            }
+            for row in raw if isinstance(row.get("content"), str)
+        ]
+        return _page(
+            "Zulip 会话消息", items, len(raw), scope={"kind": "visible_conversation"},
+            cursor=cursor, complete=oldest, truncated=any(
+                len(row["content"]) > 800 for row in raw if isinstance(row.get("content"), str)
+            ),
+        )
+
+    async def _zulip_attachment_page(
+        self, principal: Principal, args: dict[str, Any], narrow: list[dict[str, Any]],
+    ) -> SourceReadView:
+        reference = args.get("cursor", "")
+        boundary: tuple[int, int] | None = None
+        read_args = args
+        if ":" in reference:
+            window, message, offset = reference.split(":")
+            boundary = (int(message), int(offset))
+            read_args = {**args, "cursor": window}
+        raw, older_cursor, oldest = await self._zulip_messages(
+            principal, read_args, narrow, apply_markdown=True,
+            include_anchor=boundary is not None or not reference,
+        )
+        messages = sorted(
+            (row for row in raw if type(row.get("id")) is int and row["id"] > 0),
+            key=lambda row: row["id"], reverse=True,
         )
         items: list[dict[str, Any]] = []
         actions: list[SourceAction] = []
         seen_paths: set[str] = set()
-        for row in raw:
-            selected = _project(row, "id", "stream_id", "subject", "sender_full_name", "timestamp")
+        cursor = older_cursor
+        reached = boundary is None
+        remaining_in_window = False
+        # Replay the authorized window from its newest message for local deduplication.
+        # Inside a message use the original order of the distinct attachment links.
+        for row in messages:
             content = row.get("content")
             if not isinstance(content, str):
                 continue
-            if not attachments:
-                items.append({**selected, "text": content[:800]})
-                continue
+            selected = _project(row, "id", "stream_id", "subject", "sender_full_name", "timestamp")
             parser = _ZulipFiles(self._zulip_origin)
-            parser.feed(content[:16000])
-            for path in parser.links:
+            parser.feed(content)
+            for position, path in enumerate(dict.fromkeys(parser.links)):
+                reached = reached or boundary == (row["id"], position)
                 if path in seen_paths:
                     continue
                 seen_paths.add(path)
+                if not reached:
+                    continue
+                if len(actions) == _ZULIP_ATTACHMENT_LIMIT:
+                    cursor = f"{messages[0]['id']}:{row['id']}:{position}"
+                    remaining_in_window = True
+                    break
                 filename = unquote(path.rsplit("/", 1)[-1])[:150]
                 items.append({**selected, "name": filename})
-                actions.append(
-                    SourceAction(
-                        kind="open_source",
-                        label=filename,
-                        destination="zulip_attachment",
-                        resource_id=path,
-                    )
-                )
-                if len(actions) >= 12:
-                    break
-            if len(actions) >= 12:
+                actions.append(SourceAction(
+                    kind="open_source", label=filename,
+                    destination="zulip_attachment", resource_id=path,
+                ))
+            if remaining_in_window:
                 break
+
+        if not reached:
+            raise SourceReadUnavailable(
+                "protocol_error", code="zulip_attachment_cursor_changed",
+                summary="附件续页位置已变更，请从当前会话重新查询。",
+            )
         return _page(
-            "Zulip 可见附件" if attachments else "Zulip 会话消息",
-            items,
-            len(raw),
-            scope={"kind": "visible_conversation"},
-            cursor=cursor,
-            complete=oldest,
-            actions=actions,
-            truncated=len(actions) == 12
-            or (
-                not attachments
-                and any(
-                    len(row.get("content", "")) > 800
-                    for row in raw
-                    if isinstance(row.get("content"), str)
-                )
-            ),
+            "Zulip 可见附件", items, len(raw), scope={"kind": "visible_conversation"},
+            cursor=cursor, complete=oldest if not remaining_in_window else False,
+            coverage_basis=("within_attachment_window" if remaining_in_window else "source_cursor"),
+            actions=actions, truncated=remaining_in_window,
         )
 
     async def zulip_history(

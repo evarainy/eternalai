@@ -22,6 +22,7 @@ from app.ports.runtime import StagedWaiting
 if TYPE_CHECKING:
     from app.chat_sources import SourceBranch
     from app.infra.orchestration.agentscope_read_tools import TaskClose
+    from app.infra.orchestration.agentscope_runtime.read_goals import ReadTargetPlan
 
 ExecutionMode = Literal["attach", "own"]
 FailureKind = Literal["execution", "pre_exec"]
@@ -163,6 +164,7 @@ class Clarify:
     """The model asked the user for missing information with ask_user."""
 
     question: str = field(repr=False)
+    part: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +234,8 @@ class TurnLedger:
     read_sources: dict[str, str] = field(default_factory=dict)
     pure_read_groups: dict[str, str] = field(default_factory=dict)
     selected_sources: dict[str, None] = field(default_factory=dict)
+    read_targets: ReadTargetPlan | None = field(default=None, repr=False)
+    read_argument_digests: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
     blocked_read_branches: list[SourceBranch] = field(default_factory=list)
     read_call_order: dict[str, str] = field(default_factory=dict)
     read_branch_count: int = 0

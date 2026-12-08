@@ -11,13 +11,21 @@ from app.chat_sources import (
     SourceAction,
     SourceBranch,
     SourceBranchStatus,
+    SourceClarification,
     SourceCoverage,
     SourceReadView,
     SourceRetention,
     mcp_page_coverage,
     source_retention,
 )
-from app.infra.orchestration.agentscope_runtime.ledger import LedgerExecution, TurnLedger
+from app.infra.orchestration.agentscope_runtime.ledger import (
+    Clarify,
+    LedgerExecution,
+    Proposal,
+    TurnLedger,
+)
+from app.infra.orchestration.agentscope_runtime.read_goals import ReadTarget, read_argument_digests
+from app.infra.sdui.response_envelope_builder import sanitize_response_data
 
 _ACTIONS = {
     "identity_unbound": SourceAction(kind="bind_oa", label="去绑定 OA"),
@@ -34,6 +42,8 @@ _BLOCKED = frozenset(
         "source_session_required",
         "source_account_mismatch",
         "u8_captcha_required",
+        "u8_fiscal_year_unavailable",
+        "u8_budget_no_scheme",
         "upstream_permission_denied",
         "source_not_configured",
     }
@@ -165,6 +175,112 @@ def _branch(
     )
 
 
+def _target_branch(
+    goal: ReadTarget, branch_id: str, source_by_capability: Mapping[str, str], *, needs_input: bool,
+) -> SourceBranch:
+    definition = LOCAL_READS.get(goal.capability_id or "")
+    source = source_by_capability.get(goal.capability_id or "", "unknown")
+    label = (
+        definition.spec.name if definition is not None else
+        _SOURCE_TARGETS.get(goal.capability_id or "", f"问题第 {goal.part} 项")
+    )
+    return SourceBranch(
+        id=branch_id, target=label, source=source,
+        capability_id=goal.capability_id,
+        capability_version=definition.spec.version if definition is not None else None,
+        status="not_run",
+        error_code=(
+            "source_target_clarification_required" if needs_input else "source_target_not_answered"
+        ),
+        summary="需要补充本项查询条件" if needs_input else "原问的这一项目标尚未完成查询",
+        retention=(
+            source_retention(goal.capability_id) if goal.capability_id is not None else "temporary"
+        ),
+    )
+
+
+def _budget_projection_matches(
+    branch: SourceBranch, target: ReadTarget, arguments: Mapping[str, str],
+) -> bool:
+    if (
+        target.capability_id != "u8.get_budget" or branch.capability_id != target.capability_id
+        or branch.status not in {"completed", "stale"} or branch.data is None
+        or not any(key == "view" for key, _ in target.filters)
+    ):
+        return False
+    data = branch.data
+    verified = dict(arguments)
+    if "fiscal_year" in data:
+        verified.update(read_argument_digests({"fiscal_year": data["fiscal_year"]}))
+    for view, field in (
+        ("summary", "summary"), ("months", "months"), ("rows", "rows"), ("total", "total_row"),
+    ):
+        if field in data and target.matches(
+            branch.capability_id, {**verified, **read_argument_digests({"view": view})},
+        ):
+            return True
+    return False
+
+
+def _goal_branches(
+    ledger: TurnLedger, actual: list[SourceBranch], source_by_capability: Mapping[str, str],
+) -> tuple[list[SourceBranch], list[SourceBranch], str | None]:
+    plan = ledger.read_targets
+    assert plan is not None
+    remaining = actual.copy()
+    ordered: list[SourceBranch] = []
+    payload_by_branch = {
+        item.branch_id: ledger.read_argument_digests.get(item.call_id, {})
+        for item in ledger.executions
+    }
+    terminal = ledger.terminal
+    control_id = (
+        ledger.executions[terminal.execution_index].capability_id
+        if isinstance(terminal, Proposal) and ledger.handoff else None
+    )
+    goals = [
+        goal for goal in plan.ordered()
+        if control_id is None or goal.capability_id != control_id
+    ]
+    if plan.overflow:
+        goals.append(ReadTarget(len(plan.parts) + 1))
+    clarification_branch = None
+    next_id = ledger.read_branch_count + 1
+    for goal in goals:
+        matching = next(
+            (branch for branch in remaining if goal.matches(
+                branch.capability_id or "", payload_by_branch.get(branch.id, {}),
+            )),
+            None,
+        )
+        if matching is None:
+            matching = next(
+                (branch for branch in actual if _budget_projection_matches(
+                    branch, goal, payload_by_branch.get(branch.id, {}),
+                )),
+                None,
+            )
+        if (
+            matching is None and goal.capability_id is None and len(goals) == 1
+            and len(remaining) == 1 and not plan.overflow
+        ):
+            # Continue to support an ordinary single query without a split.
+            matching = remaining[0]
+        needs_input = isinstance(terminal, Clarify) and terminal.part == goal.part
+        if matching is None:
+            matching = _target_branch(
+                goal, f"b{next_id}", source_by_capability, needs_input=needs_input,
+            )
+            next_id += 1
+        elif matching in remaining:
+            remaining.remove(matching)
+        if needs_input and (clarification_branch is None or matching.status == "not_run"):
+            clarification_branch = matching.id
+        if matching not in ordered:
+            ordered.append(matching)
+    return ordered + remaining, ordered, clarification_branch
+
+
 def source_projection(
     ledger: TurnLedger,
     *,
@@ -177,44 +293,51 @@ def source_projection(
         if item.branch_id is not None and item.capability_id in source_by_capability
     ]
     branches.extend(ledger.blocked_read_branches)
-    if not branches:
+    branches.sort(key=lambda branch: int(branch.id[1:]))
+    plan = ledger.read_targets
+    multi_goal = plan is not None and (len(plan.ordered()) > 1 or plan.overflow)
+    clarify = ledger.terminal if isinstance(ledger.terminal, Clarify) else None
+    if not branches and not (multi_goal and ledger.selected_sources):
         return None
-    # Preserve the old single OA binding/card contract. Single new sources use
-    # the v1 projection so their source-specific data and actions are available.
+    # Preserve the old single OA binding/card contract. Do not hide an unmet
+    # goal or a clarification when real results from another goal exist.
+    goal = plan.ordered()[0] if plan is not None and not multi_goal else None
     if (
-        len(branches) == 1
-        and not ledger.compound_read
-        and branches[0].source == "oa"
+        len(branches) == 1 and not ledger.compound_read and not multi_goal
+        and (goal is None or goal.capability_id in {None, branches[0].capability_id})
+        and clarify is None and branches[0].source == "oa"
         and branches[0].capability_id not in LOCAL_READS
-        and len(ledger.executions) == 1
-        and len(ledger.selected_sources) <= 1
+        and len(ledger.executions) == 1 and len(ledger.selected_sources) <= 1
     ):
         return None
-    seen = {branch.source for branch in branches}
-    for index, source in enumerate(ledger.selected_sources, ledger.read_branch_count + 1):
-        if source not in seen:
-            branches.append(
-                SourceBranch(
-                    id=f"b{index}",
-                    target=_SOURCE_LABELS.get(source, source),
-                    source=source,
-                    capability_id=None,
-                    capability_version=None,
-                    status="not_run",
-                    summary="已选来源尚未完成查询",
-                )
-            )
-    order = {source: index for index, source in enumerate(ledger.selected_sources)}
-    branches.sort(key=lambda branch: (order.get(branch.source, len(order)), int(branch.id[1:])))
-    complete = all(branch.status == "completed" for branch in branches)
+
+    if plan is not None:
+        branches, requested, question_branch = _goal_branches(
+            ledger, branches, source_by_capability,
+        )
+    else:
+        requested, question_branch = branches, None
+    question = (
+        SourceClarification(
+            question=sanitize_response_data(clarify.question), branch_id=question_branch,
+        )
+        if clarify is not None else None
+    )
+    complete = bool(requested) and question is None and all(
+        branch.status == "completed" for branch in requested
+    )
     usable = any(branch.status in {"completed", "stale"} for branch in branches)
     retained: SourceRetention = (
         "temporary"
-        if temporary or any(branch.retention == "temporary" for branch in branches)
+        if (
+            temporary or question is not None
+            or any(branch.retention == "temporary" for branch in branches)
+        )
         else "normal"
     )
     return MultiSourceResult(
         completion="complete" if complete else "partial" if usable else "none",
         branches=branches,
         retention=retained,
+        clarification=question,
     )

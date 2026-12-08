@@ -22,6 +22,7 @@ from app.ports.desk import (
 from app.ports.desk_memos import DeskMemoStoreError, DeskMemoStorePort
 from app.ports.desk_menjin import DeskMenjinReaderPort, MenjinPeriod, MenjinSearchRange
 from app.ports.error_codes import ErrorCode
+from app.ports.work_object_dispatch import WorkDispatchError
 
 _LOG = logging.getLogger("uvicorn.error.chat_sources")
 _SELF = {"kind": "self"}
@@ -41,6 +42,15 @@ _SOURCE_ERRORS: dict[str, tuple[str, ErrorCode, str]] = {
         "source_account_mismatch",
         "upstream_permission_denied",
         "来源账号与本人绑定不一致",
+    ),
+    "fiscal_year_unavailable": (
+        "u8_fiscal_year_unavailable", "adapter_error", "当前 U8 账套未返回所问年度",
+    ),
+    "budget_no_scheme": (
+        "u8_budget_no_scheme", "adapter_error", "本账套当前年度没有预算方案",
+    ),
+    "invalid_cursor": (
+        "work_object_series_request_invalid", "adapter_payload_invalid", "续页位置无效，请重新查询",
     ),
     "permission_denied": (
         "upstream_permission_denied",
@@ -67,7 +77,7 @@ _SOURCE_ERRORS: dict[str, tuple[str, ErrorCode, str]] = {
     ),
 }
 
-ReadWork = Callable[[Principal, str, datetime], Awaitable[SourceReadView]]
+ReadWork = Callable[[Principal, str, datetime, str | None], Awaitable[SourceReadView]]
 ReadPersonal = Callable[[Principal], Awaitable[SourceReadView]]
 AdditionalRead = Callable[[Principal, dict[str, Any], dict[str, Any]], Awaitable[SourceReadView]]
 
@@ -105,7 +115,7 @@ def _read_outcome(
     view.error_code = view.error_code or source_error
     if action is not None:
         view.actions = [action]
-    view.read_at = datetime.now(UTC).isoformat()
+    view.read_at = view.read_at or datetime.now(UTC).isoformat()
     return AdapterResult(
         status="timeout"
         if error == "adapter_timeout"
@@ -184,10 +194,7 @@ def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceRea
         data["total_row"] = snapshot.total_row.model_dump()
     coverage = None
     summary = f"本账套 {snapshot.fiscal_year} 年预算执行率 {snapshot.summary.exec_rate:g}%"
-    if not snapshot.schemes:
-        summary = f"本账套 {snapshot.fiscal_year} 年没有预算方案"
-        data = {"fiscal_year": snapshot.fiscal_year, "schemes": []}
-    elif view in {"rows", "all"}:
+    if view in {"rows", "all"}:
         rows = list(snapshot.rows)
         order_by = arguments.get("order_by")
         descending = arguments.get("descending", True)
@@ -225,6 +232,42 @@ def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceRea
         observed_at=snapshot.synced_at,
         coverage=coverage,
         stale=stale,
+    )
+
+
+def _u8_view(
+    result: U8BudgetResult, arguments: dict[str, Any],
+) -> tuple[str, SourceReadView | None]:
+    snapshot = result.data
+    if snapshot is None:
+        return result.status, None
+    year = arguments.get("fiscal_year")
+    returned_year = snapshot.fiscal_year
+    stale = result.status == "stale_captcha_required"
+    if year is not None and year != returned_year:
+        restriction = "fiscal_year_unavailable"
+        available = "上次同步" if stale else "只返回"
+        message = f"当前账套{available} {returned_year} 年，未取得 {year} 年预算。"
+        hint = "请验证后核对当前账套年度。" if stale else (
+            f"可改查 {returned_year} 年，或在原 U8 入口选择需要的年度后核对。"
+        )
+    elif not snapshot.schemes:
+        restriction = "budget_no_scheme"
+        message = f"{returned_year} 年{'的上次快照' if stale else '的当前账套'}没有返回预算方案。"
+        hint = "请验证后重新查询。" if stale else "请在原 U8 入口核对账套的预算方案。"
+    else:
+        return result.status, _budget_view(result, arguments)
+
+    return (result.status if stale else restriction), SourceReadView(
+        summary=f"{message}{hint}",
+        data={
+            "requested_fiscal_year": year,
+            "available_fiscal_year": returned_year,
+            "budget_scope_status": restriction,
+            "snapshot_stale": stale,
+        },
+        scope={"kind": "current_account_set", "unit": snapshot.unit},
+        observed_at=snapshot.synced_at,
     )
 
 
@@ -277,7 +320,7 @@ class DeskChatReadAdapter:
             )
         except DeskMemoStoreError:
             status, view = "upstream_error", None
-        if view is not None:
+        if view is not None and view.read_at is None:
             view.read_at = datetime.now(UTC).isoformat()
         result = _read_outcome(status, view=view, source=source)
         _LOG.info(
@@ -318,14 +361,17 @@ class DeskChatReadAdapter:
                 if "u8.budget" not in cache:
                     cache["u8.budget"] = asyncio.create_task(self._u8.get_budget(principal))
                 budget = await cache["u8.budget"]
-            year = arguments.get("fiscal_year")
-            if year is not None and budget.data is not None and year != budget.data.fiscal_year:
-                return "account_mismatch", SourceReadView(
-                    summary=f"当前账套返回 {budget.data.fiscal_year} 年预算，未返回所问年度",
-                )
-            return budget.status, _budget_view(budget, arguments)
+            return _u8_view(budget, arguments)
         if source == "work":
-            return "ok", await self._work(principal, operation, context["chat_read_started_at"])
+            try:
+                view = await self._work(
+                    principal, operation, context["chat_read_started_at"], arguments.get("cursor"),
+                )
+            except WorkDispatchError as error:
+                if error.code == "work_object_series_request_invalid":
+                    return "invalid_cursor", None
+                raise SourceReadUnavailable("upstream_error", code=error.code) from None
+            return "ok", view
         if source == "desk":
             if operation == "list_applications":
                 return "ok", await self._applications(principal)
