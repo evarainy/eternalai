@@ -56,6 +56,7 @@ const deskMock = vi.hoisted(() => ({
   getDeskU8Budget: vi.fn(),
   createDeskU8Session: vi.fn(),
   listDeskMemos: vi.fn(),
+  getDeskWorkSummary: vi.fn(),
 }));
 vi.mock('../../api/desk', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/desk')>(),
@@ -68,6 +69,7 @@ vi.mock('../../api/desk', async (importOriginal) => ({
   getDeskU8Budget: deskMock.getDeskU8Budget,
   createDeskU8Session: deskMock.createDeskU8Session,
   listDeskMemos: deskMock.listDeskMemos,
+  getDeskWorkSummary: deskMock.getDeskWorkSummary,
 }));
 vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../generated/work-objects/work-objects')>(),
@@ -357,6 +359,44 @@ beforeEach(() => {
   });
   deskMock.createDeskU8Session.mockResolvedValue({ status: 'ready' });
   deskMock.listDeskMemos.mockResolvedValue({ items: [] });
+  deskMock.getDeskWorkSummary.mockImplementation(async (view: string) => {
+    const coverage = {
+      page: null, page_size: null, total: 0, raw_count: null, distinct_count: null,
+      returned_count: 0, has_more: false, has_more_basis: 'work_store_limit', truncated: false,
+    };
+    const base = {
+      summary: '', scope: { kind: 'self', business_date: '2026-12-08' }, coverage,
+      observed_at: null, read_at: null, error_code: null, actions: [], retention: 'normal' as const,
+    };
+    if (view === 'list_sent') {
+      return { ...base, data: { items: [], active: 0, overdue: 0, due_today: 0 } };
+    }
+    if (view === 'list_completed') {
+      return {
+        ...base,
+        scope: { kind: 'self', business_date: '2026-12-08', window_days: 30, source: 'internal' },
+        data: { completed: 0, with_due: 0, on_time: 0 },
+      };
+    }
+    return {
+      ...base,
+      data: {
+        due: { overdue: [], today: [], tomorrow: [] },
+        week: [
+          { date: '2026-12-08', count: 0 },
+          { date: '2026-12-09', count: 0 },
+          { date: '2026-12-10', count: 0 },
+          { date: '2026-12-11', count: 0 },
+          { date: '2026-12-12', count: 0 },
+          { date: '2026-12-13', count: 0 },
+          { date: '2026-12-14', count: 0 },
+        ],
+        without_due: 0,
+        handling: [],
+        oa_sync: { status: 'never', last_success_at: null },
+      },
+    };
+  });
   identityMock.readMe.mockReset();
   identityMock.readMe.mockResolvedValue({
     authenticated: true,

@@ -577,3 +577,46 @@ export function searchDeskMenjinAccess(
     signal,
   });
 }
+
+export type DeskWorkSummaryView =
+  | 'list_assigned'
+  | 'list_sent'
+  | 'list_completed'
+  | 'list_series';
+
+export interface DeskWorkSummaryCoverage {
+  page: number | null;
+  page_size: number | null;
+  total: number | null;
+  raw_count: number | null;
+  distinct_count: number | null;
+  returned_count: number | null;
+  has_more: boolean | null;
+  has_more_basis: string | null;
+  truncated: boolean;
+}
+
+export interface DeskWorkSummaryRawResponse {
+  summary: string;
+  data: Record<string, unknown>;
+  scope: Record<string, unknown>;
+  coverage: DeskWorkSummaryCoverage;
+  observed_at: string | null;
+  read_at: string | null;
+  error_code: string | null;
+  actions: Array<{ kind: string; label: string; reference: string | null }>;
+  retention: 'normal' | 'temporary';
+}
+
+/** 首页与普通 Chat 共享的确定性工作台统计端点（Asia/Shanghai 业务日口径）。 */
+export function getDeskWorkSummary(
+  view: DeskWorkSummaryView,
+  signal?: AbortSignal,
+): Promise<DeskWorkSummaryRawResponse> {
+  return customInstance({
+    url: '/api/v1/desk/work-summary',
+    method: 'GET',
+    params: { view },
+    signal,
+  });
+}

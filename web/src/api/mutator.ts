@@ -33,6 +33,7 @@ const CHAT_PROGRESS_CANCEL_CODES = new Set([
   'chat_progress_unavailable',
   'runtime_request_input_invalid',
 ]);
+const DESK_WORK_SUMMARY_503_CODES = new Set(['source_not_configured']);
 const D_FORM_COLLECTION_409_CODES = new Set([
   'collection_expired',
   'collection_version_conflict',
@@ -99,6 +100,17 @@ function chatProgressCancelCodeOnlyError(status: number, value: unknown): string
     return null;
   }
   return CHAT_PROGRESS_CANCEL_CODES.has(detail.code) ? detail.code : null;
+}
+
+function deskWorkSummaryCodeOnlyError(status: number, value: unknown): string | null {
+  if (status !== 503 || typeof value !== 'object' || value === null || !('detail' in value)) {
+    return null;
+  }
+  const detail = value.detail;
+  if (typeof detail !== 'object' || detail === null || !('code' in detail) || typeof detail.code !== 'string') {
+    return null;
+  }
+  return DESK_WORK_SUMMARY_503_CODES.has(detail.code) ? detail.code : null;
 }
 
 function isAdminErrorEnvelope(value: unknown): value is AdminErrorEnvelope {
@@ -186,6 +198,11 @@ export const requestWithResponse = async <T>(
     const progressCode = isProgressCancel ? chatProgressCancelCodeOnlyError(response.status, errorBody) : null;
     if (progressCode !== null) {
       throw new ApiError(response.status, progressCode, `HTTP ${response.status}: ${response.statusText}`);
+    }
+    const isDeskWorkSummary = method.toUpperCase() === 'GET' && url === '/api/v1/desk/work-summary';
+    const workSummaryCode = isDeskWorkSummary ? deskWorkSummaryCodeOnlyError(response.status, errorBody) : null;
+    if (workSummaryCode !== null) {
+      throw new ApiError(response.status, workSummaryCode, `HTTP ${response.status}: ${response.statusText}`);
     }
     throw new ApiError(response.status, `http_${response.status}`, `HTTP ${response.status}: ${response.statusText}`);
   }

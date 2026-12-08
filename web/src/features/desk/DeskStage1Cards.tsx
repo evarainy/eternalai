@@ -20,17 +20,21 @@ import { SystemLight } from '../../shared/systems/SystemStatus';
 import { U8EntryCaptcha } from '../../shared/systems/U8Captcha';
 import { useZhywBinding } from '../../shared/systems/zhywBindingState';
 import { useAuthStore } from '../../stores/authStore';
+import type { OAWorkObjectView } from '../../generated/work-objects/work-objects.schemas';
 import {
   countOaItems,
-  formatClock,
-  groupByDue,
-  recentOaItems,
   useDeskOaPendingDocuments,
   useDeskOaSystemMessages,
-  useMinuteNow,
+  useDeskWorkSummary,
   useOpenWork,
 } from './deskData';
-import type { OldNotificationsSnapshot } from './deskData';
+import type { OldNotificationsSnapshot, WorkItem } from './deskData';
+import {
+  formatShanghaiClock,
+  formatShanghaiRelativeDay,
+  isDeskCoverageIncomplete,
+  shanghaiDateKey,
+} from './deskWorkSummary';
 import {
   CardSkeleton,
   CardState,
@@ -123,34 +127,57 @@ function PendingDocumentRows({ items }: { items: readonly OAPendingDocumentItem[
   );
 }
 
+function recentOaRowsInShanghai(
+  items: readonly WorkItem[],
+  businessDate: string,
+  limit: number,
+): Array<{ id: string; title: string; when: string }> {
+  return items
+    .filter((item): item is OAWorkObjectView => item.state_authority === 'external_snapshot')
+    .map((item) => ({ item, received: Date.parse(item.source_received_at) }))
+    .filter((entry) => !Number.isNaN(entry.received))
+    .sort((a, b) => b.received - a.received)
+    .slice(0, limit)
+    .map(({ item, received }) => ({
+      id: item.work_object_id,
+      title: item.source_title,
+      when: formatShanghaiRelativeDay(received, businessDate),
+    }));
+}
+
 /** 升级后的 OA 办公卡：待办 / 待阅 / 已超期三联 + 卡内 [待办流程 | 待阅公文] 切换。 */
 export function OaCard({ onAsk, size }: CardProps) {
   const generation = useAuthStore((state) => state.generation);
   const unconfirmed = useIdentityUnconfirmed();
   const [tab, setTab] = useState<'todos' | 'reads'>('todos');
-  const work = useOpenWork();
+  const assigned = useDeskWorkSummary('list_assigned');
   const binding = useQuery({
     queryKey: ['credential-binding', generation, 'oa'] as const,
     queryFn: () => getBinding('oa'),
     enabled: !unconfirmed,
   });
   const navigation = oaWorkbenchNavigation();
-  const now = useMinuteNow();
-  const sync = work.data?.oa_sync;
-  const synced = sync?.last_success_at ?? null;
   const needsBinding = binding.data !== undefined
     && (!binding.data.bound || binding.data.poll_status === 'invalid' || binding.data.poll_status === 'captcha_required');
+  // 共享 work-summary 尚未提供 OA 单独总数与按收文时间排序的最近待办行，仅此处保留原始列表读取。
+  const work = useOpenWork(!needsBinding);
+  const sync = assigned.data?.oaSync ?? null;
+  const synced = sync?.last_success_at ?? null;
   // 待阅公文消费当前 OA Session，不依赖是否保存密码，因此始终按 desk 接口状态读取。
   const pendingDocs = useDeskOaPendingDocuments(1);
-  const neverSynced = sync !== undefined && synced === null;
-  const syncFailed = sync !== undefined && (sync.status === 'failed' || sync.status === 'unsupported_scope');
+  const neverSynced = sync !== null && synced === null;
+  const syncFailed = sync !== null && (sync.status === 'failed' || sync.status === 'unsupported_scope');
   const readsSyncedAt = pendingDocs.data?.status === 'ok' ? pendingDocs.data.synced_at : null;
   const effectiveSynced = synced ?? readsSyncedAt;
   const sub = unconfirmed || effectiveSynced === null
     ? undefined
-    : `${formatClock(Date.parse(effectiveSynced))} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
+    : `${formatShanghaiClock(Date.parse(effectiveSynced))} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
   const readCountText = pendingDocs.data?.status === 'ok' ? String(pendingDocs.data.total) : '–';
   const todosReady = work.data !== undefined && !neverSynced && !needsBinding;
+  const oaOverdueCount = assigned.data !== undefined && !neverSynced && !needsBinding
+    ? assigned.data.due.overdue.filter((row) => row.source === 'oa_snapshot').length
+    : null;
+  const oaOverdueTruncated = assigned.data !== undefined && isDeskCoverageIncomplete(assigned.data.coverage);
 
   return (
     <DeskCard
@@ -185,15 +212,11 @@ export function OaCard({ onAsk, size }: CardProps) {
               待阅
             </span>
             <span
-              data-hot={
-                todosReady
-                && groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length > 0
-                  ? 'true' : 'false'
-              }
+              data-hot={oaOverdueCount !== null && oaOverdueCount > 0 ? 'true' : 'false'}
             >
               <b className="wb-num">
-                {todosReady
-                  ? groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length
+                {oaOverdueCount !== null
+                  ? `${oaOverdueCount}${oaOverdueTruncated ? '+' : ''}`
                   : '–'}
               </b>
               已超期
@@ -243,7 +266,8 @@ export function OaCard({ onAsk, size }: CardProps) {
                       />
                     );
                   }
-                  const recent = recentOaItems(data.items, now, 5);
+                  const businessDate = assigned.data?.businessDate ?? shanghaiDateKey(Date.now());
+                  const recent = recentOaRowsInShanghai(data.items, businessDate, 5);
                   return recent.length === 0 ? <p className={styles.note}>OA 里现在没有待办。</p> : recent.map((row) => (
                     <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
                       <span>{row.title}</span>

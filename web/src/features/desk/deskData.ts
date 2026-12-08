@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import type { UseQueryResult } from '@tanstack/react-query';
 import {
   getDeskMenjinGates,
   getDeskMenjinInPrison,
@@ -6,6 +7,7 @@ import {
   getDeskOaPendingDocuments,
   getDeskOaSystemMessages,
   getDeskU8Budget,
+  getDeskWorkSummary,
   getDeskZhywSummary,
   getDeskZhywTodos,
   listDeskMemos,
@@ -14,6 +16,16 @@ import type { MenjinPeriod } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { listWorkObjectsApiV1WorkObjectsGet as listWorkObjects } from '../../generated/work-objects/work-objects';
 import { useAuthStore } from '../../stores/authStore';
+import {
+  parseAssignedWorkSummary,
+  parseCompletedWorkSummary,
+  parseSentWorkSummary,
+} from './deskWorkSummary';
+import type {
+  DeskAssignedSummaryView,
+  DeskCompletedSummaryView,
+  DeskSentSummaryView,
+} from './deskWorkSummary';
 
 /**
  * 案头卡片的数据。每张卡片各取各的：一个来源不通只影响用它的那几张，别的照常。
@@ -62,19 +74,45 @@ export function useDeskQuery<T>(
   });
 }
 
-/** 没办完的事：OA 待办和内部工作事项。 */
-export function useOpenWork() {
-  return useDeskQuery('open-work', () => listWorkObjects({ oa_view: 'active', completion: 'active' }));
+/**
+ * 首页与普通 Chat 共享的确定性工作台统计（Asia/Shanghai 业务日口径，按登录代次隔离）。
+ * 同 view 的卡片与顶部统计共享同一条 React Query 缓存。
+ */
+export function useDeskWorkSummary(
+  view: 'list_assigned',
+  enabled?: boolean,
+): UseQueryResult<DeskAssignedSummaryView>;
+export function useDeskWorkSummary(
+  view: 'list_sent',
+  enabled?: boolean,
+): UseQueryResult<DeskSentSummaryView>;
+export function useDeskWorkSummary(
+  view: 'list_completed',
+  enabled?: boolean,
+): UseQueryResult<DeskCompletedSummaryView>;
+export function useDeskWorkSummary(
+  view: 'list_assigned' | 'list_sent' | 'list_completed',
+  enabled = true,
+): UseQueryResult<DeskAssignedSummaryView | DeskSentSummaryView | DeskCompletedSummaryView> {
+  return useDeskQuery(
+    ['work-summary', view] as const,
+    async ({ signal }) => {
+      const raw = await getDeskWorkSummary(view, signal);
+      if (view === 'list_assigned') return parseAssignedWorkSummary(raw);
+      if (view === 'list_sent') return parseSentWorkSummary(raw);
+      return parseCompletedWorkSummary(raw);
+    },
+    { enabled, retry: false },
+  );
 }
 
-/** 近 30 天办结的内部事项（OA 已办结数据还没有接入）。 */
-export function useCompletedWork() {
-  return useDeskQuery('completed-work', () => listWorkObjects({ oa_view: 'active', completion: 'completed' }));
-}
-
-/** 我交办出去、还在办的事。 */
-export function useSentWork() {
-  return useDeskQuery('sent-work', () => listWorkObjects({ queue: 'mine_sent', completion: 'active' }));
+/** OA 办公卡待办列表与总数暂依赖原始待办列表（共享 work-summary 尚未提供 OA 单独总数与收文时间列表）。 */
+export function useOpenWork(enabled = true) {
+  return useDeskQuery(
+    'open-work',
+    () => listWorkObjects({ oa_view: 'active', completion: 'active' }),
+    { enabled },
+  );
 }
 
 /** OA 待阅公文（按页只读）。 */

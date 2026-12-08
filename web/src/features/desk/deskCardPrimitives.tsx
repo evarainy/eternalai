@@ -1,6 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { ZhywMetricKey } from '../../api/desk';
+import { ApiError } from '../../api/mutator';
 import type { DeskChatContext, DeskChatContextCardId } from '../../generated/runtime/runtime.schemas';
 import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
 import { useIdentityUnconfirmed } from '../../app/identity';
@@ -75,6 +76,13 @@ export function QueryBody<T>({
   }
   if (query.data !== undefined) return render(query.data);
   if (query.isError) {
+    const error = query.error;
+    if (error instanceof ApiError && error.status === 403) {
+      return <CardState icon="lock" text="当前账号无权查看该来源数据" />;
+    }
+    if (error instanceof ApiError && error.status === 503 && error.code === 'source_not_configured') {
+      return <CardState icon="alert" text="当前环境尚未配置该统计来源" />;
+    }
     return (
       <CardState
         action={(
