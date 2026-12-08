@@ -302,7 +302,9 @@ export function mergeContinuationBranch(
   const updatedBranches = existing.branches.map((branch, idx) =>
     idx === index ? { ...replacement, id: branch.id } : branch,
   );
-  const complete = updatedBranches.every((branch) => branch.status === 'completed');
+  // A page read uses the original scope, so a pending clarification still needs an answer.
+  const complete =
+    existing.clarification === undefined && updatedBranches.every((branch) => branch.status === 'completed');
   const usable = updatedBranches.some(
     (branch) => branch.status === 'completed' || branch.status === 'stale',
   );
