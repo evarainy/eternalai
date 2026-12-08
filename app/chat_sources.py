@@ -444,6 +444,10 @@ chat_read_request: ContextVar[ChatReadRequest | None] = ContextVar(
     "chat_read_request", default=None
 )
 
+MENJIN_FLOW_CATEGORIES = ("人员", "车辆", "物品")
+SOURCE_OBSERVED_TIME_LABEL = "数据时点"
+SOURCE_READ_TIME_LABEL = "读取时间"
+
 ZHYW_METRIC_LABELS: dict[ZhywMetricKey, str] = {
     "zc": "在册",
     "zc_nan": "在册男犯",
@@ -584,7 +588,9 @@ def source_branch_text(branch: SourceBranch) -> str:
     line = f"{branch.target}：{branch.summary}"
     timestamp = branch.observed_at or branch.read_at
     if timestamp is not None:
-        label = "数据时点" if branch.observed_at is not None else "读取时间"
+        label = (
+            SOURCE_OBSERVED_TIME_LABEL if branch.observed_at is not None else SOURCE_READ_TIME_LABEL
+        )
         return f"{line}（{label} {timestamp}）"
     return line
 
@@ -985,7 +991,8 @@ LOCAL_READS = {
         _read(
             "menjin.get_stats",
             "智能门禁期间进出统计",
-            "今天或本月的人员、车辆和物品进出人次。",
+            f"今天或本月的{'、'.join(MENJIN_FLOW_CATEGORIES[:-1])}和"
+            f"{MENJIN_FLOW_CATEGORIES[-1]}进出人次。",
             source="menjin",
             target="menjin",
             properties={

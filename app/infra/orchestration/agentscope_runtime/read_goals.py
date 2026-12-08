@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 from app.chat_sources import (
     LOCAL_READS,
+    SOURCE_OBSERVED_TIME_LABEL,
+    SOURCE_READ_TIME_LABEL,
     ZHYW_METRIC_LABELS,
     BudgetOverrunScope,
     DeskChatContext,
@@ -19,8 +21,11 @@ from app.chat_sources import (
 from app.infra.orchestration.agentscope_runtime.catalog import CatalogTool
 from app.infra.orchestration.agentscope_runtime.menjin_goals import (
     GATE_ACCESS,
+    GATE_CURRENT,
+    GATE_STATS,
     SCOPED_GATE_READS,
     MenjinGoal,
+    continues_gate_aggregate,
     gate_goals,
     original_gate_goals,
     original_gate_read,
@@ -35,6 +40,7 @@ _BOUNDARY = re.compile(
     r"(\s*(?:[，,、；;。！？!?＋+\r\n]+|以及|还有|并且|同时(?=查|看|列)|"
     r"然后|接着|另外|顺便|再(?=查|看|列|问)|和|与)\s*)"
 )
+_VIEW_CONTINUATIONS = frozenset({"，", ",", "、", "和", "与", "以及", "并且"})
 _MORE_PREDICATE = re.compile(
     r"^(?:多少|几(?:[个名位人辆条件项笔天次份张本家元]|$)|哪些|没有|是否|能否)|[吗么]$"
 )
@@ -97,6 +103,10 @@ _ZHYW_METRIC = re.compile("|".join(sorted(_ZHYW_LABEL_TO_KEY, key=len, reverse=T
 _ZHYW_OVERVIEW = re.compile(
     r"押犯态势|综合业务(?:系统|平台)?(?:首页)?(?:的)?(?:全部|所有|各项|全量)?(?:\d+\s*项)?(?:统计)?指标"
 )
+_ZHYW_NAMED_OVERVIEW = re.compile(
+    r"^(?:(?:请|帮我|先|把|将|查看|查询|看|查|列出)\s*)*"
+    r"综合业务(?:系统|平台)?(?:首页)?的?(?:人员|押犯)?(?:汇总|总览)"
+)
 _ZHYW_AGGREGATE = re.compile(
     r"^(?:(?:请|帮我|查看|查询|看|查|统计|列出|综合业务|目前|现在|当前|的)\s*)*"
     rf"(?:{_ZHYW_METRIC.pattern})(?:人数|人次|数量|多少|几人)"
@@ -108,6 +118,9 @@ _ZHYW_PERSON_LIST = re.compile(
 )
 _ZHYW_DRILLDOWN_AVAILABILITY = re.compile(
     r"(?:能否|是否|可否|能不能|哪些(?:指标)?)(?:可|能|支持)?下钻|支持下钻"
+)
+_ZHYW_DRILLDOWN_FIELD = re.compile(
+    rf"(?:(?:各项|每项)(?:指标)?)?(?:{_ZHYW_DRILLDOWN_AVAILABILITY.pattern})"
 )
 _ZHYW_SUMMARY_FACETS = frozenset({"在押", "在册", "寄押", "重点类别", "释放预警"})
 _OA_PENDING = "oa.list_pending_workflows"
@@ -133,7 +146,10 @@ _OA_HANDLING_SPLIT = re.compile(
 )
 _VIEW_INSTRUCTION = re.compile(
     r"^(?:(?:并|也|再|请)\s*)?"
-    r"(?:(?:列出|列明|返回|给出|显示|展示|说明|标出|按|区分|分别列出?)\s*)?"
+    r"(?:(?:列出|列明|返回|给出|显示|展示|说明|标出|标注|注明|按|区分|分别列出?)\s*)?"
+)
+_SNAPSHOT_PROJECTION_FIELDS = frozenset(
+    {"表格", "来源状态", "缺值保持未知", SOURCE_OBSERVED_TIME_LABEL, SOURCE_READ_TIME_LABEL}
 )
 
 
@@ -149,10 +165,12 @@ def _catalog_label(tool: CatalogTool) -> str:
     return _normalized(tool.description.partition("：")[0].partition(":")[0])
 
 
-def _zhyw_summary_metrics(phrase: str) -> tuple[str, ...]:
+def _zhyw_summary_metrics(phrase: str, *, named_overview: bool = False) -> tuple[str, ...]:
     if _ZHYW_PERSON_LIST.search(phrase):
         return ()
-    overview = _ZHYW_OVERVIEW.search(phrase)
+    overview = _ZHYW_OVERVIEW.search(phrase) or (
+        named_overview and _ZHYW_NAMED_OVERVIEW.search(phrase)
+    )
     if not overview and not _ZHYW_AGGREGATE.search(phrase):
         return ()
     labels = _ZHYW_METRIC.findall(phrase)
@@ -178,6 +196,29 @@ def _continues_read_view(current: str, fragment: str) -> bool:
             or _ZHYW_DRILLDOWN_AVAILABILITY.search(value) and not _ZHYW_PERSON_LIST.search(value)
         )
     return False
+
+
+def _continues_aggregate_view(
+    current: str, fragment: str, reads: frozenset[str], read_labels: tuple[str, ...],
+) -> bool:
+    value = _VIEW_INSTRUCTION.sub("", fragment).strip()
+    zhyw = _ZHYW_SUMMARY in reads and bool(_zhyw_summary_metrics(current, named_overview=True))
+    if zhyw:
+        metric = value.removesuffix("分组").removesuffix("人数")
+        if (
+            _ZHYW_METRIC.fullmatch(metric) or metric in _ZHYW_SUMMARY_FACETS
+            or _ZHYW_ALL_FIELDS.fullmatch(value) or _ZHYW_DRILLDOWN_FIELD.fullmatch(value)
+        ):
+            return True
+    gate = original_gate_read(current)
+    if zhyw or gate in (GATE_STATS, GATE_CURRENT) and gate in reads:
+        if value.removesuffix("展示") in _SNAPSHOT_PROJECTION_FIELDS:
+            return True
+    if _budget_context(fragment) or requests_fixed_material(fragment) or any(
+        label in _normalized(fragment) for label in read_labels
+    ):
+        return False
+    return continues_gate_aggregate(current, fragment, reads)
 
 
 def _budget_context(phrase: str) -> bool:
@@ -235,7 +276,12 @@ def _split_document_followup(pieces: list[str]) -> list[str]:
     return result
 
 
-def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tuple[str, ...]:
+def original_read_parts(
+    message: str,
+    read_labels: tuple[str, ...] = (),
+    *,
+    read_capabilities: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
     parts: list[str] = []
     qualifiers: list[str] = []
     original = message.strip()
@@ -262,8 +308,9 @@ def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tupl
             qualifiers.clear()
         left = parts[-1] if parts else ""
         normalized = "".join(left.casefold().split())
+        separator = pieces[index - 1].strip() if index else ""
         if (
-            parts and index >= 2 and pieces[index - 1].strip() == "还有"
+            parts and separator == "还有"
             and pieces[index - 2] and _MORE_PREDICATE.search(piece)
             and (
                 _INHERITED_COUNT.fullmatch(piece)
@@ -277,6 +324,10 @@ def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tupl
         ):
             # E.g. a location followed by its own quantity/state predicate.
             parts[-1] += pieces[index - 1] + piece
+        elif parts and read_capabilities and separator in _VIEW_CONTINUATIONS and (
+            _continues_aggregate_view(left, piece, read_capabilities, read_labels)
+        ):
+            parts[-1] = f"{left} {piece}"
         elif parts and (
             _continues_read_view(left, piece) or _SUFFIX.match(piece) and not (
                 requests_fixed_material(left) and re.match(_MATERIAL_REFERENCE, piece)
@@ -385,11 +436,14 @@ class ReadTargetPlan:
             tool.name: tool for tool in tools if tool.name in read_sources or tool.kind == "write"
         }
         reads = [tool for tool in admitted.values() if tool.name in read_sources]
+        capabilities = frozenset(tool.capability_id for tool in reads)
         labels = tuple(label for tool in reads if len(label := _catalog_label(tool)) >= 4)
-        parts = original_read_parts(message, (*labels, *_CUSTODY_COUNT_NAMES))
-        budget_discovered = any(tool.capability_id == _U8_BUDGET for tool in reads)
-        pending_discovered = any(tool.capability_id == _OA_PENDING for tool in reads)
-        zhyw_discovered = any(tool.capability_id == _ZHYW_SUMMARY for tool in reads)
+        parts = original_read_parts(
+            message, (*labels, *_CUSTODY_COUNT_NAMES), read_capabilities=capabilities,
+        )
+        budget_discovered = _U8_BUDGET in capabilities
+        pending_discovered = _OA_PENDING in capabilities
+        zhyw_discovered = _ZHYW_SUMMARY in capabilities
         return cls(
             parts[:MAX_READ_TARGETS], admitted,
             budget_targets=_budget_targets(parts[:MAX_READ_TARGETS]) if budget_discovered else {},
@@ -402,7 +456,7 @@ class ReadTargetPlan:
             ),
             zhyw_targets={
                 part: metrics for part, phrase in enumerate(parts[:MAX_READ_TARGETS], 1)
-                if (metrics := _zhyw_summary_metrics(phrase))
+                if (metrics := _zhyw_summary_metrics(phrase, named_overview=True))
             } if zhyw_discovered else {},
             gate_targets=original_gate_goals(parts[:MAX_READ_TARGETS], card),
             overflow=len(parts) > MAX_READ_TARGETS,

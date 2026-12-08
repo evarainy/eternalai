@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from app.chat_sources import DeskChatContext, gate_name_key
+from app.chat_sources import MENJIN_FLOW_CATEGORIES, DeskChatContext, gate_name_key
 
 GATE_LIST = "menjin.list_gates"
 GATE_STATS = "menjin.get_stats"
@@ -17,12 +17,14 @@ SCOPED_GATE_READS = frozenset({GATE_STATS, GATE_CURRENT, GATE_ACCESS})
 _CARD_READ = {"mj_stats": GATE_STATS, "mj_in": GATE_CURRENT, "mj_search": GATE_ACCESS}
 _ALL_GATE_LABELS = r"所有门岗|全部门岗|全门岗|全狱(?:汇总|合计)|全监(?:狱)?(?:汇总|合计)"
 _ALL_GATES = re.compile(_ALL_GATE_LABELS)
-_DENIED_ALL = re.compile(rf"(?:不(?:要|用|必|是|查)|请勿|别|排除).{{0,12}}(?:{_ALL_GATE_LABELS})")
+_GATE_DENIAL = r"(?:不(?:要|用|必|是|查)|请勿|别|排除)"
+_DENIED_ALL = re.compile(rf"{_GATE_DENIAL}.{{0,12}}(?:{_ALL_GATE_LABELS})")
 _ACCESS = re.compile(r"(?:进出|出入)(?:门|岗)?(?:核验)?记录|过(?:门|岗)记录|门禁(?:核验)?记录")
 _ACCESS_COMMAND = re.compile(
     rf"(?:(?:请|帮我|查阅|查询|查一下|查看|查|看)\s*)*(?:{_ACCESS.pattern})"
 )
 _CURRENT = re.compile(r"在内|未出|在场|现在还在|在监人员|滞留预警")
+_CURRENT_COUNT = re.compile(r"(?:人数|数量|数|多少[人辆]?|几[个人辆])[吗呢]?$")
 _STATS = re.compile(r"进出(?:情况|统计|分类|数量|多少|了多少|人次)|进出情况|进出.*人次")
 _LEAD = re.compile(
     r"^(?:(?:请问|请|帮我|给我|告诉我|统计|查询|查一下|查看|看一下|查|看|"
@@ -36,7 +38,9 @@ _GATE_ID = re.compile(r"门岗(?:编号|ID)\s*[:：=]?\s*([A-Za-z0-9_.:-]{1,64})
 _GATE_QUOTED = re.compile(r"门岗(?:名称)?\s*[:：]?\s*[“「\"']([^”」\"']{1,64})[”」\"']")
 _AGGREGATE_GATE_SCOPE = re.compile(
     rf"(?P<quoted>{_GATE_QUOTED.pattern})|(?:全狱|全监(?:狱)?)的?门禁"
+    r"|范围\s*[:：]\s*(?:全狱|全监(?:狱)?)(?=\s|$)"
 )
+_RANGE_LABEL = re.compile(r"^范围\s*[:：]\s*")
 _PERIODS = {
     "today": re.compile(r"今天|今日|当天"),
     "7d": re.compile(r"(?:最近|近|过去)[七7]天"),
@@ -75,6 +79,56 @@ def original_gate_read(phrase: str) -> str | None:
     if (_STATS.search(phrase) and "门" in phrase) or GATE_STATS in phrase:
         return GATE_STATS
     return None
+
+
+def _aggregate_scope(phrase: str) -> str:
+    return _AGGREGATE_GATE_SCOPE.sub(
+        lambda match: match[0] if match["quoted"] is not None else "全部门岗", phrase,
+    )
+
+
+def _period_qualifier(phrase: str) -> bool:
+    period = _ACCESS_DATE_LABEL.sub("", phrase).strip()
+    return any(pattern.fullmatch(period) for pattern in (*_PERIODS.values(), _OTHER_PERIOD))
+
+
+def continues_gate_aggregate(current: str, fragment: str, reads: frozenset[str]) -> bool:
+    """Keep only adjacent scope, period and metric fragments of a gate aggregate."""
+    aggregates = reads.intersection((GATE_STATS, GATE_CURRENT))
+    if not aggregates or re.match(rf"^(?:请)?{_GATE_DENIAL}", current.strip()):
+        return False
+    flow_field = fragment.removeprefix("按").strip() in MENJIN_FLOW_CATEGORIES
+    period = _period_qualifier(fragment)
+    read = original_gate_read(current)
+    if read in aggregates:
+        scope = _RANGE_LABEL.sub("", _aggregate_scope(fragment.strip()))
+        return bool(
+            _ALL_GATES.fullmatch(scope)
+            or read == GATE_STATS and (period or flow_field)
+            or read == GATE_CURRENT and fragment in _CURRENT_METRICS
+        )
+    if read is not None:
+        return False
+    remainder, scopes = _ALL_GATES.subn("", _aggregate_scope(current))
+    fields = _LEAD.sub("", remainder.strip()).split()
+    if not scopes or not all(
+        word.removeprefix("按") in MENJIN_FLOW_CATEGORIES or _period_qualifier(word)
+        for word in fields
+    ):
+        return False
+    if flow_field or period:
+        return GATE_STATS in aggregates
+    combined = f"{current} {fragment}"
+    read = original_gate_read(combined)
+    if read is None or read not in aggregates or (
+        read == GATE_CURRENT and (fields or not _CURRENT_COUNT.search(fragment))
+    ):
+        return False
+    # A later clause with its own gate scope is an independent request.
+    separate = gate_goals(read, fragment, None)
+    if any(goal.gate_id or goal.gate_name or goal.all_gates for goal in separate):
+        return False
+    return all(goal.all_gates and not goal.unsupported for goal in gate_goals(read, combined, None))
 
 
 def _named_gate(phrase: str) -> str | None:
@@ -212,9 +266,7 @@ def gate_goals(
     capability_id: str, phrase: str, card: DeskChatContext | None,
 ) -> tuple[MenjinGoal, ...]:
     if capability_id in (GATE_STATS, GATE_CURRENT) and original_gate_read(phrase) == capability_id:
-        phrase = _AGGREGATE_GATE_SCOPE.sub(
-            lambda match: match[0] if match["quoted"] is not None else "全部门岗", phrase,
-        )
+        phrase = _aggregate_scope(phrase)
     gate_id = match[1] if (match := _GATE_ID.search(phrase)) else None
     if capability_id == GATE_ACCESS:
         gate_name, name, ambiguous = _access_operands(phrase)
