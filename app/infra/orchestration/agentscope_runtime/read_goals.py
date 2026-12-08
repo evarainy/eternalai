@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Any
 
+from app.chat_sources import ZHYW_METRIC_LABELS
 from app.infra.orchestration.agentscope_runtime.catalog import CatalogTool
 from app.knowledge.capability_selection import canonical_json
 
 MAX_READ_TARGETS = 12
 
-# Clause and list boundaries apply across all domains. Bindings come from the
-# current discovery catalog, not from a list of business words in this parser.
+# Clause and list boundaries apply across domains; registered facts can also
+# make an elliptical clause an independent target.
 _BOUNDARY = re.compile(
     r"(\s*(?:[，,、；;。！？!?\r\n]+|以及|还有|并且|同时(?=查|看|列)|"
     r"然后|接着|另外|顺便|再(?=查|看|列|问)|和|与)\s*)"
@@ -31,25 +32,76 @@ _INHERITED_COUNT = re.compile(r"^(?:多少|几)[个名位人辆条件项笔天�
 _SUFFIX = re.compile(r"^(?:请按|按|以|仅限|只限|截止|截至|不含|排除|从中|其中|格式|排序)")
 _FILLER = re.compile(r"^(?:您好|你好|请问|麻烦|帮我|请帮我|谢谢|麻烦你了)$")
 
+# The U8 discovery and display terms correspond to distinct snapshot projections.
+_U8_BUDGET = "u8.get_budget"
+_BUDGET_VIEWS = {
+    "summary": ("预算执行率", "预算总览", "预算汇总", "预算总额"),
+    "months": ("月度走势", "月度执行"),
+    "rows": ("指标明细", "指标排名", "指标排行"),
+    "total": ("表合计",),
+}
+_BUDGET_ROW_REFERENTS = ("指标", "科目", "项目", "部门")
+_FISCAL_YEAR = re.compile(r"(?<![0-9])([0-9]{4})\s*年")
+_BUDGET_PAGE = re.compile(r"第\s*([1-9][0-9]{0,3})\s*页")
+_CUSTODY_COUNT_NAMES = tuple(f"{label}人数" for label in ZHYW_METRIC_LABELS.values())
+
 
 def _digest(value: Any) -> str:
     return sha256(canonical_json(value).encode()).hexdigest()
 
 
-def _original_parts(message: str) -> tuple[str, ...]:
+def _catalog_label(tool: CatalogTool) -> str:
+    return "".join(tool.description.partition("：")[0].partition(":")[0].casefold().split())
+
+
+def _budget_context(phrase: str) -> bool:
+    return "预算" in phrase or "账套" in phrase or "u8" in phrase.casefold()
+
+
+def _overrun_detail(phrase: str) -> bool:
+    return "超支" in phrase and (
+        "哪些" in phrase or any(referent in phrase for referent in _BUDGET_ROW_REFERENTS)
+    )
+
+
+def _budget_mentions(phrase: str, *, in_budget: bool) -> dict[str, int]:
+    if not in_budget:
+        return {}
+    mentions: dict[str, int] = {}
+    for view, names in _BUDGET_VIEWS.items():
+        positions = [phrase.index(name) for name in names if name in phrase]
+        if positions:
+            mentions[view] = min(positions)
+    if _overrun_detail(phrase):
+        # The aggregate does not contain budget indicators or their balances.
+        mentions.setdefault("rows", phrase.index("超支"))
+    if not mentions and (rate := phrase.find("执行率")) >= 0:
+        mentions["summary"] = rate
+    return mentions
+
+
+def _original_parts(message: str, read_labels: tuple[str, ...]) -> tuple[str, ...]:
     parts: list[str] = []
     pieces = _BOUNDARY.split(message.strip())
     for index in range(0, len(pieces), 2):
         piece = pieces[index]
         if not piece or _FILLER.fullmatch(piece):
             continue
-        # A quantity/state question can use “还有” as part of its predicate.
-        # A previous question or an explicit list boundary keeps a separate goal.
+        left = parts[-1] if parts else ""
+        normalized = "".join(left.casefold().split())
         if (
             parts and index >= 2 and pieces[index - 1].strip() == "还有"
             and pieces[index - 2] and _MORE_PREDICATE.search(piece)
-            and (_INHERITED_COUNT.fullmatch(piece) or not _INDEPENDENT_QUESTION.search(parts[-1]))
+            and (
+                _INHERITED_COUNT.fullmatch(piece)
+                or not (
+                    _INDEPENDENT_QUESTION.search(left)
+                    or any(label in normalized for label in read_labels)
+                    or _budget_mentions(left, in_budget=_budget_context(f"{left} {piece}"))
+                )
+            )
         ):
+            # E.g. a location followed by its own quantity/state predicate.
             parts[-1] += pieces[index - 1] + piece
         elif parts and _SUFFIX.match(piece):
             parts[-1] = f"{parts[-1]}，{piece}"
@@ -64,17 +116,49 @@ class ReadTarget:
     position: int = 0
     capability_id: str | None = None
     filters: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    full_budget_rows: bool = False
+    ambiguous_scope: bool = False
 
     def matches(self, capability_id: str, digests: Mapping[str, str]) -> bool:
-        return self.capability_id == capability_id and all(
+        return not self.ambiguous_scope and self.capability_id == capability_id and all(
             digests.get(name) == digest for name, digest in self.filters
         )
+
+
+def _budget_targets(parts: tuple[str, ...]) -> dict[int, tuple[ReadTarget, ...]]:
+    targets: dict[int, tuple[ReadTarget, ...]] = {}
+    inherited_years: set[str] = set()
+    for part, phrase in enumerate(parts, 1):
+        in_budget = _budget_context(phrase) or part - 1 in targets
+        mentions = _budget_mentions(phrase, in_budget=in_budget)
+        if not mentions:
+            inherited_years.clear()
+            continue
+        years = set(_FISCAL_YEAR.findall(phrase)) or inherited_years
+        year = next(iter(years)) if len(years) == 1 else None
+        page = _BUDGET_PAGE.search(phrase)
+        goals = []
+        for view, position in sorted(mentions.items(), key=lambda item: item[1]):
+            arguments: dict[str, str | int] = {"view": view}
+            if year is not None:
+                arguments["fiscal_year"] = year
+            if view == "rows" and page is not None:
+                arguments["page"] = int(page[1])
+            goals.append(ReadTarget(
+                part, position, _U8_BUDGET, tuple(sorted(read_argument_digests(arguments).items())),
+                full_budget_rows=view == "rows" and _overrun_detail(phrase) and page is None,
+                ambiguous_scope=len(years) > 1,
+            ))
+        targets[part] = tuple(goals)
+        inherited_years = years
+    return targets
 
 
 @dataclass(slots=True)
 class ReadTargetPlan:
     parts: tuple[str, ...] = field(repr=False)
     tools: dict[str, CatalogTool] = field(repr=False)
+    budget_targets: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict, repr=False)
     bindings: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict)
     overflow: bool = False
 
@@ -82,13 +166,16 @@ class ReadTargetPlan:
     def from_message(
         cls, message: str, tools: tuple[CatalogTool, ...], read_sources: Mapping[str, str],
     ) -> ReadTargetPlan:
-        parts = _original_parts(message)
+        admitted = {
+            tool.name: tool for tool in tools if tool.name in read_sources or tool.kind == "write"
+        }
+        reads = [tool for tool in admitted.values() if tool.name in read_sources]
+        labels = tuple(label for tool in reads if len(label := _catalog_label(tool)) >= 4)
+        parts = _original_parts(message, (*labels, *_CUSTODY_COUNT_NAMES))
+        budget_discovered = any(tool.capability_id == _U8_BUDGET for tool in reads)
         return cls(
-            parts[:MAX_READ_TARGETS],
-            {
-                tool.name: tool for tool in tools
-                if tool.name in read_sources or tool.kind == "write"
-            },
+            parts[:MAX_READ_TARGETS], admitted,
+            budget_targets=_budget_targets(parts[:MAX_READ_TARGETS]) if budget_discovered else {},
             overflow=len(parts) > MAX_READ_TARGETS,
         )
 
@@ -122,16 +209,39 @@ class ReadTargetPlan:
         return tuple(
             target
             for part, phrase in enumerate(self.parts, 1)
-            for target in (self.bindings.get(part) or (self._literal_target(part, phrase),))
+            for target in self._targets_for_part(part, phrase)
         )
+
+    def _targets_for_part(self, part: int, phrase: str) -> tuple[ReadTarget, ...]:
+        declared = self.bindings.get(part, ())
+        known = self.budget_targets.get(part)
+        if known is None:
+            return declared or (self._literal_target(part, phrase),)
+        budget_declarations = [target for target in declared if target.capability_id == _U8_BUDGET]
+        targets = [target for target in declared if target.capability_id != _U8_BUDGET]
+        for required in known:
+            filters = dict(required.filters)
+            candidates = [
+                target for target in budget_declarations
+                if dict(target.filters).get("view") in {None, filters["view"], _digest("all")}
+            ]
+            if not candidates and len(known) == 1:
+                candidates = budget_declarations
+            for candidate in candidates or [required]:
+                # The original view and explicit scope survive a model omission or mislabel.
+                checked = replace(required, filters=tuple(sorted({
+                    **dict(candidate.filters), **filters,
+                }.items())))
+                if checked not in targets:
+                    targets.append(checked)
+        return tuple(sorted(targets, key=lambda target: target.position))
 
     def _literal_target(self, part: int, phrase: str) -> ReadTarget:
         # Only a unique literal registry name or ID is inferred without a semantic declaration.
         text = "".join(phrase.casefold().split())
         matches: set[str] = set()
         for tool in self.tools.values():
-            label = tool.description.partition("：")[0].partition(":")[0]
-            name = "".join(label.casefold().split())
+            name = _catalog_label(tool)
             if tool.capability_id in text or (len(name) >= 4 and name in text):
                 matches.add(tool.capability_id)
         return ReadTarget(part, capability_id=next(iter(matches)) if len(matches) == 1 else None)

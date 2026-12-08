@@ -190,7 +190,7 @@ def _target_branch(
         _SOURCE_TARGETS.get(goal.capability_id or "", f"问题第 {goal.part} 项")
     )
     branch = SourceBranch(
-        id=branch_id, target=label, source=source,
+        id=branch_id, target="U8 预算超支指标" if goal.full_budget_rows else label, source=source,
         capability_id=goal.capability_id,
         capability_version=definition.spec.version if definition is not None else None,
         status="not_run",
@@ -203,9 +203,15 @@ def _target_branch(
         ),
     )
     if attempted is not None and not needs_input:
-        branch.status = "failed"
-        branch.error_code = "adapter_payload_invalid"
-        branch.summary = "已读取本账套，但未返回该投影可核对的数据"
+        if (
+            goal.full_budget_rows and "rows" in _budget_views_returned(attempted)
+            and not _complete_budget_rows(attempted)
+        ):
+            branch.summary = "已返回部分预算指标，尚待核对其余指标是否超支"
+        else:
+            branch.status = "failed"
+            branch.error_code = "adapter_payload_invalid"
+            branch.summary = "已读取本账套，但未返回该投影可核对的数据"
         branch.scope = attempted.scope
         branch.observed_at = attempted.observed_at
         branch.read_at = attempted.read_at
@@ -239,6 +245,15 @@ def _budget_views_returned(branch: SourceBranch) -> set[str]:
     return returned
 
 
+def _complete_budget_rows(branch: SourceBranch) -> bool:
+    coverage = branch.coverage
+    return (
+        coverage is not None and coverage.page == 1 and not coverage.truncated
+        and coverage.has_more is False and coverage.total is not None
+        and coverage.total == coverage.returned_count
+    )
+
+
 def _budget_projection_matches(
     branch: SourceBranch, target: ReadTarget, arguments: Mapping[str, str], *,
     attempted: bool = False,
@@ -256,6 +271,10 @@ def _budget_projection_matches(
             views.add("total")
     else:
         views = _budget_views_returned(branch)
+        if target.full_budget_rows and not _complete_budget_rows(branch):
+            views.discard("rows")
+        if branch.coverage is not None and branch.coverage.page is not None:
+            verified.update(read_argument_digests({"page": branch.coverage.page}))
     if not attempted or "fiscal_year" not in verified:
         # A returned projection needs the observed year, even when the call specified it.
         fiscal_year = (branch.data or {}).get("fiscal_year")
