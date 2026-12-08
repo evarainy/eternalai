@@ -47,6 +47,7 @@ export function deliveryResultReason(code: string | null): string | null {
 }
 
 const PREVIEW_ERRORS: Record<string, string> = {
+  im_delivery_not_found: '这条送核记录不存在或当前账号无法访问。',
   im_delivery_expiry_invalid: '请核对期限：最迟发送须在未来，且不晚于文件授权截止；授权截止不能晚于文件到期。',
   im_delivery_recipient_invalid: '请选择另一位同事作为收件人。',
   im_delivery_mapping_invalid: '收件人的 IM 身份配置无效，请联系维护人员核对。',

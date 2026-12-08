@@ -26,6 +26,7 @@ const RUNTIME_CODE_ONLY_409_CODES = new Set([
 const RUNTIME_CODE_ONLY_503_CODES = new Set([
   'im_not_enabled',
   'source_reference_unavailable',
+  'desk_memo_unavailable',
 ]);
 const CHAT_PROGRESS_CANCEL_CODE_ONLY_STATUSES = new Set([404, 409, 422, 503]);
 const CHAT_PROGRESS_CANCEL_CODES = new Set([
@@ -87,6 +88,7 @@ function runtimeHandleCodeOnlyError(status: number, value: unknown): string | nu
   }
   if (status === 422 && RUNTIME_CODE_ONLY_422_CODES.has(detail.code)) return detail.code;
   if (status === 409 && RUNTIME_CODE_ONLY_409_CODES.has(detail.code)) return detail.code;
+  if (status === 404 && detail.code === 'desk_memo_not_found') return detail.code;
   if (status === 503 && RUNTIME_CODE_ONLY_503_CODES.has(detail.code)) return detail.code;
   if (isDFormCollectionError(status, detail.code)) return detail.code;
   return null;

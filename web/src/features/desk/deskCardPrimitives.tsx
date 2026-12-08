@@ -110,7 +110,7 @@ export function DeskCard({
   sub,
   title,
 }: {
-  ask: string;
+  ask?: string;
   children: ReactNode;
   className?: string;
   deskContext?: DeskContextInput;
@@ -140,7 +140,7 @@ export function DeskCard({
         )}
         <h2>{title}</h2>
         {!unconfirmed && sub !== undefined ? <small>{sub}</small> : null}
-        {!unconfirmed ? (
+        {!unconfirmed && ask !== undefined ? (
           <button
             aria-label={`就「${title}」问 AI`}
             className={styles.ask}

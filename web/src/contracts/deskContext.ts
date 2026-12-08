@@ -4,10 +4,17 @@ import type {
   DeskChatContextCardId,
 } from '../generated/runtime/runtime.schemas';
 
-const METRIC_CARDS = new Set<DeskChatContextCardId>([
-  'zhyw_custody',
-  'zhyw_release',
-  'zhyw_key',
+const CARD_METRICS = new Map<DeskChatContextCardId, ReadonlySet<ZhywMetricKey>>([
+  ['zhyw_custody', new Set([
+    'zy', 'zc', 'jyrs', 'jrsy', 'bzy', 'zy_jwjz', 'zy_jwzy', 'zy_ljtq', 'zy_txljtq',
+    'bzy_zyjwzx', 'bzy_jhzs', 'bzy_tt',
+  ])],
+  ['zhyw_release', new Set([
+    'sf_0', 'sf_7', 'sf_30', 'sf_60', 'sf_90', 'sf_180', 'sf_bysf', 'sf_bywsf', 'sf_xy',
+  ])],
+  ['zhyw_key', new Set([
+    'sfsd', 'slzf', 'se', 'shei', 'sfsq', 'xjf', 'gj', 'sh', 'wq', 'zc_nan_wcn', 'zc_nv_wcn',
+  ])],
 ]);
 const GATE_CARDS = new Set<DeskChatContextCardId>([
   'mj_stats',
@@ -53,6 +60,22 @@ const PERSISTABLE_NORMAL_DESK_CARDS = new Set<DeskChatContextCardId>([
   'mj_in',
 ]);
 const GATE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
+const MEMO_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type DeskMemoEntry =
+  | { readonly operation: 'create_memo'; readonly memoId: null }
+  | { readonly operation: 'edit_memo' | 'complete_memo' | 'remove_memo'; readonly memoId: string };
+
+export function parseDeskMemoEntry(operation: unknown, memoId: unknown): DeskMemoEntry | null {
+  if (operation === 'create_memo' && memoId == null) return { operation, memoId: null };
+  if (
+    (operation === 'edit_memo' || operation === 'complete_memo' || operation === 'remove_memo') &&
+    typeof memoId === 'string' && MEMO_ID_PATTERN.test(memoId)
+  ) {
+    return { operation, memoId: memoId.toLowerCase() };
+  }
+  return null;
+}
 
 export const DESK_CARD_LABELS: Record<DeskChatContextCardId, string> = {
   todo: '今日要办',
@@ -125,6 +148,7 @@ const PERIOD_LABELS: Record<'today' | '7d' | 'month', string> = {
 
 export interface DeskContextInput {
   readonly card_id: DeskChatContextCardId;
+  readonly memo_id?: string | null;
   readonly metric?: ZhywMetricKey | null;
   readonly gate_id?: string | null;
   readonly period?: 'today' | '7d' | 'month' | null;
@@ -140,11 +164,10 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
     version: 1,
     card_id: input.card_id,
   };
-  if (
-    input.metric != null &&
-    METRIC_CARDS.has(input.card_id) &&
-    Object.prototype.hasOwnProperty.call(ZHYW_METRIC_LABELS, input.metric)
-  ) {
+  if (input.card_id === 'memo' && typeof input.memo_id === 'string' && MEMO_ID_PATTERN.test(input.memo_id)) {
+    result.memo_id = input.memo_id.toLowerCase();
+  }
+  if (input.metric != null && CARD_METRICS.get(input.card_id)?.has(input.metric)) {
     result.metric = input.metric;
   }
   if (
@@ -177,8 +200,9 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
 
 export function isSensitiveDeskContext(context: DeskChatContext | null | undefined): boolean {
   if (context == null) return false;
+  if (context.card_id === 'memo' && context.memo_id != null) return true;
   if (SENSITIVE_DESK_CARDS.has(context.card_id)) return true;
-  if (METRIC_CARDS.has(context.card_id) && (context.metric != null || context.page != null)) {
+  if (CARD_METRICS.has(context.card_id) && (context.metric != null || context.page != null)) {
     return true;
   }
   return false;
@@ -189,7 +213,7 @@ export function isPersistableNormalDeskContext(
 ): context is DeskChatContext {
   if (context == null) return false;
   if (!PERSISTABLE_NORMAL_DESK_CARDS.has(context.card_id)) return false;
-  if (METRIC_CARDS.has(context.card_id) && (context.metric != null || context.page != null)) {
+  if (CARD_METRICS.has(context.card_id) && (context.metric != null || context.page != null)) {
     return false;
   }
   return true;
@@ -198,6 +222,7 @@ export function isPersistableNormalDeskContext(
 /** Safe display label for the composer chip; never includes user-entered search terms. */
 export function describeDeskContext(context: DeskChatContext): string {
   const parts: string[] = [DESK_CARD_LABELS[context.card_id]];
+  if (context.card_id === 'memo' && context.memo_id != null) parts.push('已选条目');
   if (context.metric != null && Object.prototype.hasOwnProperty.call(ZHYW_METRIC_LABELS, context.metric)) {
     parts.push(ZHYW_METRIC_LABELS[context.metric]);
   }

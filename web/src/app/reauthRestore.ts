@@ -23,11 +23,10 @@ import {
   isSensitiveDeskContext,
 } from '../contracts/deskContext';
 import {
-  isTemporaryMultiSource,
   multiSourceSafeSummaryText,
   sanitizeMultiSourceForPersistence,
 } from '../contracts/multiSourceResult';
-import type { PresentationKind, ProjectedResponse } from '../contracts/runtimeProjection';
+import { isTemporaryChatReply, type PresentationKind, type ProjectedResponse } from '../contracts/runtimeProjection';
 import type {
   DeskChatContext,
   DeskChatContextCardId,
@@ -192,7 +191,7 @@ export function canPersistVerifiedNormalDraft(dock: {
     return false;
   }
   const threadHasTemporary = dock.transcript.some(
-    (entry) => entry.role === 'assistant' && isTemporaryMultiSource(entry.multiSource),
+    (entry) => entry.role === 'assistant' && isTemporaryChatReply(entry),
   );
   if (threadHasTemporary) return false;
   return !containsCredentialOrIdPattern(dock.draft);
@@ -200,19 +199,23 @@ export function canPersistVerifiedNormalDraft(dock: {
 
 function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedResponse | null {
   if (entry.multiSource !== undefined) {
-    const safeMulti = sanitizeMultiSourceForPersistence(entry.multiSource);
+    const safeMulti = sanitizeMultiSourceForPersistence(entry.temporaryTurn === true
+      ? { ...entry.multiSource, retention: 'temporary' }
+      : entry.multiSource);
     if (safeMulti === null || safeMulti.completion === 'none') return null;
-    const hadTemporary = isTemporaryMultiSource(entry.multiSource);
+    const hadTemporary = isTemporaryChatReply(entry);
     return {
       ...entry,
+      ...(entry.temporaryTurn === true ? { temporaryTurn: undefined } : {}),
       text: hadTemporary ? multiSourceSafeSummaryText(safeMulti) : entry.text,
       confirm: hadTemporary ? null : entry.confirm,
-      ...(entry.multiSource.clarification === undefined
+      ...(entry.multiSource.clarification === undefined && entry.temporaryTurn !== true
         ? {}
         : { responseId: null, mcpRecoveryPath: undefined }),
       multiSource: safeMulti,
     };
   }
+  if (entry.temporaryTurn === true) return null;
   if (entry.dFormCollection !== undefined) return entry;
   if (!SETTLED_LEGACY_NORMAL_KINDS.has(entry.presentationKind)) return null;
   return entry;
@@ -238,7 +241,7 @@ function sanitizeTranscriptForReauth(transcript: TranscriptEntry[]): TranscriptE
       }
       i += 1;
       if (next.multiSource !== undefined) {
-        const temporaryTurn = isTemporaryMultiSource(next.multiSource);
+        const temporaryTurn = isTemporaryChatReply(next);
         const emptyTurn = next.multiSource.completion === 'none';
         const safeAssistant = sanitizeAssistantForPersistence(next);
         if (
@@ -345,7 +348,7 @@ function captureForReauth(
   if (knownScope === null || knownScope.generation !== previous.generation) return;
   const dock = useAIDockStore.getState();
   const threadHasTemporary = dock.transcript.some(
-    (entry) => entry.role === 'assistant' && isTemporaryMultiSource(entry.multiSource),
+    (entry) => entry.role === 'assistant' && isTemporaryChatReply(entry),
   );
   const persistDraft = canPersistVerifiedNormalDraft(dock);
   const safeDraft = persistDraft ? dock.draft : '';
@@ -615,7 +618,7 @@ function consumeSnapshot(scope: string | null, generation: number): void {
   const draftWasEmpty = current.draft.length === 0;
   const collection = storedCollection(snapshot.dock.collection);
   const snapshotHasTemporary = snapshot.dock.transcript.some(
-    (entry) => entry?.role === 'assistant' && isTemporaryMultiSource(entry.multiSource),
+    (entry) => entry?.role === 'assistant' && isTemporaryChatReply(entry),
   );
   const hasStoredDeskContext =
     snapshot.dock.pendingDeskContext !== undefined && snapshot.dock.pendingDeskContext !== null;

@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { Alert, Button, Checkbox, Space, Typography } from 'antd';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Alert, Button, Checkbox, Drawer, Space, Typography } from 'antd';
 import { ConfirmCard } from '../components/ConfirmCard';
 import { RecordsList } from '../components/RecordsList';
 import { ChatProgressPanel } from '../components/ChatProgressPanel';
@@ -13,6 +13,7 @@ import {
   type MultiSourceBranchContinuationResult,
 } from '../components/MultiSourceResultCard';
 import { Desk, HomeCustomizeBar } from '../features/desk/Desk';
+import { MemoCard } from '../features/desk/DeskMemoCard';
 import type { OldNotificationItem, OldNotificationsSnapshot } from '../features/desk/deskData';
 import { useHomeLayoutStore } from '../features/desk/homeLayout';
 import { DeliveryComposerButton } from '../features/messages/DeliveryComposer';
@@ -25,6 +26,7 @@ import {
   projectResponse,
   projectTextResponse,
   isRecord,
+  isTemporaryChatReply,
   type PresentationKind,
   type ProjectedResponse,
   type DFormCollectionReference,
@@ -32,8 +34,8 @@ import {
 import { projectRequestError } from '../contracts/runtimeRequestError';
 import { userActionOutcomeMessages } from '../contracts/userActionOutcome';
 import { fieldLabel, targetSystemLabels } from '../contracts/businessLabels';
-import { describeDeskContext, isPersistableNormalDeskContext } from '../contracts/deskContext';
-import { isTemporaryMultiSource, type SourceBranchView } from '../contracts/multiSourceResult';
+import { describeDeskContext, isPersistableNormalDeskContext, parseDeskMemoEntry } from '../contracts/deskContext';
+import type { SourceBranchView } from '../contracts/multiSourceResult';
 import { compareBrowserRunUpdate } from '../contracts/browserRunProjection';
 import { continueSourceBranch } from '../features/chat-progress/continueSourceBranch';
 import { chatProgressHeadline, useChatProgress } from '../features/chat-progress/useChatProgress';
@@ -144,6 +146,7 @@ const PRE_ACCEPTANCE_503_CODES = new Set([
   'runtime_unavailable',
   'im_not_enabled',
   'source_reference_unavailable',
+  'desk_memo_unavailable',
 ]);
 
 interface ChatPageProps {
@@ -604,6 +607,15 @@ function HistoryDetails({ entry }: { entry: ProjectedResponse }) {
 }
 
 export default function ChatPage({ browserSkillId }: ChatPageProps) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const memoEntryState: unknown = isRecord(location.state) ? location.state.deskMemoEntry : undefined;
+  const memoEntry = useMemo(() => isRecord(memoEntryState)
+    ? parseDeskMemoEntry(memoEntryState.operation, memoEntryState.memoId)
+    : null, [memoEntryState]);
+  const closeMemoEntry = () => navigate(
+    { pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true },
+  );
   const draft = useAIDockStore((state) => state.draft);
   const pendingDeskContext = useAIDockStore((state) => state.pendingDeskContext);
   const setPendingDeskContext = useAIDockStore((state) => state.setPendingDeskContext);
@@ -1022,7 +1034,10 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         const projected = uncertain ? unconfirmedSubmission() : projectResponse(response);
         const unconfirmedSuccess = uncertain
           || (submission.owner !== null && projected.presentationKind === 'incompatible');
-        const result = unconfirmedSuccess ? unconfirmedSubmission() : projected;
+        const responseView = unconfirmedSuccess ? unconfirmedSubmission() : projected;
+        const result: ProjectedResponse = submission.deskContext?.memo_id != null
+          ? { ...responseView, temporaryTurn: true }
+          : responseView;
         if (result.dFormCollection !== undefined
             && !/^sid_v1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(boundSessionId)) {
           throw new Error('collection_session_mismatch');
@@ -1150,6 +1165,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         const rejectedBeforeAcceptance = submission.browser === null && firstAttempt
           && error instanceof ApiError && (
             (error.status === 403 && error.code === 'csrf_validation_failed')
+            || (error.status === 404 && error.code === 'desk_memo_not_found')
+            || (error.status === 409 && error.code === 'source_reference_stale')
             || (error.status === 422 && PRE_ACCEPTANCE_422_CODES.has(error.code))
             || (error.status === 503 && PRE_ACCEPTANCE_503_CODES.has(error.code))
           );
@@ -1480,6 +1497,22 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       {/* 所在页由左侧窄栏高亮表明，标题只留给读屏软件定位，不占版面。 */}
       <h1 className={styles.pageTitle}>AI 助手</h1>
 
+      {memoEntryState !== undefined ? (
+        <Drawer open onClose={closeMemoEntry} title="办理备忘">
+          {memoEntry === null ? <Alert type="warning" title="备忘办理入口不可用，请重新查询。" /> : (
+            <MemoCard
+              entry={memoEntry}
+              key={`${authGeneration}/${memoEntry.operation}/${memoEntry.memoId ?? ''}`}
+              onAsk={(question, context) => {
+                closeMemoEntry();
+                askFromDesk(question, context);
+              }}
+              size="auto"
+            />
+          )}
+        </Drawer>
+      ) : null}
+
       {/* 首页一直在；对话纸摊开时它退到后面。 */}
       <div className={styles.scroll} ref={deskRef}>
         <div className={styles.deskWrap}>
@@ -1616,7 +1649,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                         ) : null}
                         {entry.role === 'assistant' && entry.presentationKind === 'completed'
                           && entry.readOnly === undefined
-                          && !isTemporaryMultiSource(entry.multiSource)
+                          && !isTemporaryChatReply(entry)
                           && entry.multiSource?.completion !== 'none'
                           && entry.userSkill === undefined && entry.reportJobId === undefined
                           && entry.sheetFillPlan === undefined && index === transcript.length - 1
@@ -1628,7 +1661,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                         ) : null}
                         {entry.role === 'assistant' && entry.presentationKind === 'completed'
                           && entry.readOnly === undefined
-                          && !isTemporaryMultiSource(entry.multiSource)
+                          && !isTemporaryChatReply(entry)
                           && entry.multiSource?.completion !== 'none'
                           && entry.reportJobId === undefined && entry.sheetFillPlan === undefined
                           && entry.userSkill === undefined && entry.text.trim() ? (

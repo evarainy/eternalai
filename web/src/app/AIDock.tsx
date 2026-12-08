@@ -25,7 +25,7 @@ import {
   handleActionApiV1RuntimeActionPost,
   handleApiV1RuntimeHandlePost,
 } from '../generated/runtime/runtime';
-import type { UserAction } from '../generated/runtime/runtime.schemas';
+import type { DeskChatContext, UserAction } from '../generated/runtime/runtime.schemas';
 import { Icon } from '../shared/ui/Icon';
 import {
   HISTORY_UNAVAILABLE_NOTICE, isViewOnlyConversation, SESSION_NOT_FOUND_NOTICE, useAIDockStore,
@@ -168,13 +168,14 @@ export function AIDock({ suppressed = false }: AIDockProps) {
 
   const refreshConversations = useRefreshConversations();
   const mutation = useMutation({
-    mutationFn: async ({ message, identity, sourceRef, conversationGeneration }: {
+    mutationFn: async ({ message, identity, sourceRef, conversationGeneration, deskContext }: {
       message: string; identity: UnsentIdentity; sourceRef?: string;
       /** The transcript generation it was sent under; a reopened conversation drops it. */
       conversationGeneration: number;
+      deskContext?: DeskChatContext;
     }): Promise<ProjectedResponse | null> => {
       try {
-        return projectResponse(
+        const reply = projectResponse(
           await handleApiV1RuntimeHandlePost({
             channel: 'web',
             session_id: identity.sessionId,
@@ -182,8 +183,10 @@ export function AIDock({ suppressed = false }: AIDockProps) {
             message,
             client_capabilities: sourceRef === undefined ? { chat_progress_v1: true } : {},
             ...(sourceRef === undefined ? {} : { source_refs: [sourceRef] }),
+            ...(deskContext === undefined ? {} : { desk_context: deskContext }),
           }),
         );
+        return deskContext === undefined ? reply : { ...reply, temporaryTurn: true };
       } catch (error) {
         if (sourceRef !== undefined && error instanceof ApiError && error.status !== 401) {
           return projectTextResponse(
@@ -310,6 +313,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
       requestId: crypto.randomUUID(),
     };
     const selected = useAIDockStore.getState().imSource;
+    const deskContext = useAIDockStore.getState().pendingDeskContext;
     if (selected !== null && (selected.authGeneration !== identity.generation
         || selected.sessionId !== identity.sessionId)) {
       useAIDockStore.getState().setIMSource(null);
@@ -328,6 +332,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     mutation.mutate({
       message, identity, sourceRef: selected?.source.ref_id,
       conversationGeneration: nextConvGeneration,
+      ...(selected === null && deskContext?.memo_id != null ? { deskContext } : {}),
     });
   };
 

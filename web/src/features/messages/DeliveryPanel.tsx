@@ -9,9 +9,10 @@ import {
 import type { DeliveryView, VerificationResult, VerifyDelivery } from './deliveryApi';
 import styles from './delivery.module.css';
 
-export function DeliveryPanel({ deliveryId, initial = null }: {
+export function DeliveryPanel({ deliveryId, initial = null, expectedRole }: {
   deliveryId: string;
   initial?: DeliveryView | null;
+  expectedRole?: DeliveryView['viewer_role'];
 }) {
   const generation = useAuthStore((state) => state.generation);
   const [view, setView] = useState(initial);
@@ -39,6 +40,16 @@ export function DeliveryPanel({ deliveryId, initial = null }: {
     try {
       const next = await request();
       if (current()) {
+        if (next.delivery_id !== deliveryId) {
+          setView(null);
+          setError('未能读取指定的送核记录。');
+          return;
+        }
+        if (expectedRole !== undefined && next.viewer_role !== expectedRole) {
+          setView(null);
+          setError('当前账号在这条送核记录中没有相应办理权限。');
+          return;
+        }
         setView(next);
         setUncertain(false);
         if (!reading) setPendingVerification(null);
@@ -52,7 +63,7 @@ export function DeliveryPanel({ deliveryId, initial = null }: {
       inFlight.current = false;
       if (current()) setBusy(false);
     }
-  }, [current]);
+  }, [current, deliveryId, expectedRole]);
 
   useEffect(() => {
     if (initial === null) void run(() => readDelivery(deliveryId), true);

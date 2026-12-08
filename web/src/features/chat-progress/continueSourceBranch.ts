@@ -90,6 +90,9 @@ export async function continueSourceBranch({
     }
     const projected = projectResponse(raw);
     if (projected.presentationKind === 'cancelled') {
+      if (projected.invalidatedSourceActionRef === reference) {
+        useAIDockStore.getState().invalidateSourceAction(reference);
+      }
       return { status: 'failed', message: '本轮续查已取消。' };
     }
     if (projected.multiSource === undefined) {
@@ -116,6 +119,7 @@ export async function continueSourceBranch({
     }
     if (error instanceof ApiError) {
       if (error.status === 409 && error.code === 'source_reference_stale') {
+        useAIDockStore.getState().invalidateSourceAction(reference);
         return {
           status: 'stale',
           message: '续查引用已过期或绑定已变更，请重新发起查询。',

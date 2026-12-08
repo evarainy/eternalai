@@ -10,6 +10,8 @@ import {
 import { parseSheetFillPlan, type SheetFillPlan } from './sheetFillPlan';
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
 import {
+  isTemporaryMultiSource,
+  isValidSourceActionRef,
   multiSourceSafeSummaryText,
   parseMultiSourceResult,
   type MultiSourceResultView,
@@ -142,6 +144,10 @@ export interface ProjectedResponse {
   userSkill?: UserSkillPayload;
   /** Structured v1 multi-source read projection (`data.kind === 'multi_source_result'`). */
   multiSource?: MultiSourceResultView;
+  /** A consumed continuation that must be removed from the current transcript. */
+  invalidatedSourceActionRef?: string;
+  /** The current-login reply used a selected private memo. */
+  temporaryTurn?: true;
   /** The user cancelled this plan card (kept with the transcript; never submitted). An
    * accepted plan instead keeps its job in `reportJobId`. */
   sheetFillCancelled?: true;
@@ -651,6 +657,10 @@ const MCP_AUTHORIZATION_REASON = 'mcp_authorization_required';
 export const MCP_CONNECTIONS_ANCHOR = 'mcp-connections';
 const MCP_AUTHORIZATION_PATH = `/settings/bindings#${MCP_CONNECTIONS_ANCHOR}`;
 
+export function isTemporaryChatReply(reply: ProjectedResponse): boolean {
+  return reply.temporaryTurn === true || isTemporaryMultiSource(reply.multiSource);
+}
+
 export function projectResponse(
   value: unknown,
   navigationConfig: OaNavigationConfig | null = deployedOaNavigationConfig(),
@@ -804,13 +814,22 @@ export function projectResponse(
   }
 
   if (status === 'cancelled' || status === 'confirmation_invalidated') {
+    const invalidatedSourceActionRef = isRecord(value.data) && Object.keys(value.data).length === 1
+      && isValidSourceActionRef(value.data.invalidated_source_action_ref)
+      ? value.data.invalidated_source_action_ref : undefined;
     if (
       status === 'cancelled' &&
       (action === 'none' || action === null) &&
       value.ui.component_type === 'none' &&
-      (value.data === null || value.data === undefined)
+      (value.data == null || invalidatedSourceActionRef !== undefined)
     ) {
-      return { ...base, records: null, actionOutcome: null, presentationKind: 'cancelled' };
+      return {
+        ...base,
+        records: null,
+        actionOutcome: null,
+        presentationKind: 'cancelled',
+        ...(invalidatedSourceActionRef === undefined ? {} : { invalidatedSourceActionRef }),
+      };
     }
     if (
       (action !== 'none' && action !== null) ||

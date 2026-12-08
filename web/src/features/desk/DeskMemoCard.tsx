@@ -10,11 +10,11 @@ import {
 import type { DeskMemoItem, DeskMemoListResult, DeskMemoUpdateInput } from '../../api/desk';
 import { ApiError } from '../../api/mutator';
 import { useIdentityUnconfirmed } from '../../app/identity';
-import { buildDeskChatContext } from '../../contracts/deskContext';
+import { buildDeskChatContext, type DeskMemoEntry } from '../../contracts/deskContext';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import { deskMemosQueryKey, useDeskMemos } from './deskData';
-import { DeskCard, QueryBody } from './deskCardPrimitives';
+import { CardSkeleton, CardState, DeskCard, QueryBody } from './deskCardPrimitives';
 import type { CardProps } from './deskCardPrimitives';
 import styles from './Desk.module.css';
 
@@ -32,10 +32,9 @@ function codePointLength(text: string): number {
 }
 
 function buildMemoAsk(items: readonly DeskMemoItem[] | undefined): string {
-  const pending = (items ?? []).filter((item) => !item.done).slice(0, 8);
-  if (pending.length === 0) return '把备忘录里今天要做的列出来';
-  const numbered = pending.map((item, idx) => `${idx + 1}. ${item.content}`).join('；');
-  return `帮我梳理一下备忘录里未完成的事项，先做哪件：${numbered}`;
+  return items?.some((item) => !item.done)
+    ? '帮我梳理一下备忘录里未完成的事项，先做哪件'
+    : '把备忘录里今天要做的列出来';
 }
 
 function memoErrorText(err: unknown, fallback: string): string | null {
@@ -57,11 +56,11 @@ function memoErrorText(err: unknown, fallback: string): string | null {
 }
 
 /** 案头备忘录信笺卡片（后端持久化，不落本地存储）。 */
-export function MemoCard({ onAsk, size }: CardProps) {
+export function MemoCard({ onAsk, size, entry }: CardProps & { entry?: DeskMemoEntry }) {
   const unconfirmed = useIdentityUnconfirmed();
   const generation = useAuthStore((state) => state.generation);
   const queryClient = useQueryClient();
-  const query = useDeskMemos();
+  const query = useDeskMemos(true, entry === undefined ? undefined : 'always');
 
   const [draft, setDraft] = useState('');
   const [draftTag, setDraftTag] = useState('');
@@ -78,6 +77,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
   const editFocusTargetRef = useRef<'content' | 'tag'>('content');
   const editHandledRef = useRef(false);
   const addInputRef = useRef<HTMLInputElement | null>(null);
+  const entryControlRef = useRef<HTMLButtonElement | null>(null);
   const inFlightWritesRef = useRef(0);
 
   useEffect(() => {
@@ -127,7 +127,14 @@ export function MemoCard({ onAsk, size }: CardProps) {
     }
   }, [editingId, editingValue]);
 
-  const items = unconfirmed ? undefined : query.data?.items;
+  const entryReady = query.isFetchedAfterMount && query.isSuccess;
+  useEffect(() => {
+    if (entry === undefined || unconfirmed || !entryReady) return;
+    const control = entry.operation === 'create_memo' ? addInputRef.current : entryControlRef.current;
+    control?.focus();
+  }, [entry, entryReady, unconfirmed]);
+
+  const items = unconfirmed || (entry !== undefined && !entryReady) ? undefined : query.data?.items;
 
   const doneCount = useMemo(
     () => (items ?? []).filter((item) => item.done).length,
@@ -563,7 +570,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
           {draftTag.trim() !== '' ? `#${draftTag.trim()}` : '标签'}
         </button>
         <span className={styles.memoFootRight}>
-          {doneCount > 0 ? (
+          {entry === undefined && doneCount > 0 ? (
             <button
               className={styles.memoClearBtn}
               disabled={saving}
@@ -586,24 +593,37 @@ export function MemoCard({ onAsk, size }: CardProps) {
     </div>
   );
 
+  if (entry !== undefined) {
+    if (unconfirmed) return <CardState icon="lock" text="正在核对当前账号身份…" />;
+    if (query.isError) {
+      const unavailable = query.error instanceof ApiError && query.error.status === 403;
+      return <CardState icon="alert" text={unavailable ? '当前账号无权读取备忘。' : '暂时无法读取备忘，请稍后重试。'} />;
+    }
+    if (!entryReady) return <CardSkeleton />;
+    if (entry.memoId !== null && !items?.some((item) => item.id === entry.memoId)) {
+      return <CardState icon="alert" text="这条备忘已删除或当前账号无法访问，请重新选择。" />;
+    }
+  }
+
   return (
     <DeskCard
-      ask={ask}
+      ask={entry === undefined ? ask : undefined}
       className={styles.memoCard}
       deskContext={{ card_id: 'memo' }}
-      foot={foot}
+      foot={entry === undefined || entry.operation === 'create_memo' ? foot : undefined}
       onAsk={onAsk}
       size={size}
-      sub={sub}
+      sub={entry === undefined ? sub : undefined}
       title="备忘录"
     >
-      <QueryBody
+      {entry?.operation !== 'create_memo' ? <QueryBody
         query={query}
         render={(data) => (
           <div className={styles.memoSheet}>
             {data.items.length > 0 ? (
               <ul className={styles.memoList}>
                 {data.items.map((item, index) => {
+                  if (entry !== undefined && item.id !== entry.memoId) return null;
                   const isEditing = editingId === item.id;
                   const isBusy = busyIds.has(item.id) || clearingDone;
                   return (
@@ -632,6 +652,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
                           void handleToggleDone(item);
                         }}
                         onMouseDown={preventEditBlur(item.id)}
+                        ref={entry?.operation === 'complete_memo' ? entryControlRef : undefined}
                         title={item.done ? '取消划掉' : '划掉'}
                         type="button"
                       >
@@ -679,6 +700,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
                               event.stopPropagation();
                               startEdit(item);
                             }}
+                            ref={entry?.operation === 'edit_memo' ? entryControlRef : undefined}
                             title="点击编辑"
                             type="button"
                           >
@@ -705,7 +727,8 @@ export function MemoCard({ onAsk, size }: CardProps) {
                         className={styles.memoTool}
                         onClick={(event) => {
                           event.stopPropagation();
-                          onAsk(`帮我办这件事：${item.content}`, buildDeskChatContext({ card_id: 'memo' }));
+                          const context = buildDeskChatContext({ card_id: 'memo', memo_id: item.id });
+                          if (context.memo_id != null) onAsk('帮我办这件事', context);
                         }}
                         title="交给 AI 办"
                         type="button"
@@ -721,6 +744,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
                           void handleDelete(item, index);
                         }}
                         onMouseDown={preventEditBlur(item.id)}
+                        ref={entry?.operation === 'remove_memo' ? entryControlRef : undefined}
                         title="删掉"
                         type="button"
                       >
@@ -732,7 +756,7 @@ export function MemoCard({ onAsk, size }: CardProps) {
               </ul>
             ) : null}
 
-            <div
+            {entry === undefined ? <div
               className={styles.memoBlankPad}
               onClick={handleFocusAdd}
               title="点击空白横格开始写新备忘"
@@ -742,10 +766,10 @@ export function MemoCard({ onAsk, size }: CardProps) {
               ) : (
                 <span className={styles.memoBlankCue}>点空白横格记一笔…</span>
               )}
-            </div>
+            </div> : null}
           </div>
         )}
-      />
+      /> : null}
     </DeskCard>
   );
 }

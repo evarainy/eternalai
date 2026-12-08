@@ -160,6 +160,8 @@ export const DeskChatContextCardId = {
 
 export type DeskChatContextGateId = string | null;
 
+export type DeskChatContextMemoId = string | null;
+
 export type DeskChatContextMetric = 'zc' | 'zc_nan' | 'zc_nan_wcn' | 'zc_nv' | 'zc_nv_wcn' | 'sh' | 'wq' | 'slzf' | 'sfsd' | 'sfsq' | 'shei' | 'se' | 'xjf' | 'gj' | 'zy' | 'zy_gy' | 'zy_jwjz' | 'zy_jwzy' | 'zy_ljtq' | 'zy_txljtq' | 'bzy' | 'bzy_zyjwzx' | 'bzy_jhzs' | 'bzy_tt' | 'jrsy' | 'jrsy_xsy' | 'jrsy_ysdr' | 'sf_180' | 'sf_90' | 'sf_60' | 'sf_30' | 'sf_7' | 'sf_0' | 'sf_bysf' | 'sf_bywsf' | 'sf_xy' | 'jyrs' | null;
 
 export type DeskChatContextPage = number | null;
@@ -169,6 +171,7 @@ export type DeskChatContextPeriod = 'today' | '7d' | 'month' | null;
 export interface DeskChatContext {
   card_id: DeskChatContextCardId;
   gate_id?: DeskChatContextGateId;
+  memo_id?: DeskChatContextMemoId;
   metric?: DeskChatContextMetric;
   page?: DeskChatContextPage;
   period?: DeskChatContextPeriod;

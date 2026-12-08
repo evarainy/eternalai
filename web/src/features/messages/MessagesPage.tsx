@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Alert, Button, Drawer } from 'antd';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
+import { isRecord } from '../../contracts/runtimeProjection';
 import { PlaceholderPage } from '../../shared/ui/PlaceholderPage';
 import { useAuthStore } from '../../stores/authStore';
 import { DeliveryPanel } from './DeliveryPanel';
@@ -13,6 +14,9 @@ function DeliveryWorkspace() {
   const generation = useAuthStore((state) => state.generation);
   const [params] = useSearchParams();
   const selected = params.get('delivery') || null;
+  const locationState: unknown = useLocation().state;
+  const viewerRole = isRecord(locationState) ? locationState.deliveryViewerRole : null;
+  const expectedRole = viewerRole === 'initiator' || viewerRole === 'recipient' ? viewerRole : undefined;
   const [items, setItems] = useState<DeliveryView[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -45,7 +49,8 @@ function DeliveryWorkspace() {
           </Link>
         </li>)}</ul>
       </nav>
-      {selected ? <DeliveryPanel key={`${generation}/${selected}`} deliveryId={selected} /> : <p>选择一条记录查看原卡片与核实结果。</p>}
+      {selected ? <DeliveryPanel key={`${generation}/${selected}/${expectedRole ?? ''}`}
+        deliveryId={selected} expectedRole={expectedRole} /> : <p>选择一条记录查看原卡片与核实结果。</p>}
     </div>
   </section>;
 }

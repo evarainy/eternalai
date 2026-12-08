@@ -31,11 +31,16 @@ export function projectRequestError(error: unknown): ProjectedResponse | null {
         'csrf',
       );
     }
-    if (error.status === 404) {
+    if (error.status === 404 && error.code === 'desk_memo_not_found') {
       return projectTextResponse(
-        '当前会话不可用，请刷新页面后重试。',
-        'session',
+        '这条备忘已删除或当前账号无法访问，请重新选择。', 'request_error',
       );
+    }
+    if (error.status === 404) {
+      return projectTextResponse('当前会话不可用，请刷新页面后重试。', 'session');
+    }
+    if (error.status === 409 && error.code === 'source_reference_stale') {
+      return projectTextResponse('该来源的续查已失效，请重新发起查询。', 'request_error');
     }
     if (error.status === 422) {
       return projectTextResponse(
@@ -45,7 +50,9 @@ export function projectRequestError(error: unknown): ProjectedResponse | null {
     }
     if (error.status === 503) {
       return projectTextResponse(
-        '办理服务暂时不可用，请稍后再试。',
+        error.code === 'desk_memo_unavailable'
+          ? '暂时无法读取这条备忘，请稍后重新选择。'
+          : '办理服务暂时不可用，请稍后再试。',
         'service',
       );
     }

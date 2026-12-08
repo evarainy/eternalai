@@ -373,6 +373,18 @@
             ],
             "title": "Gate Id"
           },
+          "memo_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memo Id"
+          },
           "metric": {
             "anyOf": [
               {

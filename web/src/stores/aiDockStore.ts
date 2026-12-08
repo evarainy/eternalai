@@ -194,6 +194,7 @@ interface AIDockState {
     multiSource: MultiSourceResultView,
     text: string,
   ) => void;
+  invalidateSourceAction: (reference: string) => void;
   clearSession: () => void;
   clearPageContext: (expectedSurfaceId?: string) => void;
   closeDock: () => void;
@@ -250,6 +251,26 @@ function pageBindingChanged(
   );
 }
 
+function withoutSourceAction(transcript: TranscriptEntry[], reference: string): TranscriptEntry[] {
+  return transcript.map((entry) => {
+    if (entry.role !== 'assistant' || entry.multiSource === undefined) return entry;
+    const branches = entry.multiSource.branches;
+    const updated = branches.map((branch) => {
+      if (!branch.actions.some((action) => action.reference === reference)) return branch;
+      return { ...branch, actions: branch.actions.filter((action) => action.reference !== reference) };
+    });
+    return updated.some((branch, index) => branch !== branches[index])
+      ? { ...entry, multiSource: { ...entry.multiSource, branches: updated } }
+      : entry;
+  });
+}
+
+function appendEntry(transcript: TranscriptEntry[], entry: TranscriptEntry): TranscriptEntry[] {
+  if (entry.role === 'user' || entry.invalidatedSourceActionRef === undefined) return [...transcript, entry];
+  const { invalidatedSourceActionRef, ...reply } = entry;
+  return [...withoutSourceAction(transcript, invalidatedSourceActionRef), reply];
+}
+
 export const useAIDockStore = create<AIDockState>((set, get) => ({
   imSource: null,
   setIMSource: (imSource) =>
@@ -282,7 +303,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         (entry) => entry.role === 'assistant' && entry.responseId === responseId && entry.confirm !== null,
       );
       return {
-        transcript: [...state.transcript, result],
+        transcript: appendEntry(state.transcript, result),
         confirmationResults: terminal && known
           ? { ...state.confirmationResults, [responseId]: outcome }
           : state.confirmationResults,
@@ -290,7 +311,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
     }),
   appendTranscript: (entry) =>
     set((state) => ({
-      transcript: [...state.transcript, entry],
+      transcript: appendEntry(state.transcript, entry),
       chatSheetOpen: entry.role === 'user' ? true : state.chatSheetOpen,
     })),
   conversationGeneration: 0,
@@ -353,6 +374,8 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             }
           : item),
     })),
+  invalidateSourceAction: (reference) =>
+    set((state) => ({ transcript: withoutSourceAction(state.transcript, reference) })),
   clearSession: () =>
     set((state) => ({
       conversationGeneration: state.conversationGeneration + 1,

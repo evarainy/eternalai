@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { createDeskU8Session } from '../api/desk';
 import { systemEntryErrorMessage, type U8CaptchaAnswer } from '../api/systemEntry';
-import { ZHYW_METRIC_LABELS } from '../contracts/deskContext';
+import { parseDeskMemoEntry, ZHYW_METRIC_LABELS, type DeskMemoEntry } from '../contracts/deskContext';
 import type {
   MultiSourceResultView,
   SourceActionView,
@@ -212,7 +212,12 @@ const SHANGHAI_TS_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
 
 function resolveOpenSourceTarget(
   action: SourceActionView,
-): { kind: 'route'; to: string } | { kind: 'download'; href: string } | null {
+  branch: SourceBranchView,
+): {
+  kind: 'route';
+  to: string;
+  state?: { deskMemoEntry: DeskMemoEntry } | { deliveryViewerRole: 'initiator' | 'recipient' };
+} | { kind: 'download'; href: string } | null {
   const dest = action.destination ?? null;
   const resourceId = action.resourceId ?? null;
   if (dest === null) return null;
@@ -240,8 +245,30 @@ function resolveOpenSourceTarget(
           : '/settings/bindings',
     };
   }
+  if (dest === 'im_deliveries') {
+    const operation = branch.data?.operation;
+    if (operation === 'confirm_delivery' || operation === 'verify_delivery') {
+      const deliveryViewerRole = operation === 'confirm_delivery' ? 'initiator' : 'recipient';
+      if (resourceId === null || !UUID_PATTERN.test(resourceId) || branch.data?.viewer_role !== deliveryViewerRole) {
+        return null;
+      }
+      return {
+        kind: 'route', to: `/messages?delivery=${encodeURIComponent(resourceId.toLowerCase())}`,
+        state: { deliveryViewerRole },
+      };
+    }
+    if (operation === 'prepare_delivery') return { kind: 'route', to: '/messages' };
+    if (branch.capabilityId === 'platform.action_entry') return null;
+    if (resourceId === null) return { kind: 'route', to: '/messages?delivery=' };
+    return UUID_PATTERN.test(resourceId)
+      ? { kind: 'route', to: `/messages?delivery=${encodeURIComponent(resourceId.toLowerCase())}` }
+      : null;
+  }
+  if (dest === 'desk_memos') {
+    const deskMemoEntry = parseDeskMemoEntry(branch.data?.operation, resourceId);
+    return deskMemoEntry === null ? null : { kind: 'route', to: '/chat', state: { deskMemoEntry } };
+  }
   if (
-    dest === 'im_deliveries' ||
     dest === 'send_message' ||
     dest === 'manage_assistant' ||
     dest === 'publish_artifact'
@@ -249,7 +276,6 @@ function resolveOpenSourceTarget(
     return { kind: 'route', to: '/messages' };
   }
   if (
-    dest === 'desk_memos' ||
     dest === 'manage_history' ||
     dest === 'manage_preferences' ||
     dest === 'manage_skill' ||
@@ -984,7 +1010,6 @@ export function MultiSourceResultCard({
   const [u8Revision, setU8Revision] = useState(0);
   const [busyBranchIds, setBusyBranchIds] = useState<ReadonlySet<string>>(() => new Set());
   const [branchNotices, setBranchNotices] = useState<Record<string, string>>({});
-  const [staleBranchIds, setStaleBranchIds] = useState<ReadonlySet<string>>(() => new Set());
   const clarification = readOnly ? undefined : result.clarification;
 
   useEffect(() => {
@@ -1013,7 +1038,6 @@ export function MultiSourceResultCard({
     try {
       const outcome = await onContinueBranch(branchId, reference);
       if (outcome.status === 'stale') {
-        setStaleBranchIds((prev) => new Set(prev).add(branchId));
         setBranchNotices((prev) => ({
           ...prev,
           [branchId]: outcome.message ?? '续查引用已过期或绑定已变更，请重新发起查询。',
@@ -1062,7 +1086,6 @@ export function MultiSourceResultCard({
   const renderAction = (branch: SourceBranchView, action: SourceActionView, idx: number): ReactNode => {
     const key = `${branch.id}-${action.kind}-${idx}`;
     const branchBusy = busyBranchIds.has(branch.id);
-    const isStale = staleBranchIds.has(branch.id);
 
     if (action.kind === 'u8_verify') {
       return (
@@ -1074,7 +1097,7 @@ export function MultiSourceResultCard({
             setU8Error(null);
             setU8Modal({
               branchId: branch.id,
-              reference: isStale ? null : action.reference,
+              reference: action.reference,
             });
           }}
           type="button"
@@ -1084,7 +1107,7 @@ export function MultiSourceResultCard({
       );
     }
     if (action.kind === 'next_page') {
-      if (action.reference === null || isStale || onContinueBranch === undefined) return null;
+      if (action.reference === null || onContinueBranch === undefined) return null;
       return (
         <button
           className="wb-btn wb-btn-sm"
@@ -1134,8 +1157,13 @@ export function MultiSourceResultCard({
       );
     }
     if (action.kind === 'open_source') {
-      const target = resolveOpenSourceTarget(action);
-      if (target === null) return null;
+      const target = resolveOpenSourceTarget(action, branch);
+      if (target === null) {
+        if (action.destination === 'im_deliveries' || action.destination === 'desk_memos') {
+          return <span className={styles.errorHint} key={key}>此记录的办理入口不可用，请重新查询。</span>;
+        }
+        return null;
+      }
       if (target.kind === 'download') {
         return (
           <a
@@ -1150,7 +1178,7 @@ export function MultiSourceResultCard({
         );
       }
       return (
-        <Link className="wb-btn wb-btn-sm" key={key} to={target.to}>
+        <Link className="wb-btn wb-btn-sm" key={key} state={target.state} to={target.to}>
           {action.label}
         </Link>
       );
@@ -1175,7 +1203,9 @@ export function MultiSourceResultCard({
       </div>
 
       {result.branches.length === 0 ? (
-        <p className={styles.emptyNote}>本轮来源均为仅当前展示的受限内容，历史记录中未保存明细。</p>
+        clarification === undefined
+          ? <p className={styles.emptyNote}>本轮来源均为仅当前展示的受限内容，历史记录中未保存明细。</p>
+          : null
       ) : (
         <div className={styles.branchList}>
           {result.branches.map((branch) => {
