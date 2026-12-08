@@ -26,7 +26,9 @@ from app.infra.orchestration.agentscope_runtime.menjin_goals import (
     SCOPED_GATE_READS,
     MenjinGoal,
     continues_gate_aggregate,
+    gate_flow_separators,
     gate_goals,
+    gate_totals_view,
     original_gate_goals,
     original_gate_read,
 )
@@ -113,6 +115,9 @@ _ZHYW_AGGREGATE = re.compile(
 )
 _ZHYW_ALL_METRICS = r"(?:全部|所有|各项|全量)(?:\d+\s*项)?指标"
 _ZHYW_ALL_FIELDS = re.compile(rf"^(?:把|将)?{_ZHYW_ALL_METRICS}(?:一次)?(?:列清|列全)?$")
+_ZHYW_SNAPSHOT_SCOPE = re.compile(
+    r"^综合业务(?:系统|平台)?\s*(?:的|用|按)?\s*(?:同一(?:份|个)?|当前|本次)?快照\s*"
+)
 _ZHYW_PERSON_LIST = re.compile(
     r"(?:查|列|展开|读取|给出|查看).{0,24}(?:人员名单|人员明细|犯人名单)"
 )
@@ -146,10 +151,14 @@ _OA_HANDLING_SPLIT = re.compile(
 )
 _VIEW_INSTRUCTION = re.compile(
     r"^(?:(?:并|也|再|请)\s*)?"
-    r"(?:(?:列出|列明|返回|给出|显示|展示|说明|标出|标注|注明|按|区分|分别列出?)\s*)?"
+    r"(?:(?:列出|列明|返回|给出|显示|展示|说明|标出|标注|标明|注明|按|用|区分|分别列出?)\s*)?"
 )
+_SNAPSHOT_SOURCE_TIME_FIELDS = frozenset({SOURCE_OBSERVED_TIME_LABEL, "同步时间"})
 _SNAPSHOT_PROJECTION_FIELDS = frozenset(
-    {"表格", "来源状态", "缺值保持未知", SOURCE_OBSERVED_TIME_LABEL, SOURCE_READ_TIME_LABEL}
+    {"表格", "来源状态", SOURCE_READ_TIME_LABEL}
+) | _SNAPSHOT_SOURCE_TIME_FIELDS
+_SNAPSHOT_MISSING_VALUE = re.compile(
+    r"(?:把|将)?(?:空缺|缺值)(?:保持|注明为|标明为)未知"
 )
 
 
@@ -168,6 +177,14 @@ def _catalog_label(tool: CatalogTool) -> str:
 def _zhyw_summary_metrics(phrase: str, *, named_overview: bool = False) -> tuple[str, ...]:
     if _ZHYW_PERSON_LIST.search(phrase):
         return ()
+    if named_overview and (scope := _ZHYW_SNAPSHOT_SCOPE.match(_VIEW_INSTRUCTION.sub("", phrase))):
+        projection = _VIEW_INSTRUCTION.sub("", scope.string[scope.end():])
+        if (selection := re.match(rf"{_ZHYW_ALL_METRICS}(?=$|[\s，,。！？?])", projection)) and all(
+            _zhyw_projection(_VIEW_INSTRUCTION.sub("", fragment.strip()).strip())
+            for fragment in re.split(r"[，,]+", projection[selection.end():])
+            if fragment.strip()
+        ):
+            return tuple(ZHYW_METRIC_LABELS)
     overview = _ZHYW_OVERVIEW.search(phrase) or (
         named_overview and _ZHYW_NAMED_OVERVIEW.search(phrase)
     )
@@ -204,21 +221,35 @@ def _has_read_reference(fragment: str, read_labels: tuple[str, ...]) -> bool:
     )
 
 
+def _zhyw_projection(value: str) -> bool:
+    metric = value.removesuffix("分组").removesuffix("人数")
+    return bool(
+        _ZHYW_METRIC.fullmatch(metric) or metric in _ZHYW_SUMMARY_FACETS
+        or _ZHYW_ALL_FIELDS.fullmatch(value) or _ZHYW_DRILLDOWN_FIELD.fullmatch(value)
+        or _SNAPSHOT_MISSING_VALUE.fullmatch(value)
+        or value.removesuffix("展示") in _SNAPSHOT_PROJECTION_FIELDS
+    )
+
+
+def _asks_source_time(phrase: str) -> bool:
+    return any(
+        _VIEW_INSTRUCTION.sub("", fragment.strip()).strip() in _SNAPSHOT_SOURCE_TIME_FIELDS
+        for fragment in re.split(r"[，,]+", phrase)
+    )
+
+
 def _continues_aggregate_view(
     current: str, fragment: str, reads: frozenset[str], read_labels: tuple[str, ...],
 ) -> bool:
     value = _VIEW_INSTRUCTION.sub("", fragment).strip()
     zhyw = _ZHYW_SUMMARY in reads and bool(_zhyw_summary_metrics(current, named_overview=True))
-    if zhyw:
-        metric = value.removesuffix("分组").removesuffix("人数")
-        if (
-            _ZHYW_METRIC.fullmatch(metric) or metric in _ZHYW_SUMMARY_FACETS
-            or _ZHYW_ALL_FIELDS.fullmatch(value) or _ZHYW_DRILLDOWN_FIELD.fullmatch(value)
-        ):
-            return True
+    if zhyw and _zhyw_projection(value):
+        return True
     gate = original_gate_read(current)
-    if zhyw or gate in (GATE_STATS, GATE_CURRENT) and gate in reads:
+    if gate in (GATE_STATS, GATE_CURRENT) and gate in reads:
         if value.removesuffix("展示") in _SNAPSHOT_PROJECTION_FIELDS:
+            return True
+        if gate == GATE_STATS and gate_totals_view(value):
             return True
     return not _has_read_reference(fragment, read_labels) and continues_gate_aggregate(
         current, fragment, reads,
@@ -290,6 +321,8 @@ def original_read_parts(
     qualifiers: list[str] = []
     original = message.strip()
     scope_separators = zulip_history_scope_separators(original)
+    if GATE_STATS in read_capabilities:
+        scope_separators |= gate_flow_separators(original)
     pieces: list[str] = []
     start = 0
     for split in _BOUNDARY.finditer(original):
@@ -316,7 +349,7 @@ def original_read_parts(
         if parts and read_capabilities and separator in _VIEW_CONTINUATIONS and (
             _continues_aggregate_view(left, piece, read_capabilities, read_labels)
         ):
-            parts[-1] = f"{left} {piece}"
+            parts[-1] = f"{left}，{piece}"
         elif parts and _has_read_reference(piece, read_labels) and _zhyw_summary_metrics(
             left, named_overview=_ZHYW_SUMMARY in read_capabilities,
         ):
@@ -362,6 +395,7 @@ class ReadTarget:
     zhyw_metrics: tuple[str, ...] = ()
     zhyw_drilldown_info: bool = False
     menjin: MenjinGoal | None = None
+    observed_at_required: bool = False
 
     def matches(self, capability_id: str, digests: Mapping[str, str]) -> bool:
         return not self.ambiguous_scope and self.capability_id == capability_id and all(
@@ -575,7 +609,13 @@ class ReadTargetPlan:
         declared = self.bindings.get(part, ())
         if gates := self.gate_targets.get(part):
             return tuple(
-                ReadTarget(part, capability_id=gate.capability_id, menjin=gate)
+                ReadTarget(
+                    part, capability_id=gate.capability_id, menjin=gate,
+                    observed_at_required=(
+                        gate.capability_id in (GATE_STATS, GATE_CURRENT)
+                        and _asks_source_time(phrase)
+                    ),
+                )
                 for gate in gates
             )
         if _ASSISTANT_MATERIAL_REQUEST.search(phrase):
@@ -598,6 +638,7 @@ class ReadTargetPlan:
             return (ReadTarget(
                 part, capability_id=_ZHYW_SUMMARY, zhyw_metrics=metrics,
                 zhyw_drilldown_info=_ZHYW_DRILLDOWN_AVAILABILITY.search(phrase) is not None,
+                observed_at_required=_asks_source_time(phrase),
             ),)
         known = self.budget_targets.get(part)
         if known is None:

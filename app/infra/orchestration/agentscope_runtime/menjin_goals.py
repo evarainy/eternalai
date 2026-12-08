@@ -27,11 +27,20 @@ _ACCESS_COMMAND = re.compile(
 _CURRENT = re.compile(r"在内|未出|在场|现在还在|在监人员|滞留预警")
 _CURRENT_COUNT = re.compile(r"(?:人数|数量|数|多少[人辆]?|几[个人辆])[吗呢]?$")
 _STATS = re.compile(r"进出(?:情况|统计|分类|数量|多少|了多少|人次)|进出情况|进出.*人次")
+_FLOW_DIRECTIONS = re.compile(
+    r"(?P<first>[进出])门\s*(?P<join>和|与|以及|[、，,])\s*(?!(?P=first))[进出]门"
+)
+_TOTALS_ONLY = re.compile(r"(?:请|再|并)?(?:只|仅)(?:报|看|列出|显示)?(?:总数|合计)")
+_FLOW_RESULT = re.compile(
+    rf"\s*的?(?P<subject>人车|人员|车辆|物品)?的?(?:合计|统计|总数|人次|数量|多少)?"
+    rf"\s*(?P<totals>{_TOTALS_ONLY.pattern})?\s*"
+)
 _LEAD = re.compile(
     r"^(?:(?:请问|请|帮我|给我|告诉我|统计|查询|查一下|查看|看一下|查|看|"
     r"智能门禁|门禁|现在|目前|今天|今日|本月|近[七7]天|最近[七7]天|经过|通过|在|从|的|这个)\s*)+"
 )
 _GATE_NAME = r"^([A-Za-z0-9\u3400-\u9fff· _-]{1,60}?(?:门岗|岗亭|卡口|通道|入口|出口|门))"
+_POSTPOSED_GATE_EXCLUSION = re.compile(rf"{_GATE_NAME}\s*不(?:计|算)(?:入)?$")
 _NAME = re.compile(
     _GATE_NAME + r"(?=$|\s|的|有|还|现|目|在|未|今|本|近|昨|上|外|内|人|车|物|进|出|各|[，,（(])"
 )
@@ -47,6 +56,9 @@ _PERIODS = {
     "7d": re.compile(r"(?:最近|近|过去)[七7]天"),
     "month": re.compile(r"本月|这个月"),
 }
+_FLOW_PERIOD_SUFFIX = re.compile(
+    rf"(?:{'|'.join(pattern.pattern for pattern in _PERIODS.values())})(?:的)?\s*$"
+)
 _OTHER_PERIOD = re.compile(
     r"昨天|昨日|前天|本周|上周|上月|去年|今年|\d{4}年|\d{1,2}月\d{1,2}[日号]|"
     r"(?:近|过去)(?:[0-689]|\d{2,}|[一二三四五六八九十]+)天"
@@ -69,6 +81,11 @@ _CURRENT_METRICS = {
     "内部车辆": "internal_vehicle_total",
     "内部人员": "internal_person_total",
 }
+GATE_FLOW_TOTALS = (
+    ("人员", "person_in_total", "person_out_total", "人次"),
+    ("车辆", "vehicle_in_total", "vehicle_out_total", "车次"),
+    ("物品", "item_in_total", "item_out_total", "次"),
+)
 
 
 def original_gate_read(phrase: str) -> str | None:
@@ -77,8 +94,39 @@ def original_gate_read(phrase: str) -> str | None:
     gate_context = "门" in phrase or any(key in phrase for key in _CURRENT_METRICS)
     if (gate_context and _CURRENT.search(phrase)) or GATE_CURRENT in phrase:
         return GATE_CURRENT
-    if (_STATS.search(phrase) and "门" in phrase) or GATE_STATS in phrase:
+    if (_STATS.search(phrase) and "门" in phrase) or GATE_STATS in phrase or _paired_flow(phrase):
         return GATE_STATS
+    return None
+
+
+def _direction_pairs(phrase: str) -> tuple[re.Match[str], ...]:
+    quoted = tuple(_GATE_QUOTED.finditer(phrase))
+    return tuple(
+        pair for pair in _FLOW_DIRECTIONS.finditer(phrase)
+        if not any(name.start() <= pair.start() < name.end() for name in quoted)
+    )
+
+
+def gate_flow_separators(phrase: str) -> frozenset[int]:
+    """Keep a pair of directions intact when splitting the original question."""
+    return frozenset(pair.start("join") for pair in _direction_pairs(phrase))
+
+
+def gate_totals_view(fragment: str) -> bool:
+    return _TOTALS_ONLY.fullmatch(fragment.strip()) is not None
+
+
+def _paired_flow(phrase: str) -> tuple[re.Match[str], re.Match[str]] | None:
+    for pair in _direction_pairs(phrase):
+        prefix = _FLOW_PERIOD_SUFFIX.sub("", phrase[:pair.start()])
+        scope = _aggregate_scope(prefix)
+        gate_context = (
+            _ALL_GATES.search(scope) or _GATE_ID.search(scope) or _named_gate(scope)
+            or "门禁" in prefix
+        )
+        tail = re.split(r"[，,；;。！？!?]", phrase[pair.end():], maxsplit=1)[0]
+        if gate_context and (fields := _FLOW_RESULT.fullmatch(tail)):
+            return pair, fields
     return None
 
 
@@ -106,6 +154,8 @@ def continues_gate_aggregate(current: str, fragment: str, reads: frozenset[str])
         return bool(
             _ALL_GATES.fullmatch(scope)
             or read == GATE_STATS and (period or flow_field)
+            or read == GATE_STATS and _paired_flow(current) is not None
+            and _gate_exclusion_qualifier(fragment)
             or read == GATE_CURRENT and fragment in _CURRENT_METRICS
         )
     if read is not None:
@@ -141,9 +191,23 @@ def _named_gate(phrase: str) -> str | None:
 
 def _excludes_gate(phrase: str) -> bool:
     for match in _GATE_EXCLUSION.finditer(phrase):
-        operand = phrase[match.end():].lstrip(" ：:")
+        operand = phrase[match.end():].lstrip(" ：:").rstrip(" ）)")
         if _GATE_ID.match(operand) or _named_gate(operand) is not None:
             return True
+    return any(
+        _POSTPOSED_GATE_EXCLUSION.fullmatch(fragment.strip())
+        for fragment in re.split(r"[，,]+", phrase)
+    )
+
+
+def _gate_exclusion_qualifier(fragment: str) -> bool:
+    if _POSTPOSED_GATE_EXCLUSION.fullmatch(fragment.strip()):
+        return True
+    if match := _GATE_EXCLUSION.search(fragment):
+        prefix = fragment[:match.start()].rstrip(" （(")
+        return (
+            prefix in {"", "但", "但是"} or gate_totals_view(prefix)
+        ) and _excludes_gate(fragment)
     return False
 
 
@@ -224,6 +288,7 @@ class MenjinGoal:
     name: str | None = field(default=None, repr=False)
     metrics: tuple[str, ...] = ()
     unsupported: bool = False
+    totals_only: bool = False
 
     @property
     def arguments(self) -> dict[str, Any] | None:
@@ -276,13 +341,21 @@ def gate_goals(
 ) -> tuple[MenjinGoal, ...]:
     if capability_id in (GATE_STATS, GATE_CURRENT) and original_gate_read(phrase) == capability_id:
         phrase = _aggregate_scope(phrase)
+    scope_phrase = phrase
+    paired = _paired_flow(phrase) if capability_id == GATE_STATS else None
+    if paired is not None:
+        pair, _ = paired
+        # The date and directions are not a gate name. Scope checks still use the original clause.
+        prefix = _FLOW_PERIOD_SUFFIX.sub("", phrase[:pair.start()])
+        scope_phrase = f"{prefix} {phrase[pair.end():]}"
     gate_id = match[1] if (match := _GATE_ID.search(phrase)) else None
     if capability_id == GATE_ACCESS:
         gate_name, name, ambiguous = _access_operands(phrase)
     else:
-        gate_name, name, ambiguous = _named_gate(_ALL_GATES.sub("", phrase)), None, False
+        gate_name, name, ambiguous = _named_gate(_ALL_GATES.sub("", scope_phrase)), None, False
     all_gates = _ALL_GATES.search(phrase) is not None
-    if all_gates and (gate_id or gate_name or _excludes_gate(phrase)):
+    excluded_gate = (all_gates or paired is not None) and _excludes_gate(phrase)
+    if excluded_gate or all_gates and (gate_id or gate_name):
         return (MenjinGoal(capability_id, unsupported=True),)
     if gate_id is None and gate_name is None and not all_gates and card is not None:
         gate_id = card.gate_id
@@ -300,9 +373,23 @@ def gate_goals(
         value for label, value in _CURRENT_METRICS.items()
         if capability_id == GATE_CURRENT and label in phrase
     ))
+    totals_only = capability_id == GATE_STATS and (
+        paired is not None and paired[1]["totals"] is not None
+        or any(gate_totals_view(fragment) for fragment in re.split(r"[，,]+", phrase))
+    )
+    if paired is not None or totals_only:
+        subject = paired[1]["subject"] if paired is not None else None
+        groups = (subject,) if subject else MENJIN_FLOW_CATEGORIES
+        if subject == "人车":
+            groups = MENJIN_FLOW_CATEGORIES[:2]
+        metrics = tuple(
+            key for group, entered, exited, _ in GATE_FLOW_TOTALS if group in groups
+            for key in (entered, exited)
+        )
     return tuple(
         MenjinGoal(
             capability_id, gate_id, gate_name, all_gates, period, name, metrics, unsupported,
+            totals_only=totals_only,
         )
         for period in (periods or [None])
     )

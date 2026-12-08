@@ -28,7 +28,11 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Proposal,
     TurnLedger,
 )
-from app.infra.orchestration.agentscope_runtime.menjin_goals import MenjinGoal
+from app.infra.orchestration.agentscope_runtime.menjin_goals import (
+    GATE_FLOW_TOTALS,
+    GATE_STATS,
+    MenjinGoal,
+)
 from app.infra.orchestration.agentscope_runtime.read_goals import ReadTarget, read_argument_digests
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
 
@@ -446,6 +450,21 @@ def _gate_branch_matches(
     )
 
 
+def _project_gate_totals(branch: SourceBranch, fields: set[str]) -> None:
+    data = branch.data or {}
+    gate = branch.scope.get("gate_name") or "指定门岗"
+    scope = (
+        "当前账号可见的全部门岗" if branch.scope.get("all_gates") else f"{gate}所属管控区"
+    )
+    period = "今日" if branch.scope.get("period") == "today" else "本月"
+    totals = "，".join(
+        f"{label}进 {data[entered]} {unit}、出 {data[exited]} {unit}"
+        for label, entered, exited, unit in GATE_FLOW_TOTALS if entered in fields
+    )
+    branch.summary = f"{scope}{period}{totals}"
+    branch.data = {key: value for key, value in data.items() if key in fields or key == "period"}
+
+
 def _goal_branches(
     ledger: TurnLedger, actual: list[SourceBranch], source_by_capability: Mapping[str, str],
 ) -> tuple[list[SourceBranch], list[SourceBranch], str | None, bool]:
@@ -453,6 +472,8 @@ def _goal_branches(
     assert plan is not None
     remaining = actual.copy()
     ordered: list[SourceBranch] = []
+    gate_totals: dict[str, set[str] | None] = {}
+    missing_times: set[str] = set()
     payload_by_branch = {
         item.branch_id: ledger.read_argument_digests.get(item.call_id, {})
         for item in ledger.executions
@@ -545,6 +566,11 @@ def _goal_branches(
         elif matching in remaining:
             remaining.remove(matching)
         if matching.status == "completed":
+            if goal.menjin is not None and goal.menjin.capability_id == GATE_STATS:
+                if not goal.menjin.totals_only:
+                    gate_totals[matching.id] = None
+                elif (fields := gate_totals.setdefault(matching.id, set())) is not None:
+                    fields.update(goal.menjin.metrics)
             if goal.oa_pending_pages:
                 # The OA Reader's complete collection no longer contains native page boundaries.
                 pages = "、".join(goal.oa_pending_pages)
@@ -560,10 +586,19 @@ def _goal_branches(
                     f"\n所问 {total} 项取得 {obtained} 项数值，{names}仍缺值。"
                 )
                 projections_verified = False
+            if goal.observed_at_required and not matching.observed_at:
+                matching.observed_at = None
+                missing_times.add(matching.id)
+                projections_verified = False
         if needs_input and (clarification_branch is None or matching.status == "not_run"):
             clarification_branch = matching.id
         if matching not in ordered:
             ordered.append(matching)
+    for branch in ordered:
+        if fields := gate_totals.get(branch.id):
+            _project_gate_totals(branch, fields)
+        if branch.id in missing_times:
+            branch.summary += "\n来源未提供这份快照的同步时间。"
     return ordered + remaining, ordered, clarification_branch, projections_verified
 
 
