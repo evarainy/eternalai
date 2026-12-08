@@ -8,7 +8,7 @@ Values stay in process memory and are never logged.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -29,6 +29,20 @@ FailureKind = Literal["execution", "pre_exec"]
 # Why a call was rejected before the executor core ran: the SDK refused its
 # arguments (schema_invalid) or the executor refused it (execution_rejected).
 PreExecReason = Literal["schema_invalid", "execution_rejected"]
+
+# Bit order of the first-turn read trial's trace fields.
+FIRST_TURN_READ_TOOLS = (
+    "oa__list_pending_workflows",
+    "zhyw__get_summary",
+    "menjin__get_in_prison",
+    "menjin__get_stats",
+    "u8__get_budget",
+)
+
+
+def first_turn_read_mask(names: Collection[str]) -> int:
+    return sum(1 << index for index, name in enumerate(FIRST_TURN_READ_TOOLS) if name in names)
+
 
 # Id of the tool call being executed, set by the M1 middleware around the
 # SDK's acting step; tools run sequentially in the same task.
@@ -180,6 +194,44 @@ class CallSnapshot:
 
 
 @dataclass(slots=True)
+class FirstTurnReadTrace:
+    enabled: bool
+    admitted_mask: int
+    planned_mask: int
+    planned_read_leaves: int
+    unbound_targets: int
+    reset_model_index: int | None = None
+    reset_groups: int | None = None
+    reset_goals: int | None = None
+
+    def attributes(self, ledger: TurnLedger) -> dict[str, bool | int | None]:
+        def exposure(index: int) -> int | None:
+            # A response observed by the middleware confirms the model reached this schema.
+            call = ledger.calls.get(index)
+            return (
+                first_turn_read_mask(call.capability_fingerprints)
+                if call is not None and index in ledger.response_tools else None
+            )
+
+        return {
+            "enabled": self.enabled,
+            "admitted_mask": self.admitted_mask,
+            "planned_mask": self.planned_mask,
+            "planned_read_leaves": self.planned_read_leaves,
+            "unbound_targets": self.unbound_targets,
+            "first_model_mask": exposure(1),
+            "post_reset_model_mask": (
+                exposure(self.reset_model_index + 1) if self.reset_model_index is not None else None
+            ),
+            "reset_calls": sum(
+                names.count("reset_tools") for names in ledger.response_tools.values()
+            ),
+            "first_reset_groups": self.reset_groups,
+            "first_reset_goals": self.reset_goals,
+        }
+
+
+@dataclass(slots=True)
 class ClosingTask:
     task_id: str
     future: asyncio.Future[None]
@@ -235,6 +287,7 @@ class TurnLedger:
     pure_read_groups: dict[str, str] = field(default_factory=dict)
     selected_sources: dict[str, None] = field(default_factory=dict)
     read_targets: ReadTargetPlan | None = field(default=None, repr=False)
+    first_turn_read_trace: FirstTurnReadTrace | None = None
     read_argument_digests: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
     blocked_read_branches: list[SourceBranch] = field(default_factory=list)
     read_call_order: dict[str, str] = field(default_factory=dict)

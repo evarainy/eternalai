@@ -178,6 +178,7 @@ class AgentScopeRuntimeDependencies:
     user_skills: UserSkillService | None = None
     chat_history: ConversationHistoryPort | None = None
     personal_memory: PersonalMemory | None = None
+    first_turn_reads: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,7 +257,7 @@ class TaskClose:
     verification: BusinessVerification | None = None
     # Only the turn task records response_envelope_created, once, first.
     envelope_created: bool = False
-    # Value-free attributes of response_envelope_created; only the document turn sets them.
+    # Value-free attributes of response_envelope_created.
     response_attributes: dict[str, Any] | None = None
 
 

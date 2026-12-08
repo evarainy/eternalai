@@ -794,6 +794,7 @@ def _build_agentscope_runtime(
     user_skills: UserSkillService | None = None,
     chat_history: ConversationHistoryPort | None = None,
     personal_memory: PersonalMemory | None = None,
+    first_turn_reads: bool = False,
 ) -> tuple[RuntimePort, Callable[..., None]]:
     """The single wiring of the AgentScope path; AgentScope is imported only here.
 
@@ -860,6 +861,7 @@ def _build_agentscope_runtime(
             user_skills=user_skills,
             chat_history=chat_history,
             personal_memory=personal_memory,
+            first_turn_reads=first_turn_reads,
         )
     )
     return runtime, runtime.install_browser
@@ -1413,6 +1415,7 @@ def build_production_components(
             sheet_fill=sheet_fill,
             user_skills=user_skills,
             chat_history=chat_history,
+            first_turn_reads=settings.agentscope_first_turn_reads,
             personal_memory=PersonalMemory(
                 user_memories, chat_model_factory, settings.session_binding_key
             ),

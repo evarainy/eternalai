@@ -83,6 +83,7 @@ from app.infra.orchestration.agentscope_read_tools import (
 )
 from app.infra.orchestration.agentscope_runtime.catalog import GROUP_RULES, CatalogTool, ToolCatalog
 from app.infra.orchestration.agentscope_runtime.ledger import (
+    FIRST_TURN_READ_TOOLS,
     AuthorizationRequired,
     CallSnapshot,
     Clarify,
@@ -421,6 +422,13 @@ class M1ResetTools(ResetTools):
             _agent_state.middle_context[_RESET_COUNT_KEY] = {reply_id: count + 1}
             _agent_state.tool_context.activated_groups.clear()
             _agent_state.tool_context.activated_groups.extend(target)
+            trace = self._ledger.first_turn_read_trace
+            if trace is not None and trace.reset_model_index is None:
+                snapshot = self._ledger.snapshot_for(current_tool_call_id.get())
+                if snapshot is not None:
+                    trace.reset_model_index = snapshot.call_index
+                    trace.reset_groups = len(target)
+                    trace.reset_goals = sum(map(len, pending.values()))
             if plan is not None:
                 for part, goals_for_part in pending.items():
                     positions = {goal.position for goal in goals_for_part}
@@ -880,6 +888,42 @@ class M1Middleware(MiddlewareBase):
         self._prompt_version = prompt_version
         self._fingerprints = {tool.name: tool.binding.fingerprint for tool in catalog.tools}
         self._call_index = 0
+        self._grouped_toolkit: Toolkit | None = None
+        self._initial_read_names: frozenset[str] = frozenset()
+
+    async def expose_first_turn_reads(
+        self, agent: Agent, model: ChatModelBase, max_tool_tokens: int,
+    ) -> None:
+        names = frozenset(
+            tool.name for tool in self._catalog.tools
+            if tool.name in FIRST_TURN_READ_TOOLS and tool.name in self._ledger.read_sources
+            and tool.kind == "read" and tool.binding.capability_type == "query"
+        )
+        if not names:
+            return
+        grouped = agent.toolkit
+        basic, *groups = grouped.tool_groups
+        initial_reads = [
+            tool for group in groups for tool in group.tools if tool.name in names
+        ]
+        initial = Toolkit(
+            tools=[*basic.tools, *initial_reads],
+            tool_groups=[
+                ToolGroup(
+                    name=group.name, description=group.description, instructions=group.instructions,
+                    tools=[tool for tool in group.tools if tool.name not in names],
+                )
+                for group in groups
+            ],
+            meta_tool_response_template=M1_TEMPLATE,
+        )
+        # Reset validates the next model's schemas against the original grouped toolkit.
+        initial.builtin_meta_tool = grouped.builtin_meta_tool
+        schemas = await initial.get_tool_schemas([])
+        if await model.count_tokens([], schemas) <= max_tool_tokens:
+            self._grouped_toolkit = grouped
+            self._initial_read_names = names
+            agent.toolkit = initial
 
     def admit_read_response(
         self, calls: list[ToolCallBlock], exposed: frozenset[str],
@@ -913,6 +957,15 @@ class M1Middleware(MiddlewareBase):
         return ledger.compound_read and len(names) == 1
 
     async def on_system_prompt(self, agent: Agent, current_prompt: str) -> str:
+        if self._grouped_toolkit is not None:
+            if self._call_index:
+                # The SDK reads the next tool schemas after this prompt hook runs.
+                agent.toolkit = self._grouped_toolkit
+                self._grouped_toolkit = None
+            else:
+                current_prompt += (
+                    "\n首轮已提供的只读工具可直接调用，其他工具仍从目录选组。"
+                )
         active = agent.state.tool_context.activated_groups
         texts = [
             f'<group name="{group.name}">{group.instructions}</group>'
@@ -1125,7 +1178,10 @@ class M1Middleware(MiddlewareBase):
             if (
                 snapshot is None
                 or name not in snapshot.tool_digests
-                or self._group_of.get(name) not in state.tool_context.activated_groups
+                or (
+                    self._group_of.get(name) not in state.tool_context.activated_groups
+                    and not (snapshot.call_index == 1 and name in self._initial_read_names)
+                )
             ):
                 return "discovery"
         # An exposed tool whose arguments the SDK rejected.

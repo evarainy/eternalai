@@ -113,6 +113,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     BrowserSettled,
     CallSnapshot,
     Clarify,
+    FirstTurnReadTrace,
     LedgerExecution,
     Proposal,
     ReportJobSettled,
@@ -121,6 +122,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Unsupported,
     UserSkillExposure,
     UserSkillSettled,
+    first_turn_read_mask,
 )
 from app.infra.orchestration.agentscope_runtime.personal_memory import MemoryPrompt
 from app.infra.orchestration.agentscope_runtime.proposal import (
@@ -892,9 +894,15 @@ class AgentScopeRuntime:
                 raise ChatReadCancelled("chat_session_invalid")
             rollback = rollback or (request is not None and request.temporary)
             envelope = outcome.envelope
-            if outcome.close is None:
+            close = outcome.close
+            if close is None:
                 return envelope
-            closing = close_once(ledger, deps, scope, outcome.close)
+            if ledger.first_turn_read_trace is not None:
+                close = replace(close, response_attributes={
+                    **(close.response_attributes or {}),
+                    "first_turn_reads": ledger.first_turn_read_trace.attributes(ledger),
+                })
+            closing = close_once(ledger, deps, scope, close)
             if turn.browser is not None:
                 # Cancelled or timed out while this close runs: the shell must not close again.
                 turn.browser.ownership.turn_close = closing.future
@@ -1021,7 +1029,8 @@ class AgentScopeRuntime:
         )
         self._abandon_unpublished(ledger)
 
-    async def _open_turn_task(self, turn: _Turn) -> None:
+    async def _open_turn_task(self, turn: _Turn) -> bool:
+        """Open the turn task and return whether the session was new."""
         deps, scope = self._deps, turn.scope
         existing = await deps.session_store.get_session(scope.session_id, tenant_id=scope.tenant_id)
         if existing is None:
@@ -1043,6 +1052,7 @@ class AgentScopeRuntime:
             tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id,
         )
         await self._step(turn, "task_created", "ok")
+        return existing is None
 
     async def _turn_body(
         self,
@@ -1495,7 +1505,7 @@ class AgentScopeRuntime:
         """Open the turn task and build this turn's agent, or short-circuit."""
 
         deps, scope = self._deps, turn.scope
-        await self._open_turn_task(turn)
+        new_session = await self._open_turn_task(turn)
         browser = turn.browser
         if browser is not None:
             # The Gateway admits the browser capability only on this turn's ids.
@@ -1761,6 +1771,33 @@ class AgentScopeRuntime:
             read_groups={tool.group for tool in catalog.tools if tool.kind == "read"},
             model=model,
         )
+        if (
+            new_session and ordinary and request is not None and request.card_context is None
+            and scope.channel == "web" and scope.im_source is None and not material_turn
+            and progress.cold and not state.context and not state.tool_context.activated_groups
+            and (browser is None or not browser.handoff_active)
+            and (plan := ledger.read_targets) is not None
+        ):
+            admitted = {
+                tool.capability_id: tool.name for tool in catalog.tools
+                if tool.kind == "read" and tool.name in ledger.read_sources
+            }
+            goals = plan.ordered()
+            planned = {
+                admitted[goal.capability_id] for goal in goals
+                if goal.capability_id is not None and goal.capability_id in admitted
+            }
+            ledger.first_turn_read_trace = FirstTurnReadTrace(
+                enabled=deps.first_turn_reads,
+                admitted_mask=first_turn_read_mask(admitted.values()),
+                planned_mask=first_turn_read_mask(planned),
+                planned_read_leaves=len(planned),
+                unbound_targets=sum(goal.capability_id is None for goal in goals) + plan.overflow,
+            )
+            if deps.first_turn_reads:
+                await kit.middleware.expose_first_turn_reads(
+                    agent, model, self._limits.max_tool_tokens,
+                )
         return catalog, visible.capabilities, agent
 
     @staticmethod
