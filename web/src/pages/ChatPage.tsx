@@ -184,6 +184,8 @@ interface ChatSubmission {
   readonly userSkill: SkillSelection | null;
   /** Non-credential card controls attached to this ordinary turn; frozen on send. */
   readonly deskContext: DeskChatContext | null;
+  /** True when the submitted draft originated from a restricted/temporary prefill. */
+  readonly restrictedDraft: boolean;
   /** Whether this ordinary turn declares `client_capabilities.chat_progress_v1 = true`. */
   readonly enableChatProgress: boolean;
   readonly browser: null | {
@@ -685,6 +687,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const askFromDesk = useCallback((question: string, deskContext?: DeskChatContext) => {
     if (isPersistableNormalDeskContext(deskContext)) {
       useAIDockStore.getState().setVerifiedNormalDraft(question, 'normal_desk_card', deskContext);
+    } else if (isSensitiveDeskContext(deskContext)) {
+      useAIDockStore.getState().setRestrictedDraft(question, deskContext);
     } else {
       setDraft(question);
       setPendingDeskContext(deskContext ?? null);
@@ -1082,6 +1086,15 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         refreshConversations();
         return result;
       } catch (error) {
+        const sensitiveSubmission =
+          submission.restrictedDraft || isSensitiveDeskContext(submission.deskContext);
+        const returnDraftToComposer = (store: ReturnType<typeof useAIDockStore.getState>, value: string) => {
+          if (sensitiveSubmission) {
+            store.setRestrictedDraft(value, null);
+          } else {
+            store.setDraft(value);
+          }
+        };
         if (error instanceof ApiError && error.status === 404 && error.code === 'session_not_found') {
           // Refused before any work: the conversation was deleted (here or in another tab),
           // so the text goes back to the box of a new one.
@@ -1095,7 +1108,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           startFreshSession();
           const notice = projectTextResponse(SESSION_NOT_FOUND_NOTICE, 'session');
           const store = useAIDockStore.getState();
-          store.setDraft(typedSince.length > 0 ? [message, typedSince].join('\n') : message);
+          returnDraftToComposer(store, typedSince.length > 0 ? [message, typedSince].join('\n') : message);
           store.appendTranscript(notice);
           return notice;
         }
@@ -1109,7 +1122,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           }
           if (!submissionIsCurrent(submission)) return null;
           const store = useAIDockStore.getState();
-          store.setDraft(store.draft.length > 0 ? [message, store.draft].join('\n') : message);
+          returnDraftToComposer(store, store.draft.length > 0 ? [message, store.draft].join('\n') : message);
           const notice = projectTextResponse(chatUploadMessage(error), 'validation');
           store.applyConfirmationResult(sessionId, reference, notice);
           return notice;
@@ -1123,7 +1136,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           if (!submissionIsCurrent(submission)) return null;
           const store = useAIDockStore.getState();
           const restored = store.draft.length > 0 ? [message, store.draft].join('\n') : message;
-          store.setDraft(restored);
+          returnDraftToComposer(store, restored);
           mentionRef.current.restore(restored, submission.userSkill);
           if (submission.attachments.length > 0) {
             store.setDraftAttachments(
@@ -1146,7 +1159,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           if (!submissionIsCurrent(submission)) return null;
           const store = useAIDockStore.getState();
           const restored = store.draft.length > 0 ? [message, store.draft].join('\n') : message;
-          store.setDraft(restored);
+          returnDraftToComposer(store, restored);
           mentionRef.current.restore(restored, submission.userSkill);
           const notice = projectTextResponse(error.message, 'validation');
           store.applyConfirmationResult(sessionId, reference, notice);
@@ -1277,10 +1290,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     const ordinaryWeb = browser === null && userSkill === null && currentCollection === null;
     const deskContext = retry === undefined && ordinaryWeb && currentAttachments.length === 0
       ? useAIDockStore.getState().pendingDeskContext : null;
+    const restrictedDraft = retry === undefined && useAIDockStore.getState().draftRestricted;
     const submission: ChatSubmission = retry ?? {
       attachments: currentAttachments,
       message, sessionId, authGeneration: useAuthStore.getState().generation, browser, userSkill,
       deskContext,
+      restrictedDraft,
       enableChatProgress: ordinaryWeb,
       conversationGeneration: useAIDockStore.getState().conversationGeneration,
       requestId: browser?.requestId ?? crypto.randomUUID(),
@@ -1306,7 +1321,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       appendTranscript({
         role: 'user', text: message, requestId: submission.requestId,
         ...(submission.attachments.length === 0 ? {} : { attachments: submission.attachments }),
-        ...(isSensitiveDeskContext(submission.deskContext) ? { temporaryTurn: true as const } : {}),
+        ...(isSensitiveDeskContext(submission.deskContext) || submission.restrictedDraft
+          ? { temporaryTurn: true as const }
+          : {}),
       });
       setDraft('');
       setPendingDeskContext(null);
@@ -1695,7 +1712,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                                   .getState()
                                   .setVerifiedNormalDraft(prompt, 'normal_branch_clarify', null);
                               } else {
-                                setDraft(prompt);
+                                useAIDockStore.getState().setRestrictedDraft(prompt, null);
                               }
                               inputRef.current?.focus();
                             }}

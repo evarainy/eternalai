@@ -168,11 +168,12 @@ export function AIDock({ suppressed = false }: AIDockProps) {
 
   const refreshConversations = useRefreshConversations();
   const mutation = useMutation({
-    mutationFn: async ({ message, identity, sourceRef, conversationGeneration, deskContext }: {
+    mutationFn: async ({ message, identity, sourceRef, conversationGeneration, deskContext, restrictedDraft }: {
       message: string; identity: UnsentIdentity; sourceRef?: string;
       /** The transcript generation it was sent under; a reopened conversation drops it. */
       conversationGeneration: number;
       deskContext?: DeskChatContext;
+      restrictedDraft?: boolean;
     }): Promise<ProjectedResponse | null> => {
       try {
         const reply = projectResponse(
@@ -220,11 +221,21 @@ export function AIDock({ suppressed = false }: AIDockProps) {
             const typedSince = dock.draft;
             refreshConversations();
             dock.startNewSession();
-            dock.setDraft(typedSince.length > 0 ? [message, typedSince].join('\n') : message);
+            const restored = typedSince.length > 0 ? [message, typedSince].join('\n') : message;
+            if (deskContext !== undefined || restrictedDraft === true) {
+              dock.setRestrictedDraft(restored, null);
+            } else {
+              dock.setDraft(restored);
+            }
             dock.appendTranscript(projectTextResponse(SESSION_NOT_FOUND_NOTICE, 'session'));
             return null;
           }
-          dock.setDraft(dock.draft.length > 0 ? [message, dock.draft].join('\n') : message);
+          const restored = dock.draft.length > 0 ? [message, dock.draft].join('\n') : message;
+          if (deskContext !== undefined || restrictedDraft === true) {
+            dock.setRestrictedDraft(restored, null);
+          } else {
+            dock.setDraft(restored);
+          }
           return projectTextResponse(HISTORY_UNAVAILABLE_NOTICE, 'service');
         }
         const projectedError = projectRequestError(error);
@@ -327,6 +338,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     };
     const selected = useAIDockStore.getState().imSource;
     const deskContext = useAIDockStore.getState().pendingDeskContext;
+    const restrictedDraft = useAIDockStore.getState().draftRestricted;
     if (selected !== null && (selected.authGeneration !== identity.generation
         || selected.sessionId !== identity.sessionId)) {
       useAIDockStore.getState().setIMSource(null);
@@ -345,7 +357,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
       requestId: identity.requestId,
       ...(selected !== null
         ? { temporaryTurn: true as const, ephemeralTurn: true as const }
-        : memoContext !== undefined
+        : memoContext !== undefined || restrictedDraft
           ? { temporaryTurn: true as const }
           : {}),
     });
@@ -356,6 +368,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
       message, identity, sourceRef: selected?.source.ref_id,
       conversationGeneration: nextConvGeneration,
       ...(memoContext === undefined ? {} : { deskContext: memoContext }),
+      ...(restrictedDraft ? { restrictedDraft: true } : {}),
     });
   };
 
@@ -564,7 +577,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
                             .getState()
                             .setVerifiedNormalDraft(prompt, 'normal_branch_clarify', null);
                         } else {
-                          setDraft(prompt);
+                          useAIDockStore.getState().setRestrictedDraft(prompt, null);
                         }
                       }}
                       onContinueBranch={(branchId, reference) => {

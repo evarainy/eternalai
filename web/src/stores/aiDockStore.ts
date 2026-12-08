@@ -10,7 +10,7 @@ import type { UserActionOutcome } from '../contracts/userActionOutcome';
 import { projectTextResponse } from '../contracts/runtimeProjection';
 import type { DFormCollectionReference, ProjectedResponse } from '../contracts/runtimeProjection';
 import type { MultiSourceResultView } from '../contracts/multiSourceResult';
-import { isPersistableNormalDeskContext } from '../contracts/deskContext';
+import { isPersistableNormalDeskContext, isSensitiveDeskContext } from '../contracts/deskContext';
 import type { DeskChatContext, DeskChatContextCardId } from '../generated/runtime/runtime.schemas';
 
 export type NormalDraftSource =
@@ -154,6 +154,8 @@ interface AIDockState {
   draft: string;
   /** Provenance tag when `draft` came from a verified normal source and has not been edited. */
   verifiedNormalDraft: VerifiedNormalDraft | null;
+  /** In-memory flag: current draft originated from a trusted restricted/temporary source and must never survive reauth. */
+  draftRestricted: boolean;
   /** Non-credential card controls attached to the next ordinary Chat question; consumed once. */
   pendingDeskContext: DeskChatContext | null;
   /** Finished uploads of the current conversation that the next message will carry. */
@@ -222,6 +224,8 @@ interface AIDockState {
     source: NormalDraftSource,
     deskContext?: DeskChatContext | null,
   ) => void;
+  /** Prefill or return a draft from a known restricted/temporary source (never restored across reauth). */
+  setRestrictedDraft: (draft: string, deskContext?: DeskChatContext | null) => void;
   invalidateDraftClassification: () => void;
   setPendingDeskContext: (context: DeskChatContext | null) => void;
   setDraftAttachments: (attachments: ChatAttachment[]) => void;
@@ -296,10 +300,12 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
     set((state) => ({
       imSource,
       verifiedNormalDraft: imSource === null ? state.verifiedNormalDraft : null,
+      draftRestricted: imSource !== null ? true : (state.draft.trim().length === 0 ? false : state.draftRestricted),
     })),
   contextNotice: null,
   draft: '',
   verifiedNormalDraft: null,
+  draftRestricted: false,
   pendingDeskContext: null,
   draftAttachments: [],
   draftAttachmentsDirty: false,
@@ -346,6 +352,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         contextNotice: null,
         draft: '',
         verifiedNormalDraft: null,
+        draftRestricted: false,
         pendingDeskContext: null,
         draftAttachments: [],
         draftAttachmentsDirty: false,
@@ -403,6 +410,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       imSource: null,
       draft: '',
       verifiedNormalDraft: null,
+      draftRestricted: false,
       pendingDeskContext: null,
       draftAttachments: [],
       draftAttachmentsDirty: false,
@@ -491,6 +499,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             contextNotice: '页面上下文已重新建立；已默认开始新的临时对话。',
             draft: '',
             verifiedNormalDraft: null,
+            draftRestricted: false,
             pendingDeskContext: null,
             draftAttachments: [],
             draftAttachmentsDirty: false,
@@ -510,6 +519,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           contextNotice: '权限或数据范围已切换；已默认开始新的临时对话。',
           draft: '',
           verifiedNormalDraft: null,
+          draftRestricted: false,
           pendingDeskContext: null,
           draftAttachments: [],
           draftAttachmentsDirty: false,
@@ -528,6 +538,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           contextNotice: '页面对象或筛选已切换；已默认开始新的临时对话。',
           draft: '',
           verifiedNormalDraft: null,
+          draftRestricted: false,
           pendingDeskContext: null,
           draftAttachments: [],
           draftAttachmentsDirty: false,
@@ -587,6 +598,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       return {
         ...draftUpdate,
         verifiedNormalDraft,
+        draftRestricted: false,
         pendingDeskContext: restoredCard,
         conversationGeneration: nextConversationGeneration,
         sessionId: restored.sessionId,
@@ -614,21 +626,28 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         state.verifiedNormalDraft !== null && state.verifiedNormalDraft.text === draft
           ? state.verifiedNormalDraft
           : null,
+      draftRestricted: draft.trim().length === 0 ? false : state.draftRestricted,
     })),
   setVerifiedNormalDraft: (draft, source, deskContext) =>
     set((state) => {
       const nextDeskContext =
         deskContext !== undefined ? deskContext : state.pendingDeskContext;
       if (!draft.trim()) {
-        return { draft, pendingDeskContext: nextDeskContext, verifiedNormalDraft: null };
+        return { draft, pendingDeskContext: nextDeskContext, verifiedNormalDraft: null, draftRestricted: false };
       }
       if (source === 'normal_desk_card' && !isPersistableNormalDeskContext(nextDeskContext)) {
-        return { draft, pendingDeskContext: nextDeskContext, verifiedNormalDraft: null };
+        return {
+          draft,
+          pendingDeskContext: nextDeskContext,
+          verifiedNormalDraft: null,
+          draftRestricted: isSensitiveDeskContext(nextDeskContext),
+        };
       }
       const activePageContext = state.pageContextDeclaration ?? state.restoredPageContext;
       return {
         draft,
         pendingDeskContext: nextDeskContext,
+        draftRestricted: false,
         verifiedNormalDraft: {
           text: draft,
           source,
@@ -642,6 +661,13 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         },
       };
     }),
+  setRestrictedDraft: (draft, deskContext) =>
+    set({
+      draft,
+      verifiedNormalDraft: null,
+      draftRestricted: draft.trim().length > 0,
+      ...(deskContext !== undefined ? { pendingDeskContext: deskContext } : {}),
+    }),
   invalidateDraftClassification: () => set({ verifiedNormalDraft: null }),
   setPendingDeskContext: (pendingDeskContext) =>
     set((state) => {
@@ -654,6 +680,11 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       return {
         pendingDeskContext,
         verifiedNormalDraft: keepTag ? state.verifiedNormalDraft : null,
+        draftRestricted: isSensitiveDeskContext(pendingDeskContext)
+          ? true
+          : state.draft.trim().length === 0
+            ? false
+            : state.draftRestricted,
       };
     }),
   setDraftAttachments: (draftAttachments) =>
@@ -714,6 +745,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       contextNotice: '已新建通用会话；当前上下文不带工作事项引用。',
       draft: '',
       verifiedNormalDraft: null,
+      draftRestricted: false,
       pendingDeskContext: null,
       draftAttachments: [],
       draftAttachmentsDirty: false,
