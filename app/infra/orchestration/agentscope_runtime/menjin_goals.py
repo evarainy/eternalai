@@ -48,7 +48,7 @@ _GATE_ID = re.compile(r"门岗(?:编号|ID)\s*[:：=]?\s*([A-Za-z0-9_.:-]{1,64})
 _GATE_QUOTED = re.compile(r"门岗(?:名称)?\s*[:：]?\s*[“「\"']([^”」\"']{1,64})[”」\"']")
 _AGGREGATE_GATE_SCOPE = re.compile(
     rf"(?P<quoted>{_GATE_QUOTED.pattern})|(?:全狱|全监(?:狱)?)的?门禁"
-    r"|范围\s*[:：]\s*(?:全狱|全监(?:狱)?)(?=\s|$)"
+    r"|范围\s*[:：]\s*(?:全狱|全监(?:狱)?)(?=[\s，,；;]|$)"
 )
 _RANGE_LABEL = re.compile(r"^范围\s*[:：]\s*")
 _PERIODS = {
@@ -141,21 +141,36 @@ def _period_qualifier(phrase: str) -> bool:
     return any(pattern.fullmatch(period) for pattern in (*_PERIODS.values(), _OTHER_PERIOD))
 
 
+def has_gate_scope(phrase: str) -> bool:
+    scope = _aggregate_scope(phrase)
+    return bool(_ALL_GATES.search(scope) or _GATE_ID.search(scope) or _named_gate(scope))
+
+
+def gate_scope_continuation(fragment: str, following_separator: str) -> bool:
+    """Recognize a scope modifier, including a period leading one side of a coordinated fact."""
+    return (
+        _period_qualifier(fragment) or fragment in MENJIN_FLOW_CATEGORIES
+        or _gate_exclusion_qualifier(fragment)
+        or following_separator in {"和", "与", "以及", "、"}
+        and any(pattern.match(fragment) for pattern in _PERIODS.values())
+    )
+
+
 def continues_gate_aggregate(current: str, fragment: str, reads: frozenset[str]) -> bool:
     """Keep only adjacent scope, period and metric fragments of a gate aggregate."""
     aggregates = reads.intersection((GATE_STATS, GATE_CURRENT))
     if not aggregates or re.match(rf"^(?:请)?{_GATE_DENIAL}", current.strip()):
         return False
     flow_field = fragment.removeprefix("按").strip() in MENJIN_FLOW_CATEGORIES
+    flow_unit = fragment.removesuffix("呢") in {unit for _, _, _, unit in GATE_FLOW_TOTALS}
     period = _period_qualifier(fragment)
     read = original_gate_read(current)
     if read in aggregates:
         scope = _RANGE_LABEL.sub("", _aggregate_scope(fragment.strip()))
         return bool(
             _ALL_GATES.fullmatch(scope)
-            or read == GATE_STATS and (period or flow_field)
-            or read == GATE_STATS and _paired_flow(current) is not None
-            and _gate_exclusion_qualifier(fragment)
+            or read == GATE_STATS and (period or flow_field or flow_unit)
+            or _gate_exclusion_qualifier(fragment)
             or read == GATE_CURRENT and fragment in _CURRENT_METRICS
         )
     if read is not None:
@@ -354,7 +369,9 @@ def gate_goals(
     else:
         gate_name, name, ambiguous = _named_gate(_ALL_GATES.sub("", scope_phrase)), None, False
     all_gates = _ALL_GATES.search(phrase) is not None
-    excluded_gate = (all_gates or paired is not None) and _excludes_gate(phrase)
+    excluded_gate = (all_gates or capability_id in (GATE_STATS, GATE_CURRENT)) and _excludes_gate(
+        phrase,
+    )
     if excluded_gate or all_gates and (gate_id or gate_name):
         return (MenjinGoal(capability_id, unsupported=True),)
     if gate_id is None and gate_name is None and not all_gates and card is not None:

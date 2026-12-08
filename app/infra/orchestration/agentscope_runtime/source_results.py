@@ -667,13 +667,17 @@ def source_projection(
                     "\nOA 提供流程状态和类型编号，审批及办理分类尚无经核对的对应关系。"
                 )
                 complete = False
-    if plan is not None and any(goal.zhyw_drilldown_info for goal in goals) and any(
-        tool.capability_id == "zhyw.drilldown" and tool.kind == "read"
-        for tool in plan.tools.values()
-    ):
+    if plan is not None and any(goal.zhyw_drilldown_info for goal in goals):
+        drilldown = any(
+            tool.capability_id == "zhyw.drilldown" and tool.kind == "read"
+            for tool in plan.tools.values()
+        )
         for branch in requested:
             if branch.capability_id == "zhyw.get_summary" and branch.status == "completed":
-                branch.summary += "\n上述指标有原系统下钻入口，查询人员名单时会复验本人权限。"
+                branch.summary += (
+                    "\n上述指标有原系统下钻入口，查询人员名单时会复验本人权限。"
+                    if drilldown else "\n当前对话没有可用的人员下钻入口。"
+                )
     usable = any(branch.status in {"completed", "stale"} for branch in branches)
     retained: SourceRetention = (
         "temporary"

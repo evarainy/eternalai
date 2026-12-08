@@ -28,7 +28,9 @@ from app.infra.orchestration.agentscope_runtime.menjin_goals import (
     continues_gate_aggregate,
     gate_flow_separators,
     gate_goals,
+    gate_scope_continuation,
     gate_totals_view,
+    has_gate_scope,
     original_gate_goals,
     original_gate_read,
 )
@@ -116,8 +118,11 @@ _ZHYW_AGGREGATE = re.compile(
 _ZHYW_ALL_METRICS = r"(?:全部|所有|各项|全量)(?:\d+\s*项)?指标"
 _ZHYW_ALL_FIELDS = re.compile(rf"^(?:把|将)?{_ZHYW_ALL_METRICS}(?:一次)?(?:列清|列全)?$")
 _ZHYW_SNAPSHOT_SCOPE = re.compile(
-    r"^综合业务(?:系统|平台)?\s*(?:的|用|按)?\s*(?:同一(?:份|个)?|当前|本次)?快照\s*"
+    r"^综合业务(?:系统|平台)?[^，,；;。！？!?]{0,40}?(?:快照|面板)"
 )
+_ZHYW_COVERAGE = re.compile(r"(?:覆盖)?(?:面板的?)?(?:全部|所有|各项|全量)(?:指标|读数)")
+_ZHYW_DISPLAY = re.compile(r"(?:做成)?(?:横|竖)?表(?:格)?|分[区组](?:放|排)?展示项")
+_ZHYW_DRILLDOWN_INFO = re.compile(r"(?:补记|标注)?可(?:展开|下钻)性")
 _ZHYW_PERSON_LIST = re.compile(
     r"(?:查|列|展开|读取|给出|查看).{0,24}(?:人员名单|人员明细|犯人名单)"
 )
@@ -151,14 +156,14 @@ _OA_HANDLING_SPLIT = re.compile(
 )
 _VIEW_INSTRUCTION = re.compile(
     r"^(?:(?:并|也|再|请)\s*)?"
-    r"(?:(?:列出|列明|返回|给出|显示|展示|说明|标出|标注|标明|注明|按|用|区分|分别列出?)\s*)?"
+    r"(?:(?:列出|列明|返回|给出|给|显示|展示|说明|标出|标注|标明|注明|按|用|区分|分别列出?)\s*)?"
 )
-_SNAPSHOT_SOURCE_TIME_FIELDS = frozenset({SOURCE_OBSERVED_TIME_LABEL, "同步时间"})
-_SNAPSHOT_PROJECTION_FIELDS = frozenset(
-    {"表格", "来源状态", SOURCE_READ_TIME_LABEL}
-) | _SNAPSHOT_SOURCE_TIME_FIELDS
+_SNAPSHOT_SOURCE_TIME = re.compile(
+    rf"{SOURCE_OBSERVED_TIME_LABEL}|(?:同步|采集)(?:时间|时点|钟点)"
+)
+_SNAPSHOT_PROJECTION_FIELDS = frozenset({"表格", "来源状态", SOURCE_READ_TIME_LABEL})
 _SNAPSHOT_MISSING_VALUE = re.compile(
-    r"(?:把|将)?(?:空缺|缺值)(?:保持|注明为|标明为)未知"
+    r"(?:把|将)?(?:空[缺格值]|缺值)(?:保[持留]|注明为|标明为)未知"
 )
 
 
@@ -177,14 +182,20 @@ def _catalog_label(tool: CatalogTool) -> str:
 def _zhyw_summary_metrics(phrase: str, *, named_overview: bool = False) -> tuple[str, ...]:
     if _ZHYW_PERSON_LIST.search(phrase):
         return ()
-    if named_overview and (scope := _ZHYW_SNAPSHOT_SCOPE.match(_VIEW_INSTRUCTION.sub("", phrase))):
-        projection = _VIEW_INSTRUCTION.sub("", scope.string[scope.end():])
-        if (selection := re.match(rf"{_ZHYW_ALL_METRICS}(?=$|[\s，,。！？?])", projection)) and all(
-            _zhyw_projection(_VIEW_INSTRUCTION.sub("", fragment.strip()).strip())
-            for fragment in re.split(r"[，,]+", projection[selection.end():])
-            if fragment.strip()
-        ):
-            return tuple(ZHYW_METRIC_LABELS)
+    if named_overview and not _budget_context(phrase) and (
+        scope := _ZHYW_SNAPSHOT_SCOPE.match(_VIEW_INSTRUCTION.sub("", phrase))
+    ):
+        views = [
+            _VIEW_INSTRUCTION.sub("", fragment.strip()).strip()
+            for fragment in re.split(r"[，,；;]+", scope.string[scope.end():]) if fragment.strip()
+        ]
+        if all(_zhyw_projection(view) for view in views):
+            labels = _ZHYW_METRIC.findall(phrase)
+            if not labels or any(
+                _ZHYW_ALL_FIELDS.fullmatch(view) or _ZHYW_COVERAGE.fullmatch(view) for view in views
+            ):
+                return tuple(ZHYW_METRIC_LABELS)
+            return tuple(dict.fromkeys(_ZHYW_LABEL_TO_KEY[label] for label in labels))
     overview = _ZHYW_OVERVIEW.search(phrase) or (
         named_overview and _ZHYW_NAMED_OVERVIEW.search(phrase)
     )
@@ -226,28 +237,38 @@ def _zhyw_projection(value: str) -> bool:
     return bool(
         _ZHYW_METRIC.fullmatch(metric) or metric in _ZHYW_SUMMARY_FACETS
         or _ZHYW_ALL_FIELDS.fullmatch(value) or _ZHYW_DRILLDOWN_FIELD.fullmatch(value)
+        or _ZHYW_COVERAGE.fullmatch(value) or _ZHYW_DISPLAY.fullmatch(value)
+        or _ZHYW_DRILLDOWN_INFO.fullmatch(value)
         or _SNAPSHOT_MISSING_VALUE.fullmatch(value)
+        or _SNAPSHOT_SOURCE_TIME.fullmatch(value)
         or value.removesuffix("展示") in _SNAPSHOT_PROJECTION_FIELDS
     )
 
 
 def _asks_source_time(phrase: str) -> bool:
     return any(
-        _VIEW_INSTRUCTION.sub("", fragment.strip()).strip() in _SNAPSHOT_SOURCE_TIME_FIELDS
+        _SNAPSHOT_SOURCE_TIME.fullmatch(_VIEW_INSTRUCTION.sub("", fragment.strip()).strip())
         for fragment in re.split(r"[，,]+", phrase)
     )
 
 
 def _continues_aggregate_view(
-    current: str, fragment: str, reads: frozenset[str], read_labels: tuple[str, ...],
+    current: str, fragment: str, separator: str,
+    reads: frozenset[str], read_labels: tuple[str, ...],
 ) -> bool:
     value = _VIEW_INSTRUCTION.sub("", fragment).strip()
     zhyw = _ZHYW_SUMMARY in reads and bool(_zhyw_summary_metrics(current, named_overview=True))
-    if zhyw and _zhyw_projection(value):
+    if zhyw and (separator in _VIEW_CONTINUATIONS or separator in {"；", ";"}) and (
+        _zhyw_projection(value)
+    ):
         return True
+    if separator not in _VIEW_CONTINUATIONS:
+        return False
     gate = original_gate_read(current)
     if gate in (GATE_STATS, GATE_CURRENT) and gate in reads:
         if value.removesuffix("展示") in _SNAPSHOT_PROJECTION_FIELDS:
+            return True
+        if _SNAPSHOT_SOURCE_TIME.fullmatch(value):
             return True
         if gate == GATE_STATS and gate_totals_view(value):
             return True
@@ -311,6 +332,55 @@ def _split_document_followup(pieces: list[str]) -> list[str]:
     return result
 
 
+def _bind_gate_context(
+    pieces: list[str], reads: frozenset[str], labels: tuple[str, ...],
+) -> list[str]:
+    """Bind the scope and predicate together before emitting separately executable targets."""
+    aggregates = reads.intersection((GATE_STATS, GATE_CURRENT))
+    gate_labels = {_normalized(LOCAL_READS[read].spec.name) for read in aggregates}
+    other_labels = tuple(label for label in labels if label not in gate_labels)
+    bound: list[str] = []
+    index = 0
+    while index < len(pieces):
+        start = pieces[index]
+        read = original_gate_read(start)
+        ready = read is not None and read in aggregates and any(
+            goal.arguments is not None for goal in gate_goals(read, start, None)
+        )
+        if not ready and read != GATE_ACCESS and has_gate_scope(start) and not _has_read_reference(
+            start, other_labels,
+        ):
+            for end in range(index + 2, len(pieces), 2):
+                clause = pieces[end]
+                if (
+                    pieces[end - 1].strip() not in _VIEW_CONTINUATIONS
+                    or _has_read_reference(clause, other_labels)
+                    or _OWN_OA_INBOX.search(_normalized(clause))
+                    or _zhyw_summary_metrics(clause, named_overview=True)
+                    or original_gate_read(clause) == GATE_ACCESS
+                ):
+                    break
+                following = pieces[end + 1].strip() if end + 1 < len(pieces) else ""
+                modifier = gate_scope_continuation(clause, following)
+                if has_gate_scope(clause) and not modifier:
+                    break
+                span = "".join(pieces[index:end + 1])
+                fact = original_gate_read(span)
+                if fact is not None and fact in aggregates and any(
+                    goal.arguments is not None or goal.unsupported
+                    for goal in gate_goals(fact, span, None)
+                ):
+                    start, index = span, end
+                    break
+                if not modifier:
+                    break
+        bound.append(start)
+        if index + 1 < len(pieces):
+            bound.append(pieces[index + 1])
+        index += 2
+    return bound
+
+
 def original_read_parts(
     message: str,
     read_labels: tuple[str, ...] = (),
@@ -333,6 +403,8 @@ def original_read_parts(
         start = split.end()
     pieces.append(original[start:])
     pieces = _split_document_followup(pieces)
+    if GATE_STATS in read_capabilities or GATE_CURRENT in read_capabilities:
+        pieces = _bind_gate_context(pieces, read_capabilities, read_labels)
     for index in range(0, len(pieces), 2):
         piece = pieces[index]
         if not piece or _FILLER.fullmatch(piece):
@@ -346,8 +418,8 @@ def original_read_parts(
         left = parts[-1] if parts else ""
         normalized = "".join(left.casefold().split())
         separator = pieces[index - 1].strip() if index else ""
-        if parts and read_capabilities and separator in _VIEW_CONTINUATIONS and (
-            _continues_aggregate_view(left, piece, read_capabilities, read_labels)
+        if parts and read_capabilities and (
+            _continues_aggregate_view(left, piece, separator, read_capabilities, read_labels)
         ):
             parts[-1] = f"{left}，{piece}"
         elif parts and _has_read_reference(piece, read_labels) and _zhyw_summary_metrics(
@@ -480,7 +552,9 @@ class ReadTargetPlan:
         }
         reads = [tool for tool in admitted.values() if tool.name in read_sources]
         capabilities = frozenset(tool.capability_id for tool in reads)
-        labels = tuple(label for tool in reads if len(label := _catalog_label(tool)) >= 4)
+        labels = tuple(
+            label for tool in admitted.values() if len(label := _catalog_label(tool)) >= 4
+        )
         parts = original_read_parts(
             message, (*labels, *_CUSTODY_COUNT_NAMES), read_capabilities=capabilities,
         )
@@ -637,7 +711,11 @@ class ReadTargetPlan:
         if metrics := self.zhyw_targets.get(part):
             return (ReadTarget(
                 part, capability_id=_ZHYW_SUMMARY, zhyw_metrics=metrics,
-                zhyw_drilldown_info=_ZHYW_DRILLDOWN_AVAILABILITY.search(phrase) is not None,
+                zhyw_drilldown_info=any(
+                    pattern.search(phrase) for pattern in (
+                        _ZHYW_DRILLDOWN_AVAILABILITY, _ZHYW_DRILLDOWN_INFO,
+                    )
+                ),
                 observed_at_required=_asks_source_time(phrase),
             ),)
         known = self.budget_targets.get(part)
