@@ -26,6 +26,13 @@ _ACCESS_COMMAND = re.compile(
 )
 _CURRENT = re.compile(r"在内|监内|未出|在场|现在还在|在监人员|滞留预警")
 _CURRENT_COUNT = re.compile(r"(?:人数|数量|数|多少[人辆]?|几[个人辆])[吗呢]?$")
+_LIST_VIEW = r"(?:列出?|查(?:询|看)?|看|提供|显示)"
+_OMIT_LIST = re.compile(rf"(?:{_GATE_DENIAL}|不需要|无需)\s*(?:{_LIST_VIEW}\s*)?(?:人员)?名单")
+_LIST_REQUEST = re.compile(
+    rf"{_LIST_VIEW}[^，,；;。！？!?（）()]{{0,24}}?名单(?=$|[\s，,；;。！？!?（）()]|并|再)"
+    r"|名单[吗呢]?[）)]?(?=\s*(?:$|并|再|以及|和|与))"
+)
+_LIST_FOLLOWUP = re.compile(r"[，,]|并且?|再|以及|和|与")
 _STATS = re.compile(r"进出(?:情况|统计|分类|数量|多少|了多少|人次)|进出情况|进出.*人次")
 _FLOW_DIRECTIONS = re.compile(
     r"(?P<first>[进出])门\s*(?P<join>和|与|以及|[、，,])\s*(?!(?P=first))[进出]门"
@@ -171,7 +178,9 @@ def continues_gate_aggregate(current: str, fragment: str, reads: frozenset[str])
             _ALL_GATES.fullmatch(scope)
             or read == GATE_STATS and (period or flow_field or flow_unit)
             or _gate_exclusion_qualifier(fragment)
-            or read == GATE_CURRENT and fragment in _CURRENT_METRICS
+            or read == GATE_CURRENT and (
+                fragment in _CURRENT_METRICS or _OMIT_LIST.fullmatch(fragment.strip(" （(）)"))
+            )
         )
     if read is not None:
         return False
@@ -361,8 +370,25 @@ class MenjinGoal:
 def gate_goals(
     capability_id: str, phrase: str, card: DeskChatContext | None,
 ) -> tuple[MenjinGoal, ...]:
-    if capability_id == GATE_CURRENT and "名单" in phrase:
-        return (MenjinGoal(capability_id, unsupported=True),)
+    remaining: tuple[MenjinGoal, ...] = ()
+    if capability_id == GATE_CURRENT:
+        phrase = _OMIT_LIST.sub("", phrase)
+        if _LIST_REQUEST.search(phrase):
+            remaining = (MenjinGoal(capability_id, unsupported=True),)
+            if _excludes_gate(phrase):
+                return remaining
+            for link in _LIST_FOLLOWUP.finditer(phrase):
+                before = phrase[:link.start()].rstrip(" （(")
+                after = phrase[link.end():].strip()
+                if _CURRENT_COUNT.search(before) and _LIST_REQUEST.search(after):
+                    phrase = before
+                    break
+                if _LIST_REQUEST.search(before) and _CURRENT_COUNT.search(after):
+                    if has_gate_scope(after):
+                        phrase = after
+                    break
+            else:
+                return remaining
     if capability_id in (GATE_STATS, GATE_CURRENT) and original_gate_read(phrase) == capability_id:
         phrase = _aggregate_scope(phrase)
     scope_phrase = phrase
@@ -424,7 +450,7 @@ def gate_goals(
             alarm_required=capability_id == GATE_CURRENT and "滞留预警" in phrase,
         )
         for period in (periods or [None])
-    )
+    ) + remaining
 
 
 def original_gate_goals(
