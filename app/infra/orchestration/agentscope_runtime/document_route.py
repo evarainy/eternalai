@@ -1,7 +1,7 @@
 """Fixed-document questions on the AgentScope path (M2 §4.2).
 
-An explicit "请问" question runs the document service directly: no agent, no
-AgentScope model call, no AgentState. The turn task is closed once by the
+An explicit document query with "请问" runs the document service directly:
+no agent, no AgentScope model call, no AgentState. The turn task is closed once by the
 turn's ``close_once``; this module only builds the envelope and the close,
 with the same trace attributes as the legacy document route.
 """
@@ -39,8 +39,6 @@ def document_question(
     owner: ConfirmationOwner,
     scope: ReadToolScope,
     message: str,
-    *,
-    explicit_material_required: bool = False,
 ) -> str | None:
     """The question of an explicit document request, or None for the ordinary route.
 
@@ -53,14 +51,14 @@ def document_question(
         service is None
         or not text.startswith(_DOCUMENT_PREFIX)
         or confirmations.has_pending(owner)
-        or not service.permits(tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id)
     ):
         return None
     question = text[len(_DOCUMENT_PREFIX) :].lstrip(_QUESTION_LEAD)
     parts = original_read_parts(question)
-    if len(parts) != 1:
-        return None
-    if explicit_material_required and not requests_fixed_material(f"{_DOCUMENT_PREFIX}{parts[0]}"):
+    if (
+        len(parts) != 1 or not requests_fixed_material(parts[0])
+        or not service.permits(tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id)
+    ):
         return None
     return question
 

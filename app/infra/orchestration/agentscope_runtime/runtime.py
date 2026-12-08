@@ -130,6 +130,7 @@ from app.infra.orchestration.agentscope_runtime.proposal import (
 from app.infra.orchestration.agentscope_runtime.read_goals import (
     ReadTarget,
     ReadTargetPlan,
+    original_read_parts,
     read_argument_digests,
     requests_fixed_material,
 )
@@ -632,7 +633,6 @@ class AgentScopeRuntime:
         question = (
             document_question(
                 self._deps.document_qa, self._deps.confirmations, owner, scope, message,
-                explicit_material_required=request is not None,
             )
             if reference is None and not chat_attachment_context.get()
             and (request is None or request.continuation is None)
@@ -1547,7 +1547,7 @@ class AgentScopeRuntime:
             return await self._empty_catalog(turn, visible.active_count)
         catalog = build_tool_catalog(visible.capabilities, visible.authorization_required)
         material_turn = False
-        if requests_fixed_material(message):
+        if any(requests_fixed_material(part) for part in original_read_parts(message)):
             granted_reads = {
                 tool.name: tool.capability_id for tool in catalog.tools if tool.kind == "read"
             }

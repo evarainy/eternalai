@@ -31,18 +31,38 @@ _INDEPENDENT_QUESTION = re.compile(
 _INHERITED_COUNT = re.compile(r"^(?:多少|几)[个名位人辆条件项笔天次份张本家元]?[了呢吗么]?$")
 _SUFFIX = re.compile(r"^(?:请按|按|以|仅限|只限|截止|截至|不含|排除|从中|其中|格式|排序)")
 _FILLER = re.compile(r"^(?:您好|你好|请问|麻烦|帮我|请帮我|谢谢|麻烦你了)$")
-_FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "制度", "规范", "手册", "条款")
+_FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "规章制度", "制度", "规范", "手册", "条款")
 _MATERIAL_SUBJECT = "|".join((*_FIXED_MATERIAL_TERMS, "文档", "资料"))
+_MATERIAL_SELECTOR = r"这份|这本|该份|该|上述|前述|所选|本"
+_MATERIAL_LOCATOR = (
+    rf"(?:(?:{_MATERIAL_SELECTOR})?(?:{'|'.join(_FIXED_MATERIAL_TERMS)})|"
+    rf"(?:{_MATERIAL_SELECTOR})(?:文档|资料)|《[^》]+》)"
+)
 _MATERIAL_SCOPE_LEAD = r"(?:请问|请)?(?:根据|依据|参照|参考|按照|按|基于)"
+_MATERIAL_REFERENCE = rf"{_MATERIAL_SCOPE_LEAD}\s*{_MATERIAL_LOCATOR}"
 _MATERIAL_SCOPE = re.compile(
     rf"^{_MATERIAL_SCOPE_LEAD}\s*"
     r"(?:(?:上述|以上|前述|之前|此前|刚才|上面|这份|这本|该份|该|有关|相关|已提供)的?)?"
     rf"(?:{_MATERIAL_SUBJECT}|《[^》]+》)(?:里|中)?的?(?:规定|内容|说明|要求)?$"
 )
-_DOCUMENT_REQUEST = re.compile(
-    rf"(?:查阅|查看|查找|查一下|阅读)\s*[^，。；]{{0,12}}(?:{_MATERIAL_SUBJECT})|"
-    r"解读|解释|原文|出处|哪一条|(?:怎么|如何|怎样|哪些)规定"
+_DOCUMENT_POLITENESS = re.compile(r"^(?:(?:请问|请|能不能|能否|可以|能|麻烦|帮我)[\s：:，,]*)+")
+_DOCUMENT_REMAINDER = r"[^，,；;。！？?]*$"
+_DOCUMENT_LOOKUP = re.compile(
+    rf"^(?:先\s*)?(?:{_MATERIAL_SCOPE_LEAD}\s*要求\s*)?"
+    rf"(?:查阅|查找|查一下|查看|阅读|解读|解释)\s*{_MATERIAL_LOCATOR}{_DOCUMENT_REMAINDER}"
 )
+_DOCUMENT_CONTENT = re.compile(
+    rf"^{_MATERIAL_LOCATOR}(?:(?:怎么|如何|怎样|有哪些|哪些)规定{_DOCUMENT_REMAINDER}|"
+    r"(?:的|里|中|关于)[^，,；;。！？?]{0,40}(?:规则|条款|要求|规定|原文|出处)"
+    r"(?:是什么|有哪些|写了什么)?$|"
+    r"第[一二三四五六七八九十百0-9]+条(?:是什么|写了什么|原文|内容)?$)"
+)
+_DOCUMENT_INTERPRETATION = re.compile(
+    rf"^{_MATERIAL_REFERENCE}"
+    r"(?:里|中)?的?(?:规定|内容|要求)?[\s，,]*"
+    rf"(?:解读|解释|(?:怎么|如何|怎样|有哪些|哪些)规定){_DOCUMENT_REMAINDER}"
+)
+_DOCUMENT_FOLLOWUP = re.compile(r"《[^》]+》|(?P<link>并(?!非|不|未|无)|后再|后(?=请|帮我)|再)")
 
 # The U8 discovery and display terms correspond to distinct snapshot projections.
 _U8_BUDGET = "u8.get_budget"
@@ -103,29 +123,37 @@ def _budget_mentions(phrase: str, *, in_budget: bool) -> dict[str, int]:
 
 def requests_fixed_material(phrase: str) -> bool:
     """Recognize a document answer request from the user's own question."""
-    phrase = phrase.strip()
-    if _MATERIAL_SCOPE.fullmatch(phrase):
-        return False
-    named_material = any(term in phrase for term in _FIXED_MATERIAL_TERMS)
-    specific_material = named_material or re.search(
-        r"(?:这份|上述|之前|该份|固定|这本).{0,8}(?:文档|资料)", phrase,
-    ) is not None
-    if _DOCUMENT_REQUEST.search(phrase) and (
-        specific_material or re.match(
-            r"^(?:请)?(?:查阅|查看|查找|查一下|阅读).{0,8}(?:文档|资料)", phrase,
-        )
-    ):
-        return True
-    return (
-        named_material and phrase.startswith("请问")
-        and re.match(_MATERIAL_SCOPE_LEAD, phrase) is None
-    )
+    question = _DOCUMENT_POLITENESS.sub("", phrase.strip()).rstrip("。！？?! ")
+    return any(pattern.match(question) for pattern in (
+        _DOCUMENT_LOOKUP, _DOCUMENT_CONTENT, _DOCUMENT_INTERPRETATION,
+    ))
+
+
+def _split_document_followup(pieces: list[str]) -> list[str]:
+    """Split an additional goal only after a positive document request."""
+    result: list[str] = []
+    for index, piece in enumerate(pieces):
+        if index % 2:
+            result.append(piece)
+            continue
+        for hit in _DOCUMENT_FOLLOWUP.finditer(piece):
+            first, following = piece[:hit.start()].strip(), piece[hit.end():].strip()
+            link = hit["link"]
+            if (
+                link and following and requests_fixed_material(first)
+                and (link != "再" or _DOCUMENT_POLITENESS.sub("", first).startswith("先"))
+            ):
+                result.extend((first, link, following))
+                break
+        else:
+            result.append(piece)
+    return result
 
 
 def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tuple[str, ...]:
     parts: list[str] = []
     qualifiers: list[str] = []
-    pieces = _BOUNDARY.split(message.strip())
+    pieces = _split_document_followup(_BOUNDARY.split(message.strip()))
     for index in range(0, len(pieces), 2):
         piece = pieces[index]
         if not piece or _FILLER.fullmatch(piece):
@@ -153,7 +181,9 @@ def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tupl
         ):
             # E.g. a location followed by its own quantity/state predicate.
             parts[-1] += pieces[index - 1] + piece
-        elif parts and _SUFFIX.match(piece):
+        elif parts and _SUFFIX.match(piece) and not (
+            requests_fixed_material(left) and re.match(_MATERIAL_REFERENCE, piece)
+        ):
             parts[-1] = f"{parts[-1]}，{piece}"
         else:
             parts.append(piece)

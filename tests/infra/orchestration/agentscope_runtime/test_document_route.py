@@ -14,11 +14,13 @@ import pytest
 from app.runtime.document_qa import DocumentQAResult
 from tests.infra.orchestration.agentscope_runtime.test_proposal import (
     Harness,
+    _query,
     _settle,
     _text,
 )
 
 _ANSWERED = DocumentQAResult("answered", "年假五天。", version="doc-v1")
+_QUESTION = "按制度解释年假有几天"
 
 
 class FakeDocument:
@@ -78,12 +80,12 @@ def test_document_answer_closes_once_with_document_attributes() -> None:
     async def exercise() -> tuple[Harness, FakeDocument, Any, list[Any]]:
         document = FakeDocument()
         harness, events = _harness(document)
-        envelope = await harness.send("  请问：年假几天")
+        envelope = await harness.send(f"  请问：{_QUESTION}")
         await _settle()
         return harness, document, envelope, events
 
     harness, document, envelope, events = asyncio.run(exercise())
-    assert document.questions == ["年假几天"]
+    assert document.questions == [_QUESTION]
     assert envelope.status == "completed" and envelope.message == "年假五天。"
     assert envelope.data == {"kind": "fixed_document_qa", "outcome": "answered", "error_code": None}
     assert harness.model.calls == 0
@@ -113,7 +115,7 @@ def test_document_failure_result_fails_the_task_with_its_reason() -> None:
             DocumentQAResult("failed", "文档问答超时", "adapter_timeout", "document_timeout")
         )
         harness, events = _harness(document)
-        envelope = await harness.send("请问年假几天")
+        envelope = await harness.send(f"请问{_QUESTION}")
         await _settle()
         return harness, envelope, events
 
@@ -133,13 +135,13 @@ def test_cancelled_or_timed_out_document_turn_closes_once(mode: str) -> None:
         harness, events = _harness(document, turn_timeout=0.3)
         envelope = None
         if mode == "cancelled":
-            turn = asyncio.ensure_future(harness.send("请问年假几天"))
+            turn = asyncio.ensure_future(harness.send(f"请问{_QUESTION}"))
             await asyncio.wait_for(document.started.wait(), 2)
             turn.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await turn
         else:
-            envelope = await asyncio.wait_for(harness.send("请问年假几天"), 5)
+            envelope = await asyncio.wait_for(harness.send(f"请问{_QUESTION}"), 5)
         await _settle()
         return harness, envelope, events
 
@@ -164,8 +166,10 @@ def test_document_route_yields_to_pending_confirmation_and_unpermitted_accounts(
     async def exercise() -> tuple[Harness, FakeDocument]:
         document = FakeDocument(permitted=blocker != "not_permitted")
         harness, _ = _harness(document, [_text("你好")])
+        query = _query()
+        harness.registry.items[query.capability_id] = query
         harness.coordinator.pending = blocker == "pending"
-        await harness.send("请问年假几天")
+        await harness.send(f"请问{_QUESTION}")
         return harness, document
 
     harness, document = asyncio.run(exercise())
