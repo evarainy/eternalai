@@ -34,6 +34,9 @@ _NAME = re.compile(
 )
 _GATE_ID = re.compile(r"门岗(?:编号|ID)\s*[:：=]?\s*([A-Za-z0-9_.:-]{1,64})", re.IGNORECASE)
 _GATE_QUOTED = re.compile(r"门岗(?:名称)?\s*[:：]?\s*[“「\"']([^”」\"']{1,64})[”」\"']")
+_AGGREGATE_GATE_SCOPE = re.compile(
+    rf"(?P<quoted>{_GATE_QUOTED.pattern})|(?:全狱|全监(?:狱)?)的?门禁"
+)
 _PERIODS = {
     "today": re.compile(r"今天|今日|当天"),
     "7d": re.compile(r"(?:最近|近|过去)[七7]天"),
@@ -208,6 +211,10 @@ class MenjinGoal:
 def gate_goals(
     capability_id: str, phrase: str, card: DeskChatContext | None,
 ) -> tuple[MenjinGoal, ...]:
+    if capability_id in (GATE_STATS, GATE_CURRENT) and original_gate_read(phrase) == capability_id:
+        phrase = _AGGREGATE_GATE_SCOPE.sub(
+            lambda match: match[0] if match["quoted"] is not None else "全部门岗", phrase,
+        )
     gate_id = match[1] if (match := _GATE_ID.search(phrase)) else None
     if capability_id == GATE_ACCESS:
         gate_name, name, ambiguous = _access_operands(phrase)
