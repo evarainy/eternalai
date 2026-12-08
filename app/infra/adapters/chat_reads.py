@@ -221,7 +221,8 @@ def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceRea
             raw_count=len(page_rows),
             distinct_count=len(page_rows),
         )
-        summary = _page_summary(f"{snapshot.fiscal_year} 年预算指标", coverage)
+        page_summary = _page_summary(f"{snapshot.fiscal_year} 年预算指标", coverage)
+        summary = f"{summary}\n{page_summary}" if view == "all" else page_summary
     elif view == "months":
         summary = f"{snapshot.fiscal_year} 年预算月度执行记录 {len(snapshot.months)} 个月"
     elif view == "total":

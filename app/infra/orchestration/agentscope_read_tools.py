@@ -30,6 +30,7 @@ from pydantic import ValidationError
 
 from app.chat_sources import (
     LOCAL_READS,
+    BudgetOverrunScope,
     ChatReadRequest,
     SourceAction,
     SourceContinuation,
@@ -936,6 +937,7 @@ class ToolExecutor:
                 if current_request is not None and ref_binding is not None:
                     await self._issue_actions(
                         current_request, capability, arguments, view, ref_binding, cursor=cursor,
+                        budget_overrun=self._budget_overrun_scope(capability_id, arguments, view),
                     )
                 envelope = deps.response_builder.build_message(
                     response_id, task_id, scope.session_id, view.summary, view.summary, trace_id,
@@ -994,10 +996,27 @@ class ToolExecutor:
                     })
         return _TaskOutcome(execution, raw_execution, verification, envelope, text)
 
+    def _budget_overrun_scope(
+        self, capability_id: str, arguments: dict[str, Any], view: SourceReadView,
+    ) -> BudgetOverrunScope | None:
+        plan = self._ledger.read_targets
+        if (
+            plan is None or capability_id != "u8.get_budget"
+            or arguments.get("view") not in {"rows", "all"}
+        ):
+            return None
+        verified = dict(arguments)
+        if view.data is not None and "fiscal_year" in view.data:
+            verified["fiscal_year"] = view.data["fiscal_year"]
+        if view.coverage is not None:
+            verified["page"] = view.coverage.page
+        return plan.budget_overrun_for(verified)
+
     @staticmethod
     async def _issue_actions(
         request: ChatReadRequest, capability: CapabilitySpec, arguments: dict[str, Any],
         view: SourceReadView, binding_version: str, *, cursor: Any = None,
+        budget_overrun: BudgetOverrunScope | None = None,
     ) -> None:
         store = request.continuations
         assert store is not None
@@ -1015,9 +1034,11 @@ class ToolExecutor:
             elif coverage.page is not None and 0 < coverage.page < 1000 and "page" in properties:
                 next_input = {**arguments, "page": coverage.page + 1}
         if next_input is not None:
+            if budget_overrun is not None and view.data and "fiscal_year" in view.data:
+                next_input["fiscal_year"] = view.data["fiscal_year"]
             continuation = SourceContinuation(
                 capability_id=capability.capability_id, version=capability.version,
-                arguments=next_input,
+                arguments=next_input, budget_overrun="page" if budget_overrun else None,
             )
             ref = await store.issue(
                 request.login, request.session_id, continuation, binding_version
@@ -1030,7 +1051,7 @@ class ToolExecutor:
             if action.kind == "u8_verify":
                 continuation = SourceContinuation(
                     capability_id=capability.capability_id, version=capability.version,
-                    arguments=arguments,
+                    arguments=arguments, budget_overrun=budget_overrun,
                 )
                 action.reference = await store.issue(
                     request.login, request.session_id, continuation, binding_version,

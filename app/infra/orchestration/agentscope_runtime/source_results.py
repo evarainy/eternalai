@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from math import isfinite
+from typing import Any, Literal, TypedDict
 
 from app.chat_sources import (
     LOCAL_READS,
     U8_BUDGET_VIEW_FIELDS,
+    BudgetOverrunScope,
     MultiSourceResult,
     SourceAction,
     SourceBranch,
@@ -67,6 +69,21 @@ _SOURCE_TARGETS = {
     "oa.list_pending_workflows": "OA 待办事宜",
     "oa.list_system_messages": "OA 系统消息",
 }
+
+
+class _BudgetOverrunItem(TypedDict):
+    zbid: str
+    name: str
+    remaining_amount: float
+
+
+class _BudgetOverrun(TypedDict):
+    basis: Literal["u8_negative_remaining_amount"]
+    scope: BudgetOverrunScope
+    completion: Literal["complete", "partial"]
+    checked_count: int
+    shown_count: int
+    items: list[_BudgetOverrunItem]
 
 
 def _size(value: Any) -> int | None:
@@ -181,7 +198,7 @@ def _branch(
 
 def _target_branch(
     goal: ReadTarget, branch_id: str, source_by_capability: Mapping[str, str], *,
-    needs_input: bool, attempted: SourceBranch | None = None,
+    needs_input: bool, attempted: SourceBranch | None = None, budget_incomplete: bool = False,
 ) -> SourceBranch:
     definition = LOCAL_READS.get(goal.capability_id or "")
     source = source_by_capability.get(goal.capability_id or "", "unknown")
@@ -190,7 +207,7 @@ def _target_branch(
         _SOURCE_TARGETS.get(goal.capability_id or "", f"问题第 {goal.part} 项")
     )
     branch = SourceBranch(
-        id=branch_id, target="U8 预算超支指标" if goal.full_budget_rows else label, source=source,
+        id=branch_id, target="U8 预算超支指标" if goal.budget_overrun else label, source=source,
         capability_id=goal.capability_id,
         capability_version=definition.spec.version if definition is not None else None,
         status="not_run",
@@ -203,11 +220,8 @@ def _target_branch(
         ),
     )
     if attempted is not None and not needs_input:
-        if (
-            goal.full_budget_rows and "rows" in _budget_views_returned(attempted)
-            and not _complete_budget_rows(attempted)
-        ):
-            branch.summary = "已返回部分预算指标，尚待核对其余指标是否超支"
+        if budget_incomplete:
+            branch.summary = "还有指标未能核对，已核对结果见同一来源的答复"
         else:
             branch.status = "failed"
             branch.error_code = "adapter_payload_invalid"
@@ -245,13 +259,90 @@ def _budget_views_returned(branch: SourceBranch) -> set[str]:
     return returned
 
 
-def _complete_budget_rows(branch: SourceBranch) -> bool:
-    coverage = branch.coverage
-    return (
-        coverage is not None and coverage.page == 1 and not coverage.truncated
-        and coverage.has_more is False and coverage.total is not None
-        and coverage.total == coverage.returned_count
+def _covered_budget_rows(
+    coverage: SourceCoverage | None, scope: BudgetOverrunScope, checked: int,
+) -> bool:
+    if (
+        coverage is None or coverage.truncated or coverage.has_more_basis != "snapshot_rows"
+        or coverage.page is None or coverage.page_size is None or coverage.total is None
+    ):
+        return False
+    if scope == "visible_account_set":
+        return coverage.page == 1 and coverage.has_more is False and coverage.total == checked
+    first = (coverage.page - 1) * coverage.page_size
+    return min(coverage.page_size, max(0, coverage.total - first)) == checked
+
+
+def _budget_overrun(branch: SourceBranch, scope: BudgetOverrunScope) -> _BudgetOverrun:
+    data = branch.data
+    assert data is not None
+    rows = data[U8_BUDGET_VIEW_FIELDS["rows"]]
+    checked: set[str] = set()
+    items: list[_BudgetOverrunItem] = []
+    for row in rows:
+        zbid, name, balance = row.get("zbid"), row.get("name"), row.get("remaining_amount")
+        if (
+            not isinstance(zbid, str) or not zbid.strip() or zbid in checked
+            or not isinstance(name, str) or not name.strip()
+            or type(balance) not in {int, float} or not isfinite(balance)
+        ):
+            continue
+        checked.add(zbid)
+        # U8's JE_YE is the source balance; the row execution ratios have different bases.
+        if balance < 0:
+            items.append({"zbid": zbid, "name": name, "remaining_amount": balance})
+
+    schemes = data.get("schemes")
+    complete = (
+        isinstance(schemes, list) and bool(schemes) and bool(data.get("fiscal_year"))
+        and branch.scope.get("kind") == "current_account_set" and bool(branch.observed_at)
+        and branch.coverage is not None
+        and branch.coverage.returned_count == len(rows) == len(checked)
+        and _covered_budget_rows(branch.coverage, scope, len(checked))
     )
+    return {
+        "basis": "u8_negative_remaining_amount", "scope": scope,
+        "completion": "complete" if complete else "partial", "checked_count": len(checked),
+        "shown_count": len(items), "items": items,
+    }
+
+
+def _include_budget_overrun(branch: SourceBranch, overrun: _BudgetOverrun) -> None:
+    assert branch.data is not None
+    if "budget_overrun" in branch.data:
+        return
+    branch.data = {**branch.data, "budget_overrun": overrun}
+    coverage = branch.coverage
+    complete = overrun["completion"] == "complete"
+    scope = "上次快照" if branch.status == "stale" else "本账套本次"
+    if coverage and coverage.page is not None and (overrun["scope"] == "page" or not complete):
+        scope += f"第 {coverage.page} 页"
+    outcome = f"{scope}可见指标已核对 {overrun['checked_count']} 项。按 U8 指标结余为负判断，"
+    if overrun["items"]:
+        lines = [
+            f"· {item['name']}（指标 {item['zbid']}，结余 {item['remaining_amount']:g} 万元）"
+            for item in overrun["items"]
+        ]
+        outcome += f"列出 {overrun['shown_count']} 项超支指标：\n" + "\n".join(lines)
+    elif complete:
+        outcome += "该范围内无超支指标。"
+    else:
+        outcome += "当前还无法确认所问范围的超支指标。"
+    if not complete:
+        outcome += "\n所问范围尚未核对完整。"
+        if (
+            coverage and coverage.has_more is True and coverage.page is not None
+            and coverage.page < 1000 and branch.status != "stale"
+        ):
+            fiscal_year = branch.data.get("fiscal_year")
+            year = f"{fiscal_year} 年" if fiscal_year else "同年度"
+            outcome += (
+                f"可继续问“{year}本账套第 {coverage.page + 1} 页有哪些预算指标超支”，"
+                "保持当前排序和每页条数。"
+            )
+        else:
+            outcome += "可在原 U8 预算执行情况表核对剩余范围。"
+    branch.summary = f"{branch.summary}\n{outcome}"
 
 
 def _budget_projection_matches(
@@ -271,8 +362,6 @@ def _budget_projection_matches(
             views.add("total")
     else:
         views = _budget_views_returned(branch)
-        if target.full_budget_rows and not _complete_budget_rows(branch):
-            views.discard("rows")
         if branch.coverage is not None and branch.coverage.page is not None:
             verified.update(read_argument_digests({"page": branch.coverage.page}))
     if not attempted or "fiscal_year" not in verified:
@@ -283,6 +372,24 @@ def _budget_projection_matches(
         target.matches("u8.get_budget", {**verified, "view": _BUDGET_VIEW_DIGESTS[view]})
         for view in views if view in _BUDGET_VIEW_DIGESTS
     )
+
+
+def _budget_goal_branch(
+    goal: ReadTarget, branches: list[SourceBranch], digests: Mapping[str | None, dict[str, str]],
+) -> tuple[SourceBranch | None, SourceBranch | None]:
+    matches = [
+        branch for branch in branches
+        if _budget_projection_matches(branch, goal, digests.get(branch.id, {}))
+    ]
+    if not matches or goal.budget_overrun is None:
+        return (matches[0] if matches else None), None
+    evidence = [(branch, _budget_overrun(branch, goal.budget_overrun)) for branch in matches]
+    branch, overrun = max(evidence, key=lambda item: (
+        item[0].status == "completed", item[1]["completion"] == "complete",
+        item[1]["checked_count"],
+    ))
+    _include_budget_overrun(branch, overrun)
+    return (branch, None) if overrun["completion"] == "complete" else (None, branch)
 
 
 def _goal_branches(
@@ -310,6 +417,7 @@ def _goal_branches(
     clarification_branch = None
     next_id = ledger.read_branch_count + 1
     for goal in goals:
+        partial_budget = None
         matching = next(
             (
                 branch for branch in remaining
@@ -319,12 +427,7 @@ def _goal_branches(
             None,
         )
         if matching is None:
-            matching = next(
-                (branch for branch in actual if _budget_projection_matches(
-                    branch, goal, payload_by_branch.get(branch.id, {}),
-                )),
-                None,
-            )
+            matching, partial_budget = _budget_goal_branch(goal, actual, payload_by_branch)
         if (
             matching is None and goal.capability_id is None and len(goals) == 1
             and len(remaining) == 1 and not plan.overflow
@@ -333,7 +436,10 @@ def _goal_branches(
             matching = remaining[0]
         needs_input = isinstance(terminal, Clarify) and terminal.part == goal.part
         if matching is None:
-            attempt = next((
+            if partial_budget is not None and partial_budget in remaining:
+                remaining.remove(partial_budget)
+                ordered.append(partial_budget)
+            attempt = partial_budget or next((
                 branch for branch in actual if _budget_projection_matches(
                     branch, goal, payload_by_branch.get(branch.id, {}), attempted=True,
                 )
@@ -343,6 +449,7 @@ def _goal_branches(
             matching = _target_branch(
                 goal, f"b{next_id}", source_by_capability,
                 needs_input=needs_input, attempted=attempt,
+                budget_incomplete=partial_budget is not None,
             )
             next_id += 1
         elif matching in remaining:

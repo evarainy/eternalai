@@ -28,6 +28,7 @@ U8_BUDGET_VIEW_FIELDS = {
     "rows": "items",
     "total": "total_row",
 }
+BudgetOverrunScope = Literal["visible_account_set", "page"]
 
 SourceRetention = Literal["normal", "temporary"]
 SourceBranchStatus = Literal[
@@ -90,6 +91,9 @@ class SourceContinuation(BaseModel):
     arguments: dict[str, Any] = Field(repr=False)
     binding_version: str | None = Field(default=None, repr=False)
     fingerprint: str | None = Field(default=None, repr=False)
+    budget_overrun: BudgetOverrunScope | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class SourceContinuationPort(Protocol):
@@ -386,6 +390,15 @@ class MultiSourceResult(BaseModel):
     )
 
 
+def source_branch_text(branch: SourceBranch) -> str:
+    line = f"{branch.target}：{branch.summary}"
+    timestamp = branch.observed_at or branch.read_at
+    if timestamp is not None:
+        label = "数据时点" if branch.observed_at is not None else "读取时间"
+        return f"{line}（{label} {timestamp}）"
+    return line
+
+
 def history_projection(
     message: str,
     result: ResponseEnvelope,
@@ -425,7 +438,7 @@ def history_projection(
             if branch.retention == "normal"
         ]
         if branches:
-            summary = "\n".join([summary, *(branch.summary for branch in branches)])
+            summary = "\n".join([summary, *(source_branch_text(branch) for branch in branches)])
         data = projected.model_copy(
             update={
                 "branches": branches,

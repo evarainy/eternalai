@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Any
 
-from app.chat_sources import ZHYW_METRIC_LABELS
+from app.chat_sources import ZHYW_METRIC_LABELS, BudgetOverrunScope
 from app.infra.orchestration.agentscope_runtime.catalog import CatalogTool
 from app.knowledge.capability_selection import canonical_json
 
@@ -116,7 +116,7 @@ class ReadTarget:
     position: int = 0
     capability_id: str | None = None
     filters: tuple[tuple[str, str], ...] = field(default=(), repr=False)
-    full_budget_rows: bool = False
+    budget_overrun: BudgetOverrunScope | None = None
     ambiguous_scope: bool = False
 
     def matches(self, capability_id: str, digests: Mapping[str, str]) -> bool:
@@ -137,6 +137,7 @@ def _budget_targets(parts: tuple[str, ...]) -> dict[int, tuple[ReadTarget, ...]]
         years = set(_FISCAL_YEAR.findall(phrase)) or inherited_years
         year = next(iter(years)) if len(years) == 1 else None
         page = _BUDGET_PAGE.search(phrase)
+        overrun = _overrun_detail(phrase)
         goals = []
         for view, position in sorted(mentions.items(), key=lambda item: item[1]):
             arguments: dict[str, str | int] = {"view": view}
@@ -146,7 +147,8 @@ def _budget_targets(parts: tuple[str, ...]) -> dict[int, tuple[ReadTarget, ...]]
                 arguments["page"] = int(page[1])
             goals.append(ReadTarget(
                 part, position, _U8_BUDGET, tuple(sorted(read_argument_digests(arguments).items())),
-                full_budget_rows=view == "rows" and _overrun_detail(phrase) and page is None,
+                budget_overrun=("visible_account_set" if page is None else "page")
+                if view == "rows" and overrun else None,
                 ambiguous_scope=len(years) > 1,
             ))
         targets[part] = tuple(goals)
@@ -211,6 +213,13 @@ class ReadTargetPlan:
             for part, phrase in enumerate(self.parts, 1)
             for target in self._targets_for_part(part, phrase)
         )
+
+    def budget_overrun_for(self, arguments: Mapping[str, Any]) -> BudgetOverrunScope | None:
+        digests = read_argument_digests({**arguments, "view": "rows"})
+        return next((
+            target.budget_overrun for target in self.ordered()
+            if target.budget_overrun and target.matches(_U8_BUDGET, digests)
+        ), None)
 
     def _targets_for_part(self, part: int, phrase: str) -> tuple[ReadTarget, ...]:
         declared = self.bindings.get(part, ())

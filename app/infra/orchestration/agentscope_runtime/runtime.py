@@ -47,6 +47,7 @@ from app.chat_sources import (
     MultiSourceResult,
     chat_read_request,
     mcp_paging_service,
+    source_branch_text,
     source_retention,
 )
 from app.contracts.sdui.models import UserAction
@@ -121,7 +122,11 @@ from app.infra.orchestration.agentscope_runtime.proposal import (
     ProposalCoordinator,
     start_abandon,
 )
-from app.infra.orchestration.agentscope_runtime.read_goals import ReadTargetPlan
+from app.infra.orchestration.agentscope_runtime.read_goals import (
+    ReadTarget,
+    ReadTargetPlan,
+    read_argument_digests,
+)
 from app.infra.orchestration.agentscope_runtime.session import (
     SessionCoordinator,
     SessionKey,
@@ -1134,6 +1139,18 @@ class AgentScopeRuntime:
         source = definition.source if definition is not None else "business_platform"
         ledger.read_sources = {tool.name: source}
         ledger.admit_branch("continuation")
+        if capability_id == "u8.get_budget" and continuation.budget_overrun is not None:
+            ledger.read_targets = ReadTargetPlan(("",), {tool.name: tool}, bindings={1: (
+                ReadTarget(
+                    1, capability_id=capability_id, budget_overrun=continuation.budget_overrun,
+                    filters=tuple(read_argument_digests({
+                        **continuation.arguments, "view": "rows",
+                    }).items()),
+                ),
+            )})
+            ledger.read_argument_digests["continuation"] = read_argument_digests(
+                continuation.arguments,
+            )
         ledger.turn_task_claimed = True
         ledger.selected_sources[source] = None
         request.temporary = source_retention(capability_id) == "temporary"
@@ -1868,14 +1885,7 @@ class AgentScopeRuntime:
 
     @staticmethod
     def _source_text(sources: MultiSourceResult) -> str:
-        lines = []
-        for branch in sources.branches:
-            line = f"{branch.target}：{branch.summary}"
-            timestamp = branch.observed_at or branch.read_at
-            if timestamp is not None:
-                label = "数据时点" if branch.observed_at is not None else "读取时间"
-                line += f"（{label} {timestamp}）"
-            lines.append(line)
+        lines = [source_branch_text(branch) for branch in sources.branches]
         if sources.clarification is not None:
             lines.append(sources.clarification.question)
         return "\n".join(lines)
