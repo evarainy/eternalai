@@ -123,12 +123,8 @@ const usePendingForms = create<{ forms: Record<string, unknown> }>(() => ({ form
 interface PendingMemoryDraft {
   readonly scope: string;
   readonly generation: number;
-  readonly path: string;
   readonly sessionId: string | null;
-  readonly pageContext: PageContextDeclaration | null;
-  readonly mode: AIDockMode;
-  readonly lastOpenMode: OpenDockMode;
-  readonly sessionContextMode: 'general' | 'page';
+  readonly pageContextKey: string | null;
   readonly draft: string;
   readonly skillSelection: SkillSelection | null;
 }
@@ -474,12 +470,8 @@ function captureForReauth(
     pendingMemoryDraft = {
       scope: knownScope.scope,
       generation: previous.generation,
-      path: returnPath,
       sessionId: dock.sessionId,
-      pageContext: activePageContext,
-      mode: dock.mode,
-      lastOpenMode: dock.lastOpenMode,
-      sessionContextMode: dock.sessionContextMode,
+      pageContextKey: pageContextFingerprint(activePageContext),
       draft: dock.draft,
       skillSelection: readActiveSkillSelection(dock.draft),
     };
@@ -543,11 +535,11 @@ export function discardReauthSnapshot(reason: 'logged_out' | 'principal_changed'
 }
 
 export function hasReauthSnapshot(): boolean {
-  return readStored() !== null || pendingMemoryDraft !== null;
+  return readStored() !== null;
 }
 
 export function peekReauthPath(): string | undefined {
-  return readStored()?.path ?? pendingMemoryDraft?.path;
+  return readStored()?.path;
 }
 
 export function reauthLoginNotice(): string | null {
@@ -796,13 +788,10 @@ function consumeSnapshot(scope: string | null, generation: number): void {
   attachmentReverifyController = null;
   const previousScope = knownScope;
   knownScope = scope === null ? null : { generation, scope };
-  const snapshotMatched = snapshot !== null && scope !== null && snapshot.scope === scope;
-  const memoryOnlyMatched = snapshot === null && memoryDraft !== null && scope !== null
-    && memoryDraft.scope === scope;
   // Generations restart on a full reload, so only the account scope decides here.
-  if (!snapshotMatched && !memoryOnlyMatched) {
+  if (snapshot === null || scope === null || snapshot.scope !== scope) {
     const pending = usePendingSkillSelection.getState().pending;
-    const sameActiveSession = snapshot === null && memoryDraft === null && scope !== null && pending !== null
+    const sameActiveSession = snapshot === null && scope !== null && pending !== null
       && pending.scope === scope && pending.generation === generation
       && (previousScope === null || previousScope.generation !== generation || previousScope.scope === scope);
     if (!sameActiveSession) usePendingSkillSelection.setState({ pending: null });
@@ -811,51 +800,6 @@ function consumeSnapshot(scope: string | null, generation: number): void {
   const current = useAIDockStore.getState();
   const previousGeneration = current.conversationGeneration;
   const draftWasEmpty = current.draft.length === 0;
-
-  if (!snapshotMatched) {
-    // Fallback when sessionStorage was unavailable during a same-tab SPA 401: restore memory draft only.
-    if (
-      memoryDraft !== null &&
-      memoryDraft.draft.trim().length > 0 &&
-      !containsCredentialOrIdPattern(memoryDraft.draft) &&
-      (current.sessionId === null || current.sessionId === memoryDraft.sessionId)
-    ) {
-      current.restoreSession({
-        draft: memoryDraft.draft,
-        draftVerified: false,
-        pendingDeskContext: null,
-        sessionId: memoryDraft.sessionId,
-        sessionContextMode: memoryDraft.sessionContextMode === 'general' ? 'general' : 'page',
-        transcript: [],
-        confirmationResults: {},
-        pageContext: parsedPageContext(memoryDraft.pageContext),
-        collection: null,
-        collectionLost: false,
-        draftAttachments: [],
-        savedConversation: null,
-      });
-      const restored = useAIDockStore.getState();
-      const sessionRestored = restored.conversationGeneration !== previousGeneration
-        && restored.sessionId === memoryDraft.sessionId;
-      const selection = sessionRestored && draftWasEmpty && restored.draft === memoryDraft.draft
-        ? storedSkillSelection(memoryDraft.skillSelection, memoryDraft.draft)
-        : null;
-      usePendingSkillSelection.setState({
-        pending: selection === null ? null : {
-          scope: scope!, generation, conversationGeneration: restored.conversationGeneration,
-          sessionId: restored.sessionId, draft: memoryDraft.draft, selection,
-        },
-      });
-      useAIDockStore.setState({
-        ...(current.mode === 'closed' && memoryDraft.mode !== 'closed' ? {
-          mode: memoryDraft.mode === 'pinned' ? 'pinned' : 'drawer',
-          lastOpenMode: memoryDraft.lastOpenMode === 'pinned' ? 'pinned' : 'drawer',
-        } : {}),
-      });
-    }
-    return;
-  }
-
   const collection = storedCollection(snapshot.dock.collection);
   const snapshotHasBlockingTemporary = hasActiveBlockingTemporaryState({
     imSource: null,
@@ -883,9 +827,7 @@ function consumeSnapshot(scope: string | null, generation: number): void {
     memoryDraft.scope === scope &&
     memoryDraft.generation === snapshot.generation &&
     memoryDraft.sessionId === snapshot.dock.sessionId &&
-    pageContextFingerprint(snapshotPageContext) === pageContextFingerprint(memoryDraft.pageContext) &&
-    memoryDraft.draft.trim().length > 0 &&
-    !containsCredentialOrIdPattern(memoryDraft.draft) &&
+    memoryDraft.pageContextKey === pageContextFingerprint(snapshotPageContext) &&
     (current.sessionId === null || current.sessionId === memoryDraft.sessionId)
       ? memoryDraft
       : null;

@@ -1,6 +1,5 @@
-import { useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { QueryClient, UseQueryResult } from '@tanstack/react-query';
+import type { UseQueryOptions, UseQueryResult } from '@tanstack/react-query';
 import {
   getDeskMenjinGates,
   getDeskMenjinInPrison,
@@ -41,85 +40,26 @@ export * from '../../shared/work/workSummaries';
 
 const STALE_TIME_MS = 60_000;
 const BOUNDARY_GRACE_MS = 1_000;
-const MAX_TIMER_CHUNK_MS = 3_600_000;
-const SAME_BOUNDARY_BACKOFF_MS = 5_000;
-const MAX_SAME_BOUNDARY_RETRIES = 2;
 
-interface SummaryBoundaryWatcher {
-  refs: number;
-  boundaryMs: number | null;
-  serverOffsetMs: number;
-  lastTriggeredBoundaryMs: number | null;
-  lastTriggerLocalMs: number;
-  sameBoundaryRetries: number;
-  timer: number | null;
-  onVisibilityOrFocus: () => void;
-}
-
-const summaryWatchersByClient = new WeakMap<QueryClient, Map<string, SummaryBoundaryWatcher>>();
-const summaryReceivedAtBySnapshot = new WeakMap<DeskWorkSummaryData, number>();
-
-function getClientSummaryWatchers(queryClient: QueryClient): Map<string, SummaryBoundaryWatcher> {
-  let map = summaryWatchersByClient.get(queryClient);
-  if (map === undefined) {
-    map = new Map<string, SummaryBoundaryWatcher>();
-    summaryWatchersByClient.set(queryClient, map);
-  }
-  return map;
-}
-
-function clearWatcherTimer(watcher: SummaryBoundaryWatcher): void {
-  if (watcher.timer !== null) {
-    window.clearTimeout(watcher.timer);
-    watcher.timer = null;
-  }
-}
-
-function scheduleWatcherCheck(
-  queryClient: QueryClient,
-  generation: number,
+/**
+ * 距离当前快照下一次服务端到期/Asia/Shanghai 跨日边界的毫秒数（以服务端 `read_at` 与
+ * TanStack Query 记录的 `dataUpdatedAt` 对齐，客户端时钟不自行修改展示数字）。
+ */
+function workSummaryBoundaryRemainingMs(
   view: DeskWorkSummaryViewKind,
-  watcher: SummaryBoundaryWatcher,
-): void {
-  clearWatcherTimer(watcher);
-  if (watcher.refs <= 0 || watcher.boundaryMs === null) return;
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-
-  const auth = useAuthStore.getState();
-  if (auth.status !== 'authenticated' || auth.generation !== generation) return;
-
-  const nowLocalMs = Date.now();
-  const estimatedServerNowMs = nowLocalMs + watcher.serverOffsetMs;
-  const remainingMs = watcher.boundaryMs - estimatedServerNowMs + BOUNDARY_GRACE_MS;
-
-  if (remainingMs > 0) {
-    watcher.timer = window.setTimeout(() => {
-      watcher.timer = null;
-      scheduleWatcherCheck(queryClient, generation, view, watcher);
-    }, Math.min(remainingMs, MAX_TIMER_CHUNK_MS));
-    return;
+  data: DeskWorkSummaryData | undefined,
+  dataUpdatedAt: number,
+): number | null {
+  if (data === undefined || dataUpdatedAt <= 0) return null;
+  const boundaryMs = nextDeskWorkSummaryBoundaryMs(view, data);
+  if (boundaryMs === null) return null;
+  const readAtMs = data.readAt === null ? Number.NaN : parseShanghaiTimestampMs(data.readAt);
+  if (Number.isFinite(readAtMs)) {
+    const serverDelayMs = boundaryMs - readAtMs + BOUNDARY_GRACE_MS;
+    if (serverDelayMs <= 0) return null;
+    return serverDelayMs - (Date.now() - dataUpdatedAt);
   }
-
-  if (watcher.lastTriggeredBoundaryMs === watcher.boundaryMs) {
-    if (watcher.sameBoundaryRetries >= MAX_SAME_BOUNDARY_RETRIES) return;
-    const elapsedSinceLast = nowLocalMs - watcher.lastTriggerLocalMs;
-    if (elapsedSinceLast < SAME_BOUNDARY_BACKOFF_MS) {
-      watcher.timer = window.setTimeout(() => {
-        watcher.timer = null;
-        scheduleWatcherCheck(queryClient, generation, view, watcher);
-      }, SAME_BOUNDARY_BACKOFF_MS - elapsedSinceLast);
-      return;
-    }
-    watcher.sameBoundaryRetries += 1;
-  } else {
-    watcher.lastTriggeredBoundaryMs = watcher.boundaryMs;
-    watcher.sameBoundaryRetries = 1;
-  }
-  watcher.lastTriggerLocalMs = nowLocalMs;
-
-  const queryKey = ['desk', generation, 'work-summary', view] as const;
-  if (queryClient.isFetching({ queryKey, exact: true }) > 0) return;
-  void queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'active' });
+  return boundaryMs - Date.now() + BOUNDARY_GRACE_MS;
 }
 
 export interface OldNotificationItem {
@@ -145,7 +85,8 @@ export function useDeskQuery<T>(
   options?: {
     enabled?: boolean;
     retry?: boolean | number;
-    refetchOnWindowFocus?: boolean;
+    refetchOnWindowFocus?: UseQueryOptions<T>['refetchOnWindowFocus'];
+    refetchInterval?: UseQueryOptions<T>['refetchInterval'];
     refetchOnMount?: 'always';
   },
 ) {
@@ -162,14 +103,18 @@ export function useDeskQuery<T>(
     ...(options?.refetchOnWindowFocus !== undefined
       ? { refetchOnWindowFocus: options.refetchOnWindowFocus }
       : {}),
+    ...(options?.refetchInterval !== undefined
+      ? { refetchInterval: options.refetchInterval }
+      : {}),
     ...(options?.refetchOnMount === undefined ? {} : { refetchOnMount: options.refetchOnMount }),
   });
 }
 
 /**
  * 首页与普通 Chat 共享的确定性工作台统计（Asia/Shanghai 业务日口径，按登录代次隔离）。
- * 同 view 的卡片与顶部统计共享同一条 React Query 缓存；页面持续停留越过已知截止点或
- * Asia/Shanghai 跨日时，由共享调度器触发单次服务端重取，令所有卡片与顶部从同一新快照更新。
+ * 同 view 的卡片与顶部统计共享同一条 React Query 缓存；活动页越过已知截止点或
+ * Asia/Shanghai 跨日时由原生 `refetchInterval` 触发单次共享重取，回到可见页由
+ * `refetchOnWindowFocus` 刷新。
  */
 export function useDeskWorkSummary(
   view: 'list_assigned',
@@ -189,9 +134,7 @@ export function useDeskWorkSummary(
 ): UseQueryResult<DeskWorkSummaryData> {
   const queryClient = useQueryClient();
   const generation = useAuthStore((state) => state.generation);
-  const unconfirmed = useIdentityUnconfirmed();
-  const active = enabled && !unconfirmed;
-  const query = useDeskQuery<DeskWorkSummaryData>(
+  return useDeskQuery<DeskWorkSummaryData>(
     ['work-summary', view] as const,
     async ({ signal }) => {
       const requestGeneration = generation;
@@ -214,91 +157,30 @@ export function useDeskWorkSummary(
       if (existing !== undefined && isDeskSummaryOlderThan(parsed, existing)) {
         return existing;
       }
-      const preservedReceivedAt =
-        existing !== undefined && existing.readAt !== null && parsed.readAt === existing.readAt
-          ? summaryReceivedAtBySnapshot.get(existing)
-          : undefined;
-      summaryReceivedAtBySnapshot.set(parsed, preservedReceivedAt ?? Date.now());
       return parsed;
     },
-    { enabled, retry: false },
+    {
+      enabled,
+      retry: false,
+      refetchInterval: (query) => {
+        if (query.state.status === 'error') return false;
+        const remaining = workSummaryBoundaryRemainingMs(
+          view,
+          query.state.data,
+          query.state.dataUpdatedAt,
+        );
+        return remaining !== null && remaining > 0 ? remaining : false;
+      },
+      refetchOnWindowFocus: (query) => {
+        const remaining = workSummaryBoundaryRemainingMs(
+          view,
+          query.state.data,
+          query.state.dataUpdatedAt,
+        );
+        return remaining !== null && remaining <= 0 ? 'always' : true;
+      },
+    },
   );
-
-  const summary = query.data;
-  const isError = query.isError;
-  const dataUpdatedAt = query.dataUpdatedAt;
-  const boundaryMs = summary === undefined ? null : nextDeskWorkSummaryBoundaryMs(view, summary);
-  const readAtMs = summary !== undefined && summary.readAt !== null
-    ? parseShanghaiTimestampMs(summary.readAt)
-    : Number.NaN;
-  const receivedAtMs = summary !== undefined ? summaryReceivedAtBySnapshot.get(summary) : undefined;
-  const serverOffsetMs = Number.isFinite(readAtMs) && receivedAtMs !== undefined
-    ? readAtMs - receivedAtMs
-    : 0;
-
-  useEffect(() => {
-    if (!active) return undefined;
-    const watchers = getClientSummaryWatchers(queryClient);
-    const key = `${generation}:${view}`;
-    let watcher = watchers.get(key);
-    if (watcher === undefined) {
-      const created: SummaryBoundaryWatcher = {
-        refs: 0,
-        boundaryMs: null,
-        serverOffsetMs: 0,
-        lastTriggeredBoundaryMs: null,
-        lastTriggerLocalMs: 0,
-        sameBoundaryRetries: 0,
-        timer: null,
-        onVisibilityOrFocus: () => {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-          scheduleWatcherCheck(queryClient, generation, view, created);
-        },
-      };
-      watchers.set(key, created);
-      watcher = created;
-      if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', created.onVisibilityOrFocus);
-      }
-      window.addEventListener('focus', created.onVisibilityOrFocus);
-    }
-    watcher.refs += 1;
-
-    return () => {
-      const current = watchers.get(key);
-      if (current === undefined) return;
-      current.refs -= 1;
-      if (current.refs <= 0) {
-        clearWatcherTimer(current);
-        if (typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', current.onVisibilityOrFocus);
-        }
-        window.removeEventListener('focus', current.onVisibilityOrFocus);
-        watchers.delete(key);
-      }
-    };
-  }, [active, generation, queryClient, view]);
-
-  useEffect(() => {
-    if (!active) return;
-    const watcher = getClientSummaryWatchers(queryClient).get(`${generation}:${view}`);
-    if (watcher === undefined) return;
-    if (isError || summary === undefined || boundaryMs === null) {
-      watcher.boundaryMs = null;
-      clearWatcherTimer(watcher);
-      return;
-    }
-    if (watcher.boundaryMs !== boundaryMs) {
-      watcher.boundaryMs = boundaryMs;
-      if (watcher.lastTriggeredBoundaryMs !== boundaryMs) {
-        watcher.sameBoundaryRetries = 0;
-      }
-    }
-    watcher.serverOffsetMs = serverOffsetMs;
-    scheduleWatcherCheck(queryClient, generation, view, watcher);
-  }, [active, boundaryMs, dataUpdatedAt, generation, isError, queryClient, serverOffsetMs, summary, view]);
-
-  return query;
 }
 
 /** OA 待阅公文（按页只读）。 */
