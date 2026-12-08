@@ -15,6 +15,7 @@ from app.chat_sources import (
     SourceAction,
     SourceCoverage,
     SourceReadView,
+    gate_name_key,
 )
 from app.ports.adapter import AdapterResult
 from app.ports.auth import Principal
@@ -509,6 +510,12 @@ class DeskChatReadAdapter:
         if self._menjin is None:
             return "not_configured", None
         gate_id, gate_name = arguments.get("gate_id"), arguments.get("gate_name")
+        all_gates = arguments.get("all_gates") is True
+        named_gate = gate_id is not None or gate_name is not None
+        if operation != "list_gates" and all_gates == named_gate:
+            return "needs_binding_scope", SourceReadView(
+                summary="请指定一个可见门岗，或明确要求全部门岗合计。",
+            )
         if operation == "list_gates" or gate_id is not None or gate_name is not None:
             gates = await self._menjin.list_gates(principal)
             if gates.status != "ok":
@@ -526,7 +533,7 @@ class DeskChatReadAdapter:
                 if (gate_id is None or item.id == gate_id)
                 and (
                     gate_name is None
-                    or item.name.strip().casefold() == gate_name.strip().casefold()
+                    or gate_name_key(item.name) == gate_name_key(gate_name)
                 )
             ]
             if len(matches) != 1:
@@ -547,38 +554,62 @@ class DeskChatReadAdapter:
                 )
             gate_id, gate_name = matches[0].id, matches[0].name
         gate_scope = gate_name or "当前账号可见的全部门岗"
-        scope = {"kind": "approved_pilot", "gate_id": gate_id, "gate_name": gate_name}
+        scope = {
+            "kind": "approved_pilot", "gate_id": gate_id, "gate_name": gate_name,
+            "all_gates": all_gates,
+        }
         if operation == "get_stats":
-            period = cast(MenjinPeriod, arguments.get("period", "today"))
+            period = cast(MenjinPeriod | None, arguments.get("period"))
+            if period is None:
+                return "needs_binding_scope", SourceReadView(summary="请指定今日或本月。")
             stats = await self._menjin.get_stats(principal, period=period, gate_id=gate_id)
             if stats.status != "ok":
                 return stats.status, None
+            if stats.gate_id != gate_id or stats.period != period:
+                return "protocol_error", SourceReadView(summary="来源返回的门岗或期间不一致。")
+            aggregate_scope = f"{gate_scope}所属管控区" if gate_id is not None else gate_scope
             return "ok", SourceReadView(
                 summary=(
-                    f"{gate_scope}{'今日' if period == 'today' else '本月'}"
-                    f"人员进 {stats.person_in_total} 人次、出 {stats.person_out_total} 人次"
+                    f"{aggregate_scope}{'今日' if period == 'today' else '本月'}"
+                    f"人员进 {stats.person_in_total} 人次、出 {stats.person_out_total} 人次，"
+                    f"车辆进 {stats.vehicle_in_total} 辆次、出 {stats.vehicle_out_total} 辆次，"
+                    f"物品进 {stats.item_in_total} 次、出 {stats.item_out_total} 次"
                 ),
                 data=stats.model_dump(exclude={"status", "message", "synced_at", "gate_id"}),
-                scope={**scope, "period": period, "person_flow_unit": "人次"},
+                scope={
+                    **scope, "period": period, "person_flow_unit": "人次",
+                    "aggregation": "gate_control_area" if gate_id is not None else "visible_gates",
+                },
                 observed_at=stats.synced_at,
             )
         if operation == "get_in_prison":
             current = await self._menjin.get_in_prison(principal, gate_id=gate_id)
             if current.status != "ok":
                 return current.status, None
+            if current.gate_id != gate_id:
+                return "protocol_error", SourceReadView(summary="来源返回的门岗范围不一致。")
+            aggregate_scope = f"{gate_scope}所属管控区" if gate_id is not None else gate_scope
             return "ok", SourceReadView(
                 summary=(
-                    f"{gate_scope}当前在内外来人员 {current.external_person_total} 人，"
-                    f"外部车辆 {current.external_vehicle_total} 辆"
+                    f"{aggregate_scope}当前在内外来人员 {current.external_person_total} 人，"
+                    f"外部车辆 {current.external_vehicle_total} 辆，"
+                    f"内部人员 {current.internal_person_total} 人、"
+                    f"内部车辆 {current.internal_vehicle_total} 辆"
                 ),
                 data=current.model_dump(exclude={"status", "message", "synced_at", "gate_id"}),
-                scope=scope,
+                scope={
+                    **scope,
+                    "aggregation": "gate_control_area" if gate_id is not None else "visible_gates",
+                },
                 observed_at=current.synced_at,
             )
-        search_range = cast(MenjinSearchRange, arguments.get("range", "today"))
+        search_range = cast(MenjinSearchRange | None, arguments.get("range"))
+        if search_range is None:
+            return "needs_binding_scope", SourceReadView(summary="请指定今日、近七天或本月。")
+        requested_name = arguments["name"].strip()
         access = await self._menjin.search_access(
             principal,
-            name=arguments["name"].strip(),
+            name=requested_name,
             gate_id=gate_id,
             search_range=search_range,
             page=arguments.get("page", 1),
@@ -586,6 +617,19 @@ class DeskChatReadAdapter:
         )
         if access.status != "ok":
             return access.status, None
+        if access.page != arguments.get("page", 1):
+            return "protocol_error", SourceReadView(summary="来源返回的进出记录页码不一致。")
+        if any(
+            item.name.strip().casefold() != requested_name.casefold()
+            or gate_name is not None and not any(
+                value is not None and gate_name_key(value) == gate_name_key(gate_name)
+                for value in (item.in_gate, item.out_gate)
+            )
+            for item in access.items
+        ):
+            return "protocol_error", SourceReadView(
+                summary="来源记录的人员名称或进出门岗与所问范围不符。",
+            )
         items = [
             item.model_dump(
                 include={
@@ -613,8 +657,9 @@ class DeskChatReadAdapter:
             raw_count=access.raw_count,
             distinct_count=len(items),
         )
+        period_name = {"today": "今日", "7d": "近七天", "month": "本月"}[search_range]
         return "ok", _page_view(
-            f"{gate_scope}人员进出记录",
+            f"{gate_scope}{period_name}人员进出记录",
             items,
             coverage,
             observed_at=access.synced_at,

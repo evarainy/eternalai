@@ -137,6 +137,7 @@ class PostgreSQLPersonalAgentStore:
 
     async def chat_materials(
         self, principal: Principal, agent_id: UUID | None, *, with_body: bool,
+        label: str | None = None, version: int | None = None, expired: bool = False,
     ) -> list[ChatMaterialGrant]:
         """Existing grants, current IM binding versions, no Inbox or sender identity."""
 
@@ -145,6 +146,15 @@ class PostgreSQLPersonalAgentStore:
             return []
         body = "m.body" if with_body else "NULL AS body"
         agent_filter = " AND a.agent_id=:agent" if agent_id is not None else ""
+        title_filter = (
+            " AND (lower(btrim(a.display_name))=lower(:label) "
+            "OR lower(btrim(m.title))=lower(:label))" if label is not None else ""
+        )
+        version_filter = " AND m.version=:version" if version is not None else ""
+        expiration = (
+            " AND LEAST(g.expires_at,m.expires_at)<=clock_timestamp()" if expired else
+            " AND LEAST(g.expires_at,m.expires_at)>clock_timestamp()"
+        )
         async with self._session() as session:
             rows = (await session.execute(text(
                 "SELECT a.*, g.grant_id, g.grantee_binding_id, g.grantee_binding_version, "
@@ -159,10 +169,11 @@ class PostgreSQLPersonalAgentStore:
                 "AND b.status='active' AND b.ai_user_id=:user AND b.directory_user_id=:directory "
                 "AND b.provider=a.provider AND b.im_instance_id=a.im_instance_id "
                 "AND b.realm_id=a.realm_id AND g.revoked_at IS NULL AND m.withdrawn_at IS NULL "
-                "AND g.expires_at>clock_timestamp() AND m.expires_at>clock_timestamp()"
-                + agent_filter + " ORDER BY a.display_name, a.agent_id, m.version DESC LIMIT 31"
+                + expiration + agent_filter + title_filter + version_filter
+                + " ORDER BY a.display_name, a.agent_id, m.version DESC LIMIT 31"
             ), {"tenant": org.tenant_id, "user": principal.ai_user_id,
-                "directory": org.directory_user_id, "agent": agent_id})).mappings().all()
+                "directory": org.directory_user_id, "agent": agent_id,
+                "label": label, "version": version})).mappings().all()
             permitted = []
             for row in rows:
                 agent = _agent(row)

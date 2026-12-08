@@ -1804,14 +1804,34 @@ def build_production_components(
     personal_store = PostgreSQLPersonalAgentStore(session_factory)
 
     async def read_personal_material(
-        principal: Principal, agent_id: UUID | None, question: str | None,
+        principal: Principal, agent_id: UUID | None, question: str | None, label: str | None,
     ) -> SourceReadView:
-        wants_answer = agent_id is not None and question is not None
-        rows = await personal_store.chat_materials(principal, agent_id, with_body=wants_answer)
-        if agent_id is not None and not rows:
+        selected = agent_id is not None or label is not None
+        wants_answer = selected and question is not None
+        if question is not None and not selected:
+            raise SourceReadUnavailable(
+                "needs_binding_scope", code="personal_agent_material_required",
+                summary="请用完整资料标题或本人的助手显示名来指定资料。",
+            )
+        rows = await personal_store.chat_materials(
+            principal, agent_id, with_body=False, label=label,
+        )
+        if selected and not rows:
+            if await personal_store.chat_materials(
+                principal, agent_id, with_body=False, label=label, expired=True,
+            ):
+                raise SourceReadUnavailable(
+                    "permission_denied", code="personal_agent_grant_expired",
+                    summary="本人的这项资料授权已过期，请从原入口重新取得授权。",
+                )
             raise SourceReadUnavailable(
                 "permission_denied", code="personal_agent_grant_unavailable",
                 summary="当前登录没有有效的该资料授权。授权过期、撤回或换绑后需重新取得授权。",
+            )
+        if selected and len(rows) > 1:
+            raise SourceReadUnavailable(
+                "needs_binding_scope", code="personal_agent_material_ambiguous",
+                summary="有多项本人的资料授权符合条件，请用完整且唯一的资料标题。",
             )
         data: dict[str, Any] = {
             "items": [
@@ -1836,8 +1856,22 @@ def build_production_components(
             )
             from app.ports.personal_agent_runtime import PersonalAgentRuntimeError
 
-            material = rows[0]
-            assert question is not None and material.body is not None
+            selected_material = rows[0]
+            current_rows = await personal_store.chat_materials(
+                principal, selected_material.agent_id, label=label,
+                version=selected_material.version, with_body=True,
+            )
+            material = next((item for item in current_rows if (
+                item.grant_id, item.version, item.digest
+            ) == (
+                selected_material.grant_id, selected_material.version, selected_material.digest
+            )), None)
+            if material is None or material.body is None:
+                raise SourceReadUnavailable(
+                    "permission_denied", code="personal_agent_grant_changed",
+                    summary="查询期间资料授权已失效。",
+                )
+            assert question is not None
             try:
                 answer = await AgentScopePersonalAgentRuntime(chat_model_factory).answer_material(
                     question, material.body, deadline=asyncio.get_running_loop().time() + 40,
@@ -1846,7 +1880,10 @@ def build_production_components(
                 raise SourceReadUnavailable(
                     "upstream_error", code=error.code, summary="未能取得资料代答。",
                 ) from None
-            current = await personal_store.chat_materials(principal, agent_id, with_body=False)
+            current = await personal_store.chat_materials(
+                principal, material.agent_id, label=label,
+                version=material.version, with_body=False,
+            )
             if not any(
                 (item.grant_id, item.version, item.digest)
                 == (material.grant_id, material.version, material.digest) for item in current

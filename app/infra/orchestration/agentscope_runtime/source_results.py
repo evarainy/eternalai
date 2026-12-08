@@ -176,7 +176,10 @@ def _branch(
             error = "source_target_not_answered"
     elif item.execution.status == "timeout":
         status = "timeout"
-    elif error in _BLOCKED or item.execution.status in {"binding_required", "denied"}:
+    elif (
+        error in _BLOCKED or item.execution.error_code in _BLOCKED
+        or item.execution.status in {"binding_required", "denied"}
+    ):
         status = "blocked"
     return SourceBranch(
         id=branch_id,
@@ -440,6 +443,16 @@ def _goal_branches(
         goal for goal in plan.ordered()
         if control_id is None or goal.capability_id != control_id
     ]
+    for branch in actual:
+        scopes = [goal.menjin for goal in goals if goal.capability_id == branch.capability_id
+                  and goal.menjin is not None]
+        if scopes and branch.status == "completed" and not any(
+            scope.agrees(branch.scope, branch.data or {}) for scope in scopes
+        ):
+            branch.status = "failed"
+            branch.error_code = "adapter_payload_invalid"
+            branch.summary = "来源返回范围与原问不一致，未采用该结果"
+            branch.data, branch.scope, branch.coverage, branch.actions = None, {}, None, []
     if plan.overflow:
         goals.append(ReadTarget(len(plan.parts) + 1))
     clarification_branch = None
@@ -448,6 +461,17 @@ def _goal_branches(
         partial_budget = None
         if goal.oa_pending_fact is not None:
             matching = _oa_pending_branch(goal, actual, payload_by_branch)
+        elif goal.menjin is not None:
+            matching = next((
+                branch for branch in actual
+                if branch.capability_id == goal.capability_id and branch.status == "completed"
+                and goal.menjin.agrees(branch.scope, branch.data or {})
+            ), None)
+            if matching is None:
+                matching = next((
+                    branch for branch in remaining
+                    if branch.capability_id == goal.capability_id and branch.status != "completed"
+                ), None)
         else:
             matching = next((
                 branch for branch in remaining
@@ -507,13 +531,17 @@ def source_projection(
     branches.extend(ledger.blocked_read_branches)
     branches.sort(key=lambda branch: int(branch.id[1:]))
     plan = ledger.read_targets
-    multi_goal = plan is not None and (len(plan.ordered()) > 1 or plan.overflow)
+    goals = plan.ordered() if plan is not None else ()
+    multi_goal = plan is not None and (len(goals) > 1 or plan.overflow)
     clarify = ledger.terminal if isinstance(ledger.terminal, Clarify) else None
-    if not branches and not (multi_goal and ledger.selected_sources):
+    scope_required = any(goal.menjin is not None for goal in goals)
+    if not branches and not (
+        scope_required or (temporary and goals) or (multi_goal and ledger.selected_sources)
+    ):
         return None
     # Preserve the old single OA binding/card contract. Do not hide an unmet
     # goal or a clarification when real results from another goal exist.
-    goal = plan.ordered()[0] if plan is not None and not multi_goal else None
+    goal = goals[0] if goals and not multi_goal else None
     if (
         len(branches) == 1 and not ledger.compound_read and not multi_goal
         and (goal is None or goal.capability_id in {None, branches[0].capability_id})

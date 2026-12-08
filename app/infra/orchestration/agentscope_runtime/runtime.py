@@ -130,6 +130,7 @@ from app.infra.orchestration.agentscope_runtime.proposal import (
 from app.infra.orchestration.agentscope_runtime.read_goals import (
     ReadTarget,
     ReadTargetPlan,
+    is_restricted_original,
     original_read_parts,
     read_argument_digests,
     requests_fixed_material,
@@ -575,6 +576,11 @@ class AgentScopeRuntime:
         context = _verified_session(principal)
         if context is None:
             return self._session_invalid(session_id)
+        request = chat_read_request.get()
+        if request is not None:
+            request.original_message = message
+            if is_restricted_original(message):
+                request.temporary = True
         source = im_source_context.get()
         if source is not None:
             from app.ports.im_context import IMContextError
@@ -1624,9 +1630,18 @@ class AgentScopeRuntime:
                 ):
                     ledger.read_sources[tool.name] = "business_platform"
         if ordinary:
+            resolved_card = (
+                request.card_context if request is not None and request.card_capabilities else None
+            )
             ledger.read_targets = ReadTargetPlan.from_message(
                 message, catalog.tools, ledger.read_sources,
+                card=resolved_card,
             )
+            if request is not None and any(
+                source_retention(target.capability_id or "") == "temporary"
+                for target in ledger.read_targets.ordered()
+            ):
+                request.temporary = True
             ledger.parallel_reads = True
             for group in catalog.groups:
                 sources = {ledger.batch_read_source(name) for name in group.tool_names}

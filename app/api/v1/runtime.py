@@ -30,6 +30,7 @@ from app.chat_sources import (
     SourceContinuationStale,
     SourceContinuationUnavailable,
     chat_read_request,
+    continuation_source,
     history_projection,
 )
 from app.contracts.sdui.models import UserAction
@@ -315,14 +316,20 @@ def _page_notice(session_id: str, *, ambiguous: bool) -> ResponseEnvelope:
     )
 
 
-def _source_references(result: ResponseEnvelope) -> tuple[str, ...]:
+def _source_paging(result: ResponseEnvelope) -> tuple[tuple[str, ...], tuple[str, ...]]:
     if result.data is None or result.data.get("kind") != "multi_source_result":
-        return ()
+        return (), ()
     projected = MultiSourceResult.model_validate(result.data)
-    return tuple(
+    references = tuple(
         action.reference for branch in projected.branches for action in branch.actions
         if action.reference is not None and action.kind in {"next_page", "u8_verify"}
     )
+    settled = tuple(dict.fromkeys(
+        source for branch in projected.branches
+        if branch.status in {"completed", "stale"} and branch.coverage is not None
+        if (source := continuation_source(branch.capability_id or "")) is not None
+    ))
+    return references, settled
 
 
 def make_router(
@@ -627,11 +634,19 @@ def make_router(
             else:
                 if (read_scope is not None and chat_continuations is not None
                         and progress_state in {None, "finished", "missing"}):
+                    references, settled = _source_paging(result)
                     await chat_continuations.publish(
-                        read_scope.login, session_id, _source_references(result),
+                        read_scope.login, session_id, references, settled_sources=settled,
+                        started_at=read_scope.started_at.timestamp(),
                     )
                 if progress is not None:
                     await progress.emit("finished", status=result.status)
+                if (
+                    read_scope is not None and read_scope.pending_skill_records
+                    and not read_scope.temporary and await read_scope.active()
+                ):
+                    for record in read_scope.pending_skill_records:
+                        await record()
             if body.source_refs:
                 assert im_context is not None
                 await im_context.revalidate(principal, session_id, tuple(body.source_refs))

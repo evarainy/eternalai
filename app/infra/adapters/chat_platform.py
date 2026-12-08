@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from app.admin.leader_roster import AdminLeaderRosterError, AdminLeaderRosterService
 from app.admin.registry import AdminRequestContext
 from app.background_jobs import BackgroundJobService
-from app.chat_sources import SourceAction, SourceCoverage, SourceReadView
+from app.chat_sources import SourceAction, SourceCoverage, SourceReadView, chat_read_request
 from app.conversation_paging import decode_history_cursor, encode_history_cursor
 from app.file_artifacts import FileArtifactService
 from app.im_deliveries import IMDeliveryService
@@ -51,6 +51,11 @@ _WORK_ACTIONS = frozenset(
         "edit_work_remark",
         "manage_work_attachment",
     }
+)
+_MATERIAL_NAME = re.compile(
+    r"(?:根据|依据|查阅|查看|阅读|引用)\s*"
+    r"(?:(?:我获准的|我有权查看的|已授权的|有权的)\s*)?"
+    r"(?:《([^》]{1,100})》|[“「]([^”」]{1,100})[”」]|([^，,。！？；:：]{1,100}?)(?:的)?资料)"
 )
 
 
@@ -127,7 +132,9 @@ class PlatformChatReads:
     fixed_document: AdditionalRead
     skills: UserSkillService | None
     deliveries: IMDeliveryService | None
-    material_answer: Callable[[Principal, UUID | None, str | None], Awaitable[SourceReadView]]
+    material_answer: Callable[
+        [Principal, UUID | None, str | None, str | None], Awaitable[SourceReadView],
+    ]
     browser: BrowserRunAccessPort | None = None
 
     def handlers(self) -> dict[str, AdditionalRead]:
@@ -842,8 +849,17 @@ class PlatformChatReads:
     async def assistant_material(
         self, principal: Principal, args: dict[str, Any], _: dict[str, Any]
     ) -> SourceReadView:
-        ref = UUID(args["agent_id"]) if args.get("agent_id") else None
-        return await self.material_answer(principal, ref, args.get("question"))
+        request = chat_read_request.get()
+        original = request.original_message if request is not None else args.get("question", "")
+        match = _MATERIAL_NAME.search(original)
+        label = next((value.strip() for value in match.groups() if value), None) if match else None
+        stated_ref = args.get("agent_id")
+        ref = (
+            UUID(stated_ref) if stated_ref and label is None
+            and (request is None or stated_ref in original) else None
+        )
+        question = args.get("question") or (original if label is not None else None)
+        return await self.material_answer(principal, ref, question, label)
 
     async def action_entry(
         self, principal: Principal, args: dict[str, Any], context: dict[str, Any],

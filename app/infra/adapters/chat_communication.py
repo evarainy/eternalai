@@ -83,6 +83,21 @@ def _rows(page: dict[str, Any], key: str = "items") -> list[dict[str, Any]]:
     return rows
 
 
+def _title_matches(value: object, selected: str) -> bool:
+    return isinstance(value, str) and value.strip().casefold() == selected.strip().casefold()
+
+
+def _named_scope_error(provider: str, *, ambiguous: bool) -> SourceReadUnavailable:
+    return SourceReadUnavailable(
+        "needs_binding_scope" if ambiguous else "permission_denied",
+        code=f"{provider}_target_ambiguous" if ambiguous else f"{provider}_target_not_visible",
+        summary=(
+            "当前可见会话有同名或尚无法核清，请从原入口确认具体目标。"
+            if ambiguous else "当前本人可见范围没有这个会话，请核对完整名称和来源。"
+        ),
+    )
+
+
 def _unavailable(error: IMClientError) -> SourceReadUnavailable:
     status, message = {
         401: ("expired", "通信来源需要验证当前登录。"),
@@ -342,6 +357,8 @@ class CommunicationChatReads:
         *,
         attachments: bool,
     ) -> SourceReadView:
+        if name := args.get("target_name"):
+            args = {**args, **await self._zulip_named_scope(principal, name)}
         narrow = self._zulip_scope(args)
         if query := args.get("query"):
             narrow.append({"operator": "search", "operand": query})
@@ -357,11 +374,51 @@ class CommunicationChatReads:
             for row in raw if isinstance(row.get("content"), str)
         ]
         return _page(
-            "Zulip 会话消息", items, len(raw), scope={"kind": "visible_conversation"},
+            "Zulip 会话消息", items, len(raw), scope={
+                "kind": "visible_conversation",
+                **({"target_name": name} if name else {}),
+            },
             cursor=cursor, complete=oldest, truncated=any(
                 len(row["content"]) > 800 for row in raw if isinstance(row.get("content"), str)
             ),
         )
+
+    async def _zulip_named_scope(self, principal: Principal, name: str) -> dict[str, Any]:
+        subscriptions = await self._zulip(principal, "/users/me/subscriptions", {})
+        channels = {
+            row["stream_id"] for row in _rows(subscriptions, "subscriptions")
+            if type(row.get("stream_id")) is int and row["stream_id"] > 0
+            and _title_matches(row.get("name"), name)
+        }
+        if channels:
+            if len(channels) != 1:
+                raise _named_scope_error("zulip", ambiguous=True)
+            return {"channel_id": next(iter(channels))}
+        assert self.zulip is not None
+        try:
+            identity = await self.zulip.identity(principal)
+        except IMClientError as error:
+            raise _unavailable(error) from None
+        recent = await self.zulip_conversations(principal, {"limit": 50}, {})
+        candidates: set[tuple[str, int]] = set()
+        for row in (recent.data or {}).get("items", []):
+            if (
+                row.get("kind") == "channel" and type(row.get("channel_id")) is int
+                and _title_matches(row.get("title"), name)
+            ):
+                candidates.add(("channel", row["channel_id"]))
+            if row.get("kind") == "dm":
+                peers = [item for item in row.get("participants", [])
+                         if str(item.get("id")) != identity["im_user_id"]]
+                if (
+                    len(peers) == 1 and type(peers[0].get("id")) is int
+                    and _title_matches(peers[0].get("full_name"), name)
+                ):
+                    candidates.add(("dm", peers[0]["id"]))
+        if len(candidates) != 1:
+            raise _named_scope_error("zulip", ambiguous=bool(candidates))
+        kind, identifier = next(iter(candidates))
+        return {"channel_id": identifier} if kind == "channel" else {"peer_ids": [identifier]}
 
     async def _zulip_attachment_page(
         self, principal: Principal, args: dict[str, Any], narrow: list[dict[str, Any]],
@@ -573,10 +630,38 @@ class CommunicationChatReads:
         view: str,
     ) -> SourceReadView:
         service, connection, _state = await self._emobile_state(principal)
-        target = {"targetId": args["target_id"], "isGroup": args.get("is_group", False)}
+        notices = view == "notifications"
+        if name := args.get("target_name"):
+            if notices:
+                page = await self._emobile(service, principal, "conversations", connection)
+                matches = {
+                    (row["targetId"], row["isGroup"]) for row in _rows(page)
+                    if isinstance(row.get("targetId"), str) and type(row.get("isGroup")) is bool
+                    and row.get("isNotification") is True and _title_matches(row.get("title"), name)
+                }
+                if self._cursor(page) is not None:
+                    raise _named_scope_error("emobile", ambiguous=True)
+            else:
+                page = await self._emobile(service, principal, "search", connection, query=name)
+                matches = {
+                    (row["targetId"], row["isGroup"]) for row in _rows(page)
+                    if isinstance(row.get("targetId"), str) and type(row.get("isGroup")) is bool
+                    and row.get("isNotification") is not True
+                    and _title_matches(row.get("title"), name)
+                }
+            if len(matches) != 1:
+                raise _named_scope_error("emobile", ambiguous=bool(matches))
+            target_id, is_group = next(iter(matches))
+        elif "target_id" in args and (notices or "is_group" in args):
+            target_id, is_group = args["target_id"], args.get("is_group", False)
+        else:
+            raise SourceReadUnavailable(
+                "needs_binding_scope", code="emobile_target_required",
+                summary="请指定当前本人可见的会话完整名称。",
+            )
+        target = {"targetId": target_id, "isGroup": is_group}
         resolved = await self._emobile(service, principal, "resolve", connection, **target)
         candidates = _rows(resolved)
-        notices = view == "notifications"
         if not any(
             row.get("targetId") == target["targetId"]
             and row.get("isGroup") is target["isGroup"]

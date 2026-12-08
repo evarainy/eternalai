@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -33,6 +34,70 @@ U8_BUDGET_VIEW_FIELDS = {
 BudgetOverrunScope = Literal["visible_account_set", "page"]
 
 SourceRetention = Literal["normal", "temporary"]
+
+
+def gate_name_key(value: str) -> str:
+    return "".join(value.casefold().split())
+
+
+CHAT_NAMED_HISTORY = frozenset({"zulip.history", "emobile.history", "emobile.notification_history"})
+_IM_NAME_MENTION = re.compile(
+    r"(?:查阅|查看|查询|查一下|看看|查|看)\s*"
+    r"(?:(?:Zulip|E[- ]?Mobile|旧版消息)\s*(?:里|的|中)?\s*)?"
+    r"(?:[“「《\"]([^”」》\"，,。！？?]{1,100})[”」》\"]|#([^\s#，,。！？?]{1,100})|"
+    r"([^，,。！？?]{1,96}?(?:群|组|频道|通知)))"
+    r"(?:里|中|的)?\s*(?:最近|最新|这几天|历史|消息|会话|记录|通知)",
+    re.IGNORECASE,
+)
+_IM_CONTENT_REQUEST = re.compile(
+    r"(?:群|频道|私聊|Zulip|E[- ]?Mobile).{0,36}(?:消息|会话历史|聊天记录)",
+    re.IGNORECASE,
+)
+_IM_STATED_ID = re.compile(
+    r"(?:会话(?:编号|ID)|频道(?:编号|ID)|群(?:编号|ID)|target_id|channel_id)"
+    r"\s*[:：=]?\s*[\"“「]?([A-Za-z0-9_.:@-]{1,128})(?=$|[\s\"”」，,。！？?])",
+    re.IGNORECASE,
+)
+_IM_STATED_PEERS = re.compile(r"(?:参与者ID|peer_ids)\s*[:：=]?\s*\[([0-9, ]{1,200})\]")
+
+
+def chat_history_target_name(message: str, hint: Any) -> str | None:
+    names = tuple(dict.fromkeys(
+        next(value.strip() for value in match.groups() if value)
+        for match in _IM_NAME_MENTION.finditer(message)
+    ))
+    if len(names) == 1:
+        return names[0]
+    return hint if isinstance(hint, str) and hint in names else None
+
+
+def chat_stated_history_scope(
+    capability_id: str, message: str, arguments: dict[str, Any],
+) -> dict[str, Any]:
+    stated_ids = set(_IM_STATED_ID.findall(message))
+    if capability_id == "zulip.history":
+        channel = arguments.get("channel_id")
+        if type(channel) is int and str(channel) in stated_ids:
+            return {"channel_id": channel}
+        peers = arguments.get("peer_ids")
+        if isinstance(peers, list) and (stated := _IM_STATED_PEERS.search(message)):
+            textual = {part.strip() for part in stated[1].split(",")}
+            if peers and {str(peer) for peer in peers} == textual:
+                return {"peer_ids": peers}
+    else:
+        target = arguments.get("target_id")
+        if isinstance(target, str) and target in stated_ids:
+            if capability_id == "emobile.notification_history":
+                return {"target_id": target}
+            if type(arguments.get("is_group")) is bool:
+                return {"target_id": target, "is_group": arguments["is_group"]}
+    return {}
+
+
+def asks_private_messages(message: str) -> bool:
+    return _IM_CONTENT_REQUEST.search(message) is not None
+
+
 SourceBranchStatus = Literal[
     "completed", "stale", "blocked", "failed", "timeout", "cancelled", "not_run"
 ]
@@ -142,6 +207,7 @@ class SourceContinuationPort(Protocol):
 
     async def publish(
         self, login: AuthenticatedSessionContext, session_id: str, references: tuple[str, ...],
+        *, settled_sources: tuple[str, ...] = (), started_at: float | None = None,
     ) -> bool: ...
 
     async def available_pages(
@@ -269,6 +335,10 @@ class ChatReadRequest:
     receipt_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
     continuation_reference: str | None = field(default=None, repr=False)
     consumed_continuation_reference: str | None = field(default=None, repr=False)
+    original_message: str = field(default="", repr=False)
+    pending_skill_records: list[Callable[[], Awaitable[None]]] = field(
+        default_factory=list, repr=False,
+    )
 
     async def issue_continuation(
         self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,
@@ -749,7 +819,10 @@ INTEGRATION_READS = (
     _platform_read(
         "zulip.history", "Zulip 会话历史与搜索",
         "在本人可见的指定频道话题或私聊参与者范围内读取或搜索消息。选一种范围。",
-        {**_ZULIP_SCOPE, "query": _TEXT, "cursor": _IM_CURSOR, "limit": _LIMIT},
+        {
+            **_ZULIP_SCOPE, "target_name": _TEXT, "query": _TEXT,
+            "cursor": _IM_CURSOR, "limit": _LIMIT,
+        },
     ),
     _platform_read(
         "zulip.attachments", "Zulip 会话附件",
@@ -770,13 +843,15 @@ INTEGRATION_READS = (
     _platform_read(
         "emobile.history", "E-Mobile 会话历史和页内搜索",
         "对已可见的指定会话读取一页，按需匹配页内正文。",
-        {**_EMOBILE_TARGET, "query": _TEXT}, required=("target_id", "is_group"),
+        {**_EMOBILE_TARGET, "target_name": _TEXT, "query": _TEXT},
     ),
     _platform_read(
         "emobile.notification_history", "E-Mobile 通知历史与卡片",
         "读取已可见的指定应用通知及原通知卡片。可按消息编号查看当前页内详情。",
-        {"target_id": _EMOBILE_TARGET["target_id"], "cursor": _IM_CURSOR, "message_id": _ID},
-        required=("target_id",),
+        {
+            "target_id": _EMOBILE_TARGET["target_id"], "target_name": _TEXT,
+            "cursor": _IM_CURSOR, "message_id": _ID,
+        },
     ),
     _platform_read(
         "emobile.attachments", "E-Mobile 会话附件",
@@ -986,6 +1061,14 @@ def mcp_paging_service(capability_id: str) -> str | None:
         "person_find", "talk_tasks_list",
     }:
         return sections[1]
+    return None
+
+
+def continuation_source(capability_id: str) -> str | None:
+    if definition := LOCAL_READS.get(capability_id):
+        return definition.source
+    if service := mcp_paging_service(capability_id):
+        return f"business_platform:{service}"
     return None
 
 

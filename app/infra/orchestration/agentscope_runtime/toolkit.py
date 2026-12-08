@@ -390,6 +390,12 @@ class M1ResetTools(ResetTools):
                 pending = plan.prepare(goals) if plan is not None else {}
             except ValueError:
                 return _error("请按原问编号和目录内的具体工具重新登记目标。", "reset_invalid_input")
+            request = chat_read_request.get()
+            if request is not None and any(
+                source_retention(goal.capability_id or "") == "temporary"
+                for group in pending.values() for goal in group
+            ):
+                request.temporary = True
             if any(not isinstance(value, bool) for value in kwargs.values()):
                 return _error("参数必须是布尔值。", "reset_invalid_input")
             if any(key not in read_groups for key in kwargs):
@@ -417,7 +423,20 @@ class M1ResetTools(ResetTools):
             _agent_state.tool_context.activated_groups.extend(target)
             if plan is not None:
                 for part, goals_for_part in pending.items():
-                    plan.bindings.setdefault(part, goals_for_part)
+                    positions = {goal.position for goal in goals_for_part}
+                    kept = [
+                        goal for goal in plan.bindings.get(part, ())
+                        if goal.position not in positions or any(
+                            item.execution.status == "completed" and goal.matches(
+                                item.capability_id,
+                                self._ledger.read_argument_digests.get(item.call_id, {}),
+                            )
+                            for item in self._ledger.executions
+                        )
+                    ]
+                    plan.bindings[part] = tuple(sorted(
+                        dict.fromkeys((*kept, *goals_for_part)), key=lambda goal: goal.position,
+                    ))
             if pure:
                 for key in target:
                     self._ledger.selected_sources[sources[key]] = None

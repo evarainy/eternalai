@@ -89,6 +89,7 @@ async def query_desk_work(
             history_to=now,
         )
         items = [item for item in response.items if item.state_authority == "internal"]
+        items.sort(key=lambda item: item.completed_at or today, reverse=True)
         with_due = sum(item.due_at is not None and item.completed_at is not None for item in items)
         on_time = sum(
             item.due_at is not None
@@ -96,14 +97,40 @@ async def query_desk_work(
             and item.completed_at <= item.due_at
             for item in items
         )
+        rows = [
+            {
+                **_work_row(item),
+                "completed_at": item.completed_at.isoformat() if item.completed_at else None,
+            }
+            for item in items[:30]
+        ]
+        summary = (
+            f"本人近三十天已取内部办结 {len(items)} 件，"
+            f"有截止时间的 {with_due} 件中按期 {on_time} 件"
+        )
+        if rows:
+            summary += "\n" + "\n".join(f"· {row['title']}" for row in rows[:8])
+        if len(rows) > 8:
+            summary += f"\n其余已展示的 {len(rows) - 8} 件见本来源列表。"
+        truncated = response.limit_exceeded or len(rows) < len(items)
+        if truncated:
+            summary += (
+                "\n已达到来源读取上限，计数与范围尚未核全。"
+                if response.limit_exceeded else f"\n本次列表展示最新 {len(rows)} 件。"
+            ) + "可在原工作事项的已办结列表查看其余事项。"
         return SourceReadView(
-            summary=(
-                f"近三十天已取内部办结 {len(items)} 件，"
-                f"有截止时间的 {with_due} 件中按期 {on_time} 件"
+            summary=summary,
+            data={"items": rows, "completed": len(items), "with_due": with_due, "on_time": on_time},
+            scope={
+                **scope, "window_days": 30, "source": "internal",
+                "from": (today - timedelta(days=29)).isoformat(), "to": local.isoformat(),
+            },
+            read_at=now.isoformat(),
+            coverage=SourceCoverage(
+                total=None if response.limit_exceeded else len(items),
+                returned_count=len(rows), has_more=truncated, truncated=truncated,
+                has_more_basis="work_store_limit" if response.limit_exceeded else "display_limit",
             ),
-            data={"completed": len(items), "with_due": with_due, "on_time": on_time},
-            scope={**scope, "window_days": 30, "source": "internal"},
-            coverage=_coverage(response),
         )
     if operation == "list_sent":
         response = await service.list_for_principal(

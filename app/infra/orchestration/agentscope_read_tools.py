@@ -29,14 +29,18 @@ from agentscope.tool import ToolChunk
 from pydantic import ValidationError
 
 from app.chat_sources import (
+    CHAT_NAMED_HISTORY,
     LOCAL_READS,
     BudgetOverrunScope,
     ChatReadRequest,
     SourceAction,
+    SourceBranch,
     SourceContinuation,
     SourceContinuationUnavailable,
     SourceReadView,
+    chat_history_target_name,
     chat_read_request,
+    chat_stated_history_scope,
     mcp_page_coverage,
     mcp_paging_service,
     source_retention,
@@ -62,7 +66,11 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     TurnLedger,
     current_tool_call_id,
 )
-from app.infra.orchestration.agentscope_runtime.read_goals import read_argument_digests
+from app.infra.orchestration.agentscope_runtime.menjin_goals import SCOPED_GATE_READS
+from app.infra.orchestration.agentscope_runtime.read_goals import (
+    ReadTargetPlan,
+    read_argument_digests,
+)
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.knowledge import BasicKnowledge
 from app.knowledge.capability_selection import (
@@ -460,6 +468,35 @@ class ToolExecutor:
         if request is not None and request.card_context is not None:
             if self._binding.capability_id in request.card_capabilities:
                 arguments = self._card_arguments(arguments, request.card_context.model_dump())
+        capability_id = self._binding.capability_id
+        if request is not None and capability_id in SCOPED_GATE_READS:
+            plan = ledger.read_targets or ReadTargetPlan.from_message(
+                request.original_message, (), {},
+            )
+            scoped = plan.gate_arguments(capability_id, arguments)
+            if scoped is None:
+                return await self._scope_blocked(
+                    request, call_id, "请核对门岗及所需的人员或时间条件后再查询。",
+                )
+            arguments = scoped
+        if request is not None and capability_id in CHAT_NAMED_HISTORY:
+            target = chat_history_target_name(
+                request.original_message, arguments.get("target_name"),
+            )
+            selection = (
+                {"target_name": target} if target else chat_stated_history_scope(
+                    capability_id, request.original_message, arguments,
+                )
+            )
+            if not selection:
+                return await self._scope_blocked(request, call_id, "请写出要查询的会话完整名称。")
+            arguments = {
+                **selection,
+                **{key: value for key, value in arguments.items() if key == "limit" or (
+                    key in {"query", "topic"} and isinstance(value, str)
+                    and value and value in request.original_message
+                )},
+            }
         call = _CallKey(
             snapshot.capability_fingerprints[self._name],
             sha256(canonical_json(arguments).encode("utf-8")).hexdigest(),
@@ -502,6 +539,24 @@ class ToolExecutor:
             ledger.turn_task_claimed = True
             return await self._attach(state, call_id, snapshot, arguments, call)
         return await self._own(state, call_id, snapshot, arguments, call)
+
+    async def _scope_blocked(
+        self, request: ChatReadRequest, call_id: str, summary: str,
+    ) -> ToolChunk:
+        capability_id = self._binding.capability_id
+        definition = LOCAL_READS[capability_id]
+        branch_id = self._ledger.branch_id(call_id)
+        self._ledger.blocked_read_branches.append(SourceBranch(
+            id=branch_id, target=definition.spec.name, source=definition.source,
+            capability_id=capability_id, capability_version=self._binding.version,
+            status="blocked", error_code="needs_binding_scope", summary=summary,
+            actions=[SourceAction(kind="clarify_scope", label="核对查询条件")],
+            retention=definition.retention,
+        ))
+        await request.emit(
+            "settled", branch_id=branch_id, source=definition.source, status="blocked",
+        )
+        return _chunk(summary, error_code="needs_binding_scope")
 
     def _card_arguments(self, supplied: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
         definition = LOCAL_READS.get(self._binding.capability_id)
@@ -685,7 +740,7 @@ class ToolExecutor:
         if (
             service is None
             or scope.im_source is not None
-            or (request is not None and request.selected_memo is not None)
+            or (request is not None and (request.selected_memo is not None or request.temporary))
             or "cursor" in arguments
             or source_retention(self._binding.capability_id) == "temporary"
             or (
@@ -697,19 +752,27 @@ class ToolExecutor:
             or not isinstance(data, dict)
         ):
             return
-        try:
-            await service.record_call(
-                (scope.tenant_id, scope.ai_user_id, scope.session_id),
-                turn_id=current_turn_id(),
-                capability_id=self._binding.capability_id,
-                capability_type=self._binding.capability_type,
-                fingerprint=self._binding.fingerprint,
-                arguments=arguments,
-                data=data,
-            )
-        except Exception as exc:
-            # Recording is an aid for saving; a failure never changes the read result.
-            _TOOL_LOGGER.info("user_skill.record_failed error=%s", type(exc).__name__)
+        turn_id = current_turn_id()
+
+        async def record() -> None:
+            try:
+                await service.record_call(
+                    (scope.tenant_id, scope.ai_user_id, scope.session_id),
+                    turn_id=turn_id,
+                    capability_id=self._binding.capability_id,
+                    capability_type=self._binding.capability_type,
+                    fingerprint=self._binding.fingerprint,
+                    arguments=arguments,
+                    data=data,
+                )
+            except Exception as exc:
+                # Recording is an aid for saving; a failure never changes the read result.
+                _TOOL_LOGGER.info("user_skill.record_failed error=%s", type(exc).__name__)
+
+        if request is None:
+            await record()
+        else:
+            request.pending_skill_records.append(record)
 
     def _record(
         self,

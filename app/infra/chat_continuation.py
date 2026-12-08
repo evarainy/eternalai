@@ -22,6 +22,7 @@ from app.chat_sources import (
     LOCAL_READS,
     SourceContinuation,
     SourceContinuationUnavailable,
+    continuation_source,
     mcp_paging_service,
 )
 from app.ports.auth import AuthenticatedSessionContext, Principal
@@ -73,6 +74,10 @@ class ChatContinuationStore:
     def _index(cls, login: AuthenticatedSessionContext, session_id: str) -> str:
         return cls._key(login, session_id, "index")
 
+    @classmethod
+    def _latest(cls, login: AuthenticatedSessionContext, session_id: str) -> str:
+        return cls._key(login, session_id, "latest-by-source")
+
     async def binding_version(
         self,
         login: AuthenticatedSessionContext,
@@ -118,15 +123,38 @@ class ChatContinuationStore:
 
     async def publish(
         self, login: AuthenticatedSessionContext, session_id: str, references: tuple[str, ...],
+        *, settled_sources: tuple[str, ...] = (), started_at: float | None = None,
     ) -> bool:
-        if not references:
+        if not references and not settled_sources:
             return True
         index, now = self._index(login, session_id), time()
+        latest = self._latest(login, session_id)
+        ordered_at = now if started_at is None else started_at
         try:
+            next_pages: dict[str, list[str]] = {source: [] for source in settled_sources}
+            for ref in references:
+                key = self._key(login, session_id, ref)
+                decoded = self._payload(key, await self._redis.get(key))
+                if decoded is None:
+                    continue
+                continuation = decoded[1]
+                source = continuation_source(continuation.capability_id)
+                if source and continuation.action_kind == "next_page":
+                    next_pages.setdefault(source, []).append(ref)
             async with self._redis.pipeline() as pipe:
-                pipe.zremrangebyscore(index, "-inf", now)
-                pipe.zadd(index, {ref: now + _TTL_SECONDS for ref in references})
-                pipe.expire(index, _TTL_SECONDS)
+                if references:
+                    pipe.zremrangebyscore(index, "-inf", now)
+                    pipe.zadd(index, {ref: now + _TTL_SECONDS for ref in references})
+                    pipe.expire(index, _TTL_SECONDS)
+                if next_pages:
+                    # Keep the latest marker after its ref is consumed. Text must never
+                    # roll back to an earlier read, while the earlier button still works.
+                    pipe.zremrangebyscore(latest, "-inf", now - _TTL_SECONDS)
+                    pipe.zadd(latest, {
+                        json.dumps([source, refs, ordered_at]): ordered_at
+                        for source, refs in next_pages.items()
+                    })
+                    pipe.expire(latest, _TTL_SECONDS)
                 await pipe.execute()
         except RedisError:
             _LOG.warning("chat_read_reference stage=publish status=unavailable")
@@ -138,18 +166,22 @@ class ChatContinuationStore:
     ) -> tuple[str, ...]:
         found: list[str] = []
         try:
-            refs = await cast(Awaitable[list[bytes]], self._redis.zrangebyscore(
-                self._index(login, session_id), time(), "+inf",
+            queries = await cast(Awaitable[list[bytes]], self._redis.zrangebyscore(
+                self._latest(login, session_id), time() - _TTL_SECONDS, "+inf",
             ))
-            for raw in refs:
-                ref = raw.decode("ascii")
-                key = self._key(login, session_id, ref)
-                continuation = await self._decode(login, key, await self._redis.get(key))
-                if continuation is not None and continuation.action_kind == "next_page":
-                    found.append(ref)
-                    if len(found) == 2:
-                        break
-        except (RedisError, UnicodeError):
+            sources: set[str] = set()
+            for query in reversed(queries):
+                source, references, _ = json.loads(query)
+                if source in sources:
+                    continue
+                sources.add(source)
+                for ref in references:
+                    continuation = await self.peek(login, session_id, ref)
+                    if continuation is not None and continuation.action_kind == "next_page":
+                        found.append(ref)
+                        if len(found) == 2:
+                            return tuple(found)
+        except (RedisError, UnicodeError, ValueError):
             _LOG.warning("chat_read_reference stage=available status=unavailable")
             raise SourceContinuationUnavailable from None
         return tuple(found)
@@ -199,6 +231,17 @@ class ChatContinuationStore:
     async def _decode(
         self, login: AuthenticatedSessionContext, key: str, encrypted: object,
     ) -> SourceContinuation | None:
+        decoded = self._payload(key, encrypted)
+        if decoded is None:
+            return None
+        saved_version, continuation = decoded
+        return (
+            continuation.model_copy(update={"binding_version": saved_version})
+            if await self.binding_version(login, continuation.capability_id) == saved_version
+            else None
+        )
+
+    def _payload(self, key: str, encrypted: object) -> tuple[str, SourceContinuation] | None:
         try:
             if not isinstance(encrypted, bytes):
                 return None
@@ -215,8 +258,4 @@ class ChatContinuationStore:
                 return None
         elif not (mcp_paging_service(continuation.capability_id) and continuation.fingerprint):
             return None
-        return (
-            continuation.model_copy(update={"binding_version": saved_version})
-            if await self.binding_version(login, continuation.capability_id) == saved_version
-            else None
-        )
+        return (saved_version, continuation) if isinstance(saved_version, str) else None

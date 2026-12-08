@@ -8,8 +8,22 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from typing import Any, Literal
 
-from app.chat_sources import ZHYW_METRIC_LABELS, BudgetOverrunScope
+from app.chat_sources import (
+    LOCAL_READS,
+    ZHYW_METRIC_LABELS,
+    BudgetOverrunScope,
+    DeskChatContext,
+    asks_private_messages,
+)
 from app.infra.orchestration.agentscope_runtime.catalog import CatalogTool
+from app.infra.orchestration.agentscope_runtime.menjin_goals import (
+    GATE_ACCESS,
+    SCOPED_GATE_READS,
+    MenjinGoal,
+    gate_goals,
+    original_gate_goals,
+    original_gate_read,
+)
 from app.knowledge.capability_selection import canonical_json
 
 MAX_READ_TARGETS = 12
@@ -77,6 +91,8 @@ _FISCAL_YEAR = re.compile(r"(?<![0-9])([0-9]{4})\s*年")
 _BUDGET_PAGE = re.compile(r"第\s*([1-9][0-9]{0,3})\s*页")
 _CUSTODY_COUNT_NAMES = tuple(f"{label}人数" for label in ZHYW_METRIC_LABELS.values())
 _OA_PENDING = "oa.list_pending_workflows"
+_ASSISTANT_MATERIAL = "knowledge.assistant_material"
+_ASSISTANT_MATERIAL_REQUEST = re.compile(r"助手(?:的|发布的)?资料|获准(?:查阅|查看)?的.{1,80}资料")
 _OA_PENDING_COUNT = re.compile(r"总数|多少|几[条件项笔]")
 _OWN_OA_INBOX = re.compile(r"(?:我的|本人(?:的)?)oa(?:待办|待审批)")
 _OA_SCOPED = re.compile(
@@ -199,6 +215,7 @@ class ReadTarget:
     budget_overrun: BudgetOverrunScope | None = None
     ambiguous_scope: bool = False
     oa_pending_fact: Literal["items", "count"] | None = None
+    menjin: MenjinGoal | None = None
 
     def matches(self, capability_id: str, digests: Mapping[str, str]) -> bool:
         return not self.ambiguous_scope and self.capability_id == capability_id and all(
@@ -261,12 +278,14 @@ class ReadTargetPlan:
     budget_targets: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict, repr=False)
     document_parts: frozenset[int] = field(default_factory=frozenset)
     pending_targets: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict, repr=False)
+    gate_targets: dict[int, tuple[MenjinGoal, ...]] = field(default_factory=dict, repr=False)
     bindings: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict)
     overflow: bool = False
 
     @classmethod
     def from_message(
         cls, message: str, tools: tuple[CatalogTool, ...], read_sources: Mapping[str, str],
+        *, card: DeskChatContext | None = None,
     ) -> ReadTargetPlan:
         admitted = {
             tool.name: tool for tool in tools if tool.name in read_sources or tool.kind == "write"
@@ -286,6 +305,7 @@ class ReadTargetPlan:
             pending_targets=(
                 _pending_targets(parts[:MAX_READ_TARGETS]) if pending_discovered else {}
             ),
+            gate_targets=original_gate_goals(parts[:MAX_READ_TARGETS], card),
             overflow=len(parts) > MAX_READ_TARGETS,
         )
 
@@ -306,6 +326,10 @@ class ReadTargetPlan:
             target = ReadTarget(
                 part, position, tool.capability_id,
                 tuple(sorted((key, _digest(value)) for key, value in filters.items())),
+                menjin=(
+                    gate_goals(tool.capability_id, self.parts[part - 1], None)[0]
+                    if tool.capability_id in SCOPED_GATE_READS else None
+                ),
             )
             targets = bindings.setdefault(part, [])
             if target not in targets:
@@ -329,6 +353,26 @@ class ReadTargetPlan:
             for target in self.ordered()
         )
 
+    def gate_arguments(
+        self, capability_id: str, supplied: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        candidates = [
+            arguments for target in self.ordered()
+            if target.capability_id == capability_id and target.menjin is not None
+            if (arguments := target.menjin.arguments) is not None
+        ]
+        if len(candidates) > 1:
+            # Hints select between independently requested scopes; they never add a scope.
+            candidates = [
+                item for item in candidates
+                if all(item.get(key) == value for key, value in supplied.items() if key in item)
+            ]
+        unique = list({canonical_json(item): item for item in candidates}.values())
+        if len(unique) != 1:
+            return None
+        page = {key: supplied[key] for key in ("page", "page_size") if key in supplied}
+        return {**page, **unique[0]}
+
     def budget_overrun_for(self, arguments: Mapping[str, Any]) -> BudgetOverrunScope | None:
         digests = read_argument_digests({**arguments, "view": "rows"})
         return next((
@@ -338,6 +382,13 @@ class ReadTargetPlan:
 
     def _targets_for_part(self, part: int, phrase: str) -> tuple[ReadTarget, ...]:
         declared = self.bindings.get(part, ())
+        if gates := self.gate_targets.get(part):
+            return tuple(
+                ReadTarget(part, capability_id=gate.capability_id, menjin=gate)
+                for gate in gates
+            )
+        if _ASSISTANT_MATERIAL_REQUEST.search(phrase):
+            return (ReadTarget(part, capability_id=_ASSISTANT_MATERIAL),)
         if pending := self.pending_targets.get(part):
             matching = [target for target in declared if target.capability_id == _OA_PENDING]
             return tuple(replace(target, filters=matching[0].filters) for target in pending) if (
@@ -387,3 +438,17 @@ class ReadTargetPlan:
 
 def read_argument_digests(arguments: Mapping[str, Any]) -> dict[str, str]:
     return {key: _digest(value) for key, value in arguments.items()}
+
+
+def is_restricted_original(message: str) -> bool:
+    """Only explicit original sources can protect a turn before native discovery."""
+    text = "".join(message.casefold().split())
+    return (
+        original_gate_read(message) == GATE_ACCESS
+        or asks_private_messages(message)
+        or _ASSISTANT_MATERIAL_REQUEST.search(message) is not None
+        or any(
+            capability in text or "".join(read.spec.name.casefold().split()) in text
+            for capability, read in LOCAL_READS.items() if read.retention == "temporary"
+        )
+    )
