@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import AsyncIterator
 from html.parser import HTMLParser
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote, urlencode, urlsplit
 
 from app.chat_sources import (
@@ -14,12 +14,17 @@ from app.chat_sources import (
     SourceContinuationUnavailable,
     SourceCoverage,
     SourceReadView,
+    chat_read_request,
+    chat_zulip_history_target,
 )
 from app.emobile import EMobileService
 from app.im_client import IMClientService
 from app.infra.adapters.chat_reads import AdditionalRead, SourceReadUnavailable
 from app.ports.auth import Principal
 from app.ports.im_client import IMClientError, IMClientRequest
+
+if TYPE_CHECKING:
+    from app.im_client import _RequestLease
 
 _ZULIP_UPLOAD = re.compile(r"/user_uploads/(?:download/)?[1-9]\d*/[^?#]+")
 _EMOBILE_REFERENCE = re.compile(r"[0-9a-f]{64}")
@@ -200,11 +205,14 @@ class CommunicationChatReads:
         principal: Principal,
         path: str,
         params: dict[str, Any],
+        *,
+        lease: _RequestLease | None = None,
     ) -> dict[str, Any]:
         if self.zulip is None:
             raise SourceReadUnavailable("not_configured")
         try:
-            lease = await self.zulip.acquire(principal)
+            if lease is None:
+                lease = await self.zulip.acquire(principal)
             request = IMClientRequest(
                 kind="api",
                 method="GET",
@@ -254,6 +262,7 @@ class CommunicationChatReads:
         *,
         apply_markdown: bool = False,
         include_anchor: bool = False,
+        lease: _RequestLease | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, bool | None]:
         anchor = args.get("cursor")
         provider_anchor = int(anchor) if anchor is not None else "newest"
@@ -268,6 +277,7 @@ class CommunicationChatReads:
                 "apply_markdown": "true" if apply_markdown else "false",
                 "narrow": json.dumps(narrow, ensure_ascii=False, separators=(",", ":")),
             },
+            lease=lease,
         )
         rows = _rows(result, "messages")
         ids = [item["id"] for item in rows if type(item.get("id")) is int and item["id"] > 0]
@@ -357,15 +367,35 @@ class CommunicationChatReads:
         *,
         attachments: bool,
     ) -> SourceReadView:
-        if name := args.get("target_name"):
-            args = {**args, **await self._zulip_named_scope(principal, name)}
+        name = args.get("target_name")
+        selection: dict[str, Any] = {}
+        lease = None
+        if isinstance(name, str):
+            request = chat_read_request.get()
+            target = chat_zulip_history_target(request.original_message, name) if request else None
+            kind = target[1] if target and target[0] == name else None
+            if kind != "channel" and kind != "dm":
+                raise SourceReadUnavailable(
+                    "needs_binding_scope", code="zulip_conversation_scope_required",
+                    summary="请指定要查的频道或群，或写明与哪位本人可见用户私聊。",
+                )
+            if self.zulip is None:
+                raise SourceReadUnavailable("not_configured")
+            try:
+                lease = await self.zulip.acquire(principal)
+            except IMClientError as error:
+                raise _unavailable(error) from None
+            selection = await self._zulip_named_scope(principal, name, kind, lease=lease)
+            args = {
+                key: value for key, value in args.items() if key not in {"channel_id", "peer_ids"}
+            } | selection
         narrow = self._zulip_scope(args)
         if query := args.get("query"):
             narrow.append({"operator": "search", "operand": query})
         if attachments:
             narrow.append({"operator": "has", "operand": "attachment"})
             return await self._zulip_attachment_page(principal, args, narrow)
-        raw, cursor, oldest = await self._zulip_messages(principal, args, narrow)
+        raw, cursor, oldest = await self._zulip_messages(principal, args, narrow, lease=lease)
         items = [
             {
                 **_project(row, "id", "stream_id", "subject", "sender_full_name", "timestamp"),
@@ -377,47 +407,50 @@ class CommunicationChatReads:
             "Zulip 会话消息", items, len(raw), scope={
                 "kind": "visible_conversation",
                 **({"target_name": name} if name else {}),
+                **selection,
             },
             cursor=cursor, complete=oldest, truncated=any(
                 len(row["content"]) > 800 for row in raw if isinstance(row.get("content"), str)
             ),
         )
 
-    async def _zulip_named_scope(self, principal: Principal, name: str) -> dict[str, Any]:
-        subscriptions = await self._zulip(principal, "/users/me/subscriptions", {})
-        channels = {
-            row["stream_id"] for row in _rows(subscriptions, "subscriptions")
-            if type(row.get("stream_id")) is int and row["stream_id"] > 0
-            and _title_matches(row.get("name"), name)
-        }
-        if channels:
-            if len(channels) != 1:
-                raise _named_scope_error("zulip", ambiguous=True)
-            return {"channel_id": next(iter(channels))}
-        assert self.zulip is not None
+    async def _zulip_named_scope(
+        self, principal: Principal, name: str, kind: Literal["channel", "dm"],
+        *, lease: _RequestLease,
+    ) -> dict[str, Any]:
+        # The subscriptions API covers the user's channel list. The visible user
+        # directory identifies a one-to-one DM peer independently of message recency.
+        path, list_key, id_key, title_key = (
+            ("/users/me/subscriptions", "subscriptions", "stream_id", "name")
+            if kind == "channel" else ("/users", "members", "user_id", "full_name")
+        )
         try:
-            identity = await self.zulip.identity(principal)
-        except IMClientError as error:
-            raise _unavailable(error) from None
-        recent = await self.zulip_conversations(principal, {"limit": 50}, {})
-        candidates: set[tuple[str, int]] = set()
-        for row in (recent.data or {}).get("items", []):
-            if (
-                row.get("kind") == "channel" and type(row.get("channel_id")) is int
-                and _title_matches(row.get("title"), name)
-            ):
-                candidates.add(("channel", row["channel_id"]))
-            if row.get("kind") == "dm":
-                peers = [item for item in row.get("participants", [])
-                         if str(item.get("id")) != identity["im_user_id"]]
-                if (
-                    len(peers) == 1 and type(peers[0].get("id")) is int
-                    and _title_matches(peers[0].get("full_name"), name)
-                ):
-                    candidates.add(("dm", peers[0]["id"]))
+            listing = await self._zulip(principal, path, {}, lease=lease)
+        except SourceReadUnavailable as error:
+            if error.code != "zulip_result_too_large":
+                raise
+            raise SourceReadUnavailable(
+                "needs_binding_scope", code="zulip_conversation_scope_required",
+                summary="本人可见列表未能完整核对，请在原消息入口选择会话或给出准确编号。",
+            ) from None
+        candidates: set[int] = set()
+        for row in _rows(listing, list_key):
+            identifier, title = row.get(id_key), row.get(title_key)
+            if type(identifier) is not int or identifier <= 0 or not isinstance(title, str):
+                raise SourceReadUnavailable(
+                    "protocol_error",
+                    summary="本人可见列表未能完整核对，请在原消息入口选择会话。",
+                )
+            if _title_matches(title, name):
+                candidates.add(identifier)
+        if kind == "channel" and not candidates:
+            raise SourceReadUnavailable(
+                "needs_binding_scope", code="zulip_conversation_scope_required",
+                summary="当前订阅中没有核到该名称。请在原消息入口选择频道，或给出频道编号。",
+            )
         if len(candidates) != 1:
             raise _named_scope_error("zulip", ambiguous=bool(candidates))
-        kind, identifier = next(iter(candidates))
+        identifier = next(iter(candidates))
         return {"channel_id": identifier} if kind == "channel" else {"peer_ids": [identifier]}
 
     async def _zulip_attachment_page(

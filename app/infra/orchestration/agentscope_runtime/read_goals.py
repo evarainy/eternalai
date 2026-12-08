@@ -14,6 +14,7 @@ from app.chat_sources import (
     BudgetOverrunScope,
     DeskChatContext,
     asks_private_messages,
+    zulip_history_scope_separators,
 )
 from app.infra.orchestration.agentscope_runtime.catalog import CatalogTool
 from app.infra.orchestration.agentscope_runtime.menjin_goals import (
@@ -169,7 +170,18 @@ def _split_document_followup(pieces: list[str]) -> list[str]:
 def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tuple[str, ...]:
     parts: list[str] = []
     qualifiers: list[str] = []
-    pieces = _split_document_followup(_BOUNDARY.split(message.strip()))
+    original = message.strip()
+    scope_separators = zulip_history_scope_separators(original)
+    pieces: list[str] = []
+    start = 0
+    for split in _BOUNDARY.finditer(original):
+        separator = split[0]
+        if split.end() - len(separator.lstrip()) in scope_separators:
+            continue
+        pieces.extend((original[start:split.start()], separator))
+        start = split.end()
+    pieces.append(original[start:])
+    pieces = _split_document_followup(pieces)
     for index in range(0, len(pieces), 2):
         piece = pieces[index]
         if not piece or _FILLER.fullmatch(piece):
@@ -356,18 +368,18 @@ class ReadTargetPlan:
     def gate_arguments(
         self, capability_id: str, supplied: Mapping[str, Any],
     ) -> dict[str, Any] | None:
-        candidates = [
-            arguments for target in self.ordered()
+        candidates = {
+            canonical_json(arguments): arguments for target in self.ordered()
             if target.capability_id == capability_id and target.menjin is not None
             if (arguments := target.menjin.arguments) is not None
-        ]
-        if len(candidates) > 1:
+        }
+        unique = list(candidates.values())
+        if len(unique) > 1:
             # Hints select between independently requested scopes; they never add a scope.
-            candidates = [
-                item for item in candidates
+            unique = [
+                item for item in unique
                 if all(item.get(key) == value for key, value in supplied.items() if key in item)
             ]
-        unique = list({canonical_json(item): item for item in candidates}.values())
         if len(unique) != 1:
             return None
         page = {key: supplied[key] for key in ("page", "page_size") if key in supplied}

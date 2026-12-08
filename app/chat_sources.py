@@ -55,10 +55,69 @@ _IM_CONTENT_REQUEST = re.compile(
 )
 _IM_STATED_ID = re.compile(
     r"(?:会话(?:编号|ID)|频道(?:编号|ID)|群(?:编号|ID)|target_id|channel_id)"
-    r"\s*[:：=]?\s*[\"“「]?([A-Za-z0-9_.:@-]{1,128})(?=$|[\s\"”」，,。！？?])",
+    r"\s*[:：=]?\s*[\"“「]?([A-Za-z0-9_.:@-]{1,128})(?=$|[\s\"”」，,。！？?的里中])",
     re.IGNORECASE,
 )
 _IM_STATED_PEERS = re.compile(r"(?:参与者ID|peer_ids)\s*[:：=]?\s*\[([0-9, ]{1,200})\]")
+
+ZulipHistoryKind = Literal["channel", "dm", "group_dm"]
+_ZULIP_TYPES = r"一对一私聊|多人私聊|私聊|单聊|频道|群组|群聊|群|组"
+_ZULIP_HISTORY_MENTION = re.compile(
+    r"(?:查阅|查看|查询|查一下|看看|查|看)\s*(?:Zulip\s*(?:里|中)?的?\s*)?"
+    rf"(?:(?P<before>{_ZULIP_TYPES})(?=[：:\s“「《\"#])[:：]?\s*)?"
+    r"(?:(?P<with>与|和|跟)\s*)?"
+    r"(?:[“「《\"](?P<quoted>[^”」》\"，,。！？?]{1,100})[”」》\"]"
+    r"|#(?P<hash>[^\s#，,。！？?]{1,100}?)|(?P<plain>[^，,。！？?]{1,96}?))"
+    rf"(?:(?P<link>\s*的\s*|\s+)?(?P<after>{_ZULIP_TYPES}))?"
+    r"\s*(?:里|中|的)?\s*"
+    rf"(?:(?:最近|最新|这几天)(?:\s*(?P<late>{_ZULIP_TYPES})(?:历史|消息|会话|记录))?"
+    r"|历史|消息|会话|记录)",
+    re.IGNORECASE,
+)
+_ZULIP_KIND: dict[str, ZulipHistoryKind] = {
+    "私聊": "dm", "单聊": "dm", "一对一私聊": "dm", "多人私聊": "group_dm",
+    "频道": "channel", "群组": "channel", "群聊": "channel", "群": "channel", "组": "channel",
+}
+
+
+def zulip_history_scope_separators(message: str) -> set[int]:
+    """Keep a named Zulip scope or an explicit participant list within one read goal."""
+    positions = {
+        pos for match in _IM_STATED_PEERS.finditer(message)
+        for pos in range(match.start(), match.end())
+    }
+    for match in _ZULIP_HISTORY_MENTION.finditer(message):
+        kinds = {_ZULIP_KIND[term] for term in (
+            match["before"], match["after"], match["late"],
+        ) if term is not None}
+        if match["quoted"] and kinds:
+            positions.update(range(*match.span("quoted")))
+        if match["with"] in {"和", "与"} and kinds & {"dm", "group_dm"}:
+            positions.add(match.start("with"))
+    return positions
+
+
+def chat_zulip_history_target(
+    message: str, hint: Any,
+) -> tuple[str, ZulipHistoryKind | None] | None:
+    """Resolve only a name and conversation category expressed in the original question."""
+    names: dict[str, set[ZulipHistoryKind | None]] = {}
+    for match in _ZULIP_HISTORY_MENTION.finditer(message):
+        name = match["quoted"] or match["hash"] or match["plain"]
+        kinds = {
+            _ZULIP_KIND[term] for term in (match["before"], match["after"], match["late"])
+            if term is not None
+        }
+        if match["hash"]:
+            kinds.add("channel")
+        if match["plain"] and match["after"] and not match["link"] and kinds == {"channel"}:
+            # An unquoted group name often includes its own suffix.
+            name += match["after"]
+        names.setdefault(name.strip(), set()).add(next(iter(kinds)) if len(kinds) == 1 else None)
+    selected = next(iter(names)) if len(names) == 1 else hint
+    if not isinstance(selected, str) or not (selected_kinds := names.get(selected)):
+        return None
+    return selected, next(iter(selected_kinds)) if len(selected_kinds) == 1 else None
 
 
 def chat_history_target_name(message: str, hint: Any) -> str | None:

@@ -27,6 +27,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Proposal,
     TurnLedger,
 )
+from app.infra.orchestration.agentscope_runtime.menjin_goals import MenjinGoal
 from app.infra.orchestration.agentscope_runtime.read_goals import ReadTarget, read_argument_digests
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
 
@@ -423,6 +424,16 @@ def _oa_pending_branch(
     return unsuccessful
 
 
+def _gate_branch_matches(
+    goal: MenjinGoal, branch: SourceBranch, argument_digests: Mapping[str, str],
+) -> bool:
+    # A valid zero-row result also needs to prove which person's request was executed.
+    return goal.agrees(branch.scope, branch.data or {}) and (
+        goal.name is None
+        or argument_digests.get("name") == read_argument_digests({"name": goal.name})["name"]
+    )
+
+
 def _goal_branches(
     ledger: TurnLedger, actual: list[SourceBranch], source_by_capability: Mapping[str, str],
 ) -> tuple[list[SourceBranch], list[SourceBranch], str | None]:
@@ -447,7 +458,8 @@ def _goal_branches(
         scopes = [goal.menjin for goal in goals if goal.capability_id == branch.capability_id
                   and goal.menjin is not None]
         if scopes and branch.status == "completed" and not any(
-            scope.agrees(branch.scope, branch.data or {}) for scope in scopes
+            _gate_branch_matches(scope, branch, payload_by_branch.get(branch.id, {}))
+            for scope in scopes
         ):
             branch.status = "failed"
             branch.error_code = "adapter_payload_invalid"
@@ -465,7 +477,7 @@ def _goal_branches(
             matching = next((
                 branch for branch in actual
                 if branch.capability_id == goal.capability_id and branch.status == "completed"
-                and goal.menjin.agrees(branch.scope, branch.data or {})
+                and _gate_branch_matches(goal.menjin, branch, payload_by_branch.get(branch.id, {}))
             ), None)
             if matching is None:
                 matching = next((

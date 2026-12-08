@@ -19,22 +19,21 @@ _ALL_GATE_LABELS = r"所有门岗|全部门岗|全门岗|全狱(?:汇总|合计)
 _ALL_GATES = re.compile(_ALL_GATE_LABELS)
 _DENIED_ALL = re.compile(rf"(?:不(?:要|用|必|是|查)|请勿|别|排除).{{0,12}}(?:{_ALL_GATE_LABELS})")
 _ACCESS = re.compile(r"(?:进出|出入)(?:门|岗)?(?:核验)?记录|过(?:门|岗)记录|门禁(?:核验)?记录")
+_ACCESS_COMMAND = re.compile(
+    rf"(?:(?:请|帮我|查阅|查询|查一下|查看|查|看)\s*)*(?:{_ACCESS.pattern})"
+)
 _CURRENT = re.compile(r"在内|未出|在场|现在还在|在监人员|滞留预警")
 _STATS = re.compile(r"进出(?:情况|统计|分类|数量|多少|了多少|人次)|进出情况|进出.*人次")
 _LEAD = re.compile(
     r"^(?:(?:请问|请|帮我|给我|告诉我|统计|查询|查一下|查看|看一下|查|看|"
     r"智能门禁|门禁|现在|目前|今天|今日|本月|近[七7]天|最近[七7]天|经过|通过|在|从|的|这个)\s*)+"
 )
+_GATE_NAME = r"^([A-Za-z0-9\u3400-\u9fff· _-]{1,60}?(?:门岗|岗亭|卡口|通道|入口|出口|门))"
 _NAME = re.compile(
-    r"^([A-Za-z0-9\u3400-\u9fff· _-]{1,60}?(?:门岗|岗亭|卡口|通道|入口|出口|门))"
-    r"(?=$|\s|的|有|还|现|目|在|未|今|本|近|昨|上|外|内|人|车|物|进|出|各|[，,（(])"
+    _GATE_NAME + r"(?=$|\s|的|有|还|现|目|在|未|今|本|近|昨|上|外|内|人|车|物|进|出|各|[，,（(])"
 )
 _GATE_ID = re.compile(r"门岗(?:编号|ID)\s*[:：=]?\s*([A-Za-z0-9_.:-]{1,64})", re.IGNORECASE)
 _GATE_QUOTED = re.compile(r"门岗(?:名称)?\s*[:：]?\s*[“「\"']([^”」\"']{1,64})[”」\"']")
-_ACCESS_PERSON = re.compile(
-    r"^(?:姓\s*名\s*[:：]?\s*)?[“「\"']?([A-Za-z0-9\u3400-\u9fff·_-]{1,48}?)[”」\"']?"
-    r"(?=\s*(?:在|从|通过|经过|今天|今日|本月|近[七7]天|最近[七7]天|的进出|进出))"
-)
 _PERIODS = {
     "today": re.compile(r"今天|今日|当天"),
     "7d": re.compile(r"(?:最近|近|过去)[七7]天"),
@@ -43,6 +42,17 @@ _PERIODS = {
 _OTHER_PERIOD = re.compile(
     r"昨天|昨日|前天|本周|上周|上月|去年|今年|\d{4}年|\d{1,2}月\d{1,2}[日号]|"
     r"(?:近|过去)(?:[0-689]|\d{2,}|[一二三四五六八九十]+)天"
+)
+_ACCESS_GATE_START = re.compile(r"\s+|[，,：:]|经过|通过|在|从|的")
+_ACCESS_GATE_JOINED = re.compile(_GATE_NAME + r"(?=[A-Za-z\u3400-\u9fff“「\"])")
+_ACCESS_LINK_TRAILING = re.compile(r"(?:\s|[，,：:]|在|从|经过|通过|的)+$")
+_ACCESS_GATE_LABEL = re.compile(r"门岗(?:名称)?\s*[:：]\s*")
+_ACCESS_LABEL = re.compile(r"^(?:人员姓名|访客姓名|姓名|来访人员?|访客|人员)\s*(?:[:：=]|为)?\s*")
+_ACCESS_DATE_LABEL = re.compile(r"(?:时间|日期|期间)\s*[:：]\s*")
+_ACCESS_NAME = re.compile(r"[A-Za-z0-9\u3400-\u9fff·_ -]{1,48}")
+_ACCESS_AMBIGUOUS = re.compile(
+    r"^(?:所有|全部|哪些|哪位|多少|外来人员|内部人员|相关人员)|"
+    r"^.{2,}(?:和|或|与|以及|还有).{2,}$|(?:人员|等人|一行)$"
 )
 _CURRENT_METRICS = {
     "外来人员": "external_person_total",
@@ -64,16 +74,78 @@ def original_gate_read(phrase: str) -> str | None:
     return None
 
 
-def _named_gate(phrase: str, *, access: bool) -> str | None:
+def _named_gate(phrase: str) -> str | None:
     if quoted := _GATE_QUOTED.search(phrase):
         return quoted[1]
-    text = _LEAD.sub("", phrase.strip())
-    if access and (person := _ACCESS_PERSON.match(text)):
-        tail = text[person.end():].strip()
-        if tail.startswith(("在", "从", "通过", "经过")):
-            text = _LEAD.sub("", tail)
-    match = _NAME.match(text)
+    match = _NAME.match(_LEAD.sub("", phrase.strip()))
     return match[1].strip() if match else None
+
+
+def _access_person(remaining: str) -> str | None:
+    text = _ACCESS_LINK_TRAILING.sub("", remaining).strip(" ，,：:。！？?")
+    text = _ACCESS_LABEL.sub("", _LEAD.sub("", text)).strip()
+    quoted = len(text) >= 2 and (text[0], text[-1]) in {
+        ("“", "”"), ("「", "」"), ('"', '"'), ("'", "'"),
+    }
+    if quoted:
+        text = text[1:-1].strip()
+    else:
+        text = re.sub(r"(?:先生|女士|同志)$", "", text).strip()
+        if _ACCESS_AMBIGUOUS.search(text) or _named_gate(text):
+            return None
+        if " " in text and re.search(r"[\u3400-\u9fff]", text):
+            return None
+    return text if _ACCESS_NAME.fullmatch(text) else None
+
+
+def _access_operands(phrase: str) -> tuple[str | None, str | None, bool]:
+    """Remove the independently recognized scope before recognizing one person's name."""
+    text = phrase
+    for pattern in (_ACCESS_COMMAND, _GATE_ID, _ALL_GATES, _ACCESS_DATE_LABEL, *_PERIODS.values()):
+        text = pattern.sub(" ", text)
+    text = _LEAD.sub("", text.strip())
+    quoted = {match[1] for match in _GATE_QUOTED.finditer(text)}
+    if quoted:
+        if len(quoted) != 1:
+            return None, None, True
+        return next(iter(quoted)), _access_person(_GATE_QUOTED.sub(" ", text)), False
+
+    text = _ACCESS_GATE_LABEL.sub("", text)
+    # A date, preposition or separator can put the gate before or after the person.
+    # A plausible gate span alone is insufficient: the residue must identify one person.
+    scopes: dict[tuple[str, str], tuple[str, str]] = {}
+    has_gate_span = False
+    for offset in (0, *(match.end() for match in _ACCESS_GATE_START.finditer(text))):
+        tail = _LEAD.sub("", text[offset:])
+        match = _NAME.match(tail) or _ACCESS_GATE_JOINED.match(tail)
+        if match is None:
+            continue
+        has_gate_span = True
+        gate_name = match[1].strip()
+        if _ACCESS_AMBIGUOUS.search(gate_name):
+            continue
+        start = len(text) - len(tail)
+        name = _access_person(f"{text[:start]} {text[start + match.end(1):]}")
+        if name is not None:
+            scopes[gate_name_key(gate_name), name.casefold()] = gate_name, name
+    if len(scopes) == 1:
+        gate_name, name = next(iter(scopes.values()))
+        return gate_name, name, False
+    if scopes or has_gate_span:
+        return None, None, True
+    return None, _access_person(text), False
+
+
+def _access_qualifier(phrase: str) -> bool:
+    date = _ACCESS_DATE_LABEL.sub("", phrase, count=1).strip()
+    if any(pattern.fullmatch(date) for pattern in _PERIODS.values()):
+        return True
+    text = _LEAD.sub("", phrase.strip())
+    return bool(
+        _GATE_ID.fullmatch(text) or _GATE_QUOTED.fullmatch(text)
+        or _ALL_GATES.fullmatch(text) or _NAME.fullmatch(_ACCESS_GATE_LABEL.sub("", text))
+        or _ACCESS_LABEL.match(text) and _access_person(text)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,16 +209,21 @@ def gate_goals(
     capability_id: str, phrase: str, card: DeskChatContext | None,
 ) -> tuple[MenjinGoal, ...]:
     gate_id = match[1] if (match := _GATE_ID.search(phrase)) else None
-    gate_name = _named_gate(
-        _ALL_GATES.sub("", phrase), access=capability_id == GATE_ACCESS,
-    )
+    if capability_id == GATE_ACCESS:
+        gate_name, name, ambiguous = _access_operands(phrase)
+    else:
+        gate_name, name, ambiguous = _named_gate(_ALL_GATES.sub("", phrase)), None, False
     all_gates = _ALL_GATES.search(phrase) is not None
     if all_gates and (gate_id or gate_name):
         return (MenjinGoal(capability_id, unsupported=True),)
     if gate_id is None and gate_name is None and not all_gates and card is not None:
         gate_id = card.gate_id
     periods: list[str | None] = [key for key, pattern in _PERIODS.items() if pattern.search(phrase)]
-    unsupported = _OTHER_PERIOD.search(phrase) is not None or _DENIED_ALL.search(phrase) is not None
+    unsupported = ambiguous or any(
+        pattern.search(phrase) for pattern in (_OTHER_PERIOD, _DENIED_ALL)
+    )
+    if capability_id == GATE_ACCESS and len(periods) > 1:
+        unsupported = True
     if capability_id == GATE_CURRENT and periods:
         unsupported = True
     if capability_id != GATE_CURRENT and not periods and card is not None and card.period:
@@ -155,14 +232,9 @@ def gate_goals(
         value for label, value in _CURRENT_METRICS.items()
         if capability_id == GATE_CURRENT and label in phrase
     ))
-    text = _LEAD.sub("", phrase.strip())
-    person = _ACCESS_PERSON.match(text) if capability_id == GATE_ACCESS else None
     return tuple(
         MenjinGoal(
-            capability_id, gate_id, gate_name, all_gates, period,
-            person[1] if person and gate_name_key(person[1]) != gate_name_key(gate_name or "")
-            else None,
-            metrics, unsupported,
+            capability_id, gate_id, gate_name, all_gates, period, name, metrics, unsupported,
         )
         for period in (periods or [None])
     )
@@ -177,7 +249,7 @@ def original_gate_goals(
         previous = parts[index - 2] if index > 1 else ""
         carries_stats = (
             capability is None and _STATS.search(phrase) is not None
-            and _named_gate(previous, access=False) is not None
+            and _named_gate(previous) is not None
         )
         if carries_stats:
             capability = GATE_STATS
@@ -189,8 +261,18 @@ def original_gate_goals(
         associated_card = (
             card if card is not None and _CARD_READ.get(card.card_id) == capability else None
         )
+        start = index - 1
+        if capability == GATE_ACCESS:
+            # The ordinary parser separates comma-delimited qualifiers. Attach only
+            # contiguous scope fragments with no independent business question.
+            while start > 0 and _access_qualifier(parts[start - 1]):
+                start -= 1
+            if start < index - 1:
+                phrase = "，".join((*parts[start:index - 1], phrase))
         goals = gate_goals(capability, phrase, associated_card)
         known[index] = goals
+        for qualifier in range(start + 1, index):
+            known[qualifier] = goals
         if carries_stats:
             known[index - 1] = goals
         preceding = index - 2 if carries_stats else index - 1

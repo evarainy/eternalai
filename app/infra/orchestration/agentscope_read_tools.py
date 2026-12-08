@@ -41,6 +41,7 @@ from app.chat_sources import (
     chat_history_target_name,
     chat_read_request,
     chat_stated_history_scope,
+    chat_zulip_history_target,
     mcp_page_coverage,
     mcp_paging_service,
     source_retention,
@@ -480,14 +481,27 @@ class ToolExecutor:
                 )
             arguments = scoped
         if request is not None and capability_id in CHAT_NAMED_HISTORY:
-            target = chat_history_target_name(
-                request.original_message, arguments.get("target_name"),
+            stated = chat_stated_history_scope(
+                capability_id, request.original_message, arguments,
             )
-            selection = (
-                {"target_name": target} if target else chat_stated_history_scope(
-                    capability_id, request.original_message, arguments,
+            if capability_id == "zulip.history":
+                selection = stated
+                if not selection and (target := chat_zulip_history_target(
+                    request.original_message, arguments.get("target_name"),
+                )) is not None:
+                    name, kind = target
+                    if kind not in {"channel", "dm"}:
+                        return await self._scope_blocked(
+                            request, call_id,
+                            "请说明要查频道或群，还是与某人私聊。"
+                            "多人私聊请在原消息入口选择，或给出参与者 ID。",
+                        )
+                    selection = {"target_name": name}
+            else:
+                other_name = chat_history_target_name(
+                    request.original_message, arguments.get("target_name"),
                 )
-            )
+                selection = {"target_name": other_name} if other_name else stated
             if not selection:
                 return await self._scope_blocked(request, call_id, "请写出要查询的会话完整名称。")
             arguments = {
@@ -1037,9 +1051,22 @@ class ToolExecutor:
             if definition is not None and execution.data is not None:
                 view = SourceReadView.model_validate(execution.data)
                 cursor = view.data.pop("next_cursor", None) if view.data is not None else None
+                next_arguments = arguments
+                if capability_id == "zulip.history" and "target_name" in arguments:
+                    # The Reader resolved the name under the owner's lease. Subsequent
+                    # pages stay on that object and need no new display-name lookup.
+                    selected_scope = {
+                        key: view.scope.pop(key)
+                        for key in ("channel_id", "peer_ids") if key in view.scope
+                    }
+                    if selected_scope:
+                        next_arguments = {
+                            key: value for key, value in arguments.items() if key != "target_name"
+                        } | selected_scope
                 if current_request is not None and ref_binding is not None:
                     await self._issue_actions(
-                        current_request, capability, arguments, view, ref_binding, cursor=cursor,
+                        current_request, capability, next_arguments, view, ref_binding,
+                        cursor=cursor,
                         budget_overrun=self._budget_overrun_scope(capability_id, arguments, view),
                         branch_id=branch_id,
                     )
