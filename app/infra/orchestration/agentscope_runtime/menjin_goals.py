@@ -24,7 +24,7 @@ _ACCESS = re.compile(r"(?:进出|出入)(?:门|岗)?(?:核验)?记录|过(?:门|
 _ACCESS_COMMAND = re.compile(
     rf"(?:(?:请|帮我|查阅|查询|查一下|查看|查|看)\s*)*(?:{_ACCESS.pattern})"
 )
-_CURRENT = re.compile(r"在内|未出|在场|现在还在|在监人员|滞留预警")
+_CURRENT = re.compile(r"在内|监内|未出|在场|现在还在|在监人员|滞留预警")
 _CURRENT_COUNT = re.compile(r"(?:人数|数量|数|多少[人辆]?|几[个人辆])[吗呢]?$")
 _STATS = re.compile(r"进出(?:情况|统计|分类|数量|多少|了多少|人次)|进出情况|进出.*人次")
 _FLOW_DIRECTIONS = re.compile(
@@ -304,6 +304,7 @@ class MenjinGoal:
     metrics: tuple[str, ...] = ()
     unsupported: bool = False
     totals_only: bool = False
+    alarm_required: bool = False
 
     @property
     def arguments(self) -> dict[str, Any] | None:
@@ -348,12 +349,20 @@ class MenjinGoal:
             return False
         if scope.get("period" if self.capability_id == GATE_STATS else "range") != self.period:
             return False
+        if self.alarm_required:
+            categories = data.get("categories")
+            if not isinstance(categories, list) or not all(
+                isinstance(item, dict) and type(item.get("is_alarm")) is bool for item in categories
+            ):
+                return False
         return all(type(data.get(key)) is int for key in self.metrics)
 
 
 def gate_goals(
     capability_id: str, phrase: str, card: DeskChatContext | None,
 ) -> tuple[MenjinGoal, ...]:
+    if capability_id == GATE_CURRENT and "名单" in phrase:
+        return (MenjinGoal(capability_id, unsupported=True),)
     if capability_id in (GATE_STATS, GATE_CURRENT) and original_gate_read(phrase) == capability_id:
         phrase = _aggregate_scope(phrase)
     scope_phrase = phrase
@@ -376,6 +385,11 @@ def gate_goals(
         return (MenjinGoal(capability_id, unsupported=True),)
     if gate_id is None and gate_name is None and not all_gates and card is not None:
         gate_id = card.gate_id
+        # On the in-prison card the unset selector is the visible-gates aggregate.
+        all_gates = (
+            gate_id is None and card.card_id == "mj_in" and capability_id == GATE_CURRENT
+            and _CURRENT.search(phrase) is not None
+        )
     periods: list[str | None] = [key for key, pattern in _PERIODS.items() if pattern.search(phrase)]
     unsupported = ambiguous or any(
         pattern.search(phrase) for pattern in (_OTHER_PERIOD, _DENIED_ALL)
@@ -396,7 +410,7 @@ def gate_goals(
     )
     if paired is not None or totals_only:
         subject = paired[1]["subject"] if paired is not None else None
-        groups = (subject,) if subject else MENJIN_FLOW_CATEGORIES
+        groups: tuple[str, ...] = (subject,) if subject else MENJIN_FLOW_CATEGORIES
         if subject == "人车":
             groups = MENJIN_FLOW_CATEGORIES[:2]
         metrics = tuple(
@@ -407,6 +421,7 @@ def gate_goals(
         MenjinGoal(
             capability_id, gate_id, gate_name, all_gates, period, name, metrics, unsupported,
             totals_only=totals_only,
+            alarm_required=capability_id == GATE_CURRENT and "滞留预警" in phrase,
         )
         for period in (periods or [None])
     )
@@ -426,6 +441,10 @@ def original_gate_goals(
         if carries_stats:
             capability = GATE_STATS
             phrase = f"{previous} {phrase}"
+        if capability is None and card is not None and card.card_id == "mj_in" and (
+            "滞留预警" in phrase and _CURRENT.search(previous)
+        ):
+            capability = GATE_CURRENT
         if capability is None and len(parts) == 1 and card is not None:
             capability = _CARD_READ.get(card.card_id)
         if capability is None:

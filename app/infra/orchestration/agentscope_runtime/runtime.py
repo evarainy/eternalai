@@ -208,18 +208,21 @@ if TYPE_CHECKING:
 
 # m2-3: per-response tool-call limit rule (user decision 2026-12-03).
 M1_PROMPT_VERSION = "m2-3"
-ORDINARY_READ_PROMPT_VERSION = "m3-4"
+ORDINARY_READ_PROMPT_VERSION = "m3-5"
 _READ_SETTLEMENT_SECONDS = 2.0
 _ORDINARY_READ_PROMPT = (
-    "普通对话先从完整目录选择相关组。可用 known_tools 的标识或目录中的完整显示名登记 read_goals。"
-    "目标不明确时可先选组查看叶子，再补充已识别的目标；不得编造工具名。"
+    "普通对话从完整目录选择相关组，同时在 reset_tools.read_goals 登记认得的独立查询。"
+    "known_tools 没有提示时也可用目录中的完整显示名。确实不明确的工具可在选组后识别。"
     "目标编号取 read_parts，未列出编号时整条原问是第1项。"
-    "同一快照的指标和同一列表的字段归同一来源，按实际回执核对总数和分页。"
+    "给同一快照的独立展示片段填写 anchor_part 和 projection，tool 与主查询相同。"
+    "例如第2项只要第1项的采集时间，第2项填写 anchor_part=1、projection=sync_time。"
+    "不要把另一个查询、名单、办理或不能判断的片段标为展示要求。"
     "filters 只填用户明确给出的、必须区分的实际工具参数，如视图、指标或指定时间范围。"
     "无法确定项的工具时保留原项，不用其他项的结果代替。如果需要补充条件，ask_user 带对应 part。"
     "同一词在不同系统的口径分开；在押在综合业务，当前在内和期间人次在门禁，预算在 U8。"
     "独立纯查询按这里的批量额度，可一次激活四组，每条模型回复最多调用四个已曝光的不同来源读工具；"
     "其他回复遵守普通两工具上限。重选组时显式保留继续使用的已有组。"
+    "已曝光且有明确读取条件的独立目标，同一批先发原生调用，再根据各自结果总结。"
     "有独立来源缺必填条件时，先查询已齐备的来源，再对缺条件的来源提问。"
     "来源失败时仍回答其他独立目标，写入、结算和确认单独调用并保留原授权。"
     "回答前回看原问检查漏项；未知总数、上次快照、门禁当前人数和期间人次分别说明。"
@@ -1838,10 +1841,12 @@ class AgentScopeRuntime:
                 request.temporary = True
             if ledger.read_targets is not None:
                 _RUNTIME_LOGGER.info(
-                    "agentscope_read_coverage original_parts=%d unqueried=%d "
-                    "clarification=%d completion=%s",
+                    "agentscope_read_coverage original_parts=%d display_claims=%d unqueried=%d "
+                    "unassociated=%d clarification=%d completion=%s",
                     len(ledger.read_targets.parts),
+                    len(ledger.read_targets.projections),
                     sum(branch.status == "not_run" for branch in sources.branches),
+                    sum(branch.capability_id is None for branch in sources.branches),
                     int(sources.clarification is not None), sources.completion,
                 )
         if isinstance(terminal, BrowserSettled):
@@ -2036,8 +2041,9 @@ class AgentScopeRuntime:
             "u8_fiscal_year_unavailable": "adapter_error",
             "u8_budget_no_scheme": "adapter_error",
         }
+        incomplete_code = "capability_not_found" if empty else "adapter_missing_required_field"
         code = None if complete else reason_by_code.get(
-            first_error or "", _error_code(first_error or "capability_not_found"),
+            first_error or "", _error_code(first_error or incomplete_code),
         )
         close_status: ExecutionStatus = "completed" if complete else "failed"
         return _Outcome(

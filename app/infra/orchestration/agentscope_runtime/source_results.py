@@ -33,7 +33,12 @@ from app.infra.orchestration.agentscope_runtime.menjin_goals import (
     GATE_STATS,
     MenjinGoal,
 )
-from app.infra.orchestration.agentscope_runtime.read_goals import ReadTarget, read_argument_digests
+from app.infra.orchestration.agentscope_runtime.read_goals import (
+    ReadProjection,
+    ReadTarget,
+    ReadTargetPlan,
+    read_argument_digests,
+)
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
 
 _BUDGET_VIEW_DIGESTS = read_argument_digests({
@@ -221,11 +226,14 @@ def _target_branch(
         definition.spec.name if definition is not None else
         _SOURCE_TARGETS.get(goal.capability_id or "", f"问题第 {goal.part} 项")
     )
+    needs_input = needs_input or goal.ambiguous_scope or (
+        goal.menjin is not None and goal.menjin.arguments is None
+    )
     branch = SourceBranch(
         id=branch_id, target="U8 预算超支指标" if goal.budget_overrun else label, source=source,
         capability_id=goal.capability_id,
         capability_version=definition.spec.version if definition is not None else None,
-        status="not_run",
+        status="blocked" if needs_input else "not_run",
         error_code=(
             "source_target_clarification_required" if needs_input else "source_target_not_answered"
         ),
@@ -247,6 +255,19 @@ def _target_branch(
     if goal.oa_pending_pages and not needs_input:
         branch.summary = f"本人 OA 待办的{'、'.join(goal.oa_pending_pages)}尚未核对。"
     return branch
+
+
+def _unassociated_branch(goals: list[ReadTarget], branch_id: str) -> SourceBranch:
+    parts = tuple(dict.fromkeys(goal.part for goal in goals))
+    numbers = "、".join(str(part) for part in parts)
+    return SourceBranch(
+        id=branch_id, target=f"待澄清的要求（{len(parts)} 项）", source="unknown",
+        capability_id=None, capability_version=None, status="blocked",
+        error_code="source_target_clarification_required",
+        summary=(f"原问第 {numbers} 项未能关联到已核对的来源。"
+                 "请说明它们对应哪项查询，或是否需要另查。"),
+        retention="temporary",
+    )
 
 
 def _budget_projection_target(branch: SourceBranch, target: ReadTarget) -> bool:
@@ -433,11 +454,11 @@ def _oa_pending_branch(
     return unsuccessful
 
 
-def _missing_zhyw_values(goal: ReadTarget, branch: SourceBranch) -> tuple[str, ...]:
+def _missing_zhyw_values(metrics: tuple[str, ...], branch: SourceBranch) -> tuple[str, ...]:
     counts = (branch.data or {}).get("counts")
     if not isinstance(counts, dict):
-        return goal.zhyw_metrics
-    return tuple(key for key in goal.zhyw_metrics if type(counts.get(key)) is not int)
+        return metrics
+    return tuple(key for key in metrics if type(counts.get(key)) is not int)
 
 
 def _gate_branch_matches(
@@ -465,6 +486,23 @@ def _project_gate_totals(branch: SourceBranch, fields: set[str]) -> None:
     branch.data = {key: value for key, value in data.items() if key in fields or key == "period"}
 
 
+def _describe_drilldown(branch: SourceBranch, plan: ReadTargetPlan) -> None:
+    evidence = next((
+        tool.input_schema.get("properties", {}).get("metric_key", {}).get("enum", ())
+        for tool in plan.tools.values()
+        if tool.capability_id == "zhyw.drilldown" and tool.kind == "read"
+    ), ())
+    counts = (branch.data or {}).get("counts", {})
+    metrics = tuple(counts) if isinstance(counts, dict) else ()
+    supported = [ZHYW_METRIC_LABELS[key] for key in metrics if key in evidence]
+    if supported and len(supported) == len(metrics):
+        branch.summary += "\n当前目录支持请求上述指标的下钻，查询人员名单时由来源复验权限。"
+    elif supported:
+        branch.summary += f"\n当前目录登记的下钻指标：{'、'.join(supported)}。人员权限由来源复验。"
+    else:
+        branch.summary += "\n当前对话没有可核对的人员下钻入口。"
+
+
 def _goal_branches(
     ledger: TurnLedger, actual: list[SourceBranch], source_by_capability: Mapping[str, str],
 ) -> tuple[list[SourceBranch], list[SourceBranch], str | None, bool]:
@@ -473,7 +511,11 @@ def _goal_branches(
     remaining = actual.copy()
     ordered: list[SourceBranch] = []
     gate_totals: dict[str, set[str] | None] = {}
-    missing_times: set[str] = set()
+    projections: dict[str, set[str]] = {}
+    zhyw_metrics: dict[str, set[str]] = {}
+    anchors: dict[tuple[int, str], list[tuple[ReadTarget, SourceBranch]]] = {}
+    unassociated: list[ReadTarget] = []
+    first_unassociated = 0
     payload_by_branch = {
         item.branch_id: ledger.read_argument_digests.get(item.call_id, {})
         for item in ledger.executions
@@ -513,7 +555,9 @@ def _goal_branches(
                 if branch.capability_id == goal.capability_id and branch.status == "completed"
             ]
             matching = min(
-                received, key=lambda branch: len(_missing_zhyw_values(goal, branch)), default=None,
+                received,
+                key=lambda branch: len(_missing_zhyw_values(goal.zhyw_metrics, branch)),
+                default=None,
             )
             if matching is None:
                 matching = next((
@@ -546,6 +590,11 @@ def _goal_branches(
             # Continue to support an ordinary single query without a split.
             matching = remaining[0]
         needs_input = isinstance(terminal, Clarify) and terminal.part == goal.part
+        if matching is None and goal.capability_id is None:
+            if not unassociated:
+                first_unassociated = len(ordered)
+            unassociated.append(goal)
+            continue
         if matching is None:
             if partial_budget is not None and partial_budget in remaining:
                 remaining.remove(partial_budget)
@@ -566,6 +615,8 @@ def _goal_branches(
         elif matching in remaining:
             remaining.remove(matching)
         if matching.status == "completed":
+            if goal.capability_id is not None:
+                anchors.setdefault((goal.part, goal.capability_id), []).append((goal, matching))
             if goal.menjin is not None and goal.menjin.capability_id == GATE_STATS:
                 if not goal.menjin.totals_only:
                     gate_totals[matching.id] = None
@@ -576,29 +627,97 @@ def _goal_branches(
                 pages = "、".join(goal.oa_pending_pages)
                 matching.summary += f"\n已取得待办清单，原生分页边界未保留，{pages}尚未核对。"
                 projections_verified = False
-            if goal.zhyw_metrics and (missing := _missing_zhyw_values(goal, matching)):
-                names = "、".join(
-                    label for key, label in ZHYW_METRIC_LABELS.items() if key in missing
-                )
-                total = len(goal.zhyw_metrics)
-                obtained = total - len(missing)
-                matching.summary += (
-                    f"\n所问 {total} 项取得 {obtained} 项数值，{names}仍缺值。"
-                )
-                projections_verified = False
-            if goal.observed_at_required and not matching.observed_at:
-                matching.observed_at = None
-                missing_times.add(matching.id)
-                projections_verified = False
+            if goal.zhyw_metrics:
+                zhyw_metrics.setdefault(matching.id, set()).update(goal.zhyw_metrics)
+            if goal.zhyw_drilldown_info:
+                projections.setdefault(matching.id, set()).add("drilldown")
+            if goal.observed_at_required:
+                projections.setdefault(matching.id, set()).add("sync_time")
         if needs_input and (clarification_branch is None or matching.status == "not_run"):
             clarification_branch = matching.id
         if matching not in ordered:
             ordered.append(matching)
+
+    def anchor_for(claim: ReadProjection) -> tuple[ReadTarget, SourceBranch] | None:
+        key = (claim.anchor_part, claim.tool.capability_id)
+        if sum((goal.part, goal.capability_id) == key for goal in goals) != 1:
+            return None
+        candidates = anchors.get(key, ())
+        if len(candidates) != 1:
+            return None
+        anchor, branch = candidates[0]
+        if branch.capability_version != claim.tool.binding.version or not anchor.matches(
+            claim.tool.capability_id, payload_by_branch.get(branch.id, {}),
+        ):
+            return None
+        return anchor, branch
+
+    unresolved = []
+    for goal in unassociated:
+        claim = plan.projections.get(goal.part)
+        anchor = anchor_for(claim) if claim is not None else None
+        if claim is None or anchor is None or isinstance(terminal, Clarify) and (
+            terminal.part == goal.part
+        ):
+            unresolved.append(goal)
+            continue
+        queried, branch = anchor
+        if claim.kind == "totals":
+            fields = set(queried.menjin.metrics if queried.menjin is not None else ()) or {
+                field for _, entered, exited, _ in GATE_FLOW_TOTALS for field in (entered, exited)
+            }
+            if not all(type((branch.data or {}).get(key)) is int for key in fields):
+                unresolved.append(goal)
+            elif sum(branch is match for matches in anchors.values() for _, match in matches) == 1:
+                gate_totals[branch.id] = fields
+            else:
+                unresolved.append(goal)
+        elif claim.kind in {"metrics", "unknown_values"}:
+            zhyw_metrics.setdefault(branch.id, set()).update(
+                claim.metrics or queried.zhyw_metrics or ZHYW_METRIC_LABELS,
+            )
+        else:
+            projections.setdefault(branch.id, set()).add(claim.kind)
+    if unresolved:
+        branch = _unassociated_branch(unresolved, f"b{next_id}")
+        ordered.insert(first_unassociated, branch)
+        if isinstance(terminal, Clarify) and any(goal.part == terminal.part for goal in unresolved):
+            clarification_branch = branch.id
     for branch in ordered:
         if fields := gate_totals.get(branch.id):
             _project_gate_totals(branch, fields)
-        if branch.id in missing_times:
-            branch.summary += "\n来源未提供这份快照的同步时间。"
+        display = projections.get(branch.id, ())
+        if metrics := zhyw_metrics.get(branch.id):
+            if missing := _missing_zhyw_values(tuple(metrics), branch):
+                names = "、".join(
+                    label for key, label in ZHYW_METRIC_LABELS.items() if key in missing
+                )
+                branch.summary += (
+                    f"\n所问 {len(metrics)} 项取得 {len(metrics) - len(missing)} 项数值，"
+                    f"{names}仍缺值。"
+                )
+                projections_verified = False
+        if "sync_time" in display:
+            if branch.observed_at:
+                branch.summary += f"\n本次来源快照采集时间：{branch.observed_at}。"
+            else:
+                branch.summary += "\n未取得这份来源快照的采集时间。"
+                projections_verified = False
+        if "read_time" in display:
+            if branch.read_at:
+                branch.summary += f"\n本次读取时间：{branch.read_at}。"
+            else:
+                branch.summary += "\n本次读取时间未能核对。"
+                projections_verified = False
+        if "business_time" in display:
+            branch.summary += "\n来源未提供业务数据的生效时间。"
+            if branch.observed_at and "sync_time" not in display:
+                branch.summary += f"已显示的快照时点是本次采集时间 {branch.observed_at}。"
+            projections_verified = False
+        if "source_status" in display:
+            branch.summary += "\n来源状态：已读取。"
+        if "drilldown" in display:
+            _describe_drilldown(branch, plan)
     return ordered + remaining, ordered, clarification_branch, projections_verified
 
 
@@ -667,17 +786,6 @@ def source_projection(
                     "\nOA 提供流程状态和类型编号，审批及办理分类尚无经核对的对应关系。"
                 )
                 complete = False
-    if plan is not None and any(goal.zhyw_drilldown_info for goal in goals):
-        drilldown = any(
-            tool.capability_id == "zhyw.drilldown" and tool.kind == "read"
-            for tool in plan.tools.values()
-        )
-        for branch in requested:
-            if branch.capability_id == "zhyw.get_summary" and branch.status == "completed":
-                branch.summary += (
-                    "\n上述指标有原系统下钻入口，查询人员名单时会复验本人权限。"
-                    if drilldown else "\n当前对话没有可用的人员下钻入口。"
-                )
     usable = any(branch.status in {"completed", "stale"} for branch in branches)
     retained: SourceRetention = (
         "temporary"

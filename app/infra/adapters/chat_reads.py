@@ -589,12 +589,13 @@ class DeskChatReadAdapter:
             if current.gate_id != gate_id:
                 return "protocol_error", SourceReadView(summary="来源返回的门岗范围不一致。")
             aggregate_scope = f"{gate_scope}所属管控区" if gate_id is not None else gate_scope
+            alarms = sum(category.is_alarm for category in current.categories)
             return "ok", SourceReadView(
                 summary=(
                     f"{aggregate_scope}当前在内外来人员 {current.external_person_total} 人，"
                     f"外部车辆 {current.external_vehicle_total} 辆，"
                     f"内部人员 {current.internal_person_total} 人、"
-                    f"内部车辆 {current.internal_vehicle_total} 辆"
+                    f"内部车辆 {current.internal_vehicle_total} 辆，滞留预警 {alarms} 类"
                 ),
                 data=current.model_dump(exclude={"status", "message", "synced_at", "gate_id"}),
                 scope={

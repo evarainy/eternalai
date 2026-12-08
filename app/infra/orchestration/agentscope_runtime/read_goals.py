@@ -54,7 +54,7 @@ _INDEPENDENT_QUESTION = re.compile(
     r"^(?:请|帮我)?(?:查|看|列|统计).*(?:总览|汇总|明细|列表|名单|趋势|排行|详情|进度|待办|待阅)$"
 )
 _INHERITED_COUNT = re.compile(r"^(?:多少|几)[个名位人辆条件项笔天次份张本家元]?[了呢吗么]?$")
-_SUFFIX = re.compile(r"^(?:请按|按|以|仅限|只限|截止|截至|不含|排除|从中|其中|格式|排序)")
+_SUFFIX = re.compile(r"^(?:请按|按|以|仅限|只限|截止|截至|不含|排除|从中|其中)")
 _FILLER = re.compile(r"^(?:您好|你好|请问|麻烦|帮我|请帮我|谢谢|麻烦你了)$")
 _FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "规章制度", "制度", "规范", "手册", "条款")
 _MATERIAL_SUBJECT = "|".join((*_FIXED_MATERIAL_TERMS, "文档", "资料"))
@@ -121,7 +121,6 @@ _ZHYW_SNAPSHOT_SCOPE = re.compile(
     r"^综合业务(?:系统|平台)?[^，,；;。！？!?]{0,40}?(?:快照|面板)"
 )
 _ZHYW_COVERAGE = re.compile(r"(?:覆盖)?(?:面板的?)?(?:全部|所有|各项|全量)(?:指标|读数)")
-_ZHYW_DISPLAY = re.compile(r"(?:做成)?(?:横|竖)?表(?:格)?|分[区组](?:放|排)?展示项")
 _ZHYW_DRILLDOWN_INFO = re.compile(r"(?:补记|标注)?可(?:展开|下钻)性")
 _ZHYW_PERSON_LIST = re.compile(
     r"(?:查|列|展开|读取|给出|查看).{0,24}(?:人员名单|人员明细|犯人名单)"
@@ -159,9 +158,8 @@ _VIEW_INSTRUCTION = re.compile(
     r"(?:(?:列出|列明|返回|给出|给|显示|展示|说明|标出|标注|标明|注明|按|用|区分|分别列出?)\s*)?"
 )
 _SNAPSHOT_SOURCE_TIME = re.compile(
-    rf"{SOURCE_OBSERVED_TIME_LABEL}|(?:同步|采集)(?:时间|时点|钟点)"
+    r"(?:同步|采集)(?:时间|时点|钟点)"
 )
-_SNAPSHOT_PROJECTION_FIELDS = frozenset({"表格", "来源状态", SOURCE_READ_TIME_LABEL})
 _SNAPSHOT_MISSING_VALUE = re.compile(
     r"(?:把|将)?(?:空[缺格值]|缺值)(?:保[持留]|注明为|标明为)未知"
 )
@@ -221,7 +219,7 @@ def _continues_read_view(current: str, fragment: str) -> bool:
         return bool(
             _ZHYW_METRIC.fullmatch(metric) or metric in _ZHYW_SUMMARY_FACETS
             or _ZHYW_ALL_FIELDS.fullmatch(value)
-            or _ZHYW_DRILLDOWN_AVAILABILITY.search(value) and not _ZHYW_PERSON_LIST.search(value)
+            or _ZHYW_DRILLDOWN_FIELD.fullmatch(value)
         )
     return False
 
@@ -233,15 +231,14 @@ def _has_read_reference(fragment: str, read_labels: tuple[str, ...]) -> bool:
 
 
 def _zhyw_projection(value: str) -> bool:
-    metric = value.removesuffix("分组").removesuffix("人数")
+    value = value.removesuffix("分组")
     return bool(
-        _ZHYW_METRIC.fullmatch(metric) or metric in _ZHYW_SUMMARY_FACETS
-        or _ZHYW_ALL_FIELDS.fullmatch(value) or _ZHYW_DRILLDOWN_FIELD.fullmatch(value)
-        or _ZHYW_COVERAGE.fullmatch(value) or _ZHYW_DISPLAY.fullmatch(value)
-        or _ZHYW_DRILLDOWN_INFO.fullmatch(value)
-        or _SNAPSHOT_MISSING_VALUE.fullmatch(value)
-        or _SNAPSHOT_SOURCE_TIME.fullmatch(value)
-        or value.removesuffix("展示") in _SNAPSHOT_PROJECTION_FIELDS
+        value.removesuffix("人数") in _ZHYW_SUMMARY_FACETS
+        or any(
+            _stated_projection(value, _ZHYW_SUMMARY, kind) is not None
+            for kind in ("metrics", "unknown_values", "sync_time", "read_time", "source_status",
+                         "drilldown")
+        )
     )
 
 
@@ -265,13 +262,11 @@ def _continues_aggregate_view(
     if separator not in _VIEW_CONTINUATIONS:
         return False
     gate = original_gate_read(current)
-    if gate in (GATE_STATS, GATE_CURRENT) and gate in reads:
-        if value.removesuffix("展示") in _SNAPSHOT_PROJECTION_FIELDS:
-            return True
-        if _SNAPSHOT_SOURCE_TIME.fullmatch(value):
-            return True
-        if gate == GATE_STATS and gate_totals_view(value):
-            return True
+    if gate in (GATE_STATS, GATE_CURRENT) and gate in reads and any(
+        _stated_projection(value, gate, kind) is not None
+        for kind in ("sync_time", "read_time", "source_status", "totals")
+    ):
+        return True
     return not _has_read_reference(fragment, read_labels) and continues_gate_aggregate(
         current, fragment, reads,
     )
@@ -475,6 +470,51 @@ class ReadTarget:
         )
 
 
+READ_PROJECTIONS = (
+    "metrics", "unknown_values", "sync_time", "business_time", "read_time", "source_status",
+    "drilldown", "totals",
+)
+_SNAPSHOT_READS = frozenset({_ZHYW_SUMMARY, GATE_STATS, GATE_CURRENT})
+
+
+@dataclass(frozen=True, slots=True)
+class ReadProjection:
+    anchor_part: int
+    tool: CatalogTool
+    kind: str
+    metrics: tuple[str, ...] = ()
+
+
+def _stated_projection(phrase: str, capability_id: str, kind: str) -> tuple[str, ...] | None:
+    """Verify the whole fragment against an existing source field or presentation rule."""
+    value = _VIEW_INSTRUCTION.sub("", phrase.strip()).strip()
+    if capability_id not in _SNAPSHOT_READS:
+        return None
+    if kind == "sync_time" and _SNAPSHOT_SOURCE_TIME.fullmatch(value):
+        return ()
+    if kind == "business_time" and value in {SOURCE_OBSERVED_TIME_LABEL, "业务生效时间"}:
+        return ()
+    if kind == "read_time" and value.removesuffix("展示") == SOURCE_READ_TIME_LABEL:
+        return ()
+    if kind == "source_status" and value.removesuffix("展示") == "来源状态":
+        return ()
+    if kind == "totals" and capability_id == GATE_STATS and gate_totals_view(value):
+        return ()
+    if capability_id == _ZHYW_SUMMARY:
+        if kind == "unknown_values" and _SNAPSHOT_MISSING_VALUE.fullmatch(value):
+            return ()
+        if kind == "drilldown" and (
+            _ZHYW_DRILLDOWN_FIELD.fullmatch(value) or _ZHYW_DRILLDOWN_INFO.fullmatch(value)
+        ):
+            return ()
+        if kind == "metrics":
+            if _ZHYW_ALL_FIELDS.fullmatch(value) or _ZHYW_COVERAGE.fullmatch(value):
+                return tuple(ZHYW_METRIC_LABELS)
+            if key := _ZHYW_LABEL_TO_KEY.get(value.removesuffix("人数")):
+                return (key,)
+    return None
+
+
 def _budget_targets(parts: tuple[str, ...]) -> dict[int, tuple[ReadTarget, ...]]:
     targets: dict[int, tuple[ReadTarget, ...]] = {}
     inherited_years: set[str] = set()
@@ -541,6 +581,7 @@ class ReadTargetPlan:
     gate_targets: dict[int, tuple[MenjinGoal, ...]] = field(default_factory=dict, repr=False)
     bindings: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict)
     overflow: bool = False
+    projections: dict[int, ReadProjection] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_message(
@@ -579,8 +620,11 @@ class ReadTargetPlan:
             overflow=len(parts) > MAX_READ_TARGETS,
         )
 
-    def prepare(self, items: list[dict[str, Any]]) -> dict[int, tuple[ReadTarget, ...]]:
+    def prepare(self, items: list[dict[str, Any]]) -> tuple[
+        dict[int, tuple[ReadTarget, ...]], dict[int, ReadProjection],
+    ]:
         bindings: dict[int, list[ReadTarget]] = {}
+        projections: dict[int, ReadProjection] = {}
         for item in items:
             part = int(item["part"])
             name = item["tool"].replace(".", "__")
@@ -594,6 +638,21 @@ class ReadTargetPlan:
                 ]
                 if len(matches) == 1:
                     tool = matches[0]
+            if "projection" in item or "anchor_part" in item:
+                anchor = item.get("anchor_part")
+                kind = item.get("projection")
+                if (
+                    tool is not None and tool.kind == "read" and 1 <= part <= len(self.parts)
+                    and type(anchor) is int and 1 <= anchor <= len(self.parts) and anchor != part
+                    and isinstance(kind, str) and kind in READ_PROJECTIONS
+                    and not item.get("filters")
+                    and (metrics := _stated_projection(
+                        self.parts[part - 1], tool.capability_id, kind,
+                    )) is not None
+                ):
+                    projections[part] = ReadProjection(anchor, tool, kind, metrics)
+                # A rejected presentation claim must leave the fragment available to clarify.
+                continue
             if tool is None or not 1 <= part <= len(self.parts):
                 raise ValueError("read_target_unknown")
             phrase = item.get("phrase", "")
@@ -616,7 +675,22 @@ class ReadTargetPlan:
         return {
             part: tuple(sorted(targets, key=lambda item: item.position))
             for part, targets in bindings.items()
-        }
+        }, projections
+
+    def ready_reads(self) -> tuple[tuple[ReadTarget, CatalogTool], ...]:
+        """Only original, scoped facts can require exposing an omitted group."""
+        tools = {tool.capability_id: tool for tool in self.tools.values() if tool.kind == "read"}
+        return tuple(
+            (goal, tool) for goal in self.ordered()
+            if (tool := tools.get(goal.capability_id or "")) is not None and (
+                goal.oa_pending_fact is not None or bool(goal.zhyw_metrics)
+                or goal.capability_id == _U8_BUDGET and goal.part in self.budget_targets
+                and not goal.ambiguous_scope
+                or goal.menjin is not None and goal.part in self.gate_targets
+                and goal.capability_id in (GATE_STATS, GATE_CURRENT)
+                and goal.menjin.arguments is not None
+            )
+        )
 
     def ordered(self) -> tuple[ReadTarget, ...]:
         return tuple(

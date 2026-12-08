@@ -94,6 +94,7 @@ def _record_chat_stage(
     trace_id: object, node: str, outcome: str, *, reason: object = None,
     capability_id: object = None, elapsed_ms: int | None = None,
     http_status: object = None,
+    pending_counts: tuple[int, int, int] | None = None,
 ) -> None:
     # Project only code-owned enums and Runtime's existing server UUID trace.
     try:
@@ -104,7 +105,7 @@ def _record_chat_stage(
             return
         _CHAT_STAGE_LOGGER.info(
             "chat_stage node=%s outcome=%s capability=%s reason=%s "
-            "http_status=%s elapsed_ms=%s trace=%s",
+            "http_status=%s elapsed_ms=%s trace=%s%s",
             node, outcome if outcome in _CHAT_STAGE_OUTCOMES else "unknown",
             capability_id if type(capability_id) is str
             and capability_id in _CHAT_STAGE_CAPABILITIES else "none" if capability_id is None
@@ -118,6 +119,10 @@ def _record_chat_stage(
             http_status if type(http_status) is int and 100 <= http_status <= 599 else "null",
             elapsed_ms if type(elapsed_ms) is int and 0 <= elapsed_ms <= 86_400_000
             else "null", trace.hex,
+            (
+                " native_count=%d pages_read=%d page_rows=%d source_time=unavailable"
+                " read_at=%s" % (*pending_counts, datetime.now(UTC).isoformat())
+            ) if pending_counts is not None else "",
         )
     except Exception:
         # Diagnostics must not replace the existing business result.
@@ -128,11 +133,13 @@ _oa_stage_scope: ContextVar[tuple[object, str] | None] = ContextVar("oa_stage_sc
 
 
 def _record_oa_stage(node: str, outcome: str, *, reason: object = None,
-                     http_status: object = None, elapsed_ms: int | None = None) -> None:
+                     http_status: object = None, elapsed_ms: int | None = None,
+                     pending_counts: tuple[int, int, int] | None = None) -> None:
     scope = _oa_stage_scope.get()
     if scope is not None:
         _record_chat_stage(scope[0], node, outcome, reason=reason,
-                           capability_id=scope[1], http_status=http_status, elapsed_ms=elapsed_ms)
+                           capability_id=scope[1], http_status=http_status, elapsed_ms=elapsed_ms,
+                           pending_counts=pending_counts)
 
 
 _DEFAULT_MESSAGE_CENTER_PAGE_SIZE = 20
@@ -849,15 +856,10 @@ class LiveOAReadProvider:
                     raise OALivePayloadInvalid(
                         "OA pending-workflow page exceeds its declared size"
                     )
-                if not page_records:
-                    if len(raw_records) != authoritative_count:
-                        raise OALivePayloadInvalid(
-                            "OA pending-workflow returned count does not match "
-                            "the authoritative count"
-                        )
-                    completed_records = raw_records
-                    raw_records = []
-                    return completed_records, authoritative_count
+                if not page_records and len(raw_records) != authoritative_count:
+                    raise OALivePayloadInvalid(
+                        "OA pending-workflow returned count does not match the authoritative count"
+                    )
 
                 for record in page_records:
                     parsed_value, payload_error_kind = (
@@ -886,14 +888,19 @@ class LiveOAReadProvider:
                         "the authoritative count"
                     )
                 if len(raw_records) == authoritative_count:
-                    completed_records = raw_records
-                    raw_records = []
-                    return completed_records, authoritative_count
-
-            raise OALivePayloadInvalid(
-                "OA pending-workflow returned count does not match "
-                "the authoritative count within the page limit"
+                    break
+            else:
+                raise OALivePayloadInvalid(
+                    "OA pending-workflow returned count does not match "
+                    "the authoritative count within the page limit"
+                )
+            _record_oa_stage(
+                "provider_transport", "ok", reason="payload_received",
+                pending_counts=(authoritative_count, page_number, len(raw_records)),
             )
+            completed_records = raw_records
+            raw_records = []
+            return completed_records, authoritative_count
         finally:
             credential = None
             cookie_header = ""

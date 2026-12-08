@@ -93,7 +93,12 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Unsupported,
     current_tool_call_id,
 )
-from app.infra.orchestration.agentscope_runtime.read_goals import MAX_READ_TARGETS
+from app.infra.orchestration.agentscope_runtime.read_goals import (
+    MAX_READ_TARGETS,
+    READ_PROJECTIONS,
+    ReadTarget,
+    read_argument_digests,
+)
 from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
     PROPOSE_USER_SKILL,
     ProposeUserSkill,
@@ -334,8 +339,10 @@ _GOALS_FIELD = "read_goals"
 _GOALS_SCHEMA = {
     "type": "array",
     "maxItems": MAX_READ_TARGETS,
-    "description": "按 read_parts 编号登记已识别的独立查询，选组可先进行。"
-                   "tool 填 known_tools 中的标识，或组说明中唯一的工具全名。",
+    "description": "选组时同时登记 read_parts 中认得的查询。tool 填已知标识或组说明中的完整名称。"
+                   "同一份快照的呈现要求用相同 tool，并填写 anchor_part 和 projection；"
+                   "例如第2项要求同步时间，登记 part=2, anchor_part=1, projection=sync_time。"
+                   "另一来源、人员名单、办理和不确定的片段不得归入快照。",
     "items": {
         "type": "object",
         "additionalProperties": False,
@@ -348,9 +355,51 @@ _GOALS_SCHEMA = {
                 "type": "object", "maxProperties": 6,
                 "description": "从原问确定、能区分本项目标的查询参数。缺项或未知字段不要填。",
             },
+            "anchor_part": {
+                "type": "integer", "minimum": 1, "maximum": MAX_READ_TARGETS,
+                "description": "展示要求所属的独立查询编号；与 projection 一起填写，不填 filters。",
+            },
+            "projection": {
+                "type": "string", "enum": list(READ_PROJECTIONS),
+                "description": "指标、缺值、同步或业务时点、读取时间、来源状态、下钻入口或总数。",
+            },
         },
     },
 }
+
+
+def _ready_read_calls(ledger: TurnLedger) -> tuple[tuple[ReadTarget, CatalogTool], ...]:
+    plan = ledger.read_targets
+    if plan is None:
+        return ()
+    attempts: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for item in ledger.executions:
+        if item.call_id in ledger.read_argument_digests:
+            key = (item.capability_id, item.capability_version)
+            attempts.setdefault(key, []).append(ledger.read_argument_digests[item.call_id])
+    all_views = read_argument_digests({"view": "all"})["view"]
+
+    def attempted(goal: ReadTarget, tool: CatalogTool) -> bool:
+        scope_arguments = goal.menjin.arguments if goal.menjin is not None else None
+        expected = dict(goal.filters)
+        if scope_arguments is not None:
+            expected.update(read_argument_digests(scope_arguments))
+        single_metric = (
+            read_argument_digests({"metric_key": goal.zhyw_metrics[0]})["metric_key"]
+            if len(goal.zhyw_metrics) == 1 else None
+        )
+        for arguments in attempts.get((tool.capability_id, tool.binding.version), ()):
+            if "metric_key" in arguments and goal.zhyw_metrics and (
+                arguments["metric_key"] != single_metric
+            ):
+                continue
+            if all(arguments.get(key) == value or (
+                key == "view" and arguments.get(key) == all_views
+            ) for key, value in expected.items()):
+                return True
+        return False
+
+    return tuple((goal, tool) for goal, tool in plan.ready_reads() if not attempted(goal, tool))
 
 
 class M1ResetTools(ResetTools):
@@ -388,7 +437,7 @@ class M1ResetTools(ResetTools):
             plan = self._ledger.read_targets
             goals = kwargs.pop(_GOALS_FIELD, []) if plan is not None else []
             try:
-                pending = plan.prepare(goals) if plan is not None else {}
+                pending, projections = plan.prepare(goals) if plan is not None else ({}, {})
             except ValueError:
                 return _error("请按原问编号和目录内的具体工具重新登记目标。", "reset_invalid_input")
             request = chat_read_request.get()
@@ -411,6 +460,18 @@ class M1ResetTools(ResetTools):
                     f"一次最多激活 {limit} 个工具组。",
                     "reset_too_many_groups",
                 )
+            selected = target
+            if pure and plan is not None and not any(
+                goal.capability_id in self._ledger.write_tools.values() for goal in plan.ordered()
+            ):
+                combined = list(dict.fromkeys((
+                    *target, *(tool.group for _, tool in _ready_read_calls(self._ledger)
+                               if tool.group in sources),
+                )))
+                if len({sources[key] for key in combined}) > 1 and (
+                    len(combined) <= COMPOUND_READ_MAX_BATCH
+                ):
+                    target = combined
             reply_id = _agent_state.reply_id
             record = _agent_state.middle_context.get(_RESET_COUNT_KEY)
             count = record.get(reply_id, 0) if isinstance(record, dict) else 0
@@ -418,7 +479,11 @@ class M1ResetTools(ResetTools):
                 return _error("本轮切换工具组的次数已用完。", "reset_limit_reached")
             schemas = await self._toolkit.get_tool_schemas(target)
             if await self._model.count_tokens([], schemas) > self._limits.max_tool_tokens:
-                return _error("所选工具组过大，请少选几组。", "reset_budget_exceeded")
+                if target == selected or await self._model.count_tokens(
+                    [], await self._toolkit.get_tool_schemas(selected),
+                ) > self._limits.max_tool_tokens:
+                    return _error("所选工具组过大，请少选几组。", "reset_budget_exceeded")
+                target = selected
             _agent_state.middle_context[_RESET_COUNT_KEY] = {reply_id: count + 1}
             _agent_state.tool_context.activated_groups.clear()
             _agent_state.tool_context.activated_groups.extend(target)
@@ -430,6 +495,7 @@ class M1ResetTools(ResetTools):
                     trace.reset_groups = len(target)
                     trace.reset_goals = sum(map(len, pending.values()))
             if plan is not None:
+                plan.projections.update(projections)
                 for part, goals_for_part in pending.items():
                     positions = {goal.position for goal in goals_for_part}
                     kept = [
@@ -448,7 +514,7 @@ class M1ResetTools(ResetTools):
             if pure:
                 for key in target:
                     self._ledger.selected_sources[sources[key]] = None
-            if compound:
+            if compound or pure and len({sources[key] for key in target}) > 1:
                 self._ledger.compound_read = True
         activated = [group for group in self.groups if group.name in target]
         return ToolChunk(
@@ -978,21 +1044,28 @@ class M1Middleware(MiddlewareBase):
             prompt = f"{prompt}\n<tool-instructions>\n{block}\n</tool-instructions>"
         ledger = self._ledger
         plan = ledger.read_targets
-        if plan is not None and ledger.executions:
-            outstanding = sorted({
-                target.part for target in plan.ordered()
-                if not any(
-                    target.matches(
-                        item.capability_id, ledger.read_argument_digests.get(item.call_id, {}),
-                    )
-                    for item in ledger.executions
+        if plan is not None:
+            calls = _ready_read_calls(ledger)
+            ready = dict.fromkeys(
+                f"第{goal.part}项 {tool.name}" for goal, tool in calls
+                if tool.group in active or (
+                    self._grouped_toolkit is not None and tool.name in self._initial_read_names
                 )
-            })
-            if outstanding:
+            )
+            if ready:
                 prompt += (
-                    f"\n原问下列编号尚无对应读取记录：{outstanding}。"
-                    "在已有预算内补查能确定的项；缺必填条件时用 ask_user，不用其他来源结果替代。"
+                    "\n原问已有条件且本轮尚未尝试的已曝光只读工具："
+                    + "、".join(ready)
+                    + "。在剩余额度内先按原问发出原生调用，再总结；门岗目录不能替代统计。"
+                    "不同来源可同批，失败保留该分支，不重试已尝试的项。"
                 )
+            if ledger.executions:
+                unopened = dict.fromkeys(
+                    f"第{goal.part}项 {tool.group}" for goal, tool in calls
+                    if tool.group not in active
+                )
+                if unopened:
+                    prompt += "\n以下已明确的查询有待选组，在剩余额度内补查：" + "、".join(unopened)
         if self._knowledge:
             payload = json.dumps(
                 {"semantic_system_knowledge": list(self._knowledge)},
