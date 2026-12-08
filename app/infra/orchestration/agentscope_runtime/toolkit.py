@@ -333,8 +333,8 @@ _GOALS_FIELD = "read_goals"
 _GOALS_SCHEMA = {
     "type": "array",
     "maxItems": MAX_READ_TARGETS,
-    "description": "原问各项独立目标（按 read_parts 编号），不由本次激活哪些组决定。"
-                   "同时登记尚需澄清或计划后续再查的项。tool 填目录内的具体工具名。",
+    "description": "按 read_parts 编号登记已识别的独立查询，选组可先进行。"
+                   "tool 填 known_tools 中的标识，或组说明中唯一的工具全名。",
     "items": {
         "type": "object",
         "additionalProperties": False,

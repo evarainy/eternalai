@@ -206,19 +206,19 @@ if TYPE_CHECKING:
 
 # m2-3: per-response tool-call limit rule (user decision 2026-12-03).
 M1_PROMPT_VERSION = "m2-3"
-ORDINARY_READ_PROMPT_VERSION = "m3-3"
+ORDINARY_READ_PROMPT_VERSION = "m3-4"
 _READ_SETTLEMENT_SECONDS = 2.0
 _ORDINARY_READ_PROMPT = (
-    "普通对话先逐项核对完整目录。第一次调用 reset_tools 时，"
-    "用 read_goals 登记原问每一项目标的编号和具体工具，"
-    "包括要留待后续查询的项；激活哪些组与登记目标互不替代。"
-    "没有 read_parts 时整条原问是第1项。编号下有多个独立查询时可逐个登记，并填写原文子片段。"
+    "普通对话先从完整目录选择相关组。可用 known_tools 的标识或目录中的完整显示名登记 read_goals。"
+    "目标不明确时可先选组查看叶子，再补充已识别的目标；不得编造工具名。"
+    "目标编号取 read_parts，未列出编号时整条原问是第1项。"
+    "同一快照的指标和同一列表的字段归同一来源，按实际回执核对总数和分页。"
     "filters 只填用户明确给出的、必须区分的实际工具参数，如视图、指标或指定时间范围。"
     "无法确定项的工具时保留原项，不用其他项的结果代替。如果需要补充条件，ask_user 带对应 part。"
-    "同一词在不同系统的口径分开，"
     "同一词在不同系统的口径分开；在押在综合业务，当前在内和期间人次在门禁，预算在 U8。"
-    "只有独立的纯查询可一次激活四组，且同一次模型回复最多调用四个已曝光的不同来源读工具；"
+    "独立纯查询按这里的批量额度，可一次激活四组，每条模型回复最多调用四个已曝光的不同来源读工具；"
     "其他回复遵守普通两工具上限。重选组时显式保留继续使用的已有组。"
+    "有独立来源缺必填条件时，先查询已齐备的来源，再对缺条件的来源提问。"
     "来源失败时仍回答其他独立目标，写入、结算和确认单独调用并保留原授权。"
     "回答前回看原问检查漏项；未知总数、上次快照、门禁当前人数和期间人次分别说明。"
     "人员明细仅当前页面展示，同名不跨系统关联，也不要在文字中复述姓名或字段。"
@@ -1083,10 +1083,11 @@ class AgentScopeRuntime:
         model_message = message
         takeover = turn.user_skill.takeover if turn.user_skill is not None else None
         plan = ledger.read_targets
+        parts = plan.model_parts() if plan is not None else []
         if (
             turn.scope.im_source is not None or turn.attachments or takeover is not None
             or request is not None and request.card_context is not None
-            or (plan is not None and len(plan.parts) > 1)
+            or parts
         ):
             data: dict[str, object] = {}
             if turn.attachments:
@@ -1130,10 +1131,8 @@ class AgentScopeRuntime:
                             mode="json", include={"id", "content", "tag", "done", "updated_at"},
                         )
                     )
-            if plan is not None and len(plan.parts) > 1:
-                data["read_parts"] = [
-                    {"part": index, "text": part[:200]} for index, part in enumerate(plan.parts, 1)
-                ]
+            if parts:
+                data["read_parts"] = parts
             data["user_instruction"] = message
             model_message = json.dumps(data, ensure_ascii=False)
         final = await self._drive(turn, agent, proposals, model_message, ledger, progress)
@@ -2087,7 +2086,18 @@ class AgentScopeRuntime:
             else {"protocol_version": TOOL_GROUP_PROTOCOL_VERSION}
         )
         rule = outcome.rule
-        if rule == "r6_answer":
+        if rule == "multi_source_incomplete" and not ledger.executions:
+            controls = [name for names in ledger.response_tools.values() for name in names]
+            await self._intent(turn, "blocked", {
+                **stats, "match": "source_read",
+                "model_response_count": len(ledger.response_tools),
+                "native_call_count": len(controls), "reset_count": controls.count("reset_tools"),
+                "clarify_count": controls.count("ask_user"),
+                "unsupported_count": controls.count("report_unsupported"),
+                "selected_source_count": len(ledger.selected_sources),
+                "model_error": ledger.model_error or "none",
+            })
+        elif rule == "r6_answer":
             await self._intent(turn, "ok", {"result": "valid", "match": "answer", **stats})
         elif rule == "r4c_clarify":
             await self._intent(turn, "ok", {"result": "valid", "match": "clarify", **stats})

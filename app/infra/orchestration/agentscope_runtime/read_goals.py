@@ -91,6 +91,25 @@ _BUDGET_ROW_REFERENTS = ("指标", "科目", "项目", "部门")
 _FISCAL_YEAR = re.compile(r"(?<![0-9])([0-9]{4})\s*年")
 _BUDGET_PAGE = re.compile(r"第\s*([1-9][0-9]{0,3})\s*页")
 _CUSTODY_COUNT_NAMES = tuple(f"{label}人数" for label in ZHYW_METRIC_LABELS.values())
+_ZHYW_SUMMARY = "zhyw.get_summary"
+_ZHYW_LABEL_TO_KEY = {label: key for key, label in ZHYW_METRIC_LABELS.items()}
+_ZHYW_METRIC = re.compile("|".join(sorted(_ZHYW_LABEL_TO_KEY, key=len, reverse=True)))
+_ZHYW_OVERVIEW = re.compile(
+    r"押犯态势|综合业务(?:系统|平台)?(?:首页)?(?:的)?(?:全部|所有|各项|全量)?(?:\d+\s*项)?(?:统计)?指标"
+)
+_ZHYW_AGGREGATE = re.compile(
+    r"^(?:(?:请|帮我|查看|查询|看|查|统计|列出|综合业务|目前|现在|当前|的)\s*)*"
+    rf"(?:{_ZHYW_METRIC.pattern})(?:人数|人次|数量|多少|几人)"
+)
+_ZHYW_ALL_METRICS = r"(?:全部|所有|各项|全量)(?:\d+\s*项)?指标"
+_ZHYW_ALL_FIELDS = re.compile(rf"^(?:把|将)?{_ZHYW_ALL_METRICS}(?:一次)?(?:列清|列全)?$")
+_ZHYW_PERSON_LIST = re.compile(
+    r"(?:查|列|展开|读取|给出|查看).{0,24}(?:人员名单|人员明细|犯人名单)"
+)
+_ZHYW_DRILLDOWN_AVAILABILITY = re.compile(
+    r"(?:能否|是否|可否|能不能|哪些(?:指标)?)(?:可|能|支持)?下钻|支持下钻"
+)
+_ZHYW_SUMMARY_FACETS = frozenset({"在押", "在册", "寄押", "重点类别", "释放预警"})
 _OA_PENDING = "oa.list_pending_workflows"
 _ASSISTANT_MATERIAL = "knowledge.assistant_material"
 _ASSISTANT_MATERIAL_REQUEST = re.compile(r"助手(?:的|发布的)?资料|获准(?:查阅|查看)?的.{1,80}资料")
@@ -102,14 +121,61 @@ _OA_SCOPED = re.compile(
 _SAME_INBOX_COUNT = re.compile(
     r"(?:这些|上述|这份列表的)(?:待办|待审批事项)?的?(?:总数|有多少|有几[条件项笔])"
 )
+_OA_PAGE_VIEW = re.compile(r"(?:第\s*\d+\s*页|首屏|首页)(?:列表|清单|明细)?")
+_OA_HANDLING_CLASS = r"待?(?:审批|办理)(?:类|流程)?"
+_OA_HANDLING_CLASSES = re.compile(
+    rf"{_OA_HANDLING_CLASS}(?:[，、,/\s]+{_OA_HANDLING_CLASS})?(?:分类|分组)?"
+)
+_OA_HANDLING_SPLIT = re.compile(
+    r"(?:按|区分|分别列出?)[，、,\s]*(?:待)?(?:审批|办理)[^。；;]{0,12}(?:审批|办理)"
+)
+_VIEW_INSTRUCTION = re.compile(
+    r"^(?:(?:并|也|再|请)\s*)?"
+    r"(?:(?:列出|列明|返回|给出|显示|展示|说明|标出|按|区分|分别列出?)\s*)?"
+)
 
 
 def _digest(value: Any) -> str:
     return sha256(canonical_json(value).encode()).hexdigest()
 
 
+def _normalized(text: str) -> str:
+    return "".join(text.casefold().split())
+
+
 def _catalog_label(tool: CatalogTool) -> str:
-    return "".join(tool.description.partition("：")[0].partition(":")[0].casefold().split())
+    return _normalized(tool.description.partition("：")[0].partition(":")[0])
+
+
+def _zhyw_summary_metrics(phrase: str) -> tuple[str, ...]:
+    if _ZHYW_PERSON_LIST.search(phrase):
+        return ()
+    overview = _ZHYW_OVERVIEW.search(phrase)
+    if not overview and not _ZHYW_AGGREGATE.search(phrase):
+        return ()
+    labels = _ZHYW_METRIC.findall(phrase)
+    if overview and (not labels or re.search(_ZHYW_ALL_METRICS, phrase)):
+        return tuple(ZHYW_METRIC_LABELS)
+    return tuple(dict.fromkeys(_ZHYW_LABEL_TO_KEY[label] for label in labels))
+
+
+def _continues_read_view(current: str, fragment: str) -> bool:
+    # These fragments qualify the current result rather than naming another Reader.
+    value = _VIEW_INSTRUCTION.sub("", fragment).strip()
+    if _OWN_OA_INBOX.search(_normalized(current)):
+        return bool(
+            _OA_PAGE_VIEW.fullmatch(value)
+            or _OA_HANDLING_CLASSES.fullmatch(value)
+            or _OA_PENDING_COUNT.fullmatch(value)
+        )
+    if _zhyw_summary_metrics(current):
+        metric = value.removesuffix("人数")
+        return bool(
+            _ZHYW_METRIC.fullmatch(metric) or metric in _ZHYW_SUMMARY_FACETS
+            or _ZHYW_ALL_FIELDS.fullmatch(value)
+            or _ZHYW_DRILLDOWN_AVAILABILITY.search(value) and not _ZHYW_PERSON_LIST.search(value)
+        )
+    return False
 
 
 def _budget_context(phrase: str) -> bool:
@@ -209,8 +275,10 @@ def original_read_parts(message: str, read_labels: tuple[str, ...] = ()) -> tupl
         ):
             # E.g. a location followed by its own quantity/state predicate.
             parts[-1] += pieces[index - 1] + piece
-        elif parts and _SUFFIX.match(piece) and not (
-            requests_fixed_material(left) and re.match(_MATERIAL_REFERENCE, piece)
+        elif parts and (
+            _continues_read_view(left, piece) or _SUFFIX.match(piece) and not (
+                requests_fixed_material(left) and re.match(_MATERIAL_REFERENCE, piece)
+            )
         ):
             parts[-1] = f"{parts[-1]}，{piece}"
         else:
@@ -227,6 +295,9 @@ class ReadTarget:
     budget_overrun: BudgetOverrunScope | None = None
     ambiguous_scope: bool = False
     oa_pending_fact: Literal["items", "count"] | None = None
+    oa_handling_classes: bool = False
+    zhyw_metrics: tuple[str, ...] = ()
+    zhyw_drilldown_info: bool = False
     menjin: MenjinGoal | None = None
 
     def matches(self, capability_id: str, digests: Mapping[str, str]) -> bool:
@@ -274,9 +345,15 @@ def _pending_targets(parts: tuple[str, ...]) -> dict[int, tuple[ReadTarget, ...]
         if not owns_inbox and not (part - 1 in targets and _SAME_INBOX_COUNT.fullmatch(text)):
             continue
         count = _OA_PENDING_COUNT.search(text)
+        handling_classes = _OA_HANDLING_SPLIT.search(text) is not None
         goals = []
-        if not count or any(label in text for label in ("列表", "清单", "明细")):
-            goals.append(ReadTarget(part, capability_id=_OA_PENDING, oa_pending_fact="items"))
+        if not count or handling_classes or _OA_PAGE_VIEW.search(text) or any(
+            label in text for label in ("列表", "清单", "明细")
+        ):
+            goals.append(ReadTarget(
+                part, capability_id=_OA_PENDING, oa_pending_fact="items",
+                oa_handling_classes=handling_classes,
+            ))
         if count:
             goals.append(ReadTarget(part, capability_id=_OA_PENDING, oa_pending_fact="count"))
         targets[part] = tuple(goals)
@@ -290,6 +367,7 @@ class ReadTargetPlan:
     budget_targets: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict, repr=False)
     document_parts: frozenset[int] = field(default_factory=frozenset)
     pending_targets: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict, repr=False)
+    zhyw_targets: dict[int, tuple[str, ...]] = field(default_factory=dict, repr=False)
     gate_targets: dict[int, tuple[MenjinGoal, ...]] = field(default_factory=dict, repr=False)
     bindings: dict[int, tuple[ReadTarget, ...]] = field(default_factory=dict)
     overflow: bool = False
@@ -307,6 +385,7 @@ class ReadTargetPlan:
         parts = original_read_parts(message, (*labels, *_CUSTODY_COUNT_NAMES))
         budget_discovered = any(tool.capability_id == _U8_BUDGET for tool in reads)
         pending_discovered = any(tool.capability_id == _OA_PENDING for tool in reads)
+        zhyw_discovered = any(tool.capability_id == _ZHYW_SUMMARY for tool in reads)
         return cls(
             parts[:MAX_READ_TARGETS], admitted,
             budget_targets=_budget_targets(parts[:MAX_READ_TARGETS]) if budget_discovered else {},
@@ -317,6 +396,10 @@ class ReadTargetPlan:
             pending_targets=(
                 _pending_targets(parts[:MAX_READ_TARGETS]) if pending_discovered else {}
             ),
+            zhyw_targets={
+                part: metrics for part, phrase in enumerate(parts[:MAX_READ_TARGETS], 1)
+                if (metrics := _zhyw_summary_metrics(phrase))
+            } if zhyw_discovered else {},
             gate_targets=original_gate_goals(parts[:MAX_READ_TARGETS], card),
             overflow=len(parts) > MAX_READ_TARGETS,
         )
@@ -327,6 +410,15 @@ class ReadTargetPlan:
             part = int(item["part"])
             name = item["tool"].replace(".", "__")
             tool = self.tools.get(name)
+            if tool is None:
+                # First-layer group descriptions show registry display names, before leaf IDs.
+                shown = _normalized(item["tool"])
+                matches = [
+                    candidate for candidate in self.tools.values()
+                    if shown and _catalog_label(candidate) == shown
+                ]
+                if len(matches) == 1:
+                    tool = matches[0]
             if tool is None or not 1 <= part <= len(self.parts):
                 raise ValueError("read_target_unknown")
             phrase = item.get("phrase", "")
@@ -357,6 +449,26 @@ class ReadTargetPlan:
             for part, phrase in enumerate(self.parts, 1)
             for target in self._targets_for_part(part, phrase)
         )
+
+    def model_parts(self) -> list[dict[str, Any]]:
+        available = {
+            tool.capability_id: tool for tool in self.tools.values() if tool.kind == "read"
+        }
+        hints: dict[int, dict[str, str]] = {}
+        for target in self.ordered():
+            if tool := available.get(target.capability_id or ""):
+                hints.setdefault(target.part, {})[tool.capability_id] = tool.group
+        if len(self.parts) == 1 and not hints:
+            return []
+        return [
+            {
+                "part": number, "text": phrase[:200],
+                **({"known_tools": [
+                    {"tool": name, "group": group} for name, group in hints[number].items()
+                ]} if number in hints else {}),
+            }
+            for number, phrase in enumerate(self.parts, 1)
+        ]
 
     def is_material_read(self, read_capabilities: set[str]) -> bool:
         """Restrict actions only when every original goal is a document or known read."""
@@ -415,6 +527,11 @@ class ReadTargetPlan:
                 target for target in declared if target.capability_id == tool.capability_id
             )
             return materials or (ReadTarget(part, capability_id=tool.capability_id),)
+        if metrics := self.zhyw_targets.get(part):
+            return (ReadTarget(
+                part, capability_id=_ZHYW_SUMMARY, zhyw_metrics=metrics,
+                zhyw_drilldown_info=_ZHYW_DRILLDOWN_AVAILABILITY.search(phrase) is not None,
+            ),)
         known = self.budget_targets.get(part)
         if known is None:
             return declared or (self._literal_target(part, phrase),)

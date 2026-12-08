@@ -473,6 +473,18 @@ def _goal_branches(
         partial_budget = None
         if goal.oa_pending_fact is not None:
             matching = _oa_pending_branch(goal, actual, payload_by_branch)
+        elif goal.zhyw_metrics:
+            matching = next((
+                branch for branch in actual
+                if branch.capability_id == goal.capability_id and branch.status == "completed"
+                and isinstance(counts := (branch.data or {}).get("counts"), dict)
+                and all(key in counts for key in goal.zhyw_metrics)
+            ), None)
+            if matching is None:
+                matching = next((
+                    branch for branch in remaining
+                    if branch.capability_id == goal.capability_id and branch.status != "completed"
+                ), None)
         elif goal.menjin is not None:
             matching = next((
                 branch for branch in actual
@@ -546,7 +558,7 @@ def source_projection(
     goals = plan.ordered() if plan is not None else ()
     multi_goal = plan is not None and (len(goals) > 1 or plan.overflow)
     clarify = ledger.terminal if isinstance(ledger.terminal, Clarify) else None
-    scope_required = any(goal.menjin is not None for goal in goals)
+    scope_required = any(goal.menjin is not None or goal.zhyw_metrics for goal in goals)
     if not branches and not (
         scope_required or (temporary and goals) or (multi_goal and ledger.selected_sources)
     ):
@@ -558,6 +570,7 @@ def source_projection(
         len(branches) == 1 and not ledger.compound_read and not multi_goal
         and (goal is None or goal.capability_id in {None, branches[0].capability_id})
         and (goal is None or goal.oa_pending_fact != "count" or branches[0].status != "completed")
+        and (goal is None or not goal.oa_handling_classes)
         and clarify is None and branches[0].source == "oa"
         and branches[0].capability_id not in LOCAL_READS
         and len(ledger.executions) == 1 and len(ledger.selected_sources) <= 1
@@ -579,6 +592,20 @@ def source_projection(
     complete = bool(requested) and question is None and all(
         branch.status == "completed" for branch in requested
     )
+    if any(goal.oa_handling_classes for goal in goals):
+        for branch in requested:
+            if branch.capability_id == "oa.list_pending_workflows" and branch.status == "completed":
+                branch.summary += (
+                    "\nOA 提供流程状态和类型编号，审批及办理分类尚无经核对的对应关系。"
+                )
+                complete = False
+    if plan is not None and any(goal.zhyw_drilldown_info for goal in goals) and any(
+        tool.capability_id == "zhyw.drilldown" and tool.kind == "read"
+        for tool in plan.tools.values()
+    ):
+        for branch in requested:
+            if branch.capability_id == "zhyw.get_summary" and branch.status == "completed":
+                branch.summary += "\n上述指标有原系统下钻入口，查询人员名单时会复验本人权限。"
     usable = any(branch.status in {"completed", "stale"} for branch in branches)
     retained: SourceRetention = (
         "temporary"
