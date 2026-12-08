@@ -130,7 +130,7 @@ WRITE_GROUP_INSTRUCTIONS = (
     "写入类工具一次只调用一个，并且要单独调用，不要与查询或其他工具放在同一次回复里；"
     "调用后本轮结束并展示确认卡片，不要声称已经提交。"
 )
-# Usage rules by capability suffix, attached to the group holding that
+# Usage rules by capability ID or suffix, attached to the group holding that
 # capability and shown only while the group is active.
 GROUP_INSTRUCTIONS: dict[str, str] = {
     "person_find": (
@@ -141,6 +141,11 @@ GROUP_INSTRUCTIONS: dict[str, str] = {
     "clothing_options_get": (
         "查询被服选项只需要 jyId；jqId 是可选的监区 ID，"
         "用户没有给出时不要填写，也不要向用户索要。"
+    ),
+    "zhyw.get_summary": (
+        "查询综合业务汇总或多个指标时，调用一次 zhyw__get_summary，省略 metric_key，"
+        "从同一份本人范围的快照回答各项，缺值保留未知。单项查询可用 metric_key 限定输出。"
+        "只问能否下钻时仍查汇总，由平台按当前可见能力说明入口；明确请求某项人员名单时使用下钻。"
     ),
 }
 if (
@@ -732,8 +737,8 @@ def _group_instructions(primary: str, members: Sequence[CatalogTool]) -> str | N
     texts = [WRITE_GROUP_INSTRUCTIONS] if primary in WRITE_GROUP_BY_TARGET.values() else []
     texts += [
         text
-        for suffix, text in GROUP_INSTRUCTIONS.items()
-        if any(_suffix(tool) == suffix for tool in members)
+        for key, text in GROUP_INSTRUCTIONS.items()
+        if any(key in (tool.capability_id, _suffix(tool)) for tool in members)
     ]
     return "\n".join(texts) if texts else None
 
