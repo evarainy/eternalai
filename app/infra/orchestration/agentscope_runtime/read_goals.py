@@ -621,12 +621,17 @@ class ReadTargetPlan:
         )
 
     def prepare(self, items: list[dict[str, Any]]) -> tuple[
-        dict[int, tuple[ReadTarget, ...]], dict[int, ReadProjection],
+        dict[int, tuple[ReadTarget, ...]], dict[int, ReadProjection], dict[int, str],
     ]:
+        """Check each schema-valid declaration without changing the current bindings."""
         bindings: dict[int, list[ReadTarget]] = {}
         projections: dict[int, ReadProjection] = {}
-        for item in items:
+        rejected: dict[int, str] = {}
+        for index, item in enumerate(items, 1):
             part = int(item["part"])
+            if not 1 <= part <= len(self.parts):
+                rejected[index] = "原问编号不存在"
+                continue
             name = item["tool"].replace(".", "__")
             tool = self.tools.get(name)
             if tool is None:
@@ -638,11 +643,14 @@ class ReadTargetPlan:
                 ]
                 if len(matches) == 1:
                     tool = matches[0]
+            if tool is None:
+                rejected[index] = "未匹配当前目录中的唯一具体工具"
+                continue
             if "projection" in item or "anchor_part" in item:
                 anchor = item.get("anchor_part")
                 kind = item.get("projection")
                 if (
-                    tool is not None and tool.kind == "read" and 1 <= part <= len(self.parts)
+                    tool.kind == "read"
                     and type(anchor) is int and 1 <= anchor <= len(self.parts) and anchor != part
                     and isinstance(kind, str) and kind in READ_PROJECTIONS
                     and not item.get("filters")
@@ -651,16 +659,16 @@ class ReadTargetPlan:
                     )) is not None
                 ):
                     projections[part] = ReadProjection(anchor, tool, kind, metrics)
-                # A rejected presentation claim must leave the fragment available to clarify.
+                else:
+                    rejected[index] = "展示要求无法按原问核对"
                 continue
-            if tool is None or not 1 <= part <= len(self.parts):
-                raise ValueError("read_target_unknown")
             phrase = item.get("phrase", "")
             position = self.parts[part - 1].find(phrase)
             filters = item.get("filters", {})
             properties = tool.input_schema.get("properties", {})
             if position < 0 or any(key not in properties for key in filters):
-                raise ValueError("read_target_invalid")
+                rejected[index] = "原文片段或筛选项不匹配"
+                continue
             target = ReadTarget(
                 part, position, tool.capability_id,
                 tuple(sorted((key, _digest(value)) for key, value in filters.items())),
@@ -675,7 +683,7 @@ class ReadTargetPlan:
         return {
             part: tuple(sorted(targets, key=lambda item: item.position))
             for part, targets in bindings.items()
-        }, projections
+        }, projections, rejected
 
     def ready_reads(self) -> tuple[tuple[ReadTarget, CatalogTool], ...]:
         """Only original, scoped facts can require exposing an omitted group."""

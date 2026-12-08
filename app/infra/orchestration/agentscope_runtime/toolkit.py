@@ -133,8 +133,8 @@ CONTROL_TOOLS = frozenset(
 )
 SHEET_FILL_MAX_ATTEMPTS = 3
 RESET_TOOLS = "reset_tools"
-# Reset results name the activated groups only; usage rules reach the model
-# through the system prompt while their group is active.
+# Reset results report the activated groups and any rejected declarations.
+# Usage rules reach the model through the system prompt while their group is active.
 M1_TEMPLATE = (
     "{% if groups | length == 0 %}已关闭全部工具组。"
     "{% else %}已激活：{{ groups | map(attribute='name') | join('、') }}{% endif %}"
@@ -436,10 +436,9 @@ class M1ResetTools(ResetTools):
         async with self._ledger.reset_lock:
             plan = self._ledger.read_targets
             goals = kwargs.pop(_GOALS_FIELD, []) if plan is not None else []
-            try:
-                pending, projections = plan.prepare(goals) if plan is not None else ({}, {})
-            except ValueError:
-                return _error("请按原问编号和目录内的具体工具重新登记目标。", "reset_invalid_input")
+            pending, projections, rejected = (
+                plan.prepare(goals) if plan is not None else ({}, {}, {})
+            )
             request = chat_read_request.get()
             if request is not None and any(
                 source_retention(goal.capability_id or "") == "temporary"
@@ -450,6 +449,15 @@ class M1ResetTools(ResetTools):
                 return _error("参数必须是布尔值。", "reset_invalid_input")
             if any(key not in read_groups for key in kwargs):
                 return _error("存在未知的工具组。", "reset_unknown_group")
+            rejected_message = ""
+            if rejected:
+                entries = "、".join(
+                    f"第{index}条（{reason}）" for index, reason in rejected.items()
+                )
+                rejected_message = f"read_goals 未接受{entries}。"
+                # A rejected declaration alone is not an instruction to close all groups.
+                if not (kwargs or pending or projections):
+                    return _error(rejected_message, "reset_invalid_input")
             target = [key for key, value in kwargs.items() if value]
             sources = self._ledger.pure_read_groups
             pure = bool(target) and all(key in sources for key in target)
@@ -517,8 +525,11 @@ class M1ResetTools(ResetTools):
             if compound or pure and len({sources[key] for key in target}) > 1:
                 self._ledger.compound_read = True
         activated = [group for group in self.groups if group.name in target]
+        message = Template(self.response_template).render(groups=activated)
+        if rejected_message:
+            message = f"{message}\n{rejected_message}"
         return ToolChunk(
-            content=[TextBlock(text=Template(self.response_template).render(groups=activated))],
+            content=[TextBlock(text=message)],
             state=ToolResultState.SUCCESS,
         )
 
