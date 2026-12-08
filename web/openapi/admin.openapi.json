@@ -872,7 +872,7 @@
       },
       "CapabilityTargetSystem": {
         "type": "string",
-        "enum": ["oa", "u8", "hikvision_ivms", "business_platform"],
+        "enum": ["oa", "u8", "hikvision_ivms", "business_platform", "zhyw", "menjin"],
         "nullable": true
       },
       "CapabilityExecutionIdentity": {

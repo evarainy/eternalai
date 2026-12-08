@@ -34,6 +34,12 @@ export interface DeskWorkOaSync {
   readonly last_success_at: string | null;
 }
 
+export interface DeskOaRecentRow {
+  readonly id: string;
+  readonly title: string;
+  readonly source_received_at: string;
+}
+
 export interface DeskAssignedSummaryView {
   readonly businessDate: string;
   readonly readAt: string | null;
@@ -46,6 +52,8 @@ export interface DeskAssignedSummaryView {
   readonly withoutDue: number;
   readonly handling: readonly DeskWorkHandlingCount[];
   readonly oaSync: DeskWorkOaSync | null;
+  readonly oaTotal: number | null;
+  readonly oaRecent: readonly DeskOaRecentRow[];
   readonly coverage: DeskWorkSummaryCoverage;
 }
 
@@ -53,6 +61,7 @@ export interface DeskSentRow extends DeskWorkRow {
   readonly completed: number;
   readonly assigned: number;
   readonly status: string;
+  readonly is_overdue: boolean;
 }
 
 export interface DeskSentSummaryView {
@@ -235,6 +244,33 @@ export function parseAssignedWorkSummary(raw: DeskWorkSummaryRawResponse): DeskA
     };
   }
 
+  let oaTotal: number | null = null;
+  if (data.oa_total !== null && data.oa_total !== undefined) {
+    const parsedOaTotal = nonNegativeInt(data.oa_total);
+    if (parsedOaTotal === null) invalidPayload();
+    oaTotal = parsedOaTotal;
+  }
+
+  const oaRecent: DeskOaRecentRow[] = [];
+  if (data.oa_recent !== undefined && data.oa_recent !== null) {
+    if (!Array.isArray(data.oa_recent)) invalidPayload();
+    for (const entry of data.oa_recent) {
+      if (
+        !isRecord(entry) ||
+        typeof entry.id !== 'string' ||
+        typeof entry.title !== 'string' ||
+        typeof entry.source_received_at !== 'string'
+      ) {
+        invalidPayload();
+      }
+      oaRecent.push({
+        id: entry.id,
+        title: entry.title,
+        source_received_at: entry.source_received_at,
+      });
+    }
+  }
+
   return {
     businessDate,
     readAt,
@@ -247,6 +283,8 @@ export function parseAssignedWorkSummary(raw: DeskWorkSummaryRawResponse): DeskA
     withoutDue,
     handling,
     oaSync,
+    oaTotal,
+    oaRecent,
     coverage,
   };
 }
@@ -264,10 +302,15 @@ export function parseSentWorkSummary(raw: DeskWorkSummaryRawResponse): DeskSentS
     const record = item as Record<string, unknown>;
     const completed = nonNegativeInt(record.completed);
     const assigned = nonNegativeInt(record.assigned);
-    if (completed === null || assigned === null || typeof record.status !== 'string') {
+    if (
+      completed === null ||
+      assigned === null ||
+      typeof record.status !== 'string' ||
+      typeof record.is_overdue !== 'boolean'
+    ) {
       invalidPayload();
     }
-    return { ...base, completed, assigned, status: record.status };
+    return { ...base, completed, assigned, status: record.status, is_overdue: record.is_overdue };
   });
   return { businessDate, readAt, active, overdue, dueToday, items, coverage };
 }
@@ -291,6 +334,17 @@ export function parseCompletedWorkSummary(raw: DeskWorkSummaryRawResponse): Desk
 
 export function isDeskCoverageIncomplete(coverage: DeskWorkSummaryCoverage): boolean {
   return coverage.truncated || coverage.has_more === true || coverage.total === null;
+}
+
+const NAIVE_ISO_PATTERN = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+
+/** Parse an ISO timestamp, treating timezone-less strings as Asia/Shanghai (+08:00) to match backend. */
+export function parseShanghaiTimestampMs(raw: string): number {
+  const trimmed = raw.trim();
+  if (NAIVE_ISO_PATTERN.test(trimmed)) {
+    return Date.parse(`${trimmed.replace(' ', 'T')}+08:00`);
+  }
+  return Date.parse(trimmed);
 }
 
 export function formatShanghaiClock(timestampMs: number): string {
@@ -338,7 +392,7 @@ export function toDeskDueDisplayRows(
   return rows.map((row) => {
     let when = '–';
     if (row.due_at !== null) {
-      const ts = Date.parse(row.due_at);
+      const ts = parseShanghaiTimestampMs(row.due_at);
       if (!Number.isNaN(ts)) {
         const dueDate = shanghaiDateKey(ts);
         when = overdue && dueDate < businessDate
@@ -390,33 +444,25 @@ export interface DeskSentDisplayTask {
   readonly tone: 'hot' | 'warn' | 'plain';
 }
 
-export function toDeskSentDisplayTasks(
-  summary: DeskSentSummaryView,
-  snapshotMs: number,
-): DeskSentDisplayTask[] {
-  const referenceMs = summary.readAt !== null && !Number.isNaN(Date.parse(summary.readAt))
-    ? Date.parse(summary.readAt)
-    : snapshotMs;
+export function toDeskSentDisplayTasks(summary: DeskSentSummaryView): DeskSentDisplayTask[] {
   return summary.items.map((row) => {
     let state = '没有截止时间';
     let tone: DeskSentDisplayTask['tone'] = 'plain';
     if (row.due_at !== null) {
-      const ts = Date.parse(row.due_at);
+      const ts = parseShanghaiTimestampMs(row.due_at);
       if (!Number.isNaN(ts)) {
         const dueDate = shanghaiDateKey(ts);
-        if (dueDate < summary.businessDate) {
-          const days = Math.max(1, diffCalendarDays(summary.businessDate, dueDate));
-          state = `超期 ${days} 天`;
+        if (row.is_overdue) {
+          if (dueDate < summary.businessDate) {
+            const days = Math.max(1, diffCalendarDays(summary.businessDate, dueDate));
+            state = `超期 ${days} 天`;
+          } else {
+            state = '今天已过截止时间';
+          }
           tone = 'hot';
         } else if (dueDate === summary.businessDate) {
-          const pastDue = summary.overdue > 0 && (summary.dueToday === 0 || ts < referenceMs);
-          if (pastDue) {
-            state = '今天已过截止时间';
-            tone = 'hot';
-          } else {
-            state = `今天 ${formatShanghaiClock(ts)} 到期`;
-            tone = 'warn';
-          }
+          state = `今天 ${formatShanghaiClock(ts)} 到期`;
+          tone = 'warn';
         } else {
           state = `${formatShanghaiMonthDay(ts)} 到期`;
         }

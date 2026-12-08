@@ -18,12 +18,15 @@ export type SourceActionKind =
   | 'bind_u8'
   | 'connect_emobile'
   | 'clarify_scope'
-  | 'next_page';
+  | 'next_page'
+  | 'open_source';
 
 export interface SourceActionView {
   readonly kind: SourceActionKind;
   readonly label: string;
   readonly reference: string | null;
+  readonly destination?: string | null;
+  readonly resourceId?: string | null;
 }
 
 export interface SourceCoverageView {
@@ -86,6 +89,14 @@ const ACTION_KINDS = new Set<SourceActionKind>([
   'connect_emobile',
   'clarify_scope',
   'next_page',
+  'open_source',
+]);
+const EPHEMERAL_OPEN_SOURCE_DESTINATIONS = new Set<string>([
+  'file_download',
+  'zulip_attachment',
+  'emobile_attachment',
+  'browser_run',
+  'mcp_operation',
 ]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -133,10 +144,16 @@ function parseActions(value: unknown, readOnly: boolean): readonly SourceActionV
       typeof rawRef === 'string' && SOURCE_ACTION_REF_PATTERN.test(rawRef) ? rawRef : null;
     // Per contract, next_page is only shown when it carries a valid opaque continuation reference.
     if (kind === 'next_page' && reference === null) continue;
+    const destination = optionalString(item.destination);
+    if (kind === 'open_source' && destination === null) continue;
+    const rawResourceId = optionalString(item.resource_id);
+    const resourceId = rawResourceId !== null && rawResourceId.length <= 512 ? rawResourceId : null;
     actions.push({
       kind,
       label: item.label.trim(),
       reference,
+      ...(destination !== null ? { destination } : {}),
+      ...(resourceId !== null ? { resourceId } : {}),
     });
   }
   return actions;
@@ -295,8 +312,21 @@ export function sanitizeMultiSourceForPersistence(
       ...branch,
       actions: Array.isArray(branch.actions)
         ? (branch.actions as readonly SourceActionView[])
-            .filter((action) => action.kind !== 'next_page')
-            .map((action) => ({ ...action, reference: null }))
+            .filter(
+              (action) =>
+                action.kind !== 'next_page' &&
+                !(
+                  action.kind === 'open_source' &&
+                  typeof action.destination === 'string' &&
+                  EPHEMERAL_OPEN_SOURCE_DESTINATIONS.has(action.destination)
+                ),
+            )
+            .map((action) => ({
+              kind: action.kind,
+              label: action.label,
+              reference: null,
+              ...(action.destination ? { destination: action.destination } : {}),
+            }))
         : [],
     }));
   if (normalBranches.length === 0) return null;

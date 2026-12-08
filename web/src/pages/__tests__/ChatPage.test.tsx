@@ -366,7 +366,7 @@ beforeEach(() => {
     };
     const base = {
       summary: '', scope: { kind: 'self', business_date: '2026-12-08' }, coverage,
-      observed_at: null, read_at: null, error_code: null, actions: [], retention: 'normal' as const,
+      observed_at: null, read_at: '2026-12-08T02:00:00+00:00', error_code: null, actions: [], retention: 'normal' as const,
     };
     if (view === 'list_sent') {
       return { ...base, data: { items: [], active: 0, overdue: 0, due_today: 0 } };
@@ -374,6 +374,7 @@ beforeEach(() => {
     if (view === 'list_completed') {
       return {
         ...base,
+        read_at: null,
         scope: { kind: 'self', business_date: '2026-12-08', window_days: 30, source: 'internal' },
         data: { completed: 0, with_due: 0, on_time: 0 },
       };
@@ -394,6 +395,8 @@ beforeEach(() => {
         without_due: 0,
         handling: [],
         oa_sync: { status: 'never', last_success_at: null },
+        oa_total: 0,
+        oa_recent: [],
       },
     };
   });

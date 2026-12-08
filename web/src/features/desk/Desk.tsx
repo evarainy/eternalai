@@ -281,8 +281,8 @@ function TypesCard({ onAsk, size }: CardProps) {
 function TasksCard({ onAsk, size }: CardProps) {
   const query = useDeskWorkSummary('list_sent');
   const tasks = useMemo(
-    () => (query.data === undefined ? [] : toDeskSentDisplayTasks(query.data, query.dataUpdatedAt)),
-    [query.data, query.dataUpdatedAt],
+    () => (query.data === undefined ? [] : toDeskSentDisplayTasks(query.data)),
+    [query.data],
   );
   const more = query.data !== undefined && isDeskCoverageIncomplete(query.data.coverage);
   return (

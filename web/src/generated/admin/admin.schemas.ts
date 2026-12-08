@@ -269,6 +269,8 @@ export const CapabilityTargetSystem = {
   u8: 'u8',
   hikvision_ivms: 'hikvision_ivms',
   business_platform: 'business_platform',
+  zhyw: 'zhyw',
+  menjin: 'menjin',
 } as const;
 
 export type CapabilityExecutionIdentity = typeof CapabilityExecutionIdentity[keyof typeof CapabilityExecutionIdentity];

@@ -14,7 +14,6 @@ import {
 } from '../../api/desk';
 import type { MenjinPeriod } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
-import { listWorkObjectsApiV1WorkObjectsGet as listWorkObjects } from '../../generated/work-objects/work-objects';
 import { useAuthStore } from '../../stores/authStore';
 import {
   parseAssignedWorkSummary,
@@ -103,15 +102,6 @@ export function useDeskWorkSummary(
       return parseCompletedWorkSummary(raw);
     },
     { enabled, retry: false },
-  );
-}
-
-/** OA 办公卡待办列表与总数暂依赖原始待办列表（共享 work-summary 尚未提供 OA 单独总数与收文时间列表）。 */
-export function useOpenWork(enabled = true) {
-  return useDeskQuery(
-    'open-work',
-    () => listWorkObjects({ oa_view: 'active', completion: 'active' }),
-    { enabled },
   );
 }
 

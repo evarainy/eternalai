@@ -12,7 +12,10 @@ import type {
   SourceBranchView,
   SourceCoverageView,
 } from '../contracts/multiSourceResult';
-import { isRecord, oaLinkNavigation } from '../contracts/runtimeProjection';
+import { isRecord, MCP_CONNECTIONS_ANCHOR, oaLinkNavigation } from '../contracts/runtimeProjection';
+import { attachmentDownloadUrl } from '../features/chat-upload/chatUploadApi';
+import { parseShanghaiTimestampMs } from '../features/desk/deskWorkSummary';
+import { imDownloadUrl, imFileUrl } from '../features/messages/zulip/links';
 import { deskU8BudgetQueryKey } from '../shared/systems/passwordAccounts';
 import { U8EntryCaptcha } from '../shared/systems/U8Captcha';
 import { useAuthStore } from '../stores/authStore';
@@ -26,7 +29,17 @@ const SOURCE_LABELS: Record<string, string> = {
   desk: '案头',
   work: '工作事项',
   emobile: 'E-Mobile',
-  business_platform: '业务平台',
+  zulip: 'Zulip 消息',
+  business_platform: '业务 MCP',
+  mcp_status: '业务 MCP',
+  directory: '组织目录',
+  identity: '本人资料',
+  delivery: 'IM 送核',
+  browser_runs: '浏览器任务',
+  files: '文件与任务',
+  history: '历史与偏好',
+  knowledge: '知识与资料',
+  platform: '平台入口',
 };
 
 const COMPLETION_LABELS: Record<MultiSourceResultView['completion'], string> = {
@@ -58,6 +71,18 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   adapter_timeout: '源系统响应超时，请稍后重试',
   adapter_error: '源系统暂未能返回数据',
   adapter_payload_invalid: '源系统返回格式不符合当前合同',
+  emobile_connection_required: '旧版消息需在原入口连接或验证后继续',
+  emobile_target_not_visible: '该会话目标在当前连接下不可见',
+  im_mapping_required: '尚未完成即时通讯账号映射',
+  im_unavailable: '即时通讯服务暂不可用',
+  mcp_service_unavailable: '当前环境没有已启用的业务 MCP 服务',
+  mcp_operation_unavailable: '当前授权下无法读取该业务操作记录',
+  work_object_not_found: '未找到本人可见的该工作事项',
+  im_delivery_not_found: '未找到本人可见的该送核记录',
+  im_delivery_role_denied: '当前送核记录无对应角色操作权限',
+  desk_memo_not_found: '未找到本人的该备忘录',
+  directory_scope_denied: '当前账号无该组织目录范围权限',
+  organization_directory_unavailable: '组织目录服务暂不可用',
 };
 
 const SCOPE_KIND_LABELS: Record<string, string> = {
@@ -65,6 +90,11 @@ const SCOPE_KIND_LABELS: Record<string, string> = {
   delegated_scope: '本人授权范围',
   current_account_set: '当前账套',
   approved_pilot: '试点可见范围',
+  visible_conversation: '可见会话范围',
+  self_recent: '本人近期范围',
+  visible_notifications: '可见应用通知',
+  visible_contacts: '可见联系人与群',
+  current_business_grant: '当前业务授权范围',
 };
 
 const PERIOD_LABELS: Record<string, string> = {
@@ -125,7 +155,123 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   exec_rate: '执行率',
   is_primary: '核心门岗',
   app_type_name: '门岗分类',
+  text: '内容',
+  sender_full_name: '发送人',
+  senderName: '发送人',
+  subject: '话题',
+  service_name: '服务名称',
+  state: '状态',
+  recovery_action: '恢复操作',
+  expires_at: '有效期至',
+  filename: '文件名',
+  size_bytes: '文件大小',
+  size: '大小',
+  category: '分类',
+  version: '版本',
+  job_id: '任务编号',
+  row_count: '行数',
+  verified: '已核验',
+  reading_status: '读取状态',
+  source_observed_at: '观测时间',
+  viewer_role: '当前角色',
+  confirmed_at: '确认时间',
+  accepted_at: '受理时间',
+  result_code: '结果码',
+  unit_name: '单位',
+  department_name: '科室',
+  org_status: '组织状态',
+  display_name: '显示名称',
+  snapshot_version: '目录版本',
+  operation: '办理动作',
+  action: '动作',
+  isGroup: '群聊',
+  isNotification: '应用通知',
+  personId: '人员编号',
+  number: '编号',
+  batchNo: '批次号',
+  quantity: '数量',
+  physicalHandover: '实物交接',
+  available_commands: '可用动作',
+  capabilities: '可用能力',
+  timezone: '时区',
 };
+
+const SAFE_RESOURCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EMOBILE_ATTACHMENT_RESOURCE = /^[0-9a-f]{64}\/(?:thumbnail|original|download)$/;
+const SHANGHAI_TS_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function resolveOpenSourceTarget(
+  action: SourceActionView,
+): { kind: 'route'; to: string } | { kind: 'download'; href: string } | null {
+  const dest = action.destination ?? null;
+  const resourceId = action.resourceId ?? null;
+  if (dest === null) return null;
+  if (dest === 'work_object') {
+    return {
+      kind: 'route',
+      to:
+        resourceId !== null && SAFE_RESOURCE_ID_PATTERN.test(resourceId)
+          ? `/work-objects?work_object_id=${encodeURIComponent(resourceId)}`
+          : '/work-objects',
+    };
+  }
+  if (dest === 'work_dispatch') return { kind: 'route', to: '/work-dispatch' };
+  if (dest === 'manage_work_series') return { kind: 'route', to: '/work-object-series' };
+  if (dest === 'manage_memory') return { kind: 'route', to: '/settings/memories' };
+  if (dest === 'mcp_connections') {
+    return { kind: 'route', to: `/settings/bindings#${MCP_CONNECTIONS_ANCHOR}` };
+  }
+  if (dest === 'mcp_operation') {
+    return {
+      kind: 'route',
+      to:
+        resourceId !== null && SAFE_RESOURCE_ID_PATTERN.test(resourceId)
+          ? `/settings/bindings?operation=${encodeURIComponent(resourceId)}`
+          : '/settings/bindings',
+    };
+  }
+  if (
+    dest === 'im_deliveries' ||
+    dest === 'send_message' ||
+    dest === 'manage_assistant' ||
+    dest === 'publish_artifact'
+  ) {
+    return { kind: 'route', to: '/messages' };
+  }
+  if (
+    dest === 'desk_memos' ||
+    dest === 'manage_history' ||
+    dest === 'manage_preferences' ||
+    dest === 'manage_skill' ||
+    dest === 'browser_run'
+  ) {
+    return { kind: 'route', to: '/chat' };
+  }
+  if (dest === 'file_download') {
+    if (resourceId === null || !UUID_PATTERN.test(resourceId)) return null;
+    return { kind: 'download', href: attachmentDownloadUrl(resourceId) };
+  }
+  if (dest === 'zulip_attachment') {
+    if (resourceId === null) return null;
+    const safeFile = imFileUrl(resourceId);
+    if (safeFile === null) return null;
+    return { kind: 'download', href: imDownloadUrl(safeFile) };
+  }
+  if (dest === 'emobile_attachment') {
+    if (resourceId === null || !EMOBILE_ATTACHMENT_RESOURCE.test(resourceId)) return null;
+    return { kind: 'download', href: `/api/v1/im-client/emobile/attachment/${resourceId}` };
+  }
+  return null;
+}
 
 function fmtNumber(value: number, digits?: number): string {
   if (!Number.isFinite(value)) return '–';
@@ -137,14 +283,15 @@ function fmtNumber(value: number, digits?: number): string {
   );
 }
 
+const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
 function fmtTimestamp(raw: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
-  const ms = Date.parse(trimmed);
+  if (DATE_ONLY_PATTERN.test(trimmed)) return trimmed;
+  const ms = parseShanghaiTimestampMs(trimmed);
   if (Number.isFinite(ms)) {
-    const dt = new Date(ms);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    return SHANGHAI_TS_FORMATTER.format(ms).replace(/\//g, '-');
   }
   return trimmed;
 }
@@ -599,30 +746,67 @@ function renderItemList(items: Record<string, unknown>[]): ReactNode {
   return (
     <ul className={styles.itemList}>
       {items.map((item, idx) => {
-        const primaryKey = ['title', 'proc_inst_name', 'xm', 'name', 'content'].find(
+        const card = isRecord(item.card) ? item.card : null;
+        const cardTitle = card !== null && typeof card.title === 'string' && card.title.trim().length > 0
+          ? card.title.trim()
+          : null;
+        const primaryKey = [
+          'title', 'proc_inst_name', 'xm', 'name', 'service_name', 'display_name',
+          'filename', 'subject', 'content', 'text', 'operation', 'kind',
+        ].find(
           (k) => typeof item[k] === 'string' && String(item[k]).trim().length > 0,
         );
-        const primary = primaryKey !== undefined ? String(item[primaryKey]) : `第 ${idx + 1} 项`;
-        const linkNav =
-          typeof item.link === 'string' ? oaLinkNavigation(item.link) : null;
-        const details = Object.entries(item)
-          .filter(
-            ([key, val]) =>
-              key !== primaryKey &&
-              key !== 'id' &&
-              key !== 'link' &&
-              key !== 'mobile_link' &&
-              key !== 'series_id' &&
-              key !== 'todo_id' &&
-              key !== 'message_id' &&
-              val !== null &&
-              val !== undefined &&
-              val !== '' &&
-              typeof val !== 'object',
-          )
-          .map(([key, val]) => `${ITEM_FIELD_LABELS[key] ?? key}：${formatScalar(key, val)}`);
+        const primary = cardTitle ?? (primaryKey !== undefined ? String(item[primaryKey]) : `第 ${idx + 1} 项`);
+        const rawLink = typeof item.link === 'string'
+          ? item.link
+          : typeof item.notification_link === 'string'
+            ? item.notification_link
+            : null;
+        const linkNav = rawLink !== null ? oaLinkNavigation(rawLink) : null;
+        const details: string[] = [];
+        if (card !== null) {
+          if (typeof card.label === 'string' && card.label.trim()) details.push(card.label.trim());
+          if (typeof card.description === 'string' && card.description.trim()) {
+            details.push(card.description.trim());
+          }
+        }
+        for (const [key, val] of Object.entries(item)) {
+          if (
+            key === primaryKey ||
+            key === 'id' ||
+            key === 'key' ||
+            key === 'originalId' ||
+            key === 'link' ||
+            key === 'notification_link' ||
+            key === 'mobile_link' ||
+            key === 'series_id' ||
+            key === 'todo_id' ||
+            key === 'message_id' ||
+            key === 'card' ||
+            val === null ||
+            val === undefined ||
+            val === ''
+          ) {
+            continue;
+          }
+          if (typeof val !== 'object') {
+            details.push(`${ITEM_FIELD_LABELS[key] ?? key}：${formatScalar(key, val)}`);
+          } else if (isRecord(val)) {
+            for (const [subKey, subVal] of Object.entries(val)) {
+              if (
+                subKey !== 'artifact_id' &&
+                subVal !== null &&
+                subVal !== undefined &&
+                subVal !== '' &&
+                typeof subVal !== 'object'
+              ) {
+                details.push(`${ITEM_FIELD_LABELS[subKey] ?? subKey}：${formatScalar(subKey, subVal)}`);
+              }
+            }
+          }
+        }
         return (
-          <li className={styles.itemCard} key={String(item.id ?? item.todo_id ?? item.message_id ?? idx)}>
+          <li className={styles.itemCard} key={String(item.id ?? item.key ?? item.todo_id ?? item.message_id ?? item.job_id ?? item.operation_id ?? idx)}>
             <div className={styles.itemHead}>
               {linkNav !== null && linkNav.kind === 'allowed' ? (
                 <a href={linkNav.href} rel="noopener noreferrer" target="_blank">
@@ -698,6 +882,10 @@ function renderBranchData(branch: SourceBranchView): ReactNode {
     return renderItemList(data.messages.filter(isRecord));
   }
   if (Array.isArray(data.items)) {
+    const items = data.items.filter(isRecord);
+    const services = items.length === 0 && Array.isArray(data.services)
+      ? data.services.filter(isRecord)
+      : [];
     const summaryKpis: Array<{ label: string; value: string }> = [];
     if (typeof data.active === 'number') summaryKpis.push({ label: '进行中', value: `${fmtNumber(data.active)} 件` });
     if (typeof data.overdue === 'number') summaryKpis.push({ label: '已超期', value: `${fmtNumber(data.overdue)} 件` });
@@ -714,21 +902,45 @@ function renderBranchData(branch: SourceBranchView): ReactNode {
             ))}
           </dl>
         ) : null}
-        {renderItemList(data.items.filter(isRecord))}
+        {services.length > 0 ? renderItemList(services) : renderItemList(items)}
       </div>
     );
   }
+  if (Array.isArray(data.tasks)) {
+    return renderItemList(data.tasks.filter(isRecord));
+  }
 
-  const scalars = Object.entries(data).filter(
-    ([, val]) => val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean',
-  );
-  if (scalars.length > 0) {
+  const kpiPairs: Array<{ key: string; label: string; value: string }> = [];
+  for (const [key, val] of Object.entries(data)) {
+    if (key === 'next_cursor') continue;
+    if (val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+      kpiPairs.push({ key, label: ITEM_FIELD_LABELS[key] ?? key, value: formatScalar(key, val) });
+    } else if (Array.isArray(val) && val.every((item) => typeof item === 'string') && val.length > 0) {
+      kpiPairs.push({ key, label: ITEM_FIELD_LABELS[key] ?? key, value: val.join('、') });
+    } else if (isRecord(val)) {
+      for (const [subKey, subVal] of Object.entries(val)) {
+        if (
+          subVal !== null &&
+          subVal !== undefined &&
+          subVal !== '' &&
+          typeof subVal !== 'object'
+        ) {
+          kpiPairs.push({
+            key: `${key}.${subKey}`,
+            label: ITEM_FIELD_LABELS[subKey] ?? subKey,
+            value: formatScalar(subKey, subVal),
+          });
+        }
+      }
+    }
+  }
+  if (kpiPairs.length > 0) {
     return (
       <dl className={styles.kpiGrid}>
-        {scalars.map(([key, val]) => (
-          <div className={styles.kpiBox} key={key}>
-            <dt>{ITEM_FIELD_LABELS[key] ?? key}</dt>
-            <dd className="wb-num">{formatScalar(key, val)}</dd>
+        {kpiPairs.map((pair) => (
+          <div className={styles.kpiBox} key={pair.key}>
+            <dt>{pair.label}</dt>
+            <dd className="wb-num">{pair.value}</dd>
           </div>
         ))}
       </dl>
@@ -917,6 +1129,28 @@ export function MultiSourceResultCard({
         >
           {action.label}
         </button>
+      );
+    }
+    if (action.kind === 'open_source') {
+      const target = resolveOpenSourceTarget(action);
+      if (target === null) return null;
+      if (target.kind === 'download') {
+        return (
+          <a
+            className="wb-btn wb-btn-sm"
+            href={target.href}
+            key={key}
+            rel="noopener noreferrer"
+            target="_blank"
+          >
+            {action.label}
+          </a>
+        );
+      }
+      return (
+        <Link className="wb-btn wb-btn-sm" key={key} to={target.to}>
+          {action.label}
+        </Link>
       );
     }
     return null;

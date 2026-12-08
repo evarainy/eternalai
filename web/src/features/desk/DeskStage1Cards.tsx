@@ -20,20 +20,17 @@ import { SystemLight } from '../../shared/systems/SystemStatus';
 import { U8EntryCaptcha } from '../../shared/systems/U8Captcha';
 import { useZhywBinding } from '../../shared/systems/zhywBindingState';
 import { useAuthStore } from '../../stores/authStore';
-import type { OAWorkObjectView } from '../../generated/work-objects/work-objects.schemas';
 import {
-  countOaItems,
   useDeskOaPendingDocuments,
   useDeskOaSystemMessages,
   useDeskWorkSummary,
-  useOpenWork,
 } from './deskData';
-import type { OldNotificationsSnapshot, WorkItem } from './deskData';
+import type { OldNotificationsSnapshot } from './deskData';
 import {
   formatShanghaiClock,
   formatShanghaiRelativeDay,
   isDeskCoverageIncomplete,
-  shanghaiDateKey,
+  parseShanghaiTimestampMs,
 } from './deskWorkSummary';
 import {
   CardSkeleton,
@@ -127,24 +124,6 @@ function PendingDocumentRows({ items }: { items: readonly OAPendingDocumentItem[
   );
 }
 
-function recentOaRowsInShanghai(
-  items: readonly WorkItem[],
-  businessDate: string,
-  limit: number,
-): Array<{ id: string; title: string; when: string }> {
-  return items
-    .filter((item): item is OAWorkObjectView => item.state_authority === 'external_snapshot')
-    .map((item) => ({ item, received: Date.parse(item.source_received_at) }))
-    .filter((entry) => !Number.isNaN(entry.received))
-    .sort((a, b) => b.received - a.received)
-    .slice(0, limit)
-    .map(({ item, received }) => ({
-      id: item.work_object_id,
-      title: item.source_title,
-      when: formatShanghaiRelativeDay(received, businessDate),
-    }));
-}
-
 /** 升级后的 OA 办公卡：待办 / 待阅 / 已超期三联 + 卡内 [待办流程 | 待阅公文] 切换。 */
 export function OaCard({ onAsk, size }: CardProps) {
   const generation = useAuthStore((state) => state.generation);
@@ -159,8 +138,6 @@ export function OaCard({ onAsk, size }: CardProps) {
   const navigation = oaWorkbenchNavigation();
   const needsBinding = binding.data !== undefined
     && (!binding.data.bound || binding.data.poll_status === 'invalid' || binding.data.poll_status === 'captcha_required');
-  // 共享 work-summary 尚未提供 OA 单独总数与按收文时间排序的最近待办行，仅此处保留原始列表读取。
-  const work = useOpenWork(!needsBinding);
   const sync = assigned.data?.oaSync ?? null;
   const synced = sync?.last_success_at ?? null;
   // 待阅公文消费当前 OA Session，不依赖是否保存密码，因此始终按 desk 接口状态读取。
@@ -169,11 +146,12 @@ export function OaCard({ onAsk, size }: CardProps) {
   const syncFailed = sync !== null && (sync.status === 'failed' || sync.status === 'unsupported_scope');
   const readsSyncedAt = pendingDocs.data?.status === 'ok' ? pendingDocs.data.synced_at : null;
   const effectiveSynced = synced ?? readsSyncedAt;
-  const sub = unconfirmed || effectiveSynced === null
+  const effectiveSyncedMs = effectiveSynced === null ? Number.NaN : parseShanghaiTimestampMs(effectiveSynced);
+  const sub = unconfirmed || Number.isNaN(effectiveSyncedMs)
     ? undefined
-    : `${formatShanghaiClock(Date.parse(effectiveSynced))} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
+    : `${formatShanghaiClock(effectiveSyncedMs)} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
   const readCountText = pendingDocs.data?.status === 'ok' ? String(pendingDocs.data.total) : '–';
-  const todosReady = work.data !== undefined && !neverSynced && !needsBinding;
+  const oaTotalReady = assigned.data !== undefined && !neverSynced && !needsBinding && assigned.data.oaTotal !== null;
   const oaOverdueCount = assigned.data !== undefined && !neverSynced && !needsBinding
     ? assigned.data.due.overdue.filter((row) => row.source === 'oa_snapshot').length
     : null;
@@ -201,9 +179,7 @@ export function OaCard({ onAsk, size }: CardProps) {
           <div className={styles.kpis}>
             <span>
               <b className="wb-num">
-                {todosReady
-                  ? `${countOaItems(work.data.items)}${work.data.limit_exceeded ? '+' : ''}`
-                  : '–'}
+                {oaTotalReady ? String(assigned.data.oaTotal) : '–'}
               </b>
               待办
             </span>
@@ -254,7 +230,7 @@ export function OaCard({ onAsk, size }: CardProps) {
               />
             ) : (
               <QueryBody
-                query={work}
+                query={assigned}
                 render={(data) => {
                   if (neverSynced) {
                     return (
@@ -266,14 +242,27 @@ export function OaCard({ onAsk, size }: CardProps) {
                       />
                     );
                   }
-                  const businessDate = assigned.data?.businessDate ?? shanghaiDateKey(Date.now());
-                  const recent = recentOaRowsInShanghai(data.items, businessDate, 5);
-                  return recent.length === 0 ? <p className={styles.note}>OA 里现在没有待办。</p> : recent.map((row) => (
-                    <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
-                      <span>{row.title}</span>
-                      <small className="wb-num">{row.when}</small>
-                    </Link>
-                  ));
+                  if (data.oaRecent.length === 0) {
+                    if (data.oaTotal === null) {
+                      return <p className={styles.note}>暂未取得 OA 待办明细。</p>;
+                    }
+                    if (data.oaTotal === 0) {
+                      return <p className={styles.note}>OA 里现在没有待办。</p>;
+                    }
+                    return <p className={styles.note}>当前共有 {data.oaTotal} 件 OA 待办，请前往工作事项查看。</p>;
+                  }
+                  return data.oaRecent.map((row) => {
+                    const receivedMs = parseShanghaiTimestampMs(row.source_received_at);
+                    const when = Number.isNaN(receivedMs)
+                      ? '–'
+                      : formatShanghaiRelativeDay(receivedMs, data.businessDate);
+                    return (
+                      <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
+                        <span>{row.title}</span>
+                        <small className="wb-num">{when}</small>
+                      </Link>
+                    );
+                  });
                 }}
               />
             )

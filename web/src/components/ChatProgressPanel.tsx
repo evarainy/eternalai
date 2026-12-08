@@ -13,7 +13,17 @@ const SOURCE_LABELS: Record<string, string> = {
   desk: '案头',
   work: '工作事项',
   emobile: 'E-Mobile',
-  business_platform: '业务平台',
+  zulip: 'Zulip 消息',
+  business_platform: '业务 MCP',
+  mcp_status: '业务 MCP',
+  directory: '组织目录',
+  identity: '本人资料',
+  delivery: 'IM 送核',
+  browser_runs: '浏览器任务',
+  files: '文件与任务',
+  history: '历史与偏好',
+  knowledge: '知识与资料',
+  platform: '平台入口',
 };
 
 function branchStatusLabel(stage: ChatProgressStage, status: string): string {
