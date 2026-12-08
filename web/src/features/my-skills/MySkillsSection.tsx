@@ -197,7 +197,7 @@ export function MySkillsSection() {
 
   const items = skills.data?.items ?? [];
   return (
-    <section aria-label="我的功能" className={styles.section}>
+    <section aria-label="我的功能" className={styles.section} id="my-skills">
       <div className={styles.secRow}>
         <h2 className={styles.sec}>我的功能</h2>
       </div>

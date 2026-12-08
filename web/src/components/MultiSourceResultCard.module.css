@@ -351,3 +351,29 @@
   font-size: 0.82rem;
   color: var(--text-3);
 }
+
+.nestedList {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin: 0.25rem 0 0;
+  padding: 0.35rem 0 0 0.7rem;
+  list-style: none;
+  border-left: 2px solid var(--line);
+}
+
+.nestedRow {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  font-size: 0.78rem;
+  color: var(--text-2);
+}
+
+.inlineActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.2rem;
+}

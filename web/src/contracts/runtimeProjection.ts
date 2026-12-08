@@ -146,8 +146,10 @@ export interface ProjectedResponse {
   multiSource?: MultiSourceResultView;
   /** A consumed continuation that must be removed from the current transcript. */
   invalidatedSourceActionRef?: string;
-  /** The current-login reply used a selected private memo. */
+  /** The current-login reply used a selected private memo or sensitive card context. */
   temporaryTurn?: true;
+  /** The entire turn came from an ephemeral private source (e.g. selected IM messages) and must never persist. */
+  ephemeralTurn?: true;
   /** The user cancelled this plan card (kept with the transcript; never submitted). An
    * accepted plan instead keeps its job in `reportJobId`. */
   sheetFillCancelled?: true;
@@ -658,7 +660,11 @@ export const MCP_CONNECTIONS_ANCHOR = 'mcp-connections';
 const MCP_AUTHORIZATION_PATH = `/settings/bindings#${MCP_CONNECTIONS_ANCHOR}`;
 
 export function isTemporaryChatReply(reply: ProjectedResponse): boolean {
-  return reply.temporaryTurn === true || isTemporaryMultiSource(reply.multiSource);
+  return (
+    reply.temporaryTurn === true ||
+    reply.ephemeralTurn === true ||
+    isTemporaryMultiSource(reply.multiSource)
+  );
 }
 
 export function projectResponse(

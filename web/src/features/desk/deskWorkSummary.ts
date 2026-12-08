@@ -76,6 +76,7 @@ export interface DeskSentSummaryView {
 
 export interface DeskCompletedSummaryView {
   readonly businessDate: string;
+  readonly readAt: string | null;
   readonly windowDays: number;
   readonly source: string;
   readonly completed: number;
@@ -83,6 +84,12 @@ export interface DeskCompletedSummaryView {
   readonly onTime: number;
   readonly coverage: DeskWorkSummaryCoverage;
 }
+
+export type DeskWorkSummaryViewKind = 'list_assigned' | 'list_sent' | 'list_completed';
+export type DeskWorkSummaryData =
+  | DeskAssignedSummaryView
+  | DeskSentSummaryView
+  | DeskCompletedSummaryView;
 
 export const DESK_HANDLING_ACTION_LABELS: Record<DeskWorkHandlingAction, string> = {
   ai_draft: '让 AI 先写',
@@ -316,13 +323,14 @@ export function parseSentWorkSummary(raw: DeskWorkSummaryRawResponse): DeskSentS
 }
 
 export function parseCompletedWorkSummary(raw: DeskWorkSummaryRawResponse): DeskCompletedSummaryView {
-  const { businessDate, data, scope, coverage } = parseEnvelopeBase(raw);
+  const { businessDate, readAt, data, scope, coverage } = parseEnvelopeBase(raw);
   const completed = nonNegativeInt(data.completed);
   const withDue = nonNegativeInt(data.with_due);
   const onTime = nonNegativeInt(data.on_time);
   if (completed === null || withDue === null || onTime === null) invalidPayload();
   return {
     businessDate,
+    readAt,
     windowDays: nonNegativeInt(scope.window_days) ?? 30,
     source: typeof scope.source === 'string' ? scope.source : 'internal',
     completed,
@@ -485,4 +493,63 @@ export function formatShanghaiRelativeDay(timestampMs: number, businessDate: str
   if (diff === 0) return '今天';
   if (diff === 1) return '昨天';
   return formatShanghaiMonthDay(timestampMs);
+}
+
+/** Exact epoch ms when the given Asia/Shanghai (+08:00, no DST) business date rolls over to the next day. */
+export function nextShanghaiMidnightMs(businessDate: string): number {
+  if (!BUSINESS_DATE_PATTERN.test(businessDate)) return Number.NaN;
+  const startMs = Date.parse(`${businessDate}T00:00:00+08:00`);
+  return Number.isFinite(startMs) ? startMs + 86_400_000 : Number.NaN;
+}
+
+/**
+ * Earliest future server-time boundary (an upcoming known task due_at or the Asia/Shanghai business
+ * date rollover) at which the current snapshot should be refreshed from the server.
+ * Never mutates displayed numbers locally; only computes when to ask the server for a fresh snapshot.
+ */
+export function nextDeskWorkSummaryBoundaryMs(
+  view: DeskWorkSummaryViewKind,
+  summary: DeskWorkSummaryData,
+): number | null {
+  const referenceMs = summary.readAt === null ? Number.NaN : parseShanghaiTimestampMs(summary.readAt);
+  const candidates: number[] = [];
+  const midnightMs = nextShanghaiMidnightMs(summary.businessDate);
+  if (Number.isFinite(midnightMs)) {
+    candidates.push(midnightMs);
+  }
+  const collectDue = (dueAt: string | null) => {
+    if (dueAt === null) return;
+    const dueMs = parseShanghaiTimestampMs(dueAt);
+    if (!Number.isFinite(dueMs)) return;
+    if (Number.isFinite(referenceMs) && dueMs <= referenceMs) return;
+    candidates.push(dueMs);
+  };
+  if (view === 'list_assigned' && 'due' in summary) {
+    for (const row of summary.due.today) collectDue(row.due_at);
+    for (const row of summary.due.tomorrow) collectDue(row.due_at);
+  } else if (view === 'list_sent' && 'items' in summary) {
+    for (const row of summary.items) {
+      if (!row.is_overdue) collectDue(row.due_at);
+    }
+  }
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
+}
+
+/** True when `incoming` is strictly older than `existing` (prevents out-of-order responses regressing fresher snapshots). */
+export function isDeskSummaryOlderThan(
+  incoming: DeskWorkSummaryData,
+  existing: DeskWorkSummaryData,
+): boolean {
+  if (incoming.businessDate !== existing.businessDate) {
+    return incoming.businessDate < existing.businessDate;
+  }
+  if (incoming.readAt !== null && existing.readAt !== null) {
+    const incomingMs = parseShanghaiTimestampMs(incoming.readAt);
+    const existingMs = parseShanghaiTimestampMs(existing.readAt);
+    if (Number.isFinite(incomingMs) && Number.isFinite(existingMs)) {
+      return incomingMs < existingMs;
+    }
+  }
+  return false;
 }

@@ -34,7 +34,12 @@ import {
 import { projectRequestError } from '../contracts/runtimeRequestError';
 import { userActionOutcomeMessages } from '../contracts/userActionOutcome';
 import { fieldLabel, targetSystemLabels } from '../contracts/businessLabels';
-import { describeDeskContext, isPersistableNormalDeskContext, parseDeskMemoEntry } from '../contracts/deskContext';
+import {
+  describeDeskContext,
+  isPersistableNormalDeskContext,
+  isSensitiveDeskContext,
+  parseDeskMemoEntry,
+} from '../contracts/deskContext';
 import type { SourceBranchView } from '../contracts/multiSourceResult';
 import { compareBrowserRunUpdate } from '../contracts/browserRunProjection';
 import { continueSourceBranch } from '../features/chat-progress/continueSourceBranch';
@@ -523,6 +528,7 @@ function AssistantDetails({
   onAction,
   terminalNotice,
   busy,
+  sessionId,
   onContinueBranch,
   onClarifyScope,
 }: {
@@ -530,6 +536,7 @@ function AssistantDetails({
   onAction: (action: UserAction) => Promise<void>;
   terminalNotice: string | null;
   busy: boolean;
+  sessionId: string | null;
   onContinueBranch: (branchId: string, reference: string) => Promise<MultiSourceBranchContinuationResult>;
   onClarifyScope: (branch: SourceBranchView) => void;
 }) {
@@ -570,6 +577,7 @@ function AssistantDetails({
           onClarifyScope={onClarifyScope}
           onContinueBranch={onContinueBranch}
           result={entry.multiSource}
+          sessionId={sessionId}
         />
       )}
       {entry.confirm === null ? null : (
@@ -707,10 +715,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   mentionRef.current = mention;
   // Switching the browser-skill mode voids a `$` check under way: the click was in the other mode.
   useEffect(() => { mentionRef.current.voidCheck(); }, [browserOptIn]);
-  // Non-ordinary modes cannot combine with desk_context or persistable ordinary draft classification.
+  // Non-ordinary modes cannot combine with desk_context; safe uploaded attachments keep ordinary draft restore.
   useEffect(() => {
     if (browserOptIn || draftAttachments.length > 0 || mention.binding !== null) {
       if (pendingDeskContext !== null) setPendingDeskContext(null);
+    }
+    if (browserOptIn || mention.binding !== null) {
       useAIDockStore.getState().invalidateDraftClassification();
     }
   }, [pendingDeskContext, browserOptIn, draftAttachments.length, mention.binding, setPendingDeskContext]);
@@ -1035,7 +1045,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         const unconfirmedSuccess = uncertain
           || (submission.owner !== null && projected.presentationKind === 'incompatible');
         const responseView = unconfirmedSuccess ? unconfirmedSubmission() : projected;
-        const result: ProjectedResponse = submission.deskContext?.memo_id != null
+        const result: ProjectedResponse = isSensitiveDeskContext(submission.deskContext)
           ? { ...responseView, temporaryTurn: true }
           : responseView;
         if (result.dFormCollection !== undefined
@@ -1296,6 +1306,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       appendTranscript({
         role: 'user', text: message, requestId: submission.requestId,
         ...(submission.attachments.length === 0 ? {} : { attachments: submission.attachments }),
+        ...(isSensitiveDeskContext(submission.deskContext) ? { temporaryTurn: true as const } : {}),
       });
       setDraft('');
       setPendingDeskContext(null);
@@ -1675,6 +1686,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             busy={requestPending || progress.active}
                             entry={entry}
                             onAction={submitConfirmation}
+                            sessionId={currentSessionId}
                             onClarifyScope={(branch) => {
                               setPendingDeskContext(null);
                               const prompt = `请补充「${branch.target}」的明确范围：`;

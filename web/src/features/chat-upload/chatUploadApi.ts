@@ -113,3 +113,66 @@ export async function uploadChatFile(
 export function attachmentDownloadUrl(artifactId: string): string {
   return `/api/v1/file-artifacts/${encodeURIComponent(artifactId)}/content`;
 }
+
+export type FileArtifactAccessCheck =
+  | { readonly ok: true; readonly filename: string | null }
+  | {
+      readonly ok: false;
+      readonly reason: 'not_found' | 'expired' | 'forbidden' | 'unavailable';
+      readonly message: string;
+    };
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (header === null || !header.trim()) return null;
+  const starMatch = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (starMatch?.[1]) {
+    try {
+      const decoded = decodeURIComponent(starMatch[1].trim());
+      if (decoded.length > 0 && decoded.length <= 255) return decoded;
+    } catch { /* Fall through to plain filename. */ }
+  }
+  const plainMatch = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(header);
+  const raw = (plainMatch?.[1] ?? plainMatch?.[2] ?? '').trim();
+  return raw.length > 0 && raw.length <= 255 ? raw : null;
+}
+
+/**
+ * Re-verify with the live backend that the current authenticated principal still owns (or holds
+ * an active grant for) the file artifact and that it has not expired or been revoked.
+ * Uses a 1-byte Range request and immediately cancels the response stream.
+ */
+export async function checkFileArtifactAccess(
+  artifactId: string,
+  signal?: AbortSignal,
+): Promise<FileArtifactAccessCheck> {
+  try {
+    const response = await fetch(attachmentDownloadUrl(artifactId), {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Range: 'bytes=0-0' },
+      signal,
+    });
+    void response.body?.cancel();
+    if (response.status === 200 || response.status === 206) {
+      return {
+        ok: true,
+        filename: parseContentDispositionFilename(response.headers.get('content-disposition')),
+      };
+    }
+    if (response.status === 410) {
+      return { ok: false, reason: 'expired', message: '该原附件已过期，无法继续使用。' };
+    }
+    if (response.status === 404) {
+      return { ok: false, reason: 'not_found', message: '未找到该原附件或当前账号无权访问。' };
+    }
+    if (response.status === 401 || response.status === 403) {
+      return { ok: false, reason: 'forbidden', message: '当前登录状态无权访问该原附件。' };
+    }
+    return { ok: false, reason: 'unavailable', message: '文件服务暂时不可用，请稍后重试。' };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw error;
+    }
+    return { ok: false, reason: 'unavailable', message: '无法连接文件服务以核验原附件，请稍后重试。' };
+  }
+}

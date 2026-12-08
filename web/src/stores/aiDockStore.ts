@@ -78,6 +78,12 @@ export interface ChatAttachment {
   readonly artifact_id: string;
   readonly filename: string;
   readonly sheetNames: readonly string[];
+  /** Server-reported expiry ISO timestamp; checked before restoring after reload/reauth. */
+  readonly expires_at?: string;
+  /** Conversation session id this upload belongs to. */
+  readonly sessionId?: string;
+  /** In-memory only: restored from reauth snapshot and awaiting live server ownership/expiry probe. */
+  readonly needsReverify?: true;
 }
 
 /** Where a conversation opened from history came from, and whether it can continue. */
@@ -134,6 +140,10 @@ export type TranscriptEntry =
       requestId?: string;
       /** Attachments frozen with this message, shown as download links. */
       attachments?: readonly ChatAttachment[];
+      /** Trusted temporary provenance (e.g. sensitive card context or selected private IM source). */
+      temporaryTurn?: true;
+      /** Whole turn came from an ephemeral private source and must never enter reauth storage. */
+      ephemeralTurn?: true;
     }
   | ProjectedResponse;
 
@@ -148,6 +158,8 @@ interface AIDockState {
   pendingDeskContext: DeskChatContext | null;
   /** Finished uploads of the current conversation that the next message will carry. */
   draftAttachments: ChatAttachment[];
+  /** True once the user locally modified draft attachments in this page lifetime; prevents stale restore overwrite. */
+  draftAttachmentsDirty: boolean;
   lastOpenMode: OpenAIDockMode;
   mode: AIDockMode;
   pageContextDeclaration: PageContextDeclaration | null;
@@ -213,6 +225,13 @@ interface AIDockState {
   invalidateDraftClassification: () => void;
   setPendingDeskContext: (context: DeskChatContext | null) => void;
   setDraftAttachments: (attachments: ChatAttachment[]) => void;
+  /** Remove or confirm a single restored attachment after live server revalidation without touching newer edits. */
+  settleRestoredAttachment: (
+    artifactId: string,
+    outcome: 'valid' | 'invalid',
+    expectedSessionId: string | null,
+    expectedConversationGeneration: number,
+  ) => void;
   setMode: (mode: AIDockMode) => void;
   startNewSession: () => void;
 }
@@ -283,6 +302,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
   verifiedNormalDraft: null,
   pendingDeskContext: null,
   draftAttachments: [],
+  draftAttachmentsDirty: false,
   lastOpenMode: 'drawer',
   mode: 'closed',
   pageContextDeclaration: null,
@@ -328,6 +348,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         verifiedNormalDraft: null,
         pendingDeskContext: null,
         draftAttachments: [],
+        draftAttachmentsDirty: false,
         pageContextDeclaration:
           state.pageContextDeclaration === null
             ? null
@@ -384,6 +405,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       verifiedNormalDraft: null,
       pendingDeskContext: null,
       draftAttachments: [],
+      draftAttachmentsDirty: false,
       lastOpenMode: 'drawer',
       mode: 'closed',
       contextNotice: null,
@@ -471,6 +493,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             verifiedNormalDraft: null,
             pendingDeskContext: null,
             draftAttachments: [],
+            draftAttachmentsDirty: false,
             pageContextDeclaration: next,
             sessionId: null,
             transcript: [],
@@ -489,6 +512,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           verifiedNormalDraft: null,
           pendingDeskContext: null,
           draftAttachments: [],
+          draftAttachmentsDirty: false,
           pageContextDeclaration: next,
           restoredPageContext: null,
           sessionId: null,
@@ -506,6 +530,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
           verifiedNormalDraft: null,
           pendingDeskContext: null,
           draftAttachments: [],
+          draftAttachmentsDirty: false,
           pageContextDeclaration: next,
           restoredPageContext: null,
           sessionId: null,
@@ -558,6 +583,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
               pageContextKey: pageContextFingerprint(current ?? restored.pageContext),
             }
           : null;
+      const applyAttachments = !state.draftAttachmentsDirty && state.draftAttachments.length === 0;
       return {
         ...draftUpdate,
         verifiedNormalDraft,
@@ -571,7 +597,8 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         confirmationResults: restored.confirmationResults,
         restoredPageContext: current === null ? restored.pageContext : null,
         collection,
-        draftAttachments: restored.draftAttachments ?? [],
+        draftAttachments: applyAttachments ? (restored.draftAttachments ?? []) : state.draftAttachments,
+        draftAttachmentsDirty: state.draftAttachmentsDirty,
         savedConversation: restored.savedConversation ?? null,
       };
     }),
@@ -632,8 +659,49 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
   setDraftAttachments: (draftAttachments) =>
     set((state) => ({
       draftAttachments,
-      verifiedNormalDraft: draftAttachments.length === 0 ? state.verifiedNormalDraft : null,
+      draftAttachmentsDirty: true,
+      verifiedNormalDraft:
+        draftAttachments.length === 0 || state.verifiedNormalDraft?.source !== 'normal_desk_card'
+          ? state.verifiedNormalDraft
+          : null,
     })),
+  settleRestoredAttachment: (
+    artifactId,
+    outcome,
+    expectedSessionId,
+    expectedConversationGeneration,
+  ) =>
+    set((state) => {
+      if (
+        state.sessionId !== expectedSessionId ||
+        state.conversationGeneration !== expectedConversationGeneration
+      ) {
+        return state;
+      }
+      const exists = state.draftAttachments.some(
+        (item) => item.artifact_id === artifactId && item.needsReverify === true,
+      );
+      if (!exists) return state;
+      if (outcome === 'invalid') {
+        return {
+          draftAttachments: state.draftAttachments.filter(
+            (item) => item.artifact_id !== artifactId,
+          ),
+        };
+      }
+      return {
+        draftAttachments: state.draftAttachments.map((item) => {
+          if (item.artifact_id !== artifactId || item.needsReverify !== true) return item;
+          return {
+            artifact_id: item.artifact_id,
+            filename: item.filename,
+            sheetNames: item.sheetNames,
+            ...(item.expires_at === undefined ? {} : { expires_at: item.expires_at }),
+            ...(item.sessionId === undefined ? {} : { sessionId: item.sessionId }),
+          };
+        }),
+      };
+    }),
   setMode: (mode) =>
     set((state) => ({
       lastOpenMode: mode === 'closed' ? state.lastOpenMode : mode,
@@ -648,6 +716,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
       verifiedNormalDraft: null,
       pendingDeskContext: null,
       draftAttachments: [],
+      draftAttachmentsDirty: false,
       pageContextDeclaration:
         state.pageContextDeclaration === null
           ? null

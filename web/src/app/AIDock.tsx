@@ -186,15 +186,22 @@ export function AIDock({ suppressed = false }: AIDockProps) {
             ...(deskContext === undefined ? {} : { desk_context: deskContext }),
           }),
         );
+        if (sourceRef !== undefined) {
+          return { ...reply, temporaryTurn: true, ephemeralTurn: true };
+        }
         return deskContext === undefined ? reply : { ...reply, temporaryTurn: true };
       } catch (error) {
         if (sourceRef !== undefined && error instanceof ApiError && error.status !== 401) {
-          return projectTextResponse(
-            error.status === 409 || error.status === 404
-              ? '消息来源已失效或权限已变化，请重新选择消息后再查询。'
-              : '这次消息来源查询未能完成，请稍后重新选择消息。',
-            'request_error',
-          );
+          return {
+            ...projectTextResponse(
+              error.status === 409 || error.status === 404
+                ? '消息来源已失效或权限已变化，请重新选择消息后再查询。'
+                : '这次消息来源查询未能完成，请稍后重新选择消息。',
+              'request_error',
+            ),
+            temporaryTurn: true,
+            ephemeralTurn: true,
+          };
         }
         // The history store refused the message before any work: the text goes back to the box
         // (of a new conversation when this one was deleted), as on the assistant page.
@@ -262,7 +269,13 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     };
     const message = '请分析我选中的消息及其上下文，概括主要内容和需要处理的事项。只做只读分析，不保存或提交任何业务。';
     markChatRequestInFlight(identity.requestId);
-    appendTranscript({ role: 'user', text: message, requestId: identity.requestId });
+    appendTranscript({
+      role: 'user',
+      text: message,
+      requestId: identity.requestId,
+      temporaryTurn: true,
+      ephemeralTurn: true,
+    });
     mutate({
       message, identity, sourceRef: imSource.source.ref_id,
       conversationGeneration: useAIDockStore.getState().conversationGeneration,
@@ -325,14 +338,24 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     if (selected === null) {
       beginProgress(identity.requestId, identity.sessionId, identity.generation, nextConvGeneration);
     }
-    appendTranscript({ role: 'user', text: message, requestId: identity.requestId });
+    const memoContext = selected === null && deskContext?.memo_id != null ? deskContext : undefined;
+    appendTranscript({
+      role: 'user',
+      text: message,
+      requestId: identity.requestId,
+      ...(selected !== null
+        ? { temporaryTurn: true as const, ephemeralTurn: true as const }
+        : memoContext !== undefined
+          ? { temporaryTurn: true as const }
+          : {}),
+    });
     setDraft('');
     useAIDockStore.getState().setPendingDeskContext(null);
     setBusy(true);
     mutation.mutate({
       message, identity, sourceRef: selected?.source.ref_id,
       conversationGeneration: nextConvGeneration,
-      ...(selected === null && deskContext?.memo_id != null ? { deskContext } : {}),
+      ...(memoContext === undefined ? {} : { deskContext: memoContext }),
     });
   };
 
@@ -565,6 +588,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
                       }}
                       readOnly={entry.readOnly === true}
                       result={entry.multiSource}
+                      sessionId={entry.readOnly === true ? null : currentSessionId}
                     />
                   ) : null}
                   {entry.role === 'assistant' && entry.confirm !== null && entry.readOnly !== true ? (

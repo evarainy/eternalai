@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { createDeskU8Session } from '../api/desk';
 import { systemEntryErrorMessage, type U8CaptchaAnswer } from '../api/systemEntry';
+import { isSafeBrowserId } from '../contracts/browserRunProjection';
 import { parseDeskMemoEntry, ZHYW_METRIC_LABELS, type DeskMemoEntry } from '../contracts/deskContext';
 import type {
   MultiSourceResultView,
@@ -15,6 +16,13 @@ import type {
 import { isRecord, MCP_CONNECTIONS_ANCHOR, oaLinkNavigation } from '../contracts/runtimeProjection';
 import { attachmentDownloadUrl } from '../features/chat-upload/chatUploadApi';
 import { parseShanghaiTimestampMs } from '../features/desk/deskWorkSummary';
+import {
+  DELIVERY_STATE_LABELS,
+  deliveryFileDownloadUrl,
+  deliveryResultReason,
+  prepareDeliveryHref,
+  type DeliveryState,
+} from '../features/messages/deliveryApi';
 import { imDownloadUrl, imFileUrl } from '../features/messages/zulip/links';
 import { deskU8BudgetQueryKey } from '../shared/systems/passwordAccounts';
 import { U8EntryCaptcha } from '../shared/systems/U8Captcha';
@@ -198,8 +206,42 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
 };
 
 const SAFE_RESOURCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
+const SAFE_SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,192}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMOBILE_ATTACHMENT_RESOURCE = /^[0-9a-f]{64}\/(?:thumbnail|original|download)$/;
+const BROWSER_ARTIFACT_KINDS: Record<string, string> = {
+  result: '结果',
+  report: '报告',
+  download: '资料',
+  draft: '草稿',
+};
+const BROWSER_RUN_STATUS_LABELS: Record<string, string> = {
+  running: '执行中',
+  waiting_user: '等待人工处理',
+  completed: '已完成',
+  failed: '未完成',
+  cancelled: '已取消',
+};
+const BROWSER_ALLOWED_MEDIA_TYPES = new Set<string>([
+  'application/json',
+  'application/pdf',
+  'text/plain',
+  'text/csv',
+  'image/png',
+]);
+const JOB_KIND_LABELS: Record<string, string> = {
+  'report.oa_pending_workflows_xlsx': 'OA 待办报表',
+  'report.user_skill_xlsx': '功能导出报表',
+  'sheet.fill_blank_xlsx': '表格填写结果',
+};
+const JOB_STATUS_LABELS: Record<string, string> = {
+  accepted: '排队中',
+  running: '生成中',
+  cancel_requested: '正在取消',
+  succeeded: '已完成',
+  failed: '未完成',
+  cancelled: '已取消',
+};
 const SHANGHAI_TS_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   year: 'numeric',
@@ -257,29 +299,65 @@ function resolveOpenSourceTarget(
         state: { deliveryViewerRole },
       };
     }
-    if (operation === 'prepare_delivery') return { kind: 'route', to: '/messages' };
+    if (operation === 'prepare_delivery') {
+      if (resourceId !== null) {
+        return UUID_PATTERN.test(resourceId)
+          ? { kind: 'route', to: prepareDeliveryHref(resourceId) }
+          : null;
+      }
+      return { kind: 'route', to: prepareDeliveryHref() };
+    }
     if (branch.capabilityId === 'platform.action_entry') return null;
     if (resourceId === null) return { kind: 'route', to: '/messages?delivery=' };
-    return UUID_PATTERN.test(resourceId)
-      ? { kind: 'route', to: `/messages?delivery=${encodeURIComponent(resourceId.toLowerCase())}` }
-      : null;
+    if (!UUID_PATTERN.test(resourceId)) return null;
+    const normalizedDeliveryId = resourceId.toLowerCase();
+    const matchedItems = Array.isArray(branch.data?.items)
+      ? branch.data.items.filter(
+          (item): item is Record<string, unknown> =>
+            isRecord(item) &&
+            typeof item.delivery_id === 'string' &&
+            item.delivery_id.toLowerCase() === normalizedDeliveryId,
+        )
+      : [];
+    const matchedRole = matchedItems.length === 1 ? matchedItems[0]?.viewer_role : null;
+    const deliveryViewerRole = matchedRole === 'initiator' || matchedRole === 'recipient'
+      ? matchedRole
+      : undefined;
+    return {
+      kind: 'route',
+      to: `/messages?delivery=${encodeURIComponent(normalizedDeliveryId)}`,
+      ...(deliveryViewerRole === undefined ? {} : { state: { deliveryViewerRole } }),
+    };
   }
   if (dest === 'desk_memos') {
     const deskMemoEntry = parseDeskMemoEntry(branch.data?.operation, resourceId);
     return deskMemoEntry === null ? null : { kind: 'route', to: '/chat', state: { deskMemoEntry } };
   }
-  if (
-    dest === 'send_message' ||
-    dest === 'manage_assistant' ||
-    dest === 'publish_artifact'
-  ) {
+  if (dest === 'manage_assistant') {
+    if (resourceId !== null) {
+      return UUID_PATTERN.test(resourceId)
+        ? { kind: 'route', to: `/messages?assistant=${encodeURIComponent(resourceId.toLowerCase())}` }
+        : null;
+    }
+    return { kind: 'route', to: '/messages?assistant=1' };
+  }
+  if (dest === 'publish_artifact') {
+    // No native generic artifact publication endpoint exists; fail closed rather than opening generic /messages.
+    return null;
+  }
+  if (dest === 'send_message') {
     return { kind: 'route', to: '/messages' };
+  }
+  if (dest === 'manage_skill') {
+    return { kind: 'route', to: '/apps#my-skills' };
+  }
+  if (dest === 'browser_run') {
+    // Browser run artifacts expose validated native download links in-card; never claim generic /chat opens a run.
+    return null;
   }
   if (
     dest === 'manage_history' ||
-    dest === 'manage_preferences' ||
-    dest === 'manage_skill' ||
-    dest === 'browser_run'
+    dest === 'manage_preferences'
   ) {
     return { kind: 'route', to: '/chat' };
   }
@@ -853,7 +931,469 @@ function renderItemList(items: Record<string, unknown>[]): ReactNode {
   );
 }
 
-function renderBranchData(branch: SourceBranchView): ReactNode {
+function renderSheetIntakeData(
+  branch: SourceBranchView,
+  data: Record<string, unknown>,
+  readOnly: boolean,
+): ReactNode {
+  if (!Array.isArray(data.items)) return null;
+  const items = data.items.filter(isRecord);
+  if (items.length === 0) {
+    return <p className={styles.emptyNote}>当前会话暂无可查看的附件结构。</p>;
+  }
+  const showHeaders = branch.capabilityId === 'files.sheet_intake';
+  return (
+    <div className={styles.dataStack}>
+      {showHeaders ? (
+        <span className={styles.subMeta}>仅展示当前本人会话获准附件的工作表规模与首行表头，不含业务数据行。</span>
+      ) : null}
+      <ul className={styles.itemList}>
+        {items.map((item, idx) => {
+          const artifactId = typeof item.artifact_id === 'string' && UUID_PATTERN.test(item.artifact_id)
+            ? item.artifact_id : null;
+          const filename = typeof item.filename === 'string' && item.filename.trim()
+            ? item.filename.trim() : `表格附件 ${idx + 1}`;
+          const sheets = Array.isArray(item.sheets) ? item.sheets.filter(isRecord) : [];
+          return (
+            <li className={styles.itemCard} key={artifactId ?? idx}>
+              <div className={styles.itemHead}>
+                <strong>{filename}</strong>
+              </div>
+              {sheets.length === 0 ? (
+                <div className={styles.itemDetails}>未读取到工作表结构。</div>
+              ) : (
+                <ul className={styles.nestedList}>
+                  {sheets.map((sheet, sIdx) => {
+                    const name = typeof sheet.name === 'string' && sheet.name.trim()
+                      ? sheet.name : `工作表 ${sIdx + 1}`;
+                    const rowsText = typeof sheet.max_row === 'number' && Number.isFinite(sheet.max_row)
+                      ? `${fmtNumber(sheet.max_row)} 行` : '行数未知';
+                    const colsText = typeof sheet.max_column === 'number' && Number.isFinite(sheet.max_column)
+                      ? `${fmtNumber(sheet.max_column)} 列` : '列数未知';
+                    const hasHeaderArray = Array.isArray(sheet.header);
+                    const headerCells = hasHeaderArray
+                      ? (sheet.header as unknown[]).map((cell) =>
+                          typeof cell === 'string' ? cell.trim() : '',
+                        )
+                      : null;
+                    return (
+                      <li className={styles.nestedRow} key={`${name}-${sIdx}`}>
+                        <div>
+                          <strong>{name}</strong>
+                          {' · '}
+                          <span className="wb-num">{`${rowsText} × ${colsText}`}</span>
+                        </div>
+                        {showHeaders ? (
+                          headerCells === null ? (
+                            <span className={styles.itemMeta}>未提供首行表头</span>
+                          ) : headerCells.length === 0 ? (
+                            <span className={styles.itemMeta}>首行表头为空</span>
+                          ) : (
+                            <ul aria-label={`${name} 首行表头`} className={styles.tagList}>
+                              {headerCells.map((col, cIdx) => (
+                                <li className={styles.tagChip} key={`${sIdx}-${cIdx}`}>
+                                  <span className="wb-num">{cIdx + 1}.</span>
+                                  <span>{col || '（空列）'}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {!readOnly && artifactId !== null ? (
+                <div className={styles.inlineActions}>
+                  <a
+                    className="wb-btn wb-btn-sm"
+                    download
+                    href={attachmentDownloadUrl(artifactId)}
+                    rel="noopener noreferrer"
+                  >
+                    下载原件
+                  </a>
+                  <Link className="wb-btn wb-btn-sm" to={prepareDeliveryHref(artifactId)}>
+                    准备送核
+                  </Link>
+                </div>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function renderJobsStatusData(
+  data: Record<string, unknown>,
+  readOnly: boolean,
+): ReactNode {
+  if (!Array.isArray(data.items)) return null;
+  const items = data.items.filter(isRecord);
+  if (items.length === 0) {
+    return <p className={styles.emptyNote}>当前暂无后台任务记录。</p>;
+  }
+  return (
+    <ul className={styles.itemList}>
+      {items.map((item, idx) => {
+        const jobId = typeof item.job_id === 'string' && UUID_PATTERN.test(item.job_id)
+          ? item.job_id : null;
+        const kind = typeof item.kind === 'string' ? item.kind : '';
+        const kindLabel = JOB_KIND_LABELS[kind] ?? (kind || `后台任务 ${idx + 1}`);
+        const status = typeof item.status === 'string' ? item.status : '';
+        const statusLabel = JOB_STATUS_LABELS[status] ?? status;
+        const report = isRecord(item.report) ? item.report : null;
+        const rawArtifactId = typeof report?.artifact_id === 'string' ? report.artifact_id : null;
+        const reportArtifactId = rawArtifactId !== null && UUID_PATTERN.test(rawArtifactId)
+          ? rawArtifactId : null;
+        const reportUsable = status === 'succeeded' && reportArtifactId !== null && report?.verified !== false;
+        const details: string[] = [];
+        if (statusLabel) details.push(`状态：${statusLabel}`);
+        if (typeof item.result_code === 'string' && item.result_code) details.push(`结果码：${item.result_code}`);
+        if (typeof report?.row_count === 'number') details.push(`行数：${fmtNumber(report.row_count)}`);
+        if (typeof report?.verified === 'boolean') details.push(`已核验：${report.verified ? '是' : '否'}`);
+        if (typeof report?.reading_status === 'string' && report.reading_status) {
+          details.push(`读取状态：${report.reading_status}`);
+        }
+        if (typeof report?.source_observed_at === 'string') {
+          const ts = fmtTimestamp(report.source_observed_at);
+          if (ts) details.push(`观测时间：${ts}`);
+        }
+        if (typeof item.finished_at === 'string') {
+          const ts = fmtTimestamp(item.finished_at);
+          if (ts) details.push(`完成时间：${ts}`);
+        } else if (typeof item.created_at === 'string') {
+          const ts = fmtTimestamp(item.created_at);
+          if (ts) details.push(`创建时间：${ts}`);
+        }
+        return (
+          <li className={styles.itemCard} key={jobId ?? idx}>
+            <div className={styles.itemHead}>
+              <strong>{kindLabel}</strong>
+            </div>
+            {details.length > 0 ? (
+              <div className={styles.itemDetails}>{details.join(' · ')}</div>
+            ) : null}
+            {!readOnly ? (
+              reportUsable ? (
+                <div className={styles.inlineActions}>
+                  <a
+                    className="wb-btn wb-btn-sm"
+                    download
+                    href={attachmentDownloadUrl(reportArtifactId)}
+                    rel="noopener noreferrer"
+                  >
+                    下载原件
+                  </a>
+                  <Link
+                    className="wb-btn wb-btn-primary wb-btn-sm"
+                    to={prepareDeliveryHref(reportArtifactId, jobId)}
+                  >
+                    准备送核
+                  </Link>
+                </div>
+              ) : status === 'succeeded' ? (
+                <span className={styles.errorHint}>该任务缺少有效的原报告附件标识，暂不可准备送核。</span>
+              ) : null
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function renderDeliveryRecordsData(
+  data: Record<string, unknown>,
+  readOnly: boolean,
+): ReactNode {
+  if (!Array.isArray(data.items)) return null;
+  const items = data.items.filter(isRecord);
+  if (items.length === 0) {
+    return <p className={styles.emptyNote}>当前暂无本人可见的送核记录。</p>;
+  }
+  const nowMs = Date.now();
+  return (
+    <ul className={styles.itemList}>
+      {items.map((item, idx) => {
+        const deliveryId = typeof item.delivery_id === 'string' && UUID_PATTERN.test(item.delivery_id)
+          ? item.delivery_id.toLowerCase() : null;
+        const viewerRole = item.viewer_role === 'initiator' || item.viewer_role === 'recipient'
+          ? item.viewer_role : null;
+        const roleLabel = viewerRole === 'initiator'
+          ? '我发起的送核'
+          : viewerRole === 'recipient'
+            ? '发给我核实'
+            : '送核记录';
+        const state = typeof item.state === 'string' ? item.state : '';
+        const stateLabel = Object.prototype.hasOwnProperty.call(DELIVERY_STATE_LABELS, state)
+          ? DELIVERY_STATE_LABELS[state as DeliveryState]
+          : state;
+        const resultCode = typeof item.result_code === 'string' ? item.result_code : null;
+        const resultText = deliveryResultReason(resultCode) ?? resultCode;
+        const confirmedAt = typeof item.confirmed_at === 'string' ? item.confirmed_at : null;
+        const details: string[] = [];
+        if (stateLabel) details.push(`状态：${stateLabel}`);
+        const createdText = typeof item.created_at === 'string' ? fmtTimestamp(item.created_at) : null;
+        if (createdText) details.push(`创建：${createdText}`);
+        const confirmedText = fmtTimestamp(confirmedAt);
+        if (confirmedText) details.push(`确认：${confirmedText}`);
+        const acceptedText = typeof item.accepted_at === 'string' ? fmtTimestamp(item.accepted_at) : null;
+        if (acceptedText) details.push(`受理：${acceptedText}`);
+        const updatedText = typeof item.updated_at === 'string' ? fmtTimestamp(item.updated_at) : null;
+        if (updatedText) details.push(`更新：${updatedText}`);
+        if (resultText) details.push(`结果：${resultText}`);
+
+        const file = isRecord(item.file) ? item.file : null;
+        const fileArtifactId = typeof file?.artifact_id === 'string' && UUID_PATTERN.test(file.artifact_id)
+          ? file.artifact_id : null;
+        const fileName = typeof file?.filename === 'string' && file.filename.trim()
+          ? file.filename.trim() : null;
+        const fileSize = typeof file?.size_bytes === 'number' && Number.isFinite(file.size_bytes)
+          ? file.size_bytes : null;
+        const grantExpiresAt = typeof file?.grant_expires_at === 'string' ? file.grant_expires_at : null;
+        const grantRevokedAt = typeof file?.grant_revoked_at === 'string' ? file.grant_revoked_at : null;
+        const grantExpiresMs = grantExpiresAt === null ? Number.NaN : parseShanghaiTimestampMs(grantExpiresAt);
+        const grantExpired = Number.isFinite(grantExpiresMs) && grantExpiresMs <= nowMs;
+        const grantActive = file !== null && grantRevokedAt === null && Number.isFinite(grantExpiresMs) && !grantExpired;
+        const deliveryClosed = state === 'cancelled' || state === 'expired';
+        const canDownloadFile =
+          !readOnly &&
+          file !== null &&
+          fileArtifactId !== null &&
+          (viewerRole === 'initiator' ||
+            (viewerRole === 'recipient' && confirmedAt !== null && grantActive && !deliveryClosed));
+
+        let fileGrantNote: string | null = null;
+        if (file !== null) {
+          if (grantRevokedAt !== null) {
+            fileGrantNote = `文件授权已撤销（${fmtTimestamp(grantRevokedAt) ?? grantRevokedAt}），原件不可通过此记录读取`;
+          } else if (grantExpired) {
+            fileGrantNote = `文件授权已到期（${fmtTimestamp(grantExpiresAt) ?? grantExpiresAt}），原件不可通过此记录读取`;
+          } else if (deliveryClosed) {
+            fileGrantNote = '送核已取消或过期，原件不可通过此记录读取';
+          } else if (confirmedAt === null) {
+            fileGrantNote = `授权待发起人确认后生效（截止 ${fmtTimestamp(grantExpiresAt) ?? '未知'}）`;
+          } else if (grantExpiresAt !== null) {
+            fileGrantNote = `文件授权有效至 ${fmtTimestamp(grantExpiresAt) ?? grantExpiresAt}`;
+          }
+        }
+
+        const verifications = Array.isArray(item.verifications)
+          ? item.verifications.filter(isRecord)
+          : [];
+
+        return (
+          <li className={styles.itemCard} key={deliveryId ?? idx}>
+            <div className={styles.itemHead}>
+              <strong>{roleLabel}</strong>
+              {stateLabel ? <span className={styles.itemMeta}>{` · ${stateLabel}`}</span> : null}
+            </div>
+            {details.length > 0 ? (
+              <div className={styles.itemDetails}>{details.join(' · ')}</div>
+            ) : null}
+            {file !== null ? (
+              <div className={styles.nestedList}>
+                <div className={styles.nestedRow}>
+                  <div>
+                    <strong>附件：</strong>
+                    {fileName ?? '未命名文件'}
+                    {fileSize !== null ? `（${fmtNumber(fileSize)} 字节）` : ''}
+                  </div>
+                  {fileGrantNote !== null ? <span>{fileGrantNote}</span> : null}
+                  {canDownloadFile ? (
+                    <div className={styles.inlineActions}>
+                      <a
+                        className="wb-btn wb-btn-sm"
+                        download
+                        href={deliveryFileDownloadUrl(fileArtifactId)}
+                        rel="noopener noreferrer"
+                      >
+                        下载原件
+                      </a>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+            <div className={styles.nestedList}>
+              <div className={styles.nestedRow}>
+                <strong>核实明细</strong>
+                {verifications.length === 0 ? (
+                  <span className={styles.itemMeta}>暂无核实回执</span>
+                ) : (
+                  <ol className={styles.nestedList}>
+                    {verifications.map((entry, vIdx) => {
+                      const res = entry.result === 'verified'
+                        ? '已核实'
+                        : entry.result === 'needs_changes'
+                          ? '需修改'
+                          : typeof entry.result === 'string'
+                            ? entry.result
+                            : '未知结果';
+                      const at = typeof entry.created_at === 'string'
+                        ? fmtTimestamp(entry.created_at) ?? entry.created_at
+                        : '时间未知';
+                      return (
+                        <li className={styles.nestedRow} key={`${deliveryId ?? idx}-v-${vIdx}`}>
+                          <span>
+                            <strong>{res}</strong>
+                            {' · '}
+                            <span className="wb-num">{at}</span>
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                )}
+              </div>
+            </div>
+            {!readOnly && deliveryId !== null ? (
+              <div className={styles.inlineActions}>
+                <Link
+                  className="wb-btn wb-btn-sm"
+                  state={viewerRole !== null ? { deliveryViewerRole: viewerRole } : undefined}
+                  to={`/messages?delivery=${encodeURIComponent(deliveryId)}`}
+                >
+                  打开送核记录
+                </Link>
+              </div>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function renderBrowserRunData(
+  data: Record<string, unknown>,
+  readOnly: boolean,
+  sessionId: string | null,
+): ReactNode {
+  const taskId = typeof data.task_id === 'string' && isSafeBrowserId(data.task_id) ? data.task_id : null;
+  const runId = typeof data.run_id === 'string' && isSafeBrowserId(data.run_id) ? data.run_id : null;
+  const status = typeof data.status === 'string' ? data.status : '';
+  const stateRevision = typeof data.state_revision === 'number' && Number.isSafeInteger(data.state_revision)
+    ? data.state_revision : null;
+  const resultObj = isRecord(data.result) ? data.result : null;
+  const business = typeof resultObj?.business === 'string' ? resultObj.business : null;
+  const errorCode = typeof resultObj?.error_code === 'string' ? resultObj.error_code : null;
+  const validSessionId =
+    sessionId !== null && SAFE_SESSION_ID_PATTERN.test(sessionId) ? sessionId : null;
+  const artifacts = Array.isArray(data.artifacts) ? data.artifacts.filter(isRecord) : [];
+  const nowMs = Date.now();
+
+  const kpis: Array<{ label: string; value: string }> = [];
+  if (status) kpis.push({ label: '运行状态', value: BROWSER_RUN_STATUS_LABELS[status] ?? status });
+  if (taskId) kpis.push({ label: '任务编号', value: taskId });
+  if (runId) kpis.push({ label: '运行编号', value: runId });
+  if (stateRevision !== null) kpis.push({ label: '状态版本', value: fmtNumber(stateRevision) });
+  if (business) kpis.push({ label: '业务结果', value: BROWSER_RUN_STATUS_LABELS[business] ?? business });
+  if (errorCode) kpis.push({ label: '错误码', value: errorCode });
+
+  return (
+    <div className={styles.dataStack}>
+      {kpis.length > 0 ? (
+        <dl className={styles.kpiGrid}>
+          {kpis.map((item) => (
+            <div className={styles.kpiBox} key={item.label}>
+              <dt>{item.label}</dt>
+              <dd className="wb-num">{item.value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+      {artifacts.length === 0 ? (
+        <p className={styles.emptyNote}>当前运行暂无可用产物。</p>
+      ) : (
+        <ul aria-label="浏览器运行产物" className={styles.itemList}>
+          {artifacts.map((artifact, idx) => {
+            const opaqueRef = typeof artifact.artifact_id === 'string' && isSafeBrowserId(artifact.artifact_id)
+              ? artifact.artifact_id : null;
+            const kind = typeof artifact.kind === 'string' ? artifact.kind : '';
+            const kindLabel = BROWSER_ARTIFACT_KINDS[kind] ?? '产物';
+            const mediaType = typeof artifact.media_type === 'string' ? artifact.media_type : null;
+            const sizeBytes = typeof artifact.size_bytes === 'number' && Number.isSafeInteger(artifact.size_bytes) && artifact.size_bytes >= 0
+              ? artifact.size_bytes : null;
+            const expiresAt = typeof artifact.expires_at === 'string' ? artifact.expires_at : null;
+            const expiresMs = expiresAt === null ? Number.NaN : parseShanghaiTimestampMs(expiresAt);
+            const expired = !Number.isFinite(expiresMs) || expiresMs <= nowMs;
+            const availability = typeof artifact.availability === 'string' ? artifact.availability : 'unavailable';
+            const mediaAllowed = mediaType !== null && BROWSER_ALLOWED_MEDIA_TYPES.has(mediaType);
+
+            const canFetch =
+              !readOnly &&
+              status === 'completed' &&
+              taskId !== null &&
+              runId !== null &&
+              opaqueRef !== null &&
+              validSessionId !== null &&
+              availability === 'available' &&
+              !expired &&
+              mediaAllowed;
+
+            const artifactHref = canFetch
+              ? `/api/v1/browser-runs/${encodeURIComponent(taskId)}/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(opaqueRef)}?session_id=${encodeURIComponent(validSessionId)}`
+              : null;
+
+            let unavailableLabel = '暂不可取件';
+            if (readOnly) unavailableLabel = '历史记录不提供取件';
+            else if (availability === 'expired' || (availability === 'available' && expired)) unavailableLabel = '已过期';
+            else if (availability !== 'available') unavailableLabel = '暂不可用';
+            else if (status !== 'completed') unavailableLabel = '运行未完成，暂不可取件';
+            else if (taskId === null || runId === null || opaqueRef === null || validSessionId === null || !mediaAllowed) {
+              unavailableLabel = '缺少有效会话或产物引用，暂不可取件';
+            }
+
+            const metaParts: string[] = [];
+            if (mediaType) metaParts.push(mediaType);
+            if (sizeBytes !== null) metaParts.push(`${fmtNumber(sizeBytes)} 字节`);
+            if (expiresAt !== null) {
+              const ts = fmtTimestamp(expiresAt);
+              if (ts) metaParts.push(`有效期至 ${ts}`);
+            }
+
+            return (
+              <li className={styles.itemCard} key={opaqueRef ?? idx}>
+                <div className={styles.itemHead}>
+                  <strong>{kindLabel}</strong>
+                  {opaqueRef !== null ? <span className={styles.itemMeta}>{` · ${opaqueRef}`}</span> : null}
+                </div>
+                {metaParts.length > 0 ? (
+                  <div className={styles.itemDetails}>{metaParts.join(' · ')}</div>
+                ) : null}
+                <div className={styles.inlineActions}>
+                  {artifactHref !== null ? (
+                    <a
+                      className="wb-btn wb-btn-sm"
+                      download
+                      href={artifactHref}
+                      rel="noopener noreferrer"
+                    >
+                      获取产物
+                    </a>
+                  ) : (
+                    <span className={styles.errorHint}>{unavailableLabel}</span>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function renderBranchData(
+  branch: SourceBranchView,
+  readOnly: boolean,
+  sessionId: string | null,
+): ReactNode {
   const data = branch.data;
   if (data === null) return null;
   const unit =
@@ -862,6 +1402,26 @@ function renderBranchData(branch: SourceBranchView): ReactNode {
       : branch.source === 'u8'
         ? '万元'
         : '人';
+
+  if (
+    branch.capabilityId === 'files.sheet_intake' ||
+    branch.capabilityId === 'files.chat_artifacts'
+  ) {
+    return renderSheetIntakeData(branch, data, readOnly);
+  }
+  if (branch.capabilityId === 'files.jobs_status') {
+    return renderJobsStatusData(data, readOnly);
+  }
+  if (branch.capabilityId === 'delivery.records') {
+    return renderDeliveryRecordsData(data, readOnly);
+  }
+  if (
+    branch.capabilityId === 'browser_runs.current' ||
+    branch.capabilityId === 'browser_runs.artifacts' ||
+    branch.source === 'browser_runs'
+  ) {
+    return renderBrowserRunData(data, readOnly, sessionId);
+  }
 
   if (Array.isArray(data.candidates)) {
     const candidates = data.candidates.filter(isRecord);
@@ -986,6 +1546,7 @@ export function MultiSourceResultCard({
   readOnly = false,
   compact = false,
   disabled = false,
+  sessionId = null,
   onContinueBranch,
   onClarifyScope,
 }: {
@@ -993,6 +1554,7 @@ export function MultiSourceResultCard({
   readOnly?: boolean;
   compact?: boolean;
   disabled?: boolean;
+  sessionId?: string | null;
   onContinueBranch?: (
     branchId: string,
     reference: string,
@@ -1159,7 +1721,18 @@ export function MultiSourceResultCard({
     if (action.kind === 'open_source') {
       const target = resolveOpenSourceTarget(action, branch);
       if (target === null) {
-        if (action.destination === 'im_deliveries' || action.destination === 'desk_memos') {
+        if (action.destination === 'publish_artifact') {
+          return (
+            <span className={styles.errorHint} key={key}>
+              该对象暂不支持直接发布，不会自动发布或创建副本。
+            </span>
+          );
+        }
+        if (
+          action.destination === 'im_deliveries' ||
+          action.destination === 'desk_memos' ||
+          action.destination === 'manage_assistant'
+        ) {
           return <span className={styles.errorHint} key={key}>此记录的办理入口不可用，请重新查询。</span>;
         }
         return null;
@@ -1269,7 +1842,7 @@ export function MultiSourceResultCard({
                   <p className={styles.errorHint}>{errorDetail}</p>
                 ) : null}
 
-                {renderBranchData(branch)}
+                {renderBranchData(branch, readOnly, sessionId)}
 
                 {branch.coverage !== null ? renderCoverage(branch.coverage) : null}
 

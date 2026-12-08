@@ -35,6 +35,7 @@ import { useAuthStore } from '../stores/authStore';
 import { setBeforeInvalidate } from '../stores/sessionDraftStore';
 import type { InvalidateReason } from '../stores/sessionDraftStore';
 import type { UserActionOutcome } from '../contracts/userActionOutcome';
+import { checkFileArtifactAccess } from '../features/chat-upload/chatUploadApi';
 import { useIdentityQuery } from './identity';
 
 /**
@@ -125,10 +126,25 @@ const verifiedNormalSubmissions = new Map<
   string,
   { generation: number; sessionId: string; text: string }
 >();
+// Active controller for live ownership/expiry revalidation of restored draft attachments.
+let attachmentReverifyController: AbortController | null = null;
 
 /** Secondary defense-in-depth for credentials and ID numbers; never an allowlist gate. */
 const CREDENTIAL_OR_ID_PATTERNS: readonly RegExp[] =
   PAGE_CONTEXT_SENSITIVE_VALUE_PATTERNS.map((pattern) => new RegExp(pattern, 'i'));
+
+/**
+ * Restricted-domain patterns for manually typed unsent drafts without a verified normal provenance
+ * tag (aligned with backend temporary-retention sources: private IM, door/gate person traversal,
+ * inmate lookup/drilldown, private memos, and personal assistant materials).
+ */
+const RESTRICTED_MANUAL_DRAFT_PATTERNS: readonly RegExp[] = [
+  /私聊|聊天记录|会话历史|(?:Zulip|E[- ]?Mobile|旧版消息).{0,24}(?:消息|会话|记录|历史|附件)/i,
+  /门禁|(?:进出|出入)(?:门|岗)?(?:核验)?记录|过(?:门|岗)记录/,
+  /(?:经过|通过|进出|进入|离开|刷卡|出入).{0,16}(?:门岗|岗亭|卡口|通道|大门|门)/,
+  /罪犯|服刑人员|押犯名单|(?:在押|寄押|释放).{0,8}名单|监区.{0,12}(?:名单|人员)/,
+  /备忘(?:录)?|助手(?:的|发布的)?资料/,
+];
 
 /** Legacy non-multiSource assistant states proven settled/normal and safe to survive reauth. */
 const SETTLED_LEGACY_NORMAL_KINDS: ReadonlySet<PresentationKind> = new Set<PresentationKind>([
@@ -150,11 +166,41 @@ function containsCredentialOrIdPattern(text: string): boolean {
   return CREDENTIAL_OR_ID_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+function isRestrictedManualDraftText(text: string): boolean {
+  if (!text.trim()) return false;
+  return (
+    containsCredentialOrIdPattern(text) ||
+    RESTRICTED_MANUAL_DRAFT_PATTERNS.some((pattern) => pattern.test(text))
+  );
+}
+
 /**
- * Strict allowlist gate for persisting `draft` into sessionStorage.
- * Unclassified free text in blank Chat or AIDock never qualifies even when no sensitive
- * keyword matches; only an active, unedited, context-matched verified normal classification
- * outside a temporary-tainted thread may persist.
+ * True when the active composer state is tied to a live temporary/ephemeral context (selected IM
+ * messages, a sensitive desk card, or an unanswered temporary clarification/IM summary turn), in
+ * which case unsent input and attachments must not be persisted into sessionStorage.
+ * Earlier settled mixed multi-source turns do NOT poison subsequent ordinary drafts.
+ */
+function hasActiveBlockingTemporaryState(dock: {
+  readonly pendingDeskContext: DeskChatContext | null;
+  readonly imSource: unknown;
+  readonly transcript: readonly TranscriptEntry[];
+}): boolean {
+  if (dock.imSource !== null) return true;
+  if (isSensitiveDeskContext(dock.pendingDeskContext)) return true;
+  const last = dock.transcript[dock.transcript.length - 1];
+  if (last === undefined) return false;
+  if (last.role === 'user') {
+    return last.temporaryTurn === true || last.ephemeralTurn === true;
+  }
+  return last.ephemeralTurn === true || last.multiSource?.clarification !== undefined;
+}
+
+/**
+ * Gate for persisting an unsent ordinary `draft` into same-tab sessionStorage.
+ * Allows both explicit verified-normal drafts (card prefill / normal branch clarify / restored
+ * verified normal) AND user-typed safe ordinary drafts outside any temporary/IM/clarification
+ * context, while blocking credentials, restricted door/inmate/IM/memo queries, and active
+ * ephemeral/temporary contexts.
  */
 export function canPersistVerifiedNormalDraft(dock: {
   readonly draft: string;
@@ -167,37 +213,35 @@ export function canPersistVerifiedNormalDraft(dock: {
   readonly imSource: unknown;
   readonly transcript: readonly TranscriptEntry[];
 }): boolean {
+  if (!dock.draft.trim()) return false;
+  if (hasActiveBlockingTemporaryState(dock)) return false;
+  if (containsCredentialOrIdPattern(dock.draft)) return false;
   const tag = dock.verifiedNormalDraft;
-  if (tag === null || !dock.draft.trim() || tag.text !== dock.draft) return false;
-  if (dock.imSource !== null) return false;
+  if (tag !== null) {
+    const activePageKey = pageContextFingerprint(
+      dock.pageContextDeclaration ?? dock.restoredPageContext,
+    );
+    const tagValid =
+      tag.text === dock.draft &&
+      tag.sessionId === dock.sessionId &&
+      tag.conversationGeneration === dock.conversationGeneration &&
+      tag.pageContextKey === activePageKey &&
+      (tag.source !== 'normal_desk_card' ||
+        (isPersistableNormalDeskContext(dock.pendingDeskContext) &&
+          dock.pendingDeskContext.card_id === tag.deskCardId));
+    if (tagValid) return true;
+  }
   if (
-    tag.sessionId !== dock.sessionId ||
-    tag.conversationGeneration !== dock.conversationGeneration
+    dock.pendingDeskContext !== null &&
+    !isPersistableNormalDeskContext(dock.pendingDeskContext)
   ) {
     return false;
   }
-  const activePageKey = pageContextFingerprint(
-    dock.pageContextDeclaration ?? dock.restoredPageContext,
-  );
-  if (tag.pageContextKey !== activePageKey) return false;
-  if (tag.source === 'normal_desk_card') {
-    if (
-      !isPersistableNormalDeskContext(dock.pendingDeskContext) ||
-      dock.pendingDeskContext.card_id !== tag.deskCardId
-    ) {
-      return false;
-    }
-  } else if (isSensitiveDeskContext(dock.pendingDeskContext)) {
-    return false;
-  }
-  const threadHasTemporary = dock.transcript.some(
-    (entry) => entry.role === 'assistant' && isTemporaryChatReply(entry),
-  );
-  if (threadHasTemporary) return false;
-  return !containsCredentialOrIdPattern(dock.draft);
+  return !isRestrictedManualDraftText(dock.draft);
 }
 
 function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedResponse | null {
+  if (entry.ephemeralTurn === true) return null;
   if (entry.multiSource !== undefined) {
     const safeMulti = sanitizeMultiSourceForPersistence(entry.temporaryTurn === true
       ? { ...entry.multiSource, retention: 'temporary' }
@@ -222,8 +266,9 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
 }
 
 /**
- * Strip unclassified in-flight/unanswered user prompts, temporary branches, action short
- * references, and failed/empty/cancelled/blocked turns before writing or unsealing snapshots.
+ * Strip unclassified in-flight/unanswered user prompts, ephemeral private-IM Q&As, temporary
+ * branches, action short references, and failed/empty/cancelled/blocked turns before writing or
+ * unsealing snapshots. Mixed turns keep only independently persistable normal branches.
  */
 function sanitizeTranscriptForReauth(transcript: TranscriptEntry[]): TranscriptEntry[] {
   const result: TranscriptEntry[] = [];
@@ -240,6 +285,18 @@ function sanitizeTranscriptForReauth(transcript: TranscriptEntry[]): TranscriptE
         continue;
       }
       i += 1;
+      if (entry.ephemeralTurn === true || next.ephemeralTurn === true) {
+        continue;
+      }
+      if (entry.temporaryTurn === true) {
+        const safeAssistant = next.multiSource !== undefined
+          ? sanitizeAssistantForPersistence({ ...next, temporaryTurn: true })
+          : null;
+        if (safeAssistant !== null) {
+          result.push(safeAssistant);
+        }
+        continue;
+      }
       if (next.multiSource !== undefined) {
         const temporaryTurn = isTemporaryChatReply(next);
         const emptyTurn = next.multiSource.completion === 'none';
@@ -345,15 +402,17 @@ function captureForReauth(
   if (reason === 'pagehide') {
     verifiedNormalSubmissions.clear();
   }
+  attachmentReverifyController?.abort();
+  attachmentReverifyController = null;
   if (knownScope === null || knownScope.generation !== previous.generation) return;
   const dock = useAIDockStore.getState();
-  const threadHasTemporary = dock.transcript.some(
-    (entry) => entry.role === 'assistant' && isTemporaryChatReply(entry),
-  );
+  const blockingTemporary = hasActiveBlockingTemporaryState(dock);
   const persistDraft = canPersistVerifiedNormalDraft(dock);
   const safeDraft = persistDraft ? dock.draft : '';
   const safePendingDeskContext =
-    persistDraft && isPersistableNormalDeskContext(dock.pendingDeskContext)
+    persistDraft &&
+    dock.verifiedNormalDraft?.source === 'normal_desk_card' &&
+    isPersistableNormalDeskContext(dock.pendingDeskContext)
       ? dock.pendingDeskContext
       : null;
   const rawSelection = !persistDraft
@@ -370,9 +429,15 @@ function captureForReauth(
         : null;
   const skillSelection = storedSkillSelection(rawSelection, safeDraft);
   const safeTranscript = sanitizeTranscriptForReauth(dock.transcript);
-  const keepAttachments =
-    persistDraft ||
-    (!dock.draft.trim() && !threadHasTemporary && !isSensitiveDeskContext(dock.pendingDeskContext));
+  const draftBlocked = dock.draft.trim().length > 0 && !persistDraft;
+  const keepAttachments = !blockingTemporary && !draftBlocked;
+  const safeAttachments = keepAttachments
+    ? storedAttachments(dock.draftAttachments, {
+        expectedSessionId: dock.sessionId,
+        nowMs: Date.now(),
+        requireUnexpired: true,
+      })
+    : [];
   writeStored({
     v: 1,
     scope: knownScope.scope,
@@ -398,7 +463,7 @@ function captureForReauth(
           serverSessionId: dock.collection.serverSessionId,
           ownerKey: dock.collection.ownerKey,
         },
-      draftAttachments: keepAttachments ? dock.draftAttachments : [],
+      draftAttachments: safeAttachments,
       savedConversation: dock.savedConversation,
     },
     forms,
@@ -423,6 +488,8 @@ export function discardReauthSnapshot(reason: 'logged_out' | 'principal_changed'
   notice = reason;
   inFlightRequests.clear();
   verifiedNormalSubmissions.clear();
+  attachmentReverifyController?.abort();
+  attachmentReverifyController = null;
   usePendingForms.setState({ forms: {} });
   usePendingSkillSelection.setState({ pending: null });
   removeStored();
@@ -476,8 +543,17 @@ export function returnUnsentMessage(
       ...kept, span: { ...kept.span, start: kept.span.start + offset, end: kept.span.end + offset },
     }
   );
-  const waiting = storedAttachments(snapshot.dock.draftAttachments);
-  const returned = attachments.filter((attachment) =>
+  const nowMs = Date.now();
+  const waiting = storedAttachments(snapshot.dock.draftAttachments, {
+    expectedSessionId: snapshot.dock.sessionId,
+    nowMs,
+    requireUnexpired: true,
+  });
+  const returned = storedAttachments(attachments, {
+    expectedSessionId: snapshot.dock.sessionId,
+    nowMs,
+    requireUnexpired: true,
+  }).filter((attachment) =>
     !waiting.some((keptItem) => keptItem.artifact_id === attachment.artifact_id));
   verifiedNormalSubmissions.delete(identity.requestId);
   writeStored({
@@ -510,9 +586,25 @@ function storedSkillSelection(value: unknown, draft: string): SkillSelection | n
 const MAX_DRAFT_ATTACHMENTS = 5;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Every entry must be a well-formed reference, or none is restored. */
-function storedAttachments(value: unknown): ChatAttachment[] {
+/**
+ * Validate persisted chat attachment metadata. For draft attachments (`requireUnexpired: true`),
+ * requires a valid non-expired `expires_at` and matching session binding so expired or cross-session
+ * references are never restored; strips any in-memory-only flags.
+ */
+function storedAttachments(
+  value: unknown,
+  options?: {
+    readonly expectedSessionId?: string | null;
+    readonly nowMs?: number;
+    readonly requireUnexpired?: boolean;
+    readonly markForReverify?: boolean;
+  },
+): ChatAttachment[] {
   if (!Array.isArray(value) || value.length > MAX_DRAFT_ATTACHMENTS) return [];
+  const requireUnexpired = options?.requireUnexpired === true;
+  const expectedSessionId = options?.expectedSessionId ?? null;
+  const nowMs = options?.nowMs ?? Date.now();
+  if (requireUnexpired && expectedSessionId === null) return [];
   const attachments: ChatAttachment[] = [];
   for (const item of value as unknown[]) {
     if (!isRecord(item) || typeof item.artifact_id !== 'string'
@@ -522,13 +614,59 @@ function storedAttachments(value: unknown): ChatAttachment[] {
         || !item.sheetNames.every((name) => typeof name === 'string' && name.length <= 31)) {
       return [];
     }
+    const expiresAt = typeof item.expires_at === 'string' && item.expires_at.length <= 64
+      ? item.expires_at : undefined;
+    const itemSessionId = typeof item.sessionId === 'string' && item.sessionId.length > 0
+      && item.sessionId.length <= 192 ? item.sessionId : undefined;
+    if (requireUnexpired) {
+      if (expiresAt === undefined) continue;
+      const expiryMs = Date.parse(expiresAt);
+      if (!Number.isFinite(expiryMs) || expiryMs <= nowMs) continue;
+      if (itemSessionId !== undefined && itemSessionId !== expectedSessionId) continue;
+    }
     attachments.push({
       artifact_id: item.artifact_id,
       filename: item.filename,
       sheetNames: item.sheetNames as string[],
+      ...(expiresAt === undefined ? {} : { expires_at: expiresAt }),
+      ...(itemSessionId !== undefined
+        ? { sessionId: itemSessionId }
+        : expectedSessionId !== null && requireUnexpired
+          ? { sessionId: expectedSessionId }
+          : {}),
+      ...(options?.markForReverify === true ? { needsReverify: true as const } : {}),
     });
   }
   return attachments;
+}
+
+function reverifyRestoredAttachments(
+  attachments: readonly ChatAttachment[],
+  generation: number,
+  sessionId: string | null,
+  conversationGeneration: number,
+): void {
+  const pending = attachments.filter((item) => item.needsReverify === true);
+  if (pending.length === 0 || sessionId === null) return;
+  attachmentReverifyController?.abort();
+  const controller = new AbortController();
+  attachmentReverifyController = controller;
+  for (const item of pending) {
+    void checkFileArtifactAccess(item.artifact_id, controller.signal).then((check) => {
+      if (controller.signal.aborted) return;
+      const auth = useAuthStore.getState();
+      if (auth.status !== 'authenticated' || auth.generation !== generation) return;
+      if (check.ok) {
+        useAIDockStore.getState().settleRestoredAttachment(
+          item.artifact_id, 'valid', sessionId, conversationGeneration,
+        );
+      } else if (check.reason === 'not_found' || check.reason === 'expired' || check.reason === 'forbidden') {
+        useAIDockStore.getState().settleRestoredAttachment(
+          item.artifact_id, 'invalid', sessionId, conversationGeneration,
+        );
+      }
+    }).catch(() => { /* Aborted on logout/pagehide/session change. */ });
+  }
 }
 
 /** Only the optional attachments field is checked; an invalid one is dropped from its entry. */
@@ -602,6 +740,8 @@ function consumeSnapshot(scope: string | null, generation: number): void {
   const snapshot = readStored();
   removeStored();
   verifiedNormalSubmissions.clear();
+  attachmentReverifyController?.abort();
+  attachmentReverifyController = null;
   const previousScope = knownScope;
   knownScope = scope === null ? null : { generation, scope };
   // Generations restart on a full reload, so only the account scope decides here.
@@ -617,26 +757,41 @@ function consumeSnapshot(scope: string | null, generation: number): void {
   const previousGeneration = current.conversationGeneration;
   const draftWasEmpty = current.draft.length === 0;
   const collection = storedCollection(snapshot.dock.collection);
-  const snapshotHasTemporary = snapshot.dock.transcript.some(
-    (entry) => entry?.role === 'assistant' && isTemporaryChatReply(entry),
-  );
+  const snapshotHasBlockingTemporary = hasActiveBlockingTemporaryState({
+    imSource: null,
+    pendingDeskContext: null,
+    transcript: snapshot.dock.transcript,
+  });
   const hasStoredDeskContext =
     snapshot.dock.pendingDeskContext !== undefined && snapshot.dock.pendingDeskContext !== null;
   const safePendingDeskContext = hasStoredDeskContext
     ? storedPendingDeskContext(snapshot.dock.pendingDeskContext)
     : null;
   const deskContextValid = !hasStoredDeskContext || safePendingDeskContext !== null;
+  const draftAllowedByText =
+    safePendingDeskContext !== null || !isRestrictedManualDraftText(snapshot.dock.draft);
   // Fail closed: old or unverified snapshots without `draftVerified: true` never unseal `draft`.
   const restoredDraftVerified =
     snapshot.dock.draftVerified === true &&
     deskContextValid &&
-    !snapshotHasTemporary &&
+    !snapshotHasBlockingTemporary &&
     snapshot.dock.draft.trim().length > 0 &&
-    !containsCredentialOrIdPattern(snapshot.dock.draft);
+    !containsCredentialOrIdPattern(snapshot.dock.draft) &&
+    draftAllowedByText;
   const safeRestoredDraft = restoredDraftVerified ? snapshot.dock.draft : '';
   const safeRestoredTranscript = sanitizeTranscriptForReauth(
     transcriptWithCheckedAttachments(snapshot.dock.transcript),
   );
+  const snapshotDraftBlocked = snapshot.dock.draft.trim().length > 0 && !restoredDraftVerified;
+  const restoredDraftAttachments =
+    !snapshotHasBlockingTemporary && !snapshotDraftBlocked
+      ? storedAttachments(snapshot.dock.draftAttachments, {
+          expectedSessionId: snapshot.dock.sessionId,
+          nowMs: Date.now(),
+          requireUnexpired: true,
+          markForReverify: true,
+        })
+      : [];
   current.restoreSession({
     draft: safeRestoredDraft,
     draftVerified: restoredDraftVerified,
@@ -650,15 +805,20 @@ function consumeSnapshot(scope: string | null, generation: number): void {
     collection: collection === null ? null : { ...collection, authGeneration: generation },
     // Never searched in the history: a card without its kept reference only says it expired.
     collectionLost: collection === null && endsOnCollectionCard(safeRestoredTranscript),
-    draftAttachments:
-      restoredDraftVerified || (snapshot.dock.draft === '' && !snapshotHasTemporary)
-        ? storedAttachments(snapshot.dock.draftAttachments)
-        : [],
+    draftAttachments: restoredDraftAttachments,
     savedConversation: storedSavedConversation(snapshot.dock.savedConversation),
   });
   const restored = useAIDockStore.getState();
   const sessionRestored = restored.conversationGeneration !== previousGeneration
     && restored.sessionId === snapshot.dock.sessionId;
+  if (sessionRestored && restored.draftAttachments.length > 0) {
+    reverifyRestoredAttachments(
+      restored.draftAttachments,
+      generation,
+      restored.sessionId,
+      restored.conversationGeneration,
+    );
+  }
   const selection = restoredDraftVerified && sessionRestored && draftWasEmpty
     && restored.draft === safeRestoredDraft
     ? storedSkillSelection(snapshot.dock.skillSelection, safeRestoredDraft)

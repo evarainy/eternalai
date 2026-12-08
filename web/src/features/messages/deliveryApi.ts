@@ -25,6 +25,23 @@ export const verifyDelivery = verifyIMDelivery;
 export const deliveryFileDownloadUrl = (artifactId: string) =>
   `/api/v1/file-artifacts/${encodeURIComponent(artifactId)}/content`;
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function prepareDeliveryHref(
+  artifactId?: string | null,
+  jobId?: string | null,
+): string {
+  const params = new URLSearchParams();
+  params.set('prepare_delivery', '1');
+  if (typeof artifactId === 'string' && UUID_PATTERN.test(artifactId)) {
+    params.set('artifact', artifactId.toLowerCase());
+  }
+  if (typeof jobId === 'string' && UUID_PATTERN.test(jobId)) {
+    params.set('job', jobId.toLowerCase());
+  }
+  return `/messages?${params.toString()}`;
+}
+
 export const DELIVERY_STATE_LABELS: Record<DeliveryState, string> = {
   prepared: '等待本人确认', ready: '已受理，等待发送', sending: '发送结果待核实',
   accepted: 'IM 已接受', known_rejected: 'IM 未接受', unknown: '发送结果待核实',
