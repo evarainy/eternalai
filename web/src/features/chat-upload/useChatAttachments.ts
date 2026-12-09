@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAIDockStore } from '../../stores/aiDockStore';
 import type { ChatAttachment } from '../../stores/aiDockStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -72,13 +73,13 @@ export function useChatAttachments(): ChatAttachmentsController {
     const startedConversation = useAIDockStore.getState().conversationGeneration;
     const controller = new AbortController();
     const upload: PendingUpload = {
-      uid: crypto.randomUUID(), filename: file.name, status: 'uploading', message: null,
+      uid: randomUuid(), filename: file.name, status: 'uploading', message: null,
       controller, sessionId: conversation, generation: startedGeneration,
       conversationGeneration: startedConversation,
     };
     setUploads((current) => [...current, upload]);
     // One fixed key per entry: the server answers a repeated request with the sealed result.
-    uploadChatFile(file, conversation, crypto.randomUUID(), controller.signal).then((result) => {
+    uploadChatFile(file, conversation, randomUuid(), controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       setUploads((current) => current.filter((entry) => entry.uid !== upload.uid));
       const store = useAIDockStore.getState();

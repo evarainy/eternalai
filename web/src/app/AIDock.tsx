@@ -31,6 +31,7 @@ import {
   handleApiV1RuntimeHandlePost,
 } from '../generated/runtime/runtime';
 import type { DeskChatContext, UserAction } from '../generated/runtime/runtime.schemas';
+import { randomUuid } from '../shared/lib/randomUuid';
 import { Icon } from '../shared/ui/Icon';
 import {
   HISTORY_UNAVAILABLE_NOTICE, isViewOnlyConversation, SESSION_NOT_FOUND_NOTICE, useAIDockStore,
@@ -281,7 +282,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     requestInFlight.current = true;
     setBusy(true);
     const identity: UnsentIdentity = {
-      generation: auth.generation, sessionId: imSource.sessionId, requestId: crypto.randomUUID(),
+      generation: auth.generation, sessionId: imSource.sessionId, requestId: randomUuid(),
     };
     const message = '请分析我选中的消息及其上下文，概括主要内容和需要处理的事项。只做只读分析，不保存或提交任何业务。';
     markChatRequestInFlight(identity.requestId);
@@ -339,7 +340,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     const identity: UnsentIdentity = {
       generation: useAuthStore.getState().generation,
       sessionId: useAIDockStore.getState().ensureSession(),
-      requestId: crypto.randomUUID(),
+      requestId: randomUuid(),
     };
     const selected = useAIDockStore.getState().imSource;
     const deskContext = useAIDockStore.getState().pendingDeskContext;

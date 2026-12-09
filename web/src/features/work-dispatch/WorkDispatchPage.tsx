@@ -18,6 +18,7 @@ import type { DispatchDraft } from './dispatchDraft';
 import AttachmentsPanel from './AttachmentsPanel';
 import type { AttachmentView } from './AttachmentsPanel';
 import { PageFrame } from '../../shared/ui/PageFrame';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { DispatchStatus } from './DispatchStatus';
 import styles from './WorkDispatchPage.module.css';
 import { Icon } from '../../shared/ui/Icon';
@@ -270,7 +271,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       targets: selected.map((item) => targetOf(item.option)), dispatch_mode: draft.dispatchMode,
       completion_mode: draft.completionMode, lead_target: draft.dispatchMode === 'collaborative' && lead ? targetOf(lead.option) : null,
       attachment_ids: attachments.map((item) => item.attachment_id) };
-    const submission = { body, key: crypto.randomUUID(), uncertain: false }; frozen.current = submission; void send(submission);
+    const submission = { body, key: randomUuid(), uncertain: false }; frozen.current = submission; void send(submission);
   };
   const store = () => {
     const choice = choices.find((value) => value.instant === instant);

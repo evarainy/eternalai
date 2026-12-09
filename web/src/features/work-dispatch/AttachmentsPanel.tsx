@@ -5,6 +5,7 @@ import Space from 'antd/es/space';
 import { ApiError } from '../../api/mutator';
 import { downloadWorkAttachment, requestWorkDispatch, uploadWorkAttachment } from '../../api/workDispatchTransport';
 import type { AttachmentView } from '../../api/workDispatchTransport';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAuthStore } from '../../stores/authStore';
 import styles from './AttachmentsPanel.module.css';
 
@@ -77,7 +78,7 @@ export default function AttachmentsPanel(props: AttachmentsPanelProps) {
     setBusy(true); setError(null);
     try {
       if (!etag) throw new ApiError(428, 'work_object_precondition_required', '请先读取事项版本。');
-      const original = detachRequests.current.get(item.attachment_id) ?? { key: crypto.randomUUID(), etag };
+      const original = detachRequests.current.get(item.attachment_id) ?? { key: randomUuid(), etag };
       detachRequests.current.set(item.attachment_id, original);
       const result = await requestWorkDispatch<AttachmentMutation>({
         url: `/api/v1/work-objects/${encodeURIComponent(workObjectId)}/attachments/${encodeURIComponent(item.attachment_id)}`,
@@ -116,7 +117,7 @@ export default function AttachmentsPanel(props: AttachmentsPanelProps) {
           const file = event.target.files?.[0]; event.target.value = '';
           if (!file) return;
           if (file.size === 0 || file.size > 20 * 1024 * 1024) { setError('文件须为非空，且单文件不超过 20 MiB。'); return; }
-          void upload({ file, uploadKey: crypto.randomUUID(), linkKey: crypto.randomUUID() });
+          void upload({ file, uploadKey: randomUuid(), linkKey: randomUuid() });
         }} />
       <span>PDF、DOCX、XLSX、PPTX、JPG、PNG；单文件 20 MiB，最多 10 个，任务总量 100 MiB。</span>
     </label> : null}

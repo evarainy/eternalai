@@ -43,6 +43,39 @@ function watchInput(listener?: () => void): () => void {
   };
 }
 
+let inTabLockTail: Promise<void> = Promise.resolve();
+
+async function withInTabAuthLock<T>(operation: () => Promise<T>): Promise<T> {
+  const previous = inTabLockTail;
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  inTabLockTail = current;
+  let acquired = false;
+  let timedOut = false;
+  let timer: number | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      timer = window.setTimeout(() => {
+        timedOut = true;
+        reject(new Error('auth_cookie_lock_timeout'));
+      }, AUTH_LOCK_WAIT_MS);
+      void previous.then(() => {
+        window.clearTimeout(timer);
+        if (timedOut) {
+          release();
+          return;
+        }
+        acquired = true;
+        resolve();
+      });
+    });
+    return await operation();
+  } finally {
+    window.clearTimeout(timer);
+    if (acquired) release();
+  }
+}
+
 /**
  * Serialize host and IM cookie writes across tabs. Failure to acquire the lock must never
  * start an unlocked request: its late cookie could replace a newer identity.
@@ -52,7 +85,12 @@ export async function withAuthCookieLock<T>(
   operation: () => Promise<T>, mode: LockMode = 'exclusive',
 ): Promise<T> {
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-  if (locks === undefined || typeof locks.request !== 'function') throw new Error('auth_cookie_lock_unavailable');
+  if (locks === undefined || typeof locks.request !== 'function') {
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      return withInTabAuthLock(operation);
+    }
+    throw new Error('auth_cookie_lock_unavailable');
+  }
   const waiting = new AbortController();
   const timer = window.setTimeout(() => { waiting.abort(); }, AUTH_LOCK_WAIT_MS);
   try {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Modal, Select } from 'antd';
 import { ApiError } from '../../api/mutator';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAuthStore } from '../../stores/authStore';
 import { DeliveryPanel } from './DeliveryPanel';
 import {
@@ -64,7 +65,7 @@ export function DeliveryComposer({ text, attachments = [], lockedAttachment }: C
   const prepare = async () => {
     if (inFlight.current || !current() || pending === null && !valid) return;
     const request = pending ?? { recipient_ai_user_id: recipient!, note,
-      send_expires_at: new Date(expiresAt).toISOString(), idempotency_key: crypto.randomUUID(),
+      send_expires_at: new Date(expiresAt).toISOString(), idempotency_key: randomUuid(),
       ...(artifactId === '' ? {} : { artifact_id: artifactId,
         grant_expires_at: grantDeadline === '' ? null : new Date(grantExpiresAt).toISOString() }) };
     inFlight.current = true;

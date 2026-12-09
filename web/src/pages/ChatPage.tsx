@@ -18,6 +18,7 @@ import type { OldNotificationItem, OldNotificationsSnapshot } from '../features/
 import { useHomeLayoutStore } from '../features/desk/homeLayout';
 import { DeliveryComposerButton } from '../features/messages/DeliveryComposer';
 import { safeNotificationLink, targetKey, useEMobile } from '../features/messages/emobile/store';
+import { randomUuid } from '../shared/lib/randomUuid';
 import { Icon } from '../shared/ui/Icon';
 import { ApiError, isDFormCollectionError } from '../api/mutator';
 import {
@@ -1285,7 +1286,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     const sessionId = retry?.sessionId ?? useAIDockStore.getState().ensureSession();
     const browser = retry?.browser ?? (currentCollection === null && browserOptIn && browserOwner !== null
       && activeSkillId !== null ? {
-        skillId: activeSkillId, requestId: crypto.randomUUID(), owner: browserOwner,
+        skillId: activeSkillId, requestId: randomUuid(), owner: browserOwner,
       } : null);
     const currentAttachments = useAIDockStore.getState().draftAttachments;
     const ordinaryWeb = browser === null && userSkill === null && currentCollection === null;
@@ -1299,7 +1300,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       restrictedDraft,
       enableChatProgress: ordinaryWeb,
       conversationGeneration: useAIDockStore.getState().conversationGeneration,
-      requestId: browser?.requestId ?? crypto.randomUUID(),
+      requestId: browser?.requestId ?? randomUuid(),
       owner: browserAvailable ? browserOwner : null,
       collection: currentCollection === null ? null : { ...currentCollection },
       boundSessionId: currentCollection !== null && collection !== null

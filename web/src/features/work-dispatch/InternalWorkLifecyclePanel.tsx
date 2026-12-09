@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Alert, Button, Input, Radio, Select, Space, Tag } from 'antd';
 import { ApiError } from '../../api/mutator';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAIDockStore } from '../../stores/aiDockStore';
 import { useDraftSession, isCurrentDraftSession } from '../../stores/sessionDraftStore';
 import type { DraftSessionToken } from '../../stores/sessionDraftStore';
@@ -204,7 +205,7 @@ function LifecyclePanel({ id, token, refreshSignal, onAccessLost, onChanged }: {
         body = { operation: 'reassign', targets: targets.map(targetOf), lead_target: lead ? targetOf(lead) : null }; break;
       }
     }
-    void submit({ body, key: crypto.randomUUID(), etag: snapshot.etag });
+    void submit({ body, key: randomUuid(), etag: snapshot.etag });
   };
   const saveRemark = async (request: PendingRemark) => {
     if (remarkSending.current || !current()) return;
@@ -286,7 +287,7 @@ function LifecyclePanel({ id, token, refreshSignal, onAccessLost, onChanged }: {
         onChange={(event) => setRemarkText(event.target.value)} />
       <p>备注版本 {remark.view.version} · {remark.view.updated_at ?? '尚未编辑'}{remark.view.updated_by ? ` · 编辑账号编号 ${remark.view.updated_by}` : ''}</p>
       {pendingRemark ? <Button loading={remarkBusy} onClick={() => void saveRemark(pendingRemark)}>重试原备注请求</Button>
-        : remark.view.editable ? <Button disabled={remarkBusy} onClick={() => void saveRemark({ text: remarkText, etag: remark.etag, key: crypto.randomUUID() })}>保存备注</Button> : null}
+        : remark.view.editable ? <Button disabled={remarkBusy} onClick={() => void saveRemark({ text: remarkText, etag: remark.etag, key: randomUuid() })}>保存备注</Button> : null}
       <details><summary>备注历史</summary>{remarkHistory?.items.map((entry) => <article className={styles.event} key={entry.remark_version}>
         <strong>备注版本 {entry.remark_version}</strong> <time>{entry.occurred_at}</time><span> · 编辑账号编号 {entry.actor_ai_user_id}</span><p className={styles.text}>{entry.text}</p></article>)}
         {remarkHistory?.next_cursor ? <Button onClick={() => void loadRemarkHistory(remarkHistory.next_cursor!).catch((error: unknown) => { if (current()) failed('remark_history', error); })}>更多备注历史</Button> : null}</details>

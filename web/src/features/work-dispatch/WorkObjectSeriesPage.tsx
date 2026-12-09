@@ -14,6 +14,7 @@ import { browserZone, validTimeZone, zonedTimestamp } from './dispatchTime';
 import { getSeries, listSeries, saveSeries, setSeriesEnabled, seriesHistory, seriesOccurrences } from './seriesApi';
 import type { SeriesHistoryItem, SeriesOccurrence, SeriesPage, SeriesRequest, SeriesView } from './seriesApi';
 import { PageFrame } from '../../shared/ui/PageFrame';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import styles from './WorkObjectSeriesPage.module.css';
 
 const WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
@@ -145,7 +146,7 @@ function SeriesPageContent({ token }: { token: DraftSessionToken }) {
       <div className={styles.toolbar}><h2>{detail.series.template.title}</h2>
         <Button disabled={toggleBusy || togglePending !== null} onClick={() => setEditing(true)}>修改规则与模板</Button>
         <Button disabled={toggleBusy || togglePending !== null} onClick={() => {
-          const request = { id: detail.series.series_id, enabled: !detail.series.enabled, etag: detail.etag, key: crypto.randomUUID() };
+          const request = { id: detail.series.series_id, enabled: !detail.series.enabled, etag: detail.etag, key: randomUuid() };
           setTogglePending(request); void toggle(request);
         }}>{detail.series.enabled ? '关闭规则' : '开启规则'}</Button>
         <Button onClick={() => void open(detail.series.series_id)}>重新读取详情</Button>

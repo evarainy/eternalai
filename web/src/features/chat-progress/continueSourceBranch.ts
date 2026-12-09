@@ -15,6 +15,7 @@ import {
   shouldShowMultiSourceAnswer,
 } from '../../contracts/runtimeProjection';
 import { handleApiV1RuntimeHandlePost } from '../../generated/runtime/runtime';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAIDockStore, type TranscriptEntry } from '../../stores/aiDockStore';
 import { useAuthStore } from '../../stores/authStore';
 import { submitOrdinaryBrowserCapableMessage } from '../browser/api';
@@ -64,7 +65,7 @@ export async function continueSourceBranch({
     return { status: 'stale', message: '会话或登录状态已变化，请重新发起查询。' };
   }
 
-  const requestId = crypto.randomUUID();
+  const requestId = randomUuid();
   markChatRequestInFlight(requestId);
   beginProgress(requestId, sessionId, authGeneration, conversationGeneration);
   try {

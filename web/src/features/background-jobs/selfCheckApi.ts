@@ -1,4 +1,5 @@
 import { ApiError, customInstance } from '../../api/mutator';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAuthStore } from '../../stores/authStore';
 import {
   cancelBackgroundJobApiV1BackgroundJobsJobIdCancelPost,
@@ -30,7 +31,7 @@ function submitOnce(body: BackgroundJobCreateRequest, key: string): Promise<Back
 
 /** One automatic retry with the same key settles an unknown commit outcome. */
 export async function submitSelfCheck(holdSeconds: number): Promise<BackgroundJobAcceptResponse> {
-  const key = crypto.randomUUID();
+  const key = randomUuid();
   const body = { kind: SELF_CHECK_KIND, params: { hold_seconds: holdSeconds } };
   const generation = useAuthStore.getState().generation;
   try {

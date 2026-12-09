@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Radio, Space, Tag } from 'antd';
 import { Link } from 'react-router-dom';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAuthStore } from '../../stores/authStore';
 import {
   cancelDelivery, confirmDelivery, DELIVERY_STATE_LABELS, deliveryError, deliveryResultReason, deliveryTime,
@@ -70,7 +71,7 @@ export function DeliveryPanel({ deliveryId, initial = null, expectedRole }: {
   }, [deliveryId, initial, run]);
 
   const verify = () => {
-    const request = pendingVerification ?? { result, comment, idempotency_key: crypto.randomUUID() };
+    const request = pendingVerification ?? { result, comment, idempotency_key: randomUuid() };
     setPendingVerification(request);
     void run(() => verifyDelivery(deliveryId, request));
   };

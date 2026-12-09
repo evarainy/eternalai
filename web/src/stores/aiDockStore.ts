@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { randomUuid } from '../shared/lib/randomUuid';
 import type { SourceResponse } from '../generated/im-context/im-context.schemas';
 import {
   createGeneralPageContext,
@@ -242,7 +243,7 @@ interface AIDockState {
 }
 
 function newSessionId(): string {
-  return crypto.randomUUID();
+  return randomUuid();
 }
 
 function authorityScopeChanged(

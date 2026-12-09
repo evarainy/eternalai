@@ -1,4 +1,5 @@
 import type { IMConfiguration } from '../../generated/im-context/im-context.schemas';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAuthStore } from '../../stores/authStore';
 import type { AuthenticationStatus } from '../../stores/authStore';
 import { useAIDockStore } from '../../stores/aiDockStore';
@@ -62,9 +63,13 @@ export function validateIMEvent(value: unknown, config: IMConfiguration): IMEven
   return value as IMEvent;
 }
 
+function isHttpOrHttps(protocol: string): boolean {
+  return protocol === 'https:' || protocol === 'http:';
+}
+
 export function safeIMLink(value: string, config: IMConfiguration): string {
   const url = new URL(value);
-  if (url.protocol !== 'https:' || url.origin !== config.im_origin || url.username || url.password) {
+  if (!isHttpOrHttps(url.protocol) || url.origin !== config.im_origin || url.username || url.password) {
     throw new Error('im_link_invalid');
   }
   return url.href;
@@ -77,8 +82,14 @@ let loggingOut = false;
 let bridgeBlocked = false;
 
 export function configureIM(config: IMConfiguration): void {
-  if (config.host_origin !== location.origin || new URL(config.im_origin).origin !== config.im_origin
-      || !config.im_origin.startsWith('https:') || config.im_origin === location.origin) {
+  let imUrl: URL;
+  try {
+    imUrl = new URL(config.im_origin);
+  } catch {
+    throw new Error('im_configuration_invalid');
+  }
+  if (config.host_origin !== location.origin || imUrl.origin !== config.im_origin
+      || !isHttpOrHttps(imUrl.protocol) || config.im_origin === location.origin) {
     throw new Error('im_configuration_invalid');
   }
   safeIMLink(config.helper_url, config);
@@ -141,11 +152,16 @@ export function imSessionOperation(
   signal?: AbortSignal,
 ): Promise<SessionState> {
   return new Promise((resolve, reject) => {
+    const helperSrc = safeIMLink(config.helper_url, config);
+    if (location.protocol === 'https:' && new URL(helperSrc).protocol === 'http:') {
+      reject(new Error('im_mixed_content_blocked'));
+      return;
+    }
     const frame = document.createElement('iframe');
     frame.hidden = true;
     frame.title = '消息身份核验';
-    frame.src = safeIMLink(config.helper_url, config);
-    const nonce = crypto.randomUUID();
+    frame.src = helperSrc;
+    const nonce = randomUuid();
     let settled = false;
     const finish = (state?: SessionState) => {
       if (settled) return;

@@ -6,6 +6,7 @@
 import { useState } from 'react';
 import { Alert, Button, Card, Flex, Space, Tag, Typography } from 'antd';
 import type { SheetFillMapping, SheetFillPlan } from '../../contracts/sheetFillPlan';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAuthStore } from '../../stores/authStore';
 import { rememberReportJob } from './reportJob';
 import {
@@ -60,7 +61,7 @@ export function SheetFillPlanCard({
   const [stored] = useState(() => (recoveryScope === null ? [] : loadPendingSheetFills(recoveryScope))
     .find((item) => item.responseId === responseId) ?? null);
   // Generated once per card; a retry always reuses it so the server deduplicates.
-  const [idempotencyKey] = useState(() => stored?.idempotencyKey ?? crypto.randomUUID());
+  const [idempotencyKey] = useState(() => stored?.idempotencyKey ?? randomUuid());
   const [localPhase, setPhase] = useState<Phase>(stored === null ? 'idle' : 'unconfirmed');
   const phase: Phase = cancelled ? 'cancelled' : localPhase;
   const [refusal, setRefusal] = useState('');
