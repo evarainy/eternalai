@@ -91,6 +91,7 @@ from app.infra.orchestration.agentscope_runtime.browser_handoff import (
 )
 from app.infra.orchestration.agentscope_runtime.catalog import (
     BROWSER_GROUP,
+    READ_WORKFLOW_IDS,
     TOOL_GROUP_PROTOCOL_VERSION,
     CatalogTool,
     ToolCatalog,
@@ -1656,7 +1657,11 @@ class AgentScopeRuntime:
                 request.temporary = True
             ledger.parallel_reads = True
             for group in catalog.groups:
-                sources = {ledger.batch_read_source(name) for name in group.tool_names}
+                # The read-only overview may share a query group without joining read batches.
+                sources = {
+                    ledger.batch_read_source(name) for name in group.tool_names
+                    if ledger.business_tools[name] not in READ_WORKFLOW_IDS
+                }
                 if len(sources) == 1:
                     batch_source = sources.pop()
                     if batch_source is not None:
