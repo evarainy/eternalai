@@ -90,9 +90,14 @@ export function useIdentityBootstrap(): void {
 const AUTH_CHANNEL = 'eternalai-auth';
 const RECHECK_MESSAGE = 'recheck-identity';
 const SWITCH_MESSAGE = 'switch-identity';
+let activeChannel: BroadcastChannel | null = null;
 
 function notifyIdentityChange(message: string): void {
   try {
+    if (activeChannel !== null) {
+      activeChannel.postMessage(message);
+      return;
+    }
     if (typeof BroadcastChannel === 'undefined') return;
     const channel = new BroadcastChannel(AUTH_CHANNEL);
     channel.postMessage(message);
@@ -248,6 +253,7 @@ export function useIdentityRevalidation(): boolean {
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         channel = new BroadcastChannel(AUTH_CHANNEL);
+        activeChannel = channel;
         channel.onmessage = (event: MessageEvent<unknown>) => {
           if (imLogoutInProgress()) return;
           if (event.data === SWITCH_MESSAGE) void recheck('switching');
@@ -267,6 +273,7 @@ export function useIdentityRevalidation(): boolean {
       // Nothing can confirm a hold once its only revalidator is gone.
       setIdentityPending(null);
       if (recheckNow === ownRecheck) recheckNow = null;
+      if (activeChannel === channel) activeChannel = null;
       channel?.close();
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);

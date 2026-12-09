@@ -671,14 +671,16 @@ class PlaywrightWebAdapter:
             ):
                 raise failure("denied")
         finally:
-            if temp_dir is not None:
-                temp_dir.cleanup()
-            delete = getattr(download, "delete", None)
-            if callable(delete):
-                try:
-                    await delete()
-                except Exception:
-                    pass
+            try:
+                if temp_dir is not None:
+                    temp_dir.cleanup()
+            finally:
+                delete = getattr(download, "delete", None)
+                if callable(delete):
+                    try:
+                        await delete()
+                    except Exception:
+                        pass
 
     async def _adopt_popup(
         self, session: BrowserSessionRef, context: ExecutionContext,

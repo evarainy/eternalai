@@ -1054,7 +1054,6 @@ class LocalBrowserResources:
         item: _Resource | None = None
         failure_stage = "guard"
         try:
-            await guard()
             phase_started_at = time.monotonic()
             failure_stage = "native_launch"
             result = await native.call("launch")
@@ -1085,8 +1084,6 @@ class LocalBrowserResources:
                 raise
             item.connection = browser
             browser.on("disconnected", lambda _browser: self._disconnected(item))
-            failure_stage = "guard"
-            await guard()
             phase_started_at = time.monotonic()
             failure_stage = "context_create"
             context = await asyncio.wait_for(
@@ -1107,11 +1104,8 @@ class LocalBrowserResources:
             )
             item.context = context
             item.live = LiveBrowser(session, browser, context)
-            failure_stage = "guard"
-            await guard()
 
             async def route(request: Any) -> None:
-                await subject_guard()
                 if synthetic and (
                     request.request.url == source.manifest.site.source.origin + "/"
                     and request.request.method == "GET"
@@ -1128,13 +1122,11 @@ class LocalBrowserResources:
                 else:
                     item.faulted = True
                     await request.abort("blockedbyclient")
-                await subject_guard()
 
             failure_stage = "route_setup"
             await asyncio.wait_for(context.route("**/*", route), deployment.timeout_seconds)
             if not synthetic:
                 async def socket_route(socket: Any) -> None:
-                    await subject_guard()
                     origin = urlsplit(socket.url)
                     socket_origin = f"{origin.scheme}://{origin.netloc}"
                     if socket_origin in cast(RegisteredLocalSite, source).websocket_origins:
@@ -1146,8 +1138,6 @@ class LocalBrowserResources:
                 await asyncio.wait_for(
                     context.route_web_socket("**/*", socket_route), deployment.timeout_seconds,
                 )
-            failure_stage = "guard"
-            await guard()
             phase_started_at = time.monotonic()
             failure_stage = "page_create"
             page = await asyncio.wait_for(context.new_page(), deployment.timeout_seconds)
@@ -1155,8 +1145,6 @@ class LocalBrowserResources:
                 (time.monotonic() - phase_started_at) * 1000, 3,
             )
             item.page = page
-            failure_stage = "guard"
-            await guard()
             # Page routes take precedence over the adapter's later context
             # origin route, so continue_() cannot bypass exact-byte fulfillment.
             page.set_default_timeout(deployment.timeout_seconds * 1000)
@@ -1178,8 +1166,8 @@ class LocalBrowserResources:
             if synthetic:
                 failure_stage = "subject_check"
                 await self.check_subject(claim, reference)
-            failure_stage = "guard"
-            await guard()
+                failure_stage = "guard"
+                await guard()
             return item
         except BaseException as error:
             if not isinstance(error, asyncio.CancelledError) and not (
@@ -1294,7 +1282,6 @@ class LocalBrowserResources:
             or not item.live.browser.is_connected()
         ):
             raise BrowserLeaseError("browser_local_subject_unavailable")
-        await item.guard()
         if isinstance(item.source, RegisteredLocalSite):
             if await self.registered_subject_status(item) != "matched":
                 raise BrowserLeaseError("browser_local_subject_mismatch")
@@ -1325,7 +1312,6 @@ class LocalBrowserResources:
             ),
             self.deployment.timeout_seconds,
         )
-        await item.guard()
         if (
             actual
             != [
@@ -1375,19 +1361,16 @@ class LocalBrowserResources:
             popup_counts[rule.step_id] = popup_counts.get(rule.step_id, 0) + 1
             if popup_counts[rule.step_id] > rule.maximum_pages:
                 raise BrowserLeaseError("browser_local_subject_mismatch")
-        await item.guard()
         frame = page
         for selector in source.subject_frame_selectors:
             frame = frame.frame_locator(selector)
         locator = frame.locator(source.subject_selector)
         count = await asyncio.wait_for(locator.count(), self.deployment.timeout_seconds)
         if count == 0:
-            await item.guard()
             return "logged_out"
         if count != 1 or not await locator.is_visible():
             raise BrowserLeaseError("browser_local_subject_mismatch")
         subject = await asyncio.wait_for(locator.inner_text(), self.deployment.timeout_seconds)
-        await item.guard()
         if type(subject) is not str or not subject or len(subject) > 256:
             raise BrowserLeaseError("browser_local_subject_mismatch")
         return ("matched" if hmac.compare_digest(

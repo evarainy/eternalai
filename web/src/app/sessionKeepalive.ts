@@ -44,9 +44,15 @@ function watchInput(listener?: () => void): () => void {
   };
 }
 
+interface SharedLockWaiter {
+  readonly deadline: number;
+  readonly resolve: () => void;
+  readonly reject: (error: Error) => void;
+}
+
 interface SharedAuthLockClient {
   readonly port: MessagePort;
-  readonly pending: Map<string, { resolve: () => void; reject: (error: Error) => void }>;
+  readonly pending: Map<string, SharedLockWaiter>;
   dispose: (error: Error) => void;
 }
 
@@ -64,10 +70,19 @@ function getSharedAuthLockClient(): SharedAuthLockClient {
     throw new Error('auth_cookie_lock_unavailable');
   }
   const { port } = worker;
-  const pending = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
+  const pending = new Map<string, SharedLockWaiter>();
   let disposed = false;
-  const onPageHide = () => {
-    try { port.postMessage({ type: 'disconnect' }); } catch { /* closing */ }
+  const onPageHide = (event: PageTransitionEvent) => {
+    if (event.persisted) {
+      const unavailable = new Error('auth_cookie_lock_unavailable');
+      const queued = Array.from(pending.entries());
+      pending.clear();
+      for (const [id, waiter] of queued) {
+        try { port.postMessage({ type: 'cancel', id }); } catch { /* closed */ }
+        waiter.reject(unavailable);
+      }
+      return;
+    }
     dispose(new Error('auth_cookie_lock_unavailable'));
   };
   const dispose = (error: Error) => {
@@ -78,6 +93,7 @@ function getSharedAuthLockClient(): SharedAuthLockClient {
     worker.onerror = null;
     port.onmessage = null;
     port.onmessageerror = null;
+    try { port.postMessage({ type: 'disconnect' }); } catch { /* closed */ }
     try { port.close(); } catch { /* already closed */ }
     for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
@@ -91,15 +107,20 @@ function getSharedAuthLockClient(): SharedAuthLockClient {
     const msg = data as Record<string, unknown>;
     if (msg.type !== 'granted' || typeof msg.id !== 'string') return;
     const waiter = pending.get(msg.id);
-    if (waiter !== undefined) {
-      pending.delete(msg.id);
-      waiter.resolve();
-    } else {
-      // Waiter timed out before granted arrived: immediately release so the worker never stalls.
+    if (waiter === undefined) {
+      // Waiter timed out or cancelled before granted arrived: immediately release so the worker never stalls.
       try { port.postMessage({ type: 'release', id: msg.id }); } catch { /* closed */ }
+      return;
     }
+    pending.delete(msg.id);
+    if (performance.now() > waiter.deadline) {
+      try { port.postMessage({ type: 'release', id: msg.id }); } catch { /* closed */ }
+      waiter.reject(new Error('auth_cookie_lock_timeout'));
+      return;
+    }
+    waiter.resolve();
   };
-  window.addEventListener('pagehide', onPageHide, { once: true });
+  window.addEventListener('pagehide', onPageHide);
   sharedLockClient = client;
   return client;
 }
@@ -109,6 +130,7 @@ async function withSharedWorkerAuthLock<T>(
 ): Promise<T> {
   const client = getSharedAuthLockClient();
   const id = randomUuid();
+  const deadline = performance.now() + AUTH_LOCK_WAIT_MS;
   let acquired = false;
   let timer: number | undefined;
   try {
@@ -119,6 +141,7 @@ async function withSharedWorkerAuthLock<T>(
         reject(new Error('auth_cookie_lock_timeout'));
       }, AUTH_LOCK_WAIT_MS);
       client.pending.set(id, {
+        deadline,
         resolve: () => {
           window.clearTimeout(timer);
           acquired = true;

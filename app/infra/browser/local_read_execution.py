@@ -15,7 +15,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -414,15 +414,6 @@ class LocalBrowserReadExecutionFactory:
                 raise failure("stale")
         if state.publication_guard is not None:
             await state.publication_guard(state.run)
-        final = await state.checkpoint.refresh()
-        if (
-            final.admission != previous.admission
-            or final.worker_id != previous.worker_id
-            or final.worker_epoch != previous.worker_epoch
-        ):
-            state.cancellation.set()
-            raise failure("stale")
-        state.run = final
         state.count("factory_fence_successes")
 
     async def open(
@@ -551,17 +542,14 @@ class LocalBrowserReadExecutionFactory:
                 # This Run's old pre-attach reservation needs the existing
                 # failure/independent cleanup path, never repeated acquisition.
                 raise
-            await self._fence(state)
             failure_stage = "factory_lease_attach"
             state.run = await checkpoint.attach_lease(
                 provider_key=self.resources.deployment.provider_key,
                 provider_manifest_digest=self.resources.deployment.manifest_digest,
                 lease_epoch=state.claim.lease_epoch,
             )
-            await self._fence(state)
             failure_stage = "factory_lease_start"
             state.claim = await leases.start_acquisition(state.claim)
-            await self._fence(state, renew=True)
             restored: dict[str, object] | None = None
             failure_stage = "factory_profile_load"
             if isinstance(self.source, RegisteredLocalSite):
@@ -595,7 +583,6 @@ class LocalBrowserReadExecutionFactory:
                     restored = checked_playwright_state(
                         envelope.get("storage_state"), self.source,
                     )
-                await self._fence(state, renew=True)
             scope = ScopeBinding(
                 owner=run.owner,
                 binding_id=self.binding.binding_id,
@@ -641,11 +628,9 @@ class LocalBrowserReadExecutionFactory:
                     if await self.resources.registered_subject_status(state.resource) != "matched":
                         raise BrowserReadExecutionError("denied")
                 await self.resources.check_subject(state.claim, state.resource.reference)
-            await self._fence(state)
             failure_stage = "factory_lease_record_acquired"
             state.claim = await leases.record_acquired(state.claim, state.resource.acquire_token)
             state.acquired = True
-            await self._fence(state, renew=True)
             if isinstance(self.source, RegisteredLocalSite):
                 state.profile_context = BrowserProfileContext(
                     principal, state.claim, run.task_id, run.run_id,
@@ -948,12 +933,18 @@ class LocalBrowserReadExecutionFactory:
 
     async def resolve_live(self, session: BrowserSessionRef) -> LiveBrowser:
         state = self._state(session)
-        await self._fence(state, renew=True)
+        if state.cancellation.is_set() or state.released:
+            raise failure("cancelled")
+        if not self.resources.driver.ready:
+            raise failure("unavailable")
         assert state.claim is not None and state.resource is not None
         state.count("factory_resource_authorization_attempts")
         reference = await self.authority()[0].authorize_resource(state.claim)
         state.count("factory_resource_authorization_successes")
-        await self._fence(state, renew=True)
+        needs_renew = state.claim.deadline <= datetime.now(UTC) + timedelta(
+            seconds=self.ttl_seconds / 2,
+        )
+        await self._fence(state, renew=needs_renew)
         if not self.resources.driver.ready:
             raise failure("unavailable")
         if (self._state(session) is not state

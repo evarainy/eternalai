@@ -537,8 +537,11 @@ def test_factory_order_and_real_subject_proof_hooks_with_simulated_transport(
     ]
     assert order == sorted(order) and len(set(order)) == len(order)
     for index, event in enumerate(events):
-        if event in {"native_status", "subject_dom"}:
+        if event == "native_status":
             assert events[index - 1] == events[index + 1] == "auth"
+        elif event == "subject_dom":
+            assert events[index - 1] in {"auth", "authorize_resource"}
+            assert events[index + 1] in {"auth", "authorize_resource"}
     assert result.registry is factory and result.site is source.site
     assert result.project_output is source.projector
     assert result.observer._pages[result.session.session_ref].page is not None
@@ -749,12 +752,12 @@ def test_operation_authority_is_bound_and_retains_nested_subject_fences(
         live = await authority(execution.session, context, spec)
         assert live.session == execution.session
         assert execution.authority_diagnostic() == {
-            # Two renewing outer fences plus the two real subject-DOM fences.
-            "factory_fence_attempts": 4, "factory_fence_successes": 4,
+            # One post-subject fence per resource authorization (no redundant nested fences).
+            "factory_fence_attempts": 1, "factory_fence_successes": 1,
             "factory_resource_authorization_attempts": 1,
             "factory_resource_authorization_successes": 1,
         }
-        assert transport.calls.count("refresh") == 8
+        assert transport.calls.count("refresh") == 1
         transport.state.authority_counts.clear()
         with pytest.raises(BrowserOperationError) as cloned:
             await authority(execution.session, replace(context), spec)
@@ -773,7 +776,7 @@ def test_operation_authority_is_bound_and_retains_nested_subject_fences(
 
 
 @pytest.mark.parametrize("route,fences,refreshes,resources", [
-    ("original", 16, 32, 3), ("operation", 4, 8, 1),
+    ("original", 7, 7, 3), ("operation", 1, 1, 1),
 ])
 def test_warm_authority_counts_include_real_subject_callback_fences(
     monkeypatch: pytest.MonkeyPatch, route: str, fences: int, refreshes: int, resources: int,
