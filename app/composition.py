@@ -140,6 +140,7 @@ from app.infra.observability.postgresql_trace import (
     PostgreSQLTraceWriter,
 )
 from app.infra.orchestration.agent_adapter import AgentOrchestrationAdapter
+from app.infra.organization_directory.oa_source import make_oa_directory_transport_factory
 from app.infra.organization_directory.postgresql import PostgreSQLOrganizationDirectory
 from app.infra.organization_directory.reader import read_directory_snapshot
 from app.infra.organization_directory.source_binding import BoundOrganizationDirectorySourceFactory
@@ -1470,7 +1471,19 @@ def build_production_components(
             tenant_id=settings.source_tenant_id,
         ),
         credential_store=credential_store,
-        transport_factory=None,
+        transport_factory=(
+            make_oa_directory_transport_factory(
+                base_url=settings.oa_base_url,
+                timeout_seconds=settings.oa_timeout_seconds,
+                profile_path=settings.oa_user_profile_path,
+                unit_id=settings.organization_directory_unit_id,
+                unit_name=settings.organization_directory_unit_name,
+                virtual_company_id=settings.organization_directory_virtual_company_id,
+            )
+            if settings.oa_read_adapter_mode == "live"
+            and settings.organization_directory_sync_source_ai_user_id is not None
+            else None
+        ),
         tenant_id=settings.source_tenant_id,
     )
     organization_directory = PostgreSQLOrganizationDirectory(session_factory)

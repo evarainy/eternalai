@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -11,13 +12,18 @@ from uuid import uuid4
 
 from app.infra.adapters.oa.orginfo import parse_orginfo
 from app.infra.adapters.oa.profile import LiveOAProfileTransport
-from app.infra.adapters.oa.provider import build_cookie_header, validate_base_url
+from app.infra.adapters.oa.provider import (
+    OALiveProviderError,
+    build_cookie_header,
+    validate_base_url,
+)
 from app.infra.auth.oa import OAHttpSession, UrllibOASession
 from app.infra.organization_directory.importer import (
     build_directory_departments,
     build_directory_page,
 )
 from app.infra.organization_directory.reader import read_directory_snapshot
+from app.infra.organization_directory.source_binding import TransportFactory
 from app.infra.organization_directory.validation import (
     InvalidDirectorySnapshot,
     validate_display_name,
@@ -279,6 +285,68 @@ class OAOrganizationDirectorySource:
         return count
 
 
+def make_oa_directory_transport_factory(
+    *,
+    base_url: str,
+    timeout_seconds: float,
+    profile_path: str,
+    unit_id: str | None = None,
+    unit_name: str | None = None,
+    virtual_company_id: str = "0",
+) -> TransportFactory | None:
+    """Open a directory source for the bound account's current OA unit."""
+    if not 0 < timeout_seconds < float("inf") or not _is_decimal(virtual_company_id):
+        return None
+    try:
+        origin, _ = validate_base_url(base_url)
+        profile = LiveOAProfileTransport(
+            base_url=origin,
+            profile_path=profile_path,
+            timeout_seconds=timeout_seconds,
+            opener_factory=lambda: build_opener(ProxyHandler({}), _NoRedirect()),
+        )
+    except ValueError:
+        return None
+
+    @asynccontextmanager
+    async def open_source(
+        credential: OASessionCredential,
+    ) -> AsyncIterator[OAOrganizationDirectorySource]:
+        try:
+            payload = await profile.fetch_profile(credential)
+            cookie = _SessionCookie(build_cookie_header(credential.cookies))
+        except (OSError, OALiveProviderError, ValueError):
+            raise DirectorySourceError("source_unavailable") from None
+        result = payload.get("result") if payload.get("hasRight") is True else None
+        placement = (
+            parse_orginfo(result.get("orginfo"), require_complete=True)
+            if isinstance(result, dict)
+            else None
+        )
+        del payload, result
+        if (
+            placement is None
+            or placement.department_id is None
+            or placement.unit_id is None
+            or placement.unit_name is None
+            or (unit_id is not None and placement.unit_id != unit_id)
+            or (unit_name is not None and placement.unit_name != unit_name)
+        ):
+            raise DirectorySourceError("source_binding_unavailable")
+        session = UrllibOASession(
+            base_url=origin,
+            timeout_seconds=timeout_seconds,
+            opener_factory=lambda _: build_opener(ProxyHandler({}), _NoRedirect(), cookie),
+        )
+        yield OAOrganizationDirectorySource(
+            session=session,
+            query=OADirectoryQuery(placement.unit_name, placement.unit_id, virtual_company_id),
+            anchor_department_id=placement.department_id,
+        )
+
+    return open_source
+
+
 async def read_bound_oa_directory_snapshot(
     *,
     credential_store: _DirectoryBindingReader,
@@ -296,12 +364,18 @@ async def read_bound_oa_directory_snapshot(
     path loads the stored session without login or refresh. A publishing caller
     holds the source binding stable and checks it again in its write transaction.
     """
-    if not ai_user_id or not tenant_id or not 0 < timeout_seconds < float("inf"):
+    if not ai_user_id or not tenant_id:
         raise DirectorySourceError("source_unconfigured")
-    try:
-        origin, _ = validate_base_url(base_url)
-    except ValueError:
-        raise DirectorySourceError("source_unconfigured") from None
+    transport_factory = make_oa_directory_transport_factory(
+        base_url=base_url,
+        timeout_seconds=timeout_seconds,
+        profile_path=profile_path,
+        unit_id=query.unit_id,
+        unit_name=query.unit_name,
+        virtual_company_id=query.virtual_company_id,
+    )
+    if transport_factory is None:
+        raise DirectorySourceError("source_unconfigured")
     try:
         before = await credential_store.refresh_poll_candidate(
             ai_user_id, "oa", tenant_id=tenant_id
@@ -332,41 +406,11 @@ async def read_bound_oa_directory_snapshot(
         raise DirectorySourceError("source_binding_unavailable")
 
     try:
-        profile = LiveOAProfileTransport(
-            base_url=origin,
-            profile_path=profile_path,
-            timeout_seconds=timeout_seconds,
-            opener_factory=lambda: build_opener(ProxyHandler({}), _NoRedirect()),
-        )
-        payload = await profile.fetch_profile(credential)
-        result = payload.get("result") if payload.get("hasRight") is True else None
-        placement = (
-            parse_orginfo(result.get("orginfo"), require_complete=True)
-            if isinstance(result, dict)
-            else None
-        )
-        del payload, result
-        if (
-            placement is None
-            or placement.department_id is None
-            or placement.unit_name != query.unit_name
-            or placement.unit_id != query.unit_id
-        ):
-            raise DirectorySourceError("source_binding_unavailable")
-        cookie = _SessionCookie(build_cookie_header(credential.cookies))
-        session = UrllibOASession(
-            base_url=origin,
-            timeout_seconds=timeout_seconds,
-            opener_factory=lambda _: build_opener(ProxyHandler({}), _NoRedirect(), cookie),
-        )
-        snapshot = await read_directory_snapshot(
-            source=OAOrganizationDirectorySource(
-                session=session,
-                query=query,
-                anchor_department_id=placement.department_id,
-            ),
-            fetched_at=start if fetched_at is None else fetched_at,
-        )
+        async with transport_factory(credential) as source:
+            snapshot = await read_directory_snapshot(
+                source=source,
+                fetched_at=start if fetched_at is None else fetched_at,
+            )
     except DirectorySourceError:
         raise
     except Exception:

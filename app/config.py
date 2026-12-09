@@ -580,6 +580,9 @@ class ProductionSettings:
     oa_recovery_kick_window_seconds: int = _DEFAULT_OA_RECOVERY_KICK_WINDOW_SECONDS
     organization_directory_max_age_s: int = 172800
     organization_directory_sync_source_ai_user_id: str | None = field(default=None, repr=False)
+    organization_directory_unit_id: str | None = field(default=None, repr=False)
+    organization_directory_unit_name: str | None = field(default=None, repr=False)
+    organization_directory_virtual_company_id: str = "0"
     # Upper bound for the self-check ``hold_seconds`` parameter; 0 forbids holding.
     background_self_check_max_hold_seconds: int = 0
     im_delivery: IMDeliverySettings | None = field(default=None, repr=False)
@@ -808,6 +811,11 @@ class ProductionSettings:
             ),
             organization_directory_max_age_s=_directory_max_age(source),
             organization_directory_sync_source_ai_user_id=_directory_source_user(source),
+            organization_directory_unit_id=source.get("ORGANIZATION_DIRECTORY_UNIT_ID"),
+            organization_directory_unit_name=source.get("ORGANIZATION_DIRECTORY_UNIT_NAME"),
+            organization_directory_virtual_company_id=source.get(
+                "ORGANIZATION_DIRECTORY_VIRTUAL_COMPANY_ID", "0"
+            ),
             background_self_check_max_hold_seconds=_self_check_max_hold(source),
             file_artifacts=_file_artifact_settings(source),
             im_delivery=IMDeliverySettings.from_env(source),
