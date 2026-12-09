@@ -39,6 +39,7 @@ from app.ports.personal_agents import (
 )
 
 _BINDING_COLUMNS = ", ".join(item.name for item in fields(DeliveryBinding))
+_AGENT_FIELDS = tuple(item.name for item in fields(PersonalAgent))
 _EVENT_KEY = (
     "tenant_id=:tenant_id AND provider=:provider AND im_instance_id=:im_instance_id "
     "AND realm_id=:realm_id AND target_bot_id=:target_bot_id "
@@ -47,7 +48,7 @@ _EVENT_KEY = (
 
 
 def _agent(row: RowMapping) -> PersonalAgent:
-    values = dict(row)
+    values = {name: row[name] for name in _AGENT_FIELDS}
     values["owner_binding_version"] = bytes(values["owner_binding_version"])
     return PersonalAgent(**values)
 
