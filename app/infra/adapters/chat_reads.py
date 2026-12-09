@@ -522,10 +522,12 @@ class DeskChatReadAdapter:
                 observed_at=gates.synced_at,
             )
         named_gate = gate_id is not None or gate_name is not None
-        if all_gates == named_gate:
+        if all_gates and named_gate:
             return "needs_binding_scope", SourceReadView(
-                summary="请指定一个可见门岗，或明确要求全部门岗合计。",
+                summary="不能同时指定单个门岗和全部门岗合计，请明确其一。",
             )
+        if not named_gate:
+            all_gates = True
         if named_gate:
             needle = gate_name_key(gate_name) if gate_name is not None else ""
             if gate_id is not None:

@@ -813,7 +813,8 @@ INTEGRATION_READS = (
         "emobile.notification_history", "E-Mobile 通知历史与卡片",
         "读取已可见的指定应用通知及原通知卡片。可按消息编号查看当前页内详情。",
         {
-            **_EMOBILE_TARGET, "target_name": _TEXT, "message_id": _ID,
+            "target_id": _EMOBILE_TARGET["target_id"], "target_name": _TEXT,
+            "cursor": _IM_CURSOR, "message_id": _ID,
         },
     ),
     _platform_read(
@@ -924,7 +925,7 @@ LOCAL_READS = {
         _read(
             "u8.get_budget",
             "U8 预算执行",
-            "本账套预算总览、月度走势、指标排名和表合计；预算超支指标用 rows 视图。",
+            "本账套预算总览、月度走势、指标排名和表合计。",
             source="u8",
             target="u8",
             properties={
