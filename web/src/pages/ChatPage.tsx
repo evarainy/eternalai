@@ -27,6 +27,7 @@ import {
   projectTextResponse,
   isRecord,
   isTemporaryChatReply,
+  shouldShowMultiSourceAnswer,
   type PresentationKind,
   type ProjectedResponse,
   type DFormCollectionReference,
@@ -1642,7 +1643,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           </ul>
                         ) : null}
                         {entry.role === 'assistant'
-                          ? (entry.multiSource === undefined
+                          ? (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)
                             ? <AnswerText className={styles.messageText} text={entry.text} />
                             : null)
                           : <p className={styles.messageText}>{entry.text}</p>}

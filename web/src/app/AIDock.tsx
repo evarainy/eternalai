@@ -15,7 +15,12 @@ import { MultiSourceResultCard } from '../components/MultiSourceResultCard';
 import { IMSourcePreview } from '../features/messages/IMSourcePreview';
 import { returnToIMSource } from '../features/messages/hostBridge';
 import type { PageContextDeclaration } from '../contracts/pageContext';
-import { projectResponse, projectTextResponse, type ProjectedResponse } from '../contracts/runtimeProjection';
+import {
+  projectResponse,
+  projectTextResponse,
+  shouldShowMultiSourceAnswer,
+  type ProjectedResponse,
+} from '../contracts/runtimeProjection';
 import { userActionOutcomeMessages } from '../contracts/userActionOutcome';
 import { continueSourceBranch } from '../features/chat-progress/continueSourceBranch';
 import { useChatProgress } from '../features/chat-progress/useChatProgress';
@@ -562,7 +567,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
                     {entry.role === 'user' ? '你' : 'AI 回复'}
                   </span>
                   {entry.role === 'assistant'
-                    ? (entry.multiSource === undefined
+                    ? (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)
                       ? <AnswerText className={styles.messageText} text={entry.text} />
                       : null)
                     : <p className={styles.messageText}>{entry.text}</p>}

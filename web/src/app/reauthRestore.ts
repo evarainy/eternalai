@@ -23,10 +23,16 @@ import {
   isSensitiveDeskContext,
 } from '../contracts/deskContext';
 import {
+  isDeterministicMultiSourceText,
   multiSourceSafeSummaryText,
   sanitizeMultiSourceForPersistence,
 } from '../contracts/multiSourceResult';
-import { isTemporaryChatReply, type PresentationKind, type ProjectedResponse } from '../contracts/runtimeProjection';
+import {
+  isTemporaryChatReply,
+  shouldShowMultiSourceAnswer,
+  type PresentationKind,
+  type ProjectedResponse,
+} from '../contracts/runtimeProjection';
 import type {
   DeskChatContext,
   DeskChatContextCardId,
@@ -250,10 +256,15 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
       : entry.multiSource);
     if (safeMulti === null || safeMulti.completion === 'none') return null;
     const hadTemporary = isTemporaryChatReply(entry);
+    const keepAnswer =
+      !hadTemporary &&
+      shouldShowMultiSourceAnswer(entry) &&
+      !isDeterministicMultiSourceText(entry.text, safeMulti);
     return {
       ...entry,
       ...(entry.temporaryTurn === true ? { temporaryTurn: undefined } : {}),
       text: hadTemporary ? multiSourceSafeSummaryText(safeMulti) : entry.text,
+      hasMultiSourceAnswer: keepAnswer ? true : undefined,
       confirm: hadTemporary ? null : entry.confirm,
       ...(entry.multiSource.clarification === undefined && entry.temporaryTurn !== true
         ? {}

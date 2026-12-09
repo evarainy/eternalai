@@ -207,6 +207,7 @@ interface AIDockState {
     entry: TranscriptEntry,
     multiSource: MultiSourceResultView,
     text: string,
+    hasMultiSourceAnswer?: boolean,
   ) => void;
   invalidateSourceAction: (reference: string) => void;
   clearSession: () => void;
@@ -385,13 +386,14 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
             : { ...entry, reportJobId: outcome.jobId }
           : entry),
     })),
-  updateMultiSourceEntry: (target, multiSource, text) =>
+  updateMultiSourceEntry: (target, multiSource, text, hasMultiSourceAnswer) =>
     set((state) => ({
       transcript: state.transcript.map((item) =>
         item === target && item.role === 'assistant'
           ? {
               ...item,
               text,
+              hasMultiSourceAnswer: hasMultiSourceAnswer === true ? true : undefined,
               presentationKind:
                 item.confirm !== null
                   ? 'confirmation'

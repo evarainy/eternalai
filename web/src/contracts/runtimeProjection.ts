@@ -10,6 +10,7 @@ import {
 import { parseSheetFillPlan, type SheetFillPlan } from './sheetFillPlan';
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
 import {
+  isDeterministicMultiSourceText,
   isTemporaryMultiSource,
   isValidSourceActionRef,
   multiSourceSafeSummaryText,
@@ -144,6 +145,8 @@ export interface ProjectedResponse {
   userSkill?: UserSkillPayload;
   /** Structured v1 multi-source read projection (`data.kind === 'multi_source_result'`). */
   multiSource?: MultiSourceResultView;
+  /** True when `text` is a safe concise model answer to render above `MultiSourceResultCard`. */
+  hasMultiSourceAnswer?: true;
   /** A consumed continuation that must be removed from the current transcript. */
   invalidatedSourceActionRef?: string;
   /** The current-login reply used a selected private memo or sensitive card context. */
@@ -667,6 +670,19 @@ export function isTemporaryChatReply(reply: ProjectedResponse): boolean {
   );
 }
 
+export function shouldShowMultiSourceAnswer(entry: ProjectedResponse): boolean {
+  if (entry.multiSource === undefined) return false;
+  return (
+    entry.hasMultiSourceAnswer === true &&
+    entry.presentationKind === 'completed' &&
+    entry.confirm === null &&
+    !isTemporaryChatReply(entry) &&
+    entry.multiSource.completion !== 'none' &&
+    !entry.multiSource.hasConfirmationData &&
+    entry.text.trim().length > 0
+  );
+}
+
 export function projectResponse(
   value: unknown,
   navigationConfig: OaNavigationConfig | null = deployedOaNavigationConfig(),
@@ -811,8 +827,18 @@ export function projectResponse(
       (action === 'none' || action === null) &&
       value.ui.component_type === 'none'
     ) {
+      const trimmedMessage = value.message.trim();
+      const hasMultiSourceAnswer =
+        status === 'completed' &&
+        !isTemporaryMultiSource(multiSource) &&
+        multiSource.completion !== 'none' &&
+        !multiSource.hasConfirmationData &&
+        trimmedMessage.length > 0 &&
+        trimmedMessage !== value.fallback_text.trim() &&
+        !isDeterministicMultiSourceText(trimmedMessage, multiSource);
       return {
         ...sourceBase,
+        ...(hasMultiSourceAnswer ? { hasMultiSourceAnswer: true as const } : {}),
         presentationKind: status === 'completed' ? 'completed' : 'denied',
       };
     }
@@ -943,6 +969,13 @@ export function projectHistoryReply(
         // As live: a refused-or-unknown export is "not confirmed", not "failed".
         : reply.status === 'failed' && reply.data !== null && 'report_job' in reply.data
           ? 'unconfirmed' : HISTORY_KINDS[reply.status];
+  const hasMultiSourceAnswer =
+    multiSource !== undefined &&
+    presentationKind === 'completed' &&
+    !isTemporaryMultiSource(multiSource) &&
+    multiSource.completion !== 'none' &&
+    !multiSource.hasConfirmationData &&
+    !isDeterministicMultiSourceText(text, multiSource);
   return {
     role: 'assistant',
     text,
@@ -954,6 +987,7 @@ export function projectHistoryReply(
     actionOutcome: data.actionOutcome,
     readOnly: true,
     ...(multiSource === undefined ? {} : { multiSource }),
+    ...(hasMultiSourceAnswer ? { hasMultiSourceAnswer: true as const } : {}),
     ...(cardSummary === undefined ? {} : { cardSummary }),
   };
 }

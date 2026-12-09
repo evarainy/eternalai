@@ -5,11 +5,15 @@ import {
 } from '../../app/reauthRestore';
 import type { MultiSourceBranchContinuationResult } from '../../components/MultiSourceResultCard';
 import {
+  isTemporaryMultiSource,
   isValidSourceActionRef,
   mergeContinuationBranch,
   multiSourceSafeSummaryText,
 } from '../../contracts/multiSourceResult';
-import { projectResponse } from '../../contracts/runtimeProjection';
+import {
+  projectResponse,
+  shouldShowMultiSourceAnswer,
+} from '../../contracts/runtimeProjection';
 import { handleApiV1RuntimeHandlePost } from '../../generated/runtime/runtime';
 import { useAIDockStore, type TranscriptEntry } from '../../stores/aiDockStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -101,17 +105,29 @@ export async function continueSourceBranch({
     const latestEntry = useAIDockStore
       .getState()
       .transcript.find((item) => item === entry);
+    const currentEntry =
+      latestEntry !== undefined && latestEntry.role === 'assistant'
+        ? latestEntry
+        : entry;
     const baseMulti =
-      latestEntry !== undefined && latestEntry.role === 'assistant' && latestEntry.multiSource !== undefined
-        ? latestEntry.multiSource
-        : entry.multiSource;
+      currentEntry.multiSource !== undefined ? currentEntry.multiSource : entry.multiSource;
     const merged = mergeContinuationBranch(baseMulti, projected.multiSource, branchId);
     if (merged === null) {
       return { status: 'failed', message: '续查结果未能匹配原来源分支，请重新发起查询。' };
     }
+    const keepOriginalAnswer =
+      shouldShowMultiSourceAnswer(currentEntry) &&
+      !isTemporaryMultiSource(merged) &&
+      merged.completion !== 'none' &&
+      !merged.hasConfirmationData;
     useAIDockStore
       .getState()
-      .updateMultiSourceEntry(entry, merged, multiSourceSafeSummaryText(merged));
+      .updateMultiSourceEntry(
+        entry,
+        merged,
+        keepOriginalAnswer ? currentEntry.text : multiSourceSafeSummaryText(merged),
+        keepOriginalAnswer,
+      );
     return { status: 'updated' };
   } catch (error) {
     if (!stillCurrent()) {

@@ -380,6 +380,36 @@ export function multiSourceSafeSummaryText(result: MultiSourceResultView): strin
   return lines.length > 0 ? lines.join('\n') : '已返回来源查询结果。';
 }
 
+function deterministicBranchLine(branch: SourceBranchView, firstLineOnly: boolean): string {
+  const summary = firstLineOnly ? (branch.summary.split('\n', 1)[0] ?? '') : branch.summary;
+  const line = `${branch.target}：${summary}`;
+  const timestamp = branch.observedAt ?? branch.readAt;
+  if (timestamp !== null) {
+    const label = branch.observedAt !== null ? '数据时点' : '读取时间';
+    return `${line}（${label} ${timestamp}）`;
+  }
+  return line;
+}
+
+export function isDeterministicMultiSourceText(
+  text: string,
+  result: MultiSourceResultView,
+): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.startsWith('本轮含仅临时展示的来源，受限内容未保存。')) return true;
+  if (trimmed === multiSourceSafeSummaryText(result).trim()) return true;
+  const compactFallback = result.branches
+    .map((branch) => deterministicBranchLine(branch, true))
+    .join('\n')
+    .trim();
+  if (trimmed === compactFallback) return true;
+  const fullFallback = result.branches
+    .map((branch) => deterministicBranchLine(branch, false))
+    .join('\n')
+    .trim();
+  return trimmed === fullFallback;
+}
+
 export function isValidSourceActionRef(value: unknown): value is string {
   return typeof value === 'string' && SOURCE_ACTION_REF_PATTERN.test(value);
 }
