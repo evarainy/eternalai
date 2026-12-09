@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import sys
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -626,15 +627,26 @@ class PlaywrightWebAdapter:
         if (not navigation_allowed(download.url, context.navigation_origins)
                 or await download.failure() is not None):
             raise failure("denied")
-        source_path = await download.path()
-        if not isinstance(source_path, str):
-            raise failure("denied")
-        source = Path(source_path)
-        if not source.is_absolute():
-            raise failure("denied")
-        await self._authority(session, context, command)
-        check_liveness(context)
-        artifact = await sink(source, rule)
+        temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        try:
+            save_as = getattr(download, "save_as", None)
+            if callable(save_as):
+                temp_dir = tempfile.TemporaryDirectory(prefix="browser-download-")
+                source = Path(temp_dir.name) / "download"
+                await save_as(source)
+            else:
+                source_path = await download.path()
+                if not isinstance(source_path, (str, Path)):
+                    raise failure("denied")
+                source = Path(source_path)
+            if not source.is_absolute():
+                raise failure("denied")
+            await self._authority(session, context, command)
+            check_liveness(context)
+            artifact = await sink(source, rule)
+        finally:
+            if temp_dir is not None:
+                temp_dir.cleanup()
         registered_source = self._popup_sources.get(session.session_ref)
         binding = context.expected_binding
         if (
