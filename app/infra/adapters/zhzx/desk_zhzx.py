@@ -178,15 +178,29 @@ def _police_text(value: object) -> str | None:
     return str(value) if type(value) is int else _text(value)
 
 
+_POLICE_COUNT_RE = re.compile(r"(?:(?:值班|备勤)?警力\s*[:：]?\s*)?([0-9]+)\s*[人名]?")
+
+
 def _police(rows: list[_Json], field: str, *, prison: bool) -> str | None:
     values = [text for row in rows if (text := _police_text(row.get(field))) is not None]
     if not values:
         return None
     if prison or len(rows) == 1:
         return "、".join(values)
-    matches = [re.fullmatch(r"([0-9]+)\s*人?", value.strip()) for value in values]
-    if all(matches):
-        return f"{sum(int(match[1]) for match in matches if match is not None)} 人"
+    total = 0
+    matched = 0
+    unmatched = 0
+    for value in values:
+        match = _POLICE_COUNT_RE.fullmatch(value.strip())
+        if match is not None:
+            total += int(match[1])
+            matched += 1
+        else:
+            unmatched += 1
+    if matched == len(values):
+        return f"{total} 人"
+    if matched > 0:
+        return f"{total} 人（另有 {unmatched} 单位非数字填报）"
     return "、".join(values)
 
 
