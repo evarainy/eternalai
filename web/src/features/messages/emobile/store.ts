@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { ApiError, requestWithResponse } from '../../../api/mutator';
+import { sha256Hex } from '../../../shared/lib/sha256';
 import { IM_CLIENT_PREFIX } from '../zulip/transport';
 
 type Cursor = number | string;
@@ -937,8 +938,7 @@ export async function sendOldMedia(key: string, id: string, composerSignal: Abor
 }
 
 async function digestMedia(blob: Blob): Promise<string> {
-  const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
-  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return sha256Hex(await blob.arrayBuffer());
 }
 
 async function makeImageThumbnail(file: File): Promise<Blob> {

@@ -3,6 +3,7 @@ import { customInstance } from '../api/mutator';
 import { renewApiV1AuthRenewPost, sessionApiV1AuthSessionGet } from '../generated/auth/auth';
 import type { SessionStatusResponse } from '../generated/auth/auth.schemas';
 import { useAuthStore } from '../stores/authStore';
+import { randomUuid } from '../shared/lib/randomUuid';
 import { discardReauthSnapshot } from './reauthRestore';
 
 /**
@@ -43,6 +44,133 @@ function watchInput(listener?: () => void): () => void {
   };
 }
 
+interface SharedLockWaiter {
+  readonly deadline: number;
+  readonly resolve: () => void;
+  readonly reject: (error: Error) => void;
+}
+
+interface SharedAuthLockClient {
+  readonly port: MessagePort;
+  readonly pending: Map<string, SharedLockWaiter>;
+  dispose: (error: Error) => void;
+}
+
+let sharedLockClient: SharedAuthLockClient | null = null;
+
+function getSharedAuthLockClient(): SharedAuthLockClient {
+  if (sharedLockClient !== null) return sharedLockClient;
+  if (typeof SharedWorker !== 'function') throw new Error('auth_cookie_lock_unavailable');
+  let worker: SharedWorker;
+  try {
+    worker = new SharedWorker(new URL('./authLock.sharedWorker.ts', import.meta.url), {
+      name: AUTH_COOKIE_LOCK,
+    });
+  } catch {
+    throw new Error('auth_cookie_lock_unavailable');
+  }
+  const { port } = worker;
+  const pending = new Map<string, SharedLockWaiter>();
+  let disposed = false;
+  const onPageHide = (event: PageTransitionEvent) => {
+    if (event.persisted) {
+      const unavailable = new Error('auth_cookie_lock_unavailable');
+      const queued = Array.from(pending.entries());
+      pending.clear();
+      for (const [id, waiter] of queued) {
+        try { port.postMessage({ type: 'cancel', id }); } catch { /* closed */ }
+        waiter.reject(unavailable);
+      }
+      return;
+    }
+    dispose(new Error('auth_cookie_lock_unavailable'));
+  };
+  const dispose = (error: Error) => {
+    if (disposed) return;
+    disposed = true;
+    if (sharedLockClient === client) sharedLockClient = null;
+    window.removeEventListener('pagehide', onPageHide);
+    worker.onerror = null;
+    port.onmessage = null;
+    port.onmessageerror = null;
+    try { port.postMessage({ type: 'disconnect' }); } catch { /* closed */ }
+    try { port.close(); } catch { /* already closed */ }
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  };
+  const client: SharedAuthLockClient = { port, pending, dispose };
+  worker.onerror = () => { dispose(new Error('auth_cookie_lock_unavailable')); };
+  port.onmessageerror = () => { dispose(new Error('auth_cookie_lock_unavailable')); };
+  port.onmessage = (event: MessageEvent<unknown>) => {
+    const data = event.data;
+    if (typeof data !== 'object' || data === null) return;
+    const msg = data as Record<string, unknown>;
+    if (msg.type !== 'granted' || typeof msg.id !== 'string') return;
+    const waiter = pending.get(msg.id);
+    if (waiter === undefined) {
+      // Waiter timed out or cancelled before granted arrived: immediately release so the worker never stalls.
+      try { port.postMessage({ type: 'release', id: msg.id }); } catch { /* closed */ }
+      return;
+    }
+    pending.delete(msg.id);
+    if (performance.now() > waiter.deadline) {
+      try { port.postMessage({ type: 'release', id: msg.id }); } catch { /* closed */ }
+      waiter.reject(new Error('auth_cookie_lock_timeout'));
+      return;
+    }
+    waiter.resolve();
+  };
+  window.addEventListener('pagehide', onPageHide);
+  sharedLockClient = client;
+  return client;
+}
+
+async function withSharedWorkerAuthLock<T>(
+  operation: () => Promise<T>, mode: LockMode,
+): Promise<T> {
+  const client = getSharedAuthLockClient();
+  const id = randomUuid();
+  const deadline = performance.now() + AUTH_LOCK_WAIT_MS;
+  let acquired = false;
+  let timer: number | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      timer = window.setTimeout(() => {
+        if (!client.pending.delete(id)) return;
+        try { client.port.postMessage({ type: 'cancel', id }); } catch { /* closed */ }
+        reject(new Error('auth_cookie_lock_timeout'));
+      }, AUTH_LOCK_WAIT_MS);
+      client.pending.set(id, {
+        deadline,
+        resolve: () => {
+          window.clearTimeout(timer);
+          acquired = true;
+          resolve();
+        },
+        reject: (error) => {
+          window.clearTimeout(timer);
+          reject(error);
+        },
+      });
+      try {
+        client.port.postMessage({ type: 'acquire', id, mode });
+      } catch {
+        client.pending.delete(id);
+        window.clearTimeout(timer);
+        const unavailable = new Error('auth_cookie_lock_unavailable');
+        client.dispose(unavailable);
+        reject(unavailable);
+      }
+    });
+    return await operation();
+  } finally {
+    window.clearTimeout(timer);
+    if (acquired) {
+      try { client.port.postMessage({ type: 'release', id }); } catch { /* closed */ }
+    }
+  }
+}
+
 /**
  * Serialize host and IM cookie writes across tabs. Failure to acquire the lock must never
  * start an unlocked request: its late cookie could replace a newer identity.
@@ -52,7 +180,12 @@ export async function withAuthCookieLock<T>(
   operation: () => Promise<T>, mode: LockMode = 'exclusive',
 ): Promise<T> {
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
-  if (locks === undefined || typeof locks.request !== 'function') throw new Error('auth_cookie_lock_unavailable');
+  if (locks === undefined || typeof locks.request !== 'function') {
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      return withSharedWorkerAuthLock(operation, mode);
+    }
+    throw new Error('auth_cookie_lock_unavailable');
+  }
   const waiting = new AbortController();
   const timer = window.setTimeout(() => { waiting.abort(); }, AUTH_LOCK_WAIT_MS);
   try {

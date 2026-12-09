@@ -2,25 +2,22 @@
 
 from __future__ import annotations
 
-import base64
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import datetime
 from typing import Annotated, Any, Literal
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.api.v1.csrf import PrincipalDependency
 from app.api.v1.runtime import _bind_session, _history_unavailable, _session_not_found
+from app.conversation_paging import decode_history_cursor, encode_history_cursor
 from app.ports.auth import Principal
 from app.ports.conversation_history import (
     ConversationHistoryError,
     ConversationHistoryPort,
     ConversationMessages,
     ConversationSummary,
-    HistoryCursor,
 )
 from app.ports.user_skills import UserSkillOwner
 
@@ -39,26 +36,6 @@ class RenameConversationRequest(BaseModel):
     title: Annotated[str, StringConstraints(strip_whitespace=True)] = Field(
         min_length=1, max_length=60
     )
-
-
-def _encode_cursor(updated_at: datetime, row_id: UUID) -> str:
-    value = f"{updated_at.isoformat()}|{row_id}"
-    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
-
-
-def _decode_cursor(cursor: str) -> HistoryCursor:
-    try:
-        padded = cursor + "=" * (-len(cursor) % 4)
-        decoded = base64.b64decode(padded, altchars=b"-_", validate=True).decode()
-        timestamp, row_id = decoded.split("|")
-        updated_at = datetime.fromisoformat(timestamp)
-        if updated_at.tzinfo is None:
-            raise ValueError
-        return updated_at, UUID(row_id)
-    except ValueError:
-        raise HTTPException(
-            422, {"code": "conversation_cursor_invalid"}, headers=_NO_STORE
-        ) from None
 
 
 def _owner(principal: Principal) -> UserSkillOwner:
@@ -100,12 +77,17 @@ def make_router(
         cursor: str | None = Query(default=None, min_length=1, max_length=128),
         limit: int = Query(default=20, ge=1, le=50),
     ) -> ConversationListResponse:
-        before = None if cursor is None else _decode_cursor(cursor)
+        try:
+            before = None if cursor is None else decode_history_cursor(cursor)
+        except ValueError:
+            raise HTTPException(
+                422, {"code": "conversation_cursor_invalid"}, headers=_NO_STORE
+            ) from None
         rows = await guarded(configured().list(_owner(principal), before, limit + 1), op="list")
         next_cursor = None
         if len(rows) > limit:
             last = rows[limit - 1]
-            next_cursor = _encode_cursor(last.summary.updated_at, last.id)
+            next_cursor = encode_history_cursor(last.summary.updated_at, last.id)
         items = [row.summary for row in rows[:limit]]
         response.headers.update(_NO_STORE)
         return ConversationListResponse(items=items, next_cursor=next_cursor)

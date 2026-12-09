@@ -9,13 +9,29 @@ import { useMutation } from '@tanstack/react-query';
 import Button from 'antd/es/button';
 import TextArea from 'antd/es/input/TextArea';
 import { ApiError } from '../api/mutator';
+import { ConfirmCard } from '../components/ConfirmCard';
+import { ChatProgressPanel } from '../features/chat-progress/ChatProgressPanel';
+import { MultiSourceResultCard } from '../features/chat-progress/MultiSourceResultCard';
 import { IMSourcePreview } from '../features/messages/IMSourcePreview';
 import { returnToIMSource } from '../features/messages/hostBridge';
 import type { PageContextDeclaration } from '../contracts/pageContext';
-import { projectResponse, projectTextResponse, type ProjectedResponse } from '../contracts/runtimeProjection';
+import {
+  projectResponse,
+  projectTextResponse,
+  shouldShowMultiSourceAnswer,
+  type ProjectedResponse,
+} from '../contracts/runtimeProjection';
+import { userActionOutcomeMessages } from '../contracts/userActionOutcome';
+import { continueSourceBranch } from '../features/chat-progress/continueSourceBranch';
+import { useChatProgress } from '../features/chat-progress/useChatProgress';
 import { useRefreshConversations } from '../features/chat-history/useConversations';
 import { projectRequestError } from '../contracts/runtimeRequestError';
-import { handleApiV1RuntimeHandlePost } from '../generated/runtime/runtime';
+import {
+  handleActionApiV1RuntimeActionPost,
+  handleApiV1RuntimeHandlePost,
+} from '../generated/runtime/runtime';
+import type { DeskChatContext, UserAction } from '../generated/runtime/runtime.schemas';
+import { randomUuid } from '../shared/lib/randomUuid';
 import { Icon } from '../shared/ui/Icon';
 import {
   HISTORY_UNAVAILABLE_NOTICE, isViewOnlyConversation, SESSION_NOT_FOUND_NOTICE, useAIDockStore,
@@ -23,7 +39,10 @@ import {
 } from '../stores/aiDockStore';
 import { currentIdentityPending, useIdentityPending } from './identity';
 import { useAuthStore } from '../stores/authStore';
-import { returnUnsentMessage } from './reauthRestore';
+import {
+  clearChatRequestInFlight,
+  markChatRequestInFlight,
+} from './reauthRestore';
 import type { UnsentIdentity } from './reauthRestore';
 import { AnswerText } from '../shared/ui/AnswerText';
 import styles from './AIDock.module.css';
@@ -89,6 +108,9 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     (state) => state.pageContextDeclaration,
   );
   const transcript = useAIDockStore((state) => state.transcript);
+  const currentSessionId = useAIDockStore((state) => state.sessionId);
+  const conversationGeneration = useAIDockStore((state) => state.conversationGeneration);
+  const confirmationResults = useAIDockStore((state) => state.confirmationResults);
   const appendTranscript = useAIDockStore((state) => state.appendTranscript);
   const closeDock = useAIDockStore((state) => state.closeDock);
   const dismissContextNotice = useAIDockStore(
@@ -98,6 +120,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
   const setMode = useAIDockStore((state) => state.setMode);
   const startNewSession = useAIDockStore((state) => state.startNewSession);
   const viewOnly = useAIDockStore(isViewOnlyConversation);
+  const authGeneration = useAuthStore((state) => state.generation);
   // Another tab is logging in or out: the overlay covers the page and sending waits.
   const identitySwitching = useIdentityPending() === 'switching';
   const requestInFlight = useRef(false);
@@ -110,32 +133,82 @@ export function AIDock({ suppressed = false }: AIDockProps) {
   const dragOrigin = useRef<DragOrigin | null>(null);
   const [position, setPosition] = useState<DockPosition | null>(null);
   const [dragging, setDragging] = useState(false);
+  const { progress, beginProgress, stopProgress, cancelProgress } = useChatProgress(
+    authGeneration,
+    currentSessionId,
+    conversationGeneration,
+  );
+
+  const confirmationNotice = (responseId: string | null) => {
+    const outcome = responseId === null ? undefined : confirmationResults[responseId];
+    return outcome === undefined ? null : userActionOutcomeMessages[outcome];
+  };
+
+  const submitConfirmation = async (action: UserAction) => {
+    const store = useAIDockStore.getState();
+    const sessionId = store.ensureSession();
+    const generation = store.conversationGeneration;
+    const authAtStart = useAuthStore.getState().generation;
+    if (store.confirmationResults[action.response_id] !== undefined) return;
+    const stillCurrent = () => {
+      const auth = useAuthStore.getState();
+      const dock = useAIDockStore.getState();
+      return auth.status === 'authenticated' && auth.generation === authAtStart
+        && dock.conversationGeneration === generation && dock.sessionId === sessionId;
+    };
+    try {
+      const projected = projectResponse(
+        await handleActionApiV1RuntimeActionPost({
+          channel: 'web', session_id: sessionId, action,
+        }),
+      );
+      if (!stillCurrent()) return;
+      useAIDockStore.getState().applyConfirmationResult(sessionId, action.response_id, projected);
+    } catch (error) {
+      const projectedError = projectRequestError(error);
+      if (projectedError !== null && stillCurrent()) {
+        useAIDockStore.getState().applyConfirmationResult(sessionId, action.response_id, projectedError);
+      }
+    }
+  };
 
   const refreshConversations = useRefreshConversations();
   const mutation = useMutation({
-    mutationFn: async ({ message, identity, sourceRef, conversationGeneration }: {
+    mutationFn: async ({ message, identity, sourceRef, conversationGeneration, deskContext, restrictedDraft }: {
       message: string; identity: UnsentIdentity; sourceRef?: string;
       /** The transcript generation it was sent under; a reopened conversation drops it. */
       conversationGeneration: number;
+      deskContext?: DeskChatContext;
+      restrictedDraft?: boolean;
     }): Promise<ProjectedResponse | null> => {
       try {
-        return projectResponse(
+        const reply = projectResponse(
           await handleApiV1RuntimeHandlePost({
             channel: 'web',
             session_id: identity.sessionId,
+            client_request_id: identity.requestId,
             message,
-            client_capabilities: {},
+            client_capabilities: sourceRef === undefined ? { chat_progress_v1: true } : {},
             ...(sourceRef === undefined ? {} : { source_refs: [sourceRef] }),
+            ...(deskContext === undefined ? {} : { desk_context: deskContext }),
           }),
         );
+        if (sourceRef !== undefined) {
+          return { ...reply, temporaryTurn: true, ephemeralTurn: true };
+        }
+        return deskContext === undefined ? reply : { ...reply, temporaryTurn: true };
       } catch (error) {
         if (sourceRef !== undefined && error instanceof ApiError && error.status !== 401) {
-          return projectTextResponse(
-            error.status === 409 || error.status === 404
-              ? '消息来源已失效或权限已变化，请重新选择消息后再查询。'
-              : '这次消息来源查询未能完成，请稍后重新选择消息。',
-            'request_error',
-          );
+          return {
+            ...projectTextResponse(
+              error.status === 409 || error.status === 404
+                ? '消息来源已失效或权限已变化，请重新选择消息后再查询。'
+                : '这次消息来源查询未能完成，请稍后重新选择消息。',
+              'request_error',
+            ),
+            temporaryTurn: true,
+            ephemeralTurn: true,
+          };
         }
         // The history store refused the message before any work: the text goes back to the box
         // (of a new conversation when this one was deleted), as on the assistant page.
@@ -154,11 +227,21 @@ export function AIDock({ suppressed = false }: AIDockProps) {
             const typedSince = dock.draft;
             refreshConversations();
             dock.startNewSession();
-            dock.setDraft(typedSince.length > 0 ? [message, typedSince].join('\n') : message);
+            const restored = typedSince.length > 0 ? [message, typedSince].join('\n') : message;
+            if (deskContext !== undefined || restrictedDraft === true) {
+              dock.setRestrictedDraft(restored, null);
+            } else {
+              dock.setDraft(restored);
+            }
             dock.appendTranscript(projectTextResponse(SESSION_NOT_FOUND_NOTICE, 'session'));
             return null;
           }
-          dock.setDraft(dock.draft.length > 0 ? [message, dock.draft].join('\n') : message);
+          const restored = dock.draft.length > 0 ? [message, dock.draft].join('\n') : message;
+          if (deskContext !== undefined || restrictedDraft === true) {
+            dock.setRestrictedDraft(restored, null);
+          } else {
+            dock.setDraft(restored);
+          }
           return projectTextResponse(HISTORY_UNAVAILABLE_NOTICE, 'service');
         }
         const projectedError = projectRequestError(error);
@@ -179,11 +262,10 @@ export function AIDock({ suppressed = false }: AIDockProps) {
           || response === null) return;
       appendTranscript(response);
     },
-    // Authentication runs before the handler, so a 401 means the message was never processed.
-    onError: (error, { message, identity, sourceRef }) => {
-      if (sourceRef === undefined && error instanceof ApiError && error.status === 401) returnUnsentMessage(identity, message);
-    },
-    onSettled: () => {
+    // Unclassified in-flight ordinary requests never write their prompt to sessionStorage on 401.
+    onSettled: (_data, _error, { identity }) => {
+      clearChatRequestInFlight(identity.requestId);
+      stopProgress(identity.requestId);
       requestInFlight.current = false;
       setBusy(false);
     },
@@ -200,10 +282,17 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     requestInFlight.current = true;
     setBusy(true);
     const identity: UnsentIdentity = {
-      generation: auth.generation, sessionId: imSource.sessionId, requestId: crypto.randomUUID(),
+      generation: auth.generation, sessionId: imSource.sessionId, requestId: randomUuid(),
     };
     const message = '请分析我选中的消息及其上下文，概括主要内容和需要处理的事项。只做只读分析，不保存或提交任何业务。';
-    appendTranscript({ role: 'user', text: message, requestId: identity.requestId });
+    markChatRequestInFlight(identity.requestId);
+    appendTranscript({
+      role: 'user',
+      text: message,
+      requestId: identity.requestId,
+      temporaryTurn: true,
+      ephemeralTurn: true,
+    });
     mutate({
       message, identity, sourceRef: imSource.source.ref_id,
       conversationGeneration: useAIDockStore.getState().conversationGeneration,
@@ -242,7 +331,8 @@ export function AIDock({ suppressed = false }: AIDockProps) {
 
   const submit = () => {
     const message = draft.trim();
-    if (message.length === 0 || requestInFlight.current || currentIdentityPending() === 'switching'
+    if (message.length === 0 || requestInFlight.current || progress.active
+        || currentIdentityPending() === 'switching'
         || isViewOnlyConversation(useAIDockStore.getState())) {
       return;
     }
@@ -250,21 +340,41 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     const identity: UnsentIdentity = {
       generation: useAuthStore.getState().generation,
       sessionId: useAIDockStore.getState().ensureSession(),
-      requestId: crypto.randomUUID(),
+      requestId: randomUuid(),
     };
     const selected = useAIDockStore.getState().imSource;
+    const deskContext = useAIDockStore.getState().pendingDeskContext;
+    const restrictedDraft = useAIDockStore.getState().draftRestricted;
     if (selected !== null && (selected.authGeneration !== identity.generation
         || selected.sessionId !== identity.sessionId)) {
       useAIDockStore.getState().setIMSource(null);
       requestInFlight.current = false;
       return;
     }
-    appendTranscript({ role: 'user', text: message, requestId: identity.requestId });
+    const nextConvGeneration = useAIDockStore.getState().conversationGeneration;
+    markChatRequestInFlight(identity.requestId);
+    if (selected === null) {
+      beginProgress(identity.requestId, identity.sessionId, identity.generation, nextConvGeneration);
+    }
+    const memoContext = selected === null && deskContext?.memo_id != null ? deskContext : undefined;
+    appendTranscript({
+      role: 'user',
+      text: message,
+      requestId: identity.requestId,
+      ...(selected !== null
+        ? { temporaryTurn: true as const, ephemeralTurn: true as const }
+        : memoContext !== undefined || restrictedDraft
+          ? { temporaryTurn: true as const }
+          : {}),
+    });
     setDraft('');
+    useAIDockStore.getState().setPendingDeskContext(null);
     setBusy(true);
     mutation.mutate({
       message, identity, sourceRef: selected?.source.ref_id,
-      conversationGeneration: useAIDockStore.getState().conversationGeneration,
+      conversationGeneration: nextConvGeneration,
+      ...(memoContext === undefined ? {} : { deskContext: memoContext }),
+      ...(restrictedDraft ? { restrictedDraft: true } : {}),
     });
   };
 
@@ -366,7 +476,10 @@ export function AIDock({ suppressed = false }: AIDockProps) {
             <button
               aria-label="新建通用会话"
               className={styles.windowButton}
-              onClick={startNewSession}
+              onClick={() => {
+                stopProgress();
+                startNewSession();
+              }}
               title="新建通用会话"
               type="button"
             >
@@ -455,12 +568,67 @@ export function AIDock({ suppressed = false }: AIDockProps) {
                     {entry.role === 'user' ? '你' : 'AI 回复'}
                   </span>
                   {entry.role === 'assistant'
-                    ? <AnswerText className={styles.messageText} text={entry.text} />
+                    ? (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)
+                      ? <AnswerText className={styles.messageText} text={entry.text} />
+                      : null)
                     : <p className={styles.messageText}>{entry.text}</p>}
+                  {entry.role === 'assistant' && entry.multiSource !== undefined ? (
+                    <MultiSourceResultCard
+                      compact
+                      disabled={busy || progress.active}
+                      onClarifyScope={(branch) => {
+                        const prompt = `请补充「${branch.target}」的明确范围：`;
+                        if (branch.retention === 'normal') {
+                          useAIDockStore
+                            .getState()
+                            .setVerifiedNormalDraft(prompt, 'normal_branch_clarify', null);
+                        } else {
+                          useAIDockStore.getState().setRestrictedDraft(prompt, null);
+                        }
+                      }}
+                      onContinueBranch={(branchId, reference) => {
+                        if (currentSessionId === null || viewOnly || busy || progress.active) {
+                          return Promise.resolve({
+                            status: 'failed',
+                            message: '当前状态暂不可继续查询，请稍后再试。',
+                          });
+                        }
+                        return continueSourceBranch({
+                          entry,
+                          branchId,
+                          reference,
+                          sessionId: currentSessionId,
+                          authGeneration,
+                          conversationGeneration,
+                          useBrowserTransport: false,
+                          beginProgress,
+                          stopProgress,
+                        });
+                      }}
+                      readOnly={entry.readOnly === true}
+                      result={entry.multiSource}
+                      sessionId={entry.readOnly === true ? null : currentSessionId}
+                    />
+                  ) : null}
+                  {entry.role === 'assistant' && entry.confirm !== null && entry.readOnly !== true ? (
+                    <ConfirmCard
+                      confirm={entry.confirm}
+                      onAction={submitConfirmation}
+                      responseId={entry.responseId}
+                      terminalNotice={confirmationNotice(entry.responseId)}
+                    />
+                  ) : null}
                 </li>
               ))}
             </ol>
           )}
+          {busy || progress.active ? (
+            <ChatProgressPanel
+              compact
+              onCancel={progress.active ? () => { void cancelProgress(); } : undefined}
+              progress={progress}
+            />
+          ) : null}
         </div>
 
         <form className={styles.composer} onSubmit={handleSubmit}>
@@ -478,9 +646,9 @@ export function AIDock({ suppressed = false }: AIDockProps) {
               <span className={styles.hint}>可拖动 · 可收起</span>
               <Button
                 className={styles.sendButton}
-                disabled={draft.trim().length === 0 || busy || viewOnly || identitySwitching}
+                disabled={draft.trim().length === 0 || busy || progress.active || viewOnly || identitySwitching}
                 htmlType="submit"
-                loading={busy}
+                loading={busy || progress.active}
                 type="primary"
               >
                 发送

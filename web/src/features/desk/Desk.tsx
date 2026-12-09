@@ -3,20 +3,20 @@ import type { CSSProperties, DragEvent, ReactNode } from 'react';
 import { Modal } from 'antd';
 import { Link } from 'react-router-dom';
 import { useIdentityUnconfirmed } from '../../app/identity';
+import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
 import { Icon } from '../../shared/ui/Icon';
 import {
-  countByHandlingAction,
-  countNextSevenDays,
-  groupByDue,
-  summarizeCompleted,
-  summarizeSent,
-  useCompletedWork,
+  useDeskWorkSummary,
   useDeskZhywSummary,
-  useMinuteNow,
-  useOpenWork,
-  useSentWork,
 } from './deskData';
-import type { DueRow, OldNotificationsSnapshot } from './deskData';
+import type { OldNotificationsSnapshot } from './deskData';
+import {
+  isDeskCoverageIncomplete,
+  toDeskDueDisplayRows,
+  toDeskSentDisplayTasks,
+  toDeskWeekColumns,
+} from './deskWorkSummary';
+import type { DeskDueDisplayRow } from './deskWorkSummary';
 import { CardState, DeskCard, QueryBody } from './deskCardPrimitives';
 import type { Ask, CardProps, ZhywDrilldownTarget } from './deskCardPrimitives';
 import { AppsCard, NoticesCard, OaCard, OaReadCard } from './DeskStage1Cards';
@@ -162,7 +162,7 @@ function workObjectHref(id: string): string {
   return `/work-objects?work_object_id=${encodeURIComponent(id)}`;
 }
 
-function DueRows({ label, rows }: { label: string; rows: readonly DueRow[] }) {
+function DueRows({ label, rows }: { label: string; rows: readonly DeskDueDisplayRow[] }) {
   if (rows.length === 0) return null;
   return (
     <>
@@ -182,22 +182,29 @@ function DueRows({ label, rows }: { label: string; rows: readonly DueRow[] }) {
 }
 
 function TodoCard({ onAsk, size }: CardProps) {
-  const query = useOpenWork();
-  const now = useMinuteNow();
-  const groups = useMemo(
-    () => (query.data === undefined ? null : groupByDue(query.data.items, now)),
-    [query.data, now],
-  );
+  const query = useDeskWorkSummary('list_assigned');
+  const groups = useMemo(() => {
+    const data = query.data;
+    if (data === undefined) return null;
+    return {
+      overdue: toDeskDueDisplayRows(data.due.overdue, data.businessDate, true),
+      today: toDeskDueDisplayRows(data.due.today, data.businessDate, false),
+      tomorrow: toDeskDueDisplayRows(data.due.tomorrow, data.businessDate, false),
+      truncated: isDeskCoverageIncomplete(data.coverage),
+    };
+  }, [query.data]);
   const sub = groups === null
     ? undefined
     : [
       groups.overdue.length > 0 ? `已超期 ${groups.overdue.length} 件` : null,
       `今天 ${groups.today.length} 件`,
       `明天 ${groups.tomorrow.length} 件`,
+      groups.truncated ? '结果已截断' : null,
     ].filter(Boolean).join(' · ');
   return (
     <DeskCard
       ask="今天要办的事，先做哪件？"
+      deskContext={{ card_id: 'todo' }}
       foot={<Link className={styles.more} to="/work-objects">全部事项<Icon name="right" size={15} /></Link>}
       onAsk={onAsk}
       size={size}
@@ -208,7 +215,12 @@ function TodoCard({ onAsk, size }: CardProps) {
         query={query}
         render={() => (
           groups === null || groups.overdue.length + groups.today.length + groups.tomorrow.length === 0
-            ? <CardState icon="check" text="今天和明天没有到期的事" />
+            ? (
+              <CardState
+                icon={groups?.truncated ? 'alert' : 'check'}
+                text={groups?.truncated ? '已取待办中今天和明天无到期事项（列表已截断）' : '今天和明天没有到期的事'}
+              />
+            )
             : (
               <>
                 <DueRows label="已超期" rows={groups.overdue} />
@@ -223,18 +235,25 @@ function TodoCard({ onAsk, size }: CardProps) {
 }
 
 function TypesCard({ onAsk, size }: CardProps) {
-  const query = useOpenWork();
-  const bars = useMemo(
-    () => (query.data === undefined ? [] : countByHandlingAction(query.data.items)),
-    [query.data],
-  );
-  const max = Math.max(1, ...bars.map((bar) => bar.value));
+  const query = useDeskWorkSummary('list_assigned');
+  const bars = query.data?.handling ?? [];
+  const max = Math.max(1, ...bars.map((bar) => bar.count));
+  const sub = useMemo(() => {
+    const data = query.data;
+    if (data === undefined) return undefined;
+    const incomplete = isDeskCoverageIncomplete(data.coverage);
+    const total = data.coverage.total
+      ?? data.coverage.returned_count
+      ?? data.handling.reduce((sum, item) => sum + item.count, 0);
+    return countText(total, incomplete, '件');
+  }, [query.data]);
   return (
     <DeskCard
       ask="我的待办里哪类事情最多？"
+      deskContext={{ card_id: 'types' }}
       onAsk={onAsk}
       size={size}
-      sub={query.data === undefined ? undefined : countText(query.data.items.length, query.data.limit_exceeded, '件')}
+      sub={sub}
       title="待办按类型"
     >
       <QueryBody
@@ -245,10 +264,10 @@ function TypesCard({ onAsk, size }: CardProps) {
             : (
               <div className={styles.bars}>
                 {bars.map((bar) => (
-                  <div className={styles.bar} key={bar.label}>
+                  <div className={styles.bar} key={bar.action}>
                     <span>{bar.label}</span>
-                    <span className={styles.barTrack}><i style={{ width: `${(bar.value / max) * 100}%` }} /></span>
-                    <b className="wb-num">{bar.value}</b>
+                    <span className={styles.barTrack}><i style={{ width: `${(bar.count / max) * 100}%` }} /></span>
+                    <b className="wb-num">{bar.count}</b>
                   </div>
                 ))}
               </div>
@@ -260,26 +279,26 @@ function TypesCard({ onAsk, size }: CardProps) {
 }
 
 function TasksCard({ onAsk, size }: CardProps) {
-  const query = useSentWork();
-  const now = useMinuteNow();
-  const summary = useMemo(
-    () => (query.data === undefined ? null : summarizeSent(query.data.items, now)),
-    [query.data, now],
+  const query = useDeskWorkSummary('list_sent');
+  const tasks = useMemo(
+    () => (query.data === undefined ? [] : toDeskSentDisplayTasks(query.data)),
+    [query.data],
   );
-  const more = query.data !== undefined && (query.data.limit_exceeded || query.data.next_cursor != null);
+  const more = query.data !== undefined && isDeskCoverageIncomplete(query.data.coverage);
   return (
     <DeskCard
       ask="我交办的事里哪些还没办完？"
+      deskContext={{ card_id: 'tasks' }}
       foot={<Link className={styles.more} to="/work-dispatch">全部交办<Icon name="right" size={15} /></Link>}
       onAsk={onAsk}
       size={size}
-      sub={summary === null ? undefined : `进行中${more ? '至少' : ''} ${summary.active} 项`}
+      sub={query.data === undefined ? undefined : `进行中${more ? '至少' : ''} ${query.data.active} 项`}
       title="交办情况"
     >
       <QueryBody
         query={query}
-        render={() => (
-          summary === null || summary.tasks.length === 0
+        render={(summary) => (
+          tasks.length === 0
             ? <CardState icon="check" text="现在没有交办出去、还在办的事" />
             : (
               <>
@@ -290,7 +309,7 @@ function TasksCard({ onAsk, size }: CardProps) {
                     <b className="wb-num">{summary.overdue}</b>已超期
                   </span>
                 </div>
-                {summary.tasks.map((task) => (
+                {tasks.map((task) => (
                   <Link className={styles.task} key={task.id} to={workObjectHref(task.id)}>
                     <b>{task.title}</b>
                     <span className={styles.taskState} data-tone={task.tone}>{task.state}</span>
@@ -315,31 +334,37 @@ function TasksCard({ onAsk, size }: CardProps) {
 }
 
 function WeekCard({ onAsk, size }: CardProps) {
-  const query = useOpenWork();
-  const now = useMinuteNow();
+  const query = useDeskWorkSummary('list_assigned');
   const columns = useMemo(
-    () => (query.data === undefined ? [] : countNextSevenDays(query.data.items, now)),
-    [query.data, now],
+    () => (query.data === undefined ? [] : toDeskWeekColumns(query.data.week, query.data.businessDate)),
+    [query.data],
   );
   const total = columns.reduce((sum, column) => sum + column.value, 0);
   const max = Math.max(1, ...columns.map((column) => column.value));
+  const incomplete = query.data !== undefined && isDeskCoverageIncomplete(query.data.coverage);
   return (
     <DeskCard
       ask="未来一周哪天到期的事最多？"
+      deskContext={{ card_id: 'week' }}
       onAsk={onAsk}
       size={size}
-      sub={query.data === undefined ? undefined : countText(total, query.data.limit_exceeded, '件')}
+      sub={query.data === undefined ? undefined : countText(total, incomplete, '件')}
       title="未来 7 天到期"
     >
       <QueryBody
         query={query}
         render={() => (
           total === 0
-            ? <CardState icon="check" text="未来 7 天没有到期的事" />
+            ? (
+              <CardState
+                icon={incomplete ? 'alert' : 'check'}
+                text={incomplete ? '已取待办中未来 7 天无到期事项（列表已截断）' : '未来 7 天没有到期的事'}
+              />
+            )
             : (
               <div className={styles.columns}>
                 {columns.map((column) => (
-                  <div data-today={column.today ? 'true' : 'false'} key={column.label} title={`${column.label} ${column.value} 件`}>
+                  <div data-today={column.today ? 'true' : 'false'} key={column.date} title={`${column.date}（${column.label}）${column.value} 件`}>
                     <span className={styles.columnBar}>
                       <em className="wb-num">{column.value === 0 ? '' : column.value}</em>
                       <i style={{ height: `${(column.value / max) * 100}%` }} />
@@ -356,15 +381,12 @@ function WeekCard({ onAsk, size }: CardProps) {
 }
 
 function DoneCard({ onAsk, size }: CardProps) {
-  const query = useCompletedWork();
-  const summary = useMemo(
-    () => (query.data === undefined ? null : summarizeCompleted(query.data.items)),
-    [query.data],
-  );
-  const doneTruncated = query.data !== undefined && (query.data.limit_exceeded || query.data.next_cursor != null);
+  const query = useDeskWorkSummary('list_completed');
+  const doneTruncated = query.data !== undefined && isDeskCoverageIncomplete(query.data.coverage);
   return (
     <DeskCard
       ask="最近 30 天我办结了哪些事？"
+      deskContext={{ card_id: 'done' }}
       onAsk={onAsk}
       size={size}
       sub="工作台内的事项"
@@ -372,22 +394,20 @@ function DoneCard({ onAsk, size }: CardProps) {
     >
       <QueryBody
         query={query}
-        render={() => (
-          summary === null ? null : (
-            <>
-              <div className={styles.figure}>
-                <b className="wb-num">{summary.total}</b>
-                <span>{doneTruncated ? '件以上' : '件'}</span>
+        render={(summary) => (
+          <>
+            <div className={styles.figure}>
+              <b className="wb-num">{summary.completed}</b>
+              <span>{doneTruncated ? '件以上' : '件'}</span>
+            </div>
+            {summary.withDue === 0 ? null : (
+              <div className={styles.meter}>
+                <p>按期办结<span className="wb-num">{`${summary.onTime} / ${summary.withDue}`}</span></p>
+                <div><i style={{ width: `${(summary.onTime / summary.withDue) * 100}%` }} /></div>
               </div>
-              {summary.withDue === 0 ? null : (
-                <div className={styles.meter}>
-                  <p>按期办结<span className="wb-num">{`${summary.onTime} / ${summary.withDue}`}</span></p>
-                  <div><i style={{ width: `${(summary.onTime / summary.withDue) * 100}%` }} /></div>
-                </div>
-              )}
-              <p className={styles.note}>OA 里已办结的事还没有接进来，这里只算工作台内交办的事项。</p>
-            </>
-          )
+            )}
+            <p className={styles.note}>OA 里已办结的事还没有接进来，这里只算工作台内近 {summary.windowDays} 天交办的内部事项。</p>
+          </>
         )}
       />
     </DeskCard>
@@ -420,19 +440,22 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
 interface Stat {
   label: string;
   value: number | null;
+  truncated?: boolean;
   hot: boolean;
   ask: string;
+  deskContext: DeskContextInput;
   group: 'personal' | 'custody';
 }
 
 function useStats(): Stat[] {
   const unconfirmed = useIdentityUnconfirmed();
-  const open = useOpenWork();
-  const completed = useCompletedWork();
+  const assigned = useDeskWorkSummary('list_assigned');
+  const completed = useDeskWorkSummary('list_completed');
   const zhyw = useDeskZhywSummary();
-  const now = useMinuteNow();
   return useMemo(() => {
-    const groups = unconfirmed || open.data === undefined ? null : groupByDue(open.data.items, now);
+    const due = unconfirmed || assigned.data === undefined ? null : assigned.data.due;
+    const assignedTruncated = assigned.data !== undefined && isDeskCoverageIncomplete(assigned.data.coverage);
+    const completedTruncated = completed.data !== undefined && isDeskCoverageIncomplete(completed.data.coverage);
     const zhywCounts = !unconfirmed && zhyw.data?.status === 'ok' ? zhyw.data.counts : null;
     const custodyStats: Stat[] = [];
     if (zhywCounts !== null) {
@@ -442,6 +465,7 @@ function useStats(): Stat[] {
           value: zhywCounts.zy,
           hot: false,
           ask: '今天在押、寄押和不在押人员情况怎么样？',
+          deskContext: { card_id: 'zhyw_custody' },
           group: 'custody',
         });
       }
@@ -451,36 +475,57 @@ function useStats(): Stat[] {
           value: zhywCounts.sf_0,
           hot: zhywCounts.sf_0 > 0,
           ask: '今天和未来 7 天预计释放多少人？',
+          deskContext: { card_id: 'zhyw_release' },
           group: 'custody',
         });
       }
     }
 
     const personalStats: Stat[] = [];
-    if (groups !== null && groups.overdue.length > 0) {
+    if (due !== null && due.overdue.length > 0) {
       personalStats.push({
         label: '已超期',
-        value: groups.overdue.length,
+        value: due.overdue.length,
+        truncated: assignedTruncated,
         hot: true,
         ask: '已经超期的事有哪些？先处理哪件？',
+        deskContext: { card_id: 'todo' },
         group: 'personal',
       });
     }
     personalStats.push(
-      { label: '今日到期', value: groups?.today.length ?? null, hot: false, ask: '今天到期的事分别是什么？', group: 'personal' },
-      { label: '明天到期', value: groups?.tomorrow.length ?? null, hot: false, ask: '明天到期的有哪些？', group: 'personal' },
+      {
+        label: '今日到期',
+        value: due?.today.length ?? null,
+        truncated: assignedTruncated,
+        hot: false,
+        ask: '今天到期的事分别是什么？',
+        deskContext: { card_id: 'todo' },
+        group: 'personal',
+      },
+      {
+        label: '明天到期',
+        value: due?.tomorrow.length ?? null,
+        truncated: assignedTruncated,
+        hot: false,
+        ask: '明天到期的有哪些？',
+        deskContext: { card_id: 'todo' },
+        group: 'personal',
+      },
     );
     if (personalStats.length + custodyStats.length < 5) {
       personalStats.push({
         label: '近 30 天办结',
-        value: unconfirmed ? null : (completed.data?.items.length ?? null),
+        value: unconfirmed ? null : (completed.data?.completed ?? null),
+        truncated: completedTruncated,
         hot: false,
         ask: '最近 30 天我办结了哪些事？',
+        deskContext: { card_id: 'done' },
         group: 'personal',
       });
     }
     return [...personalStats, ...custodyStats].slice(0, 5);
-  }, [unconfirmed, open.data, completed.data, zhyw.data, now]);
+  }, [unconfirmed, assigned.data, completed.data, zhyw.data]);
 }
 
 /** 数字从旧值滚到新值。精简动效或系统要求减少动效时直接显示。 */
@@ -523,10 +568,17 @@ function Stats({ onAsk }: { onAsk: Ask }) {
             data-group-start={groupStart ? 'true' : 'false'}
             data-hot={stat.hot ? 'true' : 'false'}
             key={stat.label}
-            onClick={() => onAsk(stat.ask)}
+            onClick={() => onAsk(stat.ask, buildDeskChatContext(stat.deskContext))}
             type="button"
           >
-            <b className="wb-num">{stat.value === null ? '–' : <AnimatedNumber value={stat.value} />}</b>
+            <b className="wb-num">
+              {stat.value === null ? '–' : (
+                <>
+                  <AnimatedNumber value={stat.value} />
+                  {stat.truncated ? '+' : null}
+                </>
+              )}
+            </b>
             <span>{stat.label}</span>
           </button>
         );

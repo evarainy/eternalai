@@ -201,11 +201,15 @@ class LocalOfflineManifest(Contract):
             raise ValueError("browser_local_asset_manifest_digest_invalid")
         return self
 
-    def require_registered_site_lock(self) -> LocalOfflineRuntime:
+    def require_registered_site_lock(
+        self, *, require_certificate: bool = True,
+    ) -> LocalOfflineRuntime:
         runtime = self.runtime
+        required_roles = {"node", "chromium", "playwright", "helper", "font"}
+        if require_certificate:
+            required_roles.add("certificate")
         if (runtime is None
-                or {"node", "chromium", "playwright", "helper", "font", "certificate"}
-                - {asset.role for asset in self.assets}
+                or required_roles - {asset.role for asset in self.assets}
                 or not runtime.matches_host()):
             raise ValueError("browser_local_offline_lock_incomplete")
         return runtime
@@ -227,7 +231,7 @@ def verify_local_offline_assets(root: Path, manifest: LocalOfflineManifest) -> N
 
 def select_local_offline_manifest(
     *, active: LocalOfflineManifest, rollback: LocalOfflineManifest | None,
-    requested_digest: str,
+    requested_digest: str, require_certificate: bool = True,
 ) -> LocalOfflineManifest:
     """Select only an explicitly requested, approved local inventory revision."""
     if (type(requested_digest) is not str
@@ -244,5 +248,5 @@ def select_local_offline_manifest(
     selected = LocalOfflineManifest.model_validate(
         selected.model_dump(mode="python", exclude_unset=True),
     )
-    selected.require_registered_site_lock()
+    selected.require_registered_site_lock(require_certificate=require_certificate)
     return selected

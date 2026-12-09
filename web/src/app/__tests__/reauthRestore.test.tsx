@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { MeResponse } from '../../generated/me/me.schemas';
+import { buildDeskChatContext } from '../../contracts/deskContext';
+import type { ProjectedResponse } from '../../contracts/runtimeProjection';
 import { useAIDockStore } from '../../stores/aiDockStore';
 import { useAuthStore } from '../../stores/authStore';
 import { AIDock } from '../AIDock';
@@ -63,13 +65,30 @@ function reloadWithSealedCopy(): void {
   renderHook(() => { useReauthRestore(); }, { wrapper: Wrapper });
 }
 
+const settledNormalReply: ProjectedResponse = {
+  role: 'assistant',
+  text: '今日要办共 2 项。',
+  presentationKind: 'completed',
+  responseId: 'resp-0',
+  confirm: null,
+  records: null,
+  actionOutcome: null,
+};
+
 it('full_reload_keeps_the_copy_sealed_until_fresh_me_and_restores_on_same_scope', async () => {
+  const todoContext = buildDeskChatContext({ card_id: 'todo' });
+  const settledTurn = [
+    { role: 'user' as const, text: '今天要办的事，先做哪件？', requestId: 'r-0' },
+    settledNormalReply,
+  ];
   renderHook(() => { useReauthRestore(); }, { wrapper: Wrapper });
   act(() => {
     useAIDockStore.setState({
-      draft: 'half typed', sessionId: 'session-a', mode: 'drawer',
-      transcript: [{ role: 'user', text: 'earlier question', requestId: 'r-0' }],
+      sessionId: 'session-a', mode: 'drawer', transcript: settledTurn,
     });
+    useAIDockStore
+      .getState()
+      .setVerifiedNormalDraft('今天要办的事，先做哪件？', 'normal_desk_card', todoContext);
   });
   reloadWithSealedCopy();
 
@@ -82,24 +101,36 @@ it('full_reload_keeps_the_copy_sealed_until_fresh_me_and_restores_on_same_scope'
   act(() => { client.setQueryData(identityQueryKey(useAuthStore.getState().generation), me('scope-a')); });
   await waitFor(() => {
     expect(useAIDockStore.getState()).toMatchObject({
-      draft: 'half typed', sessionId: 'session-a', mode: 'drawer',
-      transcript: [{ role: 'user', text: 'earlier question', requestId: 'r-0' }],
+      draft: '今天要办的事，先做哪件？',
+      pendingDeskContext: todoContext,
+      sessionId: 'session-a',
+      mode: 'drawer',
+      transcript: settledTurn,
     });
   });
   expect(stored()).toBeNull();
 });
 
 it('full_reload_with_a_different_scope_clears_the_copy_without_showing_it', () => {
+  const todoContext = buildDeskChatContext({ card_id: 'todo' });
   renderHook(() => { useReauthRestore(); }, { wrapper: Wrapper });
-  act(() => { useAIDockStore.setState({ draft: 'previous account text', sessionId: 'session-a' }); });
+  act(() => {
+    useAIDockStore.setState({ sessionId: 'session-a' });
+    useAIDockStore
+      .getState()
+      .setVerifiedNormalDraft('今天要办的事，先做哪件？', 'normal_desk_card', todoContext);
+  });
   reloadWithSealedCopy();
+  expect(stored()).toMatchObject({ dock: { draft: '今天要办的事，先做哪件？', draftVerified: true } });
 
   signInWith('scope-b');
   expect(stored()).toBeNull();
-  expect(useAIDockStore.getState()).toMatchObject({ draft: '', sessionId: null, transcript: [] });
+  expect(useAIDockStore.getState()).toMatchObject({
+    draft: '', pendingDeskContext: null, sessionId: null, transcript: [],
+  });
 });
 
-it('401_returns_the_message_to_the_input_and_late_old_generation_callbacks_change_nothing', async () => {
+it('401_drops_unclassified_inflight_message_and_late_old_generation_callbacks_change_nothing', async () => {
   vi.mocked(globalThis.fetch).mockImplementation(async (input) => String(input) === '/api/v1/runtime/handle'
     ? new Response(null, { status: 401 })
     : new Promise<Response>(() => {}));
@@ -110,19 +141,24 @@ it('401_returns_the_message_to_the_input_and_late_old_generation_callbacks_chang
   fireEvent.change(screen.getByLabelText('要 AI 帮什么'), { target: { value: 'please summarize' } });
   fireEvent.click(screen.getByRole('button', { name: /发\s*送/ }));
   await waitFor(() => { expect(useAuthStore.getState().status).toBe('unauthenticated'); });
-  await waitFor(() => { expect(stored()).toMatchObject({ dock: { draft: 'please summarize' } }); });
+  await waitFor(() => { expect(stored()).toMatchObject({ dock: { draft: '', draftVerified: false } }); });
   const first = stored()!;
   const firstDock = first.dock as { sessionId: string; transcript: unknown[] };
-  const [requestId] = first.returned as string[];
   expect(firstDock.transcript).toEqual([]);
-  const withdrawn = { generation: 10, sessionId: firstDock.sessionId, requestId: requestId! };
+  expect(first.returned).toEqual([]);
+  expect(JSON.stringify(first)).not.toContain('please summarize');
+  const handleCall = vi.mocked(globalThis.fetch).mock.calls.find(
+    ([input]) => String(input) === '/api/v1/runtime/handle',
+  );
+  const requestId = (JSON.parse(String(handleCall?.[1]?.body)) as { client_request_id: string }).client_request_id;
+  const withdrawn = { generation: 10, sessionId: firstDock.sessionId, requestId };
   const beforeRepeat = window.sessionStorage.getItem(REAUTH_STORAGE_KEY);
   returnUnsentMessage(withdrawn, 'please summarize');
   expect(window.sessionStorage.getItem(REAUTH_STORAGE_KEY)).toBe(beforeRepeat);
   act(() => { useAIDockStore.getState().clearSession(); });
 
   signInWith('scope-a');
-  expect(screen.getByLabelText('要 AI 帮什么')).toHaveValue('please summarize');
+  expect(screen.getByLabelText('要 AI 帮什么')).toHaveValue('');
   expect(useAIDockStore.getState().transcript).toEqual([]);
 
   // The restored conversation ends again; a late 401 of the old generation must not edit it.
@@ -152,13 +188,17 @@ function workObjectsContext(workObjectId = 'work-1') {
 }
 
 it('relogin_on_a_page_context_page_keeps_the_draft_when_the_page_declares_the_same_context', () => {
+  const settledTurn = [
+    { role: 'user' as const, text: '查看今日待办', requestId: 'r-w' },
+    settledNormalReply,
+  ];
   renderHook(() => { useReauthRestore(); }, { wrapper: Wrapper });
   act(() => {
     useAIDockStore.getState().registerPageContext(workObjectsContext());
-    useAIDockStore.setState({
-      draft: 'half typed', sessionId: 'session-w',
-      transcript: [{ role: 'user', text: 'earlier question', requestId: 'r-w' }],
-    });
+    useAIDockStore.setState({ sessionId: 'session-w', transcript: settledTurn });
+    useAIDockStore
+      .getState()
+      .setVerifiedNormalDraft('请补充「oa」的明确范围：', 'normal_branch_clarify', null);
     useAuthStore.getState().markUnauthenticated();
     useAIDockStore.getState().clearSession();
   });
@@ -167,8 +207,8 @@ it('relogin_on_a_page_context_page_keeps_the_draft_when_the_page_declares_the_sa
   // The work-objects page declares its context only after its data loads, i.e. after restore.
   act(() => { useAIDockStore.getState().registerPageContext(workObjectsContext()); });
   expect(useAIDockStore.getState()).toMatchObject({
-    draft: 'half typed', sessionId: 'session-w', contextNotice: null,
-    transcript: [{ role: 'user', text: 'earlier question', requestId: 'r-w' }],
+    draft: '请补充「oa」的明确范围：', sessionId: 'session-w', contextNotice: null,
+    transcript: settledTurn,
   });
 
   // Isolation is unchanged: another object binding still starts a new conversation.

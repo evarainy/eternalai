@@ -79,7 +79,7 @@ export interface CancelUserAction {
 
 export type ConfirmCardReasonCode = string | null;
 
-export type ConfirmCardTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | null;
+export type ConfirmCardTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | null;
 
 export interface ConfirmCard {
   action: 'confirm';
@@ -91,7 +91,7 @@ export interface ConfirmCard {
 
 export type ConfirmCardPayloadDisplayedArgumentValues = {[key: string]: string};
 
-export type ConfirmCardPayloadTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | null;
+export type ConfirmCardPayloadTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | null;
 
 /**
  * Runtime-owned payload contract for operation confirmation cards.
@@ -131,6 +131,53 @@ export interface DFormCollectionReference {
   version: number;
 }
 
+export type DeskChatContextCardId = typeof DeskChatContextCardId[keyof typeof DeskChatContextCardId];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const DeskChatContextCardId = {
+  todo: 'todo',
+  types: 'types',
+  tasks: 'tasks',
+  week: 'week',
+  oa: 'oa',
+  done: 'done',
+  oa_read: 'oa_read',
+  notices: 'notices',
+  apps: 'apps',
+  zhyw_custody: 'zhyw_custody',
+  zhyw_release: 'zhyw_release',
+  zhyw_key: 'zhyw_key',
+  zhyw_todo: 'zhyw_todo',
+  zhyw_search: 'zhyw_search',
+  u8_exec: 'u8_exec',
+  u8_table: 'u8_table',
+  memo: 'memo',
+  mj_stats: 'mj_stats',
+  mj_in: 'mj_in',
+  mj_search: 'mj_search',
+} as const;
+
+export type DeskChatContextGateId = string | null;
+
+export type DeskChatContextMemoId = string | null;
+
+export type DeskChatContextMetric = 'zc' | 'zc_nan' | 'zc_nan_wcn' | 'zc_nv' | 'zc_nv_wcn' | 'sh' | 'wq' | 'slzf' | 'sfsd' | 'sfsq' | 'shei' | 'se' | 'xjf' | 'gj' | 'zy' | 'zy_gy' | 'zy_jwjz' | 'zy_jwzy' | 'zy_ljtq' | 'zy_txljtq' | 'bzy' | 'bzy_zyjwzx' | 'bzy_jhzs' | 'bzy_tt' | 'jrsy' | 'jrsy_xsy' | 'jrsy_ysdr' | 'sf_180' | 'sf_90' | 'sf_60' | 'sf_30' | 'sf_7' | 'sf_0' | 'sf_bysf' | 'sf_bywsf' | 'sf_xy' | 'jyrs' | null;
+
+export type DeskChatContextPage = number | null;
+
+export type DeskChatContextPeriod = 'today' | '7d' | 'month' | null;
+
+export interface DeskChatContext {
+  card_id: DeskChatContextCardId;
+  gate_id?: DeskChatContextGateId;
+  memo_id?: DeskChatContextMemoId;
+  metric?: DeskChatContextMetric;
+  page?: DeskChatContextPage;
+  period?: DeskChatContextPeriod;
+  version: 1;
+}
+
 export interface HTTPValidationError {
   detail?: ValidationError[];
 }
@@ -152,6 +199,10 @@ export type HandleRequestClientRequestId = string | null;
 
 export type HandleRequestDFormCollection = DFormCollectionReference | null;
 
+export type HandleRequestDeskContext = DeskChatContext | null;
+
+export type HandleRequestSourceActionRef = string | null;
+
 export type HandleRequestUserSkillRef = UserSkillRef | null;
 
 export interface HandleRequest {
@@ -161,8 +212,10 @@ export interface HandleRequest {
   client_capabilities?: HandleRequestClientCapabilities;
   client_request_id?: HandleRequestClientRequestId;
   d_form_collection?: HandleRequestDFormCollection;
+  desk_context?: HandleRequestDeskContext;
   message: string;
   session_id: string;
+  source_action_ref?: HandleRequestSourceActionRef;
   /** @maxItems 1 */
   source_refs?: string[];
   user_skill_ref?: HandleRequestUserSkillRef;
@@ -253,7 +306,7 @@ export type UIComponentPayload = { [key: string]: unknown };
 
 export type UIComponentReasonCode = string | null;
 
-export type UIComponentTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | null;
+export type UIComponentTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | null;
 
 export interface UIComponent {
   action?: UIComponentAction;

@@ -21,16 +21,17 @@ import { U8EntryCaptcha } from '../../shared/systems/U8Captcha';
 import { useZhywBinding } from '../../shared/systems/zhywBindingState';
 import { useAuthStore } from '../../stores/authStore';
 import {
-  countOaItems,
-  formatClock,
-  groupByDue,
-  recentOaItems,
   useDeskOaPendingDocuments,
   useDeskOaSystemMessages,
-  useMinuteNow,
-  useOpenWork,
+  useDeskWorkSummary,
 } from './deskData';
 import type { OldNotificationsSnapshot } from './deskData';
+import {
+  formatShanghaiClock,
+  formatShanghaiRelativeDay,
+  isDeskCoverageIncomplete,
+  parseShanghaiTimestampMs,
+} from './deskWorkSummary';
 import {
   CardSkeleton,
   CardState,
@@ -128,33 +129,38 @@ export function OaCard({ onAsk, size }: CardProps) {
   const generation = useAuthStore((state) => state.generation);
   const unconfirmed = useIdentityUnconfirmed();
   const [tab, setTab] = useState<'todos' | 'reads'>('todos');
-  const work = useOpenWork();
+  const assigned = useDeskWorkSummary('list_assigned');
   const binding = useQuery({
     queryKey: ['credential-binding', generation, 'oa'] as const,
     queryFn: () => getBinding('oa'),
     enabled: !unconfirmed,
   });
   const navigation = oaWorkbenchNavigation();
-  const now = useMinuteNow();
-  const sync = work.data?.oa_sync;
-  const synced = sync?.last_success_at ?? null;
   const needsBinding = binding.data !== undefined
     && (!binding.data.bound || binding.data.poll_status === 'invalid' || binding.data.poll_status === 'captcha_required');
+  const sync = assigned.data?.oaSync ?? null;
+  const synced = sync?.last_success_at ?? null;
   // 待阅公文消费当前 OA Session，不依赖是否保存密码，因此始终按 desk 接口状态读取。
   const pendingDocs = useDeskOaPendingDocuments(1);
-  const neverSynced = sync !== undefined && synced === null;
-  const syncFailed = sync !== undefined && (sync.status === 'failed' || sync.status === 'unsupported_scope');
+  const neverSynced = sync !== null && synced === null;
+  const syncFailed = sync !== null && (sync.status === 'failed' || sync.status === 'unsupported_scope');
   const readsSyncedAt = pendingDocs.data?.status === 'ok' ? pendingDocs.data.synced_at : null;
   const effectiveSynced = synced ?? readsSyncedAt;
-  const sub = unconfirmed || effectiveSynced === null
+  const effectiveSyncedMs = effectiveSynced === null ? Number.NaN : parseShanghaiTimestampMs(effectiveSynced);
+  const sub = unconfirmed || Number.isNaN(effectiveSyncedMs)
     ? undefined
-    : `${formatClock(Date.parse(effectiveSynced))} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
+    : `${formatShanghaiClock(effectiveSyncedMs)} 同步${syncFailed ? ' · 最近一次没同步成功' : ''}`;
   const readCountText = pendingDocs.data?.status === 'ok' ? String(pendingDocs.data.total) : '–';
-  const todosReady = work.data !== undefined && !neverSynced && !needsBinding;
+  const oaTotalReady = assigned.data !== undefined && !neverSynced && !needsBinding && assigned.data.oaTotal !== null;
+  const oaOverdueCount = assigned.data !== undefined && !neverSynced && !needsBinding
+    ? assigned.data.due.overdue.filter((row) => row.source === 'oa_snapshot').length
+    : null;
+  const oaOverdueTruncated = assigned.data !== undefined && isDeskCoverageIncomplete(assigned.data.coverage);
 
   return (
     <DeskCard
       ask="OA 里有哪些急件待办和未读待阅公文？"
+      deskContext={{ card_id: 'oa' }}
       foot={navigation.kind === 'allowed' ? (
         <a className={styles.more} href={navigation.href} rel="noopener noreferrer" target="_blank">
           打开 OA 办公<Icon name="open" size={15} />
@@ -173,9 +179,7 @@ export function OaCard({ onAsk, size }: CardProps) {
           <div className={styles.kpis}>
             <span>
               <b className="wb-num">
-                {todosReady
-                  ? `${countOaItems(work.data.items)}${work.data.limit_exceeded ? '+' : ''}`
-                  : '–'}
+                {oaTotalReady ? String(assigned.data.oaTotal) : '–'}
               </b>
               待办
             </span>
@@ -184,15 +188,11 @@ export function OaCard({ onAsk, size }: CardProps) {
               待阅
             </span>
             <span
-              data-hot={
-                todosReady
-                && groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length > 0
-                  ? 'true' : 'false'
-              }
+              data-hot={oaOverdueCount !== null && oaOverdueCount > 0 ? 'true' : 'false'}
             >
               <b className="wb-num">
-                {todosReady
-                  ? groupByDue(work.data.items.filter((item) => item.state_authority === 'external_snapshot'), now).overdue.length
+                {oaOverdueCount !== null
+                  ? `${oaOverdueCount}${oaOverdueTruncated ? '+' : ''}`
                   : '–'}
               </b>
               已超期
@@ -230,7 +230,7 @@ export function OaCard({ onAsk, size }: CardProps) {
               />
             ) : (
               <QueryBody
-                query={work}
+                query={assigned}
                 render={(data) => {
                   if (neverSynced) {
                     return (
@@ -242,13 +242,27 @@ export function OaCard({ onAsk, size }: CardProps) {
                       />
                     );
                   }
-                  const recent = recentOaItems(data.items, now, 5);
-                  return recent.length === 0 ? <p className={styles.note}>OA 里现在没有待办。</p> : recent.map((row) => (
-                    <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
-                      <span>{row.title}</span>
-                      <small className="wb-num">{row.when}</small>
-                    </Link>
-                  ));
+                  if (data.oaRecent.length === 0) {
+                    if (data.oaTotal === null) {
+                      return <p className={styles.note}>暂未取得 OA 待办明细。</p>;
+                    }
+                    if (data.oaTotal === 0) {
+                      return <p className={styles.note}>OA 里现在没有待办。</p>;
+                    }
+                    return <p className={styles.note}>当前共有 {data.oaTotal} 件 OA 待办，请前往工作事项查看。</p>;
+                  }
+                  return data.oaRecent.map((row) => {
+                    const receivedMs = parseShanghaiTimestampMs(row.source_received_at);
+                    const when = Number.isNaN(receivedMs)
+                      ? '–'
+                      : formatShanghaiRelativeDay(receivedMs, data.businessDate);
+                    return (
+                      <Link className={styles.listRow} key={row.id} to={workObjectHref(row.id)}>
+                        <span>{row.title}</span>
+                        <small className="wb-num">{when}</small>
+                      </Link>
+                    );
+                  });
                 }}
               />
             )
@@ -283,6 +297,7 @@ export function OaReadCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="我还有哪些待阅公文没看？先看哪几份？"
+      deskContext={{ card_id: 'oa_read', page }}
       foot={(
         <>
           {pageCount > 1 ? (
@@ -408,6 +423,7 @@ export function NoticesCard({ onAsk, size, oldNotifications }: CardProps) {
   return (
     <DeskCard
       ask="最近有哪些系统消息和通知我需要关注？"
+      deskContext={{ card_id: 'notices' }}
       foot={<Link className={styles.more} to="/messages">全部消息<Icon name="right" size={15} /></Link>}
       onAsk={onAsk}
       size={size}
@@ -560,6 +576,7 @@ export function AppsCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="我能用 AI 办哪些软件里的事？"
+      deskContext={{ card_id: 'apps' }}
       foot={<Link className={styles.more} to="/apps">全部软件<Icon name="right" size={15} /></Link>}
       onAsk={onAsk}
       size={size}

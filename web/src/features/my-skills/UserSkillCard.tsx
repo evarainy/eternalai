@@ -7,6 +7,7 @@ import {
   Tag, Typography,
 } from 'antd';
 import { ApiError } from '../../api/mutator';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import type {
   UserSkillChoice, UserSkillForm, UserSkillNeedsInput, UserSkillPayload, UserSkillProposal,
   UserSkillResult, UserSkillRowStatus,
@@ -117,7 +118,7 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
   result: UserSkillResult; sessionId: string | null;
   onExportAccepted?: (jobId: string) => void; onAsk?: (text: string) => void;
 }) {
-  const [exportKey] = useState(() => crypto.randomUUID());
+  const [exportKey] = useState(() => randomUuid());
   const [phase, setPhase] = useState<'idle' | 'busy' | 'done'>('idle');
   const [notice, setNotice] = useState('');
   const statusTag = result.status === 'completed'

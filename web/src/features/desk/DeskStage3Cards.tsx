@@ -422,6 +422,7 @@ export function U8ExecCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="全年预算已执行和待执行各是多少？和序时进度比怎么样？"
+      deskContext={{ card_id: 'u8_exec' }}
       foot={<U8BrowserSsoLink />}
       mono={U8_MONO}
       onAsk={onAsk}
@@ -551,6 +552,7 @@ export function U8TableCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="预算执行情况表里，哪些项目结余最多或执行偏慢？"
+      deskContext={{ card_id: 'u8_table' }}
       foot={<U8BrowserSsoLink />}
       mono={U8_MONO}
       onAsk={onAsk}

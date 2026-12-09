@@ -1,0 +1,1057 @@
+"""Published desk read declarations and the source result contract for Chat."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol, Self, get_args
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.ports.auth import (
+    AuthenticatedSessionContext,
+    SessionRevocationStoreError,
+    SessionRevocationStorePort,
+    authenticated_session,
+)
+from app.ports.capability_registry import CapabilitySpec, CapabilityTargetSystem
+from app.ports.desk import ZhywMetricKey
+from app.ports.desk_memos import DeskMemoItem
+from app.ports.response_envelope import ResponseEnvelope, UIComponent
+from app.ports.response_projection_contract import canonical_schema_digest
+
+U8_BUDGET_VIEW_FIELDS = {
+    "summary": "summary",
+    "months": "months",
+    "rows": "items",
+    "total": "total_row",
+}
+BudgetOverrunScope = Literal["visible_account_set", "page"]
+
+SourceRetention = Literal["normal", "temporary"]
+
+
+def gate_name_key(value: str) -> str:
+    return "".join(value.casefold().split())
+
+
+_IM_CONTENT_REQUEST = re.compile(
+    r"(?:群|频道|私聊|Zulip|E[- ]?Mobile).{0,36}(?:消息|会话历史|聊天记录)",
+    re.IGNORECASE,
+)
+def asks_private_messages(message: str) -> bool:
+    return _IM_CONTENT_REQUEST.search(message) is not None
+
+
+SourceBranchStatus = Literal[
+    "completed", "stale", "blocked", "failed", "timeout", "cancelled", "not_run"
+]
+ProgressStage = Literal["accepted", "discovering", "reading", "settled", "finished", "cancelled"]
+ProgressControlState = Literal["running", "finished", "cancelled", "missing", "unavailable"]
+
+
+class ChatTurnProgressPort(Protocol):
+    async def start(self) -> None: ...
+
+    async def seal(self) -> bool: ...
+
+    async def emit(
+        self,
+        stage: ProgressStage,
+        *,
+        branch_id: str | None = None,
+        source: str | None = None,
+        status: str | None = None,
+    ) -> None: ...
+
+
+class ChatReadCancelled(RuntimeError):
+    """The owner cancelled the ordinary read turn."""
+
+
+class ChatReadRequestConflict(RuntimeError):
+    """The progress ID already belongs to an accepted request."""
+
+
+class ChatRequestProgressPort(ChatTurnProgressPort, Protocol):
+    @property
+    def started(self) -> bool: ...
+
+    async def finish(self) -> ProgressControlState: ...
+
+    async def cancel(self) -> ProgressControlState: ...
+
+    async def wait_cancelled(self) -> None: ...
+
+    def events(self, request: ChatReadRequest, cursor: int) -> AsyncIterator[str]: ...
+
+
+class ChatProgressStorePort(Protocol):
+    def session(
+        self,
+        login: AuthenticatedSessionContext,
+        bound_session: str,
+        client_request_id: str,
+    ) -> ChatRequestProgressPort: ...
+
+
+class SourceContinuation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    capability_id: str
+    version: str
+    arguments: dict[str, Any] = Field(repr=False)
+    binding_version: str | None = Field(default=None, repr=False)
+    fingerprint: str | None = Field(default=None, repr=False)
+    budget_overrun: BudgetOverrunScope | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    request_id: str | None = Field(default=None, repr=False)
+    branch_id: str | None = None
+    action_kind: Literal["next_page", "u8_verify"] | None = None
+
+
+class SourceContinuationUnavailable(RuntimeError):
+    """The short-lived source index or binding service is temporarily unavailable."""
+
+
+class SourceContinuationStale(RuntimeError):
+    """The issued reference is no longer available for this source and login."""
+
+
+class SourceActionUnavailable(RuntimeError):
+    """The current runtime could not prepare an otherwise valid source action."""
+
+
+class SourceContinuationPort(Protocol):
+    async def binding_version(
+        self, login: AuthenticatedSessionContext, capability_id: str
+    ) -> str | None: ...
+
+    async def issue(
+        self,
+        login: AuthenticatedSessionContext,
+        session_id: str,
+        continuation: SourceContinuation,
+        binding_version: str,
+    ) -> str | None: ...
+
+    async def resolve(
+        self,
+        login: AuthenticatedSessionContext,
+        session_id: str,
+        reference: str,
+    ) -> SourceContinuation | None: ...
+
+    async def peek(
+        self,
+        login: AuthenticatedSessionContext,
+        session_id: str,
+        reference: str,
+    ) -> SourceContinuation | None: ...
+
+    async def publish(
+        self, login: AuthenticatedSessionContext, session_id: str, references: tuple[str, ...],
+        *, settled_sources: tuple[str, ...] = (), started_at: float | None = None,
+    ) -> bool: ...
+
+    async def available_pages(
+        self, login: AuthenticatedSessionContext, session_id: str,
+    ) -> tuple[str, ...]: ...
+
+
+DeskCardId = Literal[
+    "todo",
+    "types",
+    "tasks",
+    "week",
+    "oa",
+    "done",
+    "oa_read",
+    "notices",
+    "apps",
+    "zhyw_custody",
+    "zhyw_release",
+    "zhyw_key",
+    "zhyw_todo",
+    "zhyw_search",
+    "u8_exec",
+    "u8_table",
+    "memo",
+    "mj_stats",
+    "mj_in",
+    "mj_search",
+]
+DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
+    "todo": ("work.list_assigned", "oa.list_pending_workflows"),
+    "types": ("work.list_assigned", "oa.list_pending_workflows"),
+    "tasks": ("work.list_sent",),
+    "week": ("work.list_assigned", "work.list_series", "oa.list_pending_workflows"),
+    "oa": ("oa.list_pending_workflows", "oa.list_pending_documents"),
+    "done": ("work.list_completed",),
+    "oa_read": ("oa.list_pending_documents",),
+    "notices": ("oa.list_system_messages", "emobile.latest_notifications"),
+    "apps": ("desk.list_applications",),
+    "zhyw_custody": ("zhyw.get_summary", "zhyw.drilldown"),
+    "zhyw_release": ("zhyw.get_summary", "zhyw.drilldown"),
+    "zhyw_key": ("zhyw.get_summary", "zhyw.drilldown"),
+    "zhyw_todo": ("zhyw.list_todos",),
+    "zhyw_search": ("zhyw.search_inmates",),
+    "u8_exec": ("u8.get_budget",),
+    "u8_table": ("u8.get_budget",),
+    "memo": ("desk.list_memos",),
+    "mj_stats": ("menjin.get_stats", "menjin.list_gates"),
+    "mj_in": ("menjin.get_in_prison", "menjin.list_gates"),
+    "mj_search": ("menjin.search_access", "menjin.list_gates"),
+}
+_CARD_ZHYW_METRICS: dict[DeskCardId, frozenset[str]] = {
+    "zhyw_custody": frozenset({
+        "zy", "zc", "jyrs", "jrsy", "bzy", "zy_jwjz", "zy_jwzy", "zy_ljtq", "zy_txljtq",
+        "bzy_zyjwzx", "bzy_jhzs", "bzy_tt",
+    }),
+    "zhyw_release": frozenset({
+        "sf_0", "sf_7", "sf_30", "sf_60", "sf_90", "sf_180", "sf_bysf", "sf_bywsf", "sf_xy",
+    }),
+    "zhyw_key": frozenset({
+        "sfsd", "slzf", "se", "shei", "sfsq", "xjf", "gj", "sh", "wq", "zc_nan_wcn", "zc_nv_wcn",
+    }),
+}
+
+
+class DeskChatContext(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1]
+    card_id: DeskCardId
+    memo_id: UUID | None = None
+    metric: ZhywMetricKey | None = None
+    gate_id: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$"
+    )
+    period: Literal["today", "7d", "month"] | None = None
+    page: int | None = Field(default=None, ge=1, le=1000, strict=True)
+
+    @model_validator(mode="after")
+    def validate_card_controls(self) -> Self:
+        if self.memo_id is not None and self.card_id != "memo":
+            raise ValueError("memo_id is only available on the memo card")
+        if self.metric is not None and self.metric not in _CARD_ZHYW_METRICS.get(self.card_id, ()):
+            raise ValueError("metric is not a control on this card")
+        if self.gate_id is not None and self.card_id not in {"mj_stats", "mj_in", "mj_search"}:
+            raise ValueError("gate is not a control on this card")
+        if self.period is not None and (
+            self.card_id not in {"mj_stats", "mj_search"}
+            or self.card_id == "mj_stats"
+            and self.period == "7d"
+        ):
+            raise ValueError("period is not a control on this card")
+        if self.page is not None and self.card_id not in {
+            "oa_read",
+            "zhyw_custody",
+            "zhyw_release",
+            "zhyw_key",
+            "zhyw_todo",
+            "zhyw_search",
+            "u8_table",
+            "mj_search",
+        }:
+            raise ValueError("page is not a control on this card")
+        return self
+
+
+@dataclass(slots=True)
+class ChatReadRequest:
+    """Scope and reuse owned by one verified ordinary Chat request."""
+
+    login: AuthenticatedSessionContext = field(repr=False)
+    session_id: str
+    revocations: SessionRevocationStorePort
+    card_context: DeskChatContext | None = None
+    progress: ChatTurnProgressPort | None = None
+    card_capabilities: frozenset[str] = frozenset()
+    continuations: SourceContinuationPort | None = None
+    continuation: SourceContinuation | None = None
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    snapshots: dict[str, asyncio.Task[Any]] = field(default_factory=dict, repr=False)
+    temporary: bool = False
+    discovering: bool = False
+    invalidated: bool = False
+    selected_memo: DeskMemoItem | None = field(default=None, repr=False)
+    receipt_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
+    continuation_reference: str | None = field(default=None, repr=False)
+    consumed_continuation_reference: str | None = field(default=None, repr=False)
+    original_message: str = field(default="", repr=False)
+    pending_skill_records: list[Callable[[], Awaitable[None]]] = field(
+        default_factory=list, repr=False,
+    )
+
+    async def issue_continuation(
+        self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,
+        action: Literal["next_page", "u8_verify"],
+    ) -> str | None:
+        if self.continuations is None or branch_id is None:
+            return None
+        return await self.continuations.issue(
+            self.login, self.session_id,
+            continuation.model_copy(update={
+                "request_id": self.receipt_id, "branch_id": branch_id, "action_kind": action,
+            }),
+            binding_version,
+        )
+
+    async def active(self) -> bool:
+        if (
+            self.invalidated
+            or authenticated_session.get() != self.login
+            or self.login.expires_at <= datetime.now(UTC)
+        ):
+            self.invalidated = True
+            return False
+        try:
+            if await self.revocations.is_revoked(self.login.fingerprint):
+                self.invalidated = True
+        except SessionRevocationStoreError:
+            self.invalidated = True
+        return not self.invalidated
+
+    async def emit(
+        self,
+        stage: ProgressStage,
+        *,
+        branch_id: str | None = None,
+        source: str | None = None,
+        status: str | None = None,
+    ) -> None:
+        if self.progress is not None:
+            await self.progress.emit(stage, branch_id=branch_id, source=source, status=status)
+
+
+chat_read_request: ContextVar[ChatReadRequest | None] = ContextVar(
+    "chat_read_request", default=None
+)
+
+MENJIN_FLOW_CATEGORIES = ("人员", "车辆", "物品")
+SOURCE_OBSERVED_TIME_LABEL = "数据时点"
+SOURCE_READ_TIME_LABEL = "读取时间"
+
+ZHYW_METRIC_LABELS: dict[ZhywMetricKey, str] = {
+    "zc": "在册",
+    "zc_nan": "在册男犯",
+    "zc_nan_wcn": "在册男未成年",
+    "zc_nv": "在册女犯",
+    "zc_nv_wcn": "在册女未成年",
+    "sh": "死缓",
+    "wq": "无期",
+    "slzf": "三类罪犯",
+    "sfsd": "涉毒犯",
+    "sfsq": "涉枪犯",
+    "shei": "涉黑犯",
+    "se": "涉恶犯",
+    "xjf": "邪教犯",
+    "gj": "外籍犯",
+    "zy": "在押",
+    "zy_gy": "关押",
+    "zy_jwjz": "监外就诊",
+    "zy_jwzy": "监外住院",
+    "zy_ljtq": "离监探亲",
+    "zy_txljtq": "特许离监探亲",
+    "bzy": "不在押",
+    "bzy_zyjwzx": "暂予监外执行",
+    "bzy_jhzs": "解回再审",
+    "bzy_tt": "脱逃",
+    "jrsy": "今日收押",
+    "jrsy_xsy": "今日新收押",
+    "jrsy_ysdr": "今日余刑调入",
+    "sf_180": "180天内预计释放",
+    "sf_90": "90天内预计释放",
+    "sf_60": "60天内预计释放",
+    "sf_30": "30天内预计释放",
+    "sf_7": "7天内预计释放",
+    "sf_0": "今日预计释放",
+    "sf_bysf": "本月已释",
+    "sf_bywsf": "本月待释",
+    "sf_xy": "下月预计释放",
+    "jyrs": "寄押",
+}
+
+
+class SourceCoverage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    page: int | None = None
+    page_size: int | None = None
+    total: int | None = None
+    raw_count: int | None = None
+    distinct_count: int | None = None
+    returned_count: int | None = None
+    has_more: bool | None = None
+    has_more_basis: str | None = None
+    truncated: bool = False
+
+
+class SourceAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[
+        "u8_verify",
+        "bind_oa",
+        "bind_zhyw",
+        "bind_u8",
+        "connect_emobile",
+        "clarify_scope",
+        "next_page",
+        "open_source",
+    ]
+    label: str
+    reference: str | None = None
+    destination: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    resource_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class SourceReadView(BaseModel):
+    """Allowlisted fields from one current projection. Never the upstream payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    data: dict[str, Any] | None = None
+    scope: dict[str, Any] = Field(default_factory=dict)
+    observed_at: str | None = None
+    read_at: str | None = None
+    coverage: SourceCoverage | None = None
+    actions: list[SourceAction] = Field(default_factory=list)
+    stale: bool = False
+    error_code: str | None = None
+
+
+class SourceBranch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    target: str
+    source: str
+    capability_id: str | None
+    capability_version: str | None
+    status: SourceBranchStatus
+    error_code: str | None = None
+    summary: str
+    scope: dict[str, Any] = Field(default_factory=dict)
+    observed_at: str | None = None
+    read_at: str | None = None
+    data: dict[str, Any] | None = None
+    coverage: SourceCoverage | None = None
+    actions: list[SourceAction] = Field(default_factory=list)
+    retention: SourceRetention = "normal"
+
+
+class SourceClarification(BaseModel):
+    """One current-login question, optionally attached to an original target."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    question: str = Field(min_length=1, max_length=200)
+    branch_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class MultiSourceResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["multi_source_result"] = "multi_source_result"
+    version: Literal[1] = 1
+    completion: Literal["complete", "partial", "none"]
+    branches: list[SourceBranch]
+    retention: SourceRetention
+    clarification: SourceClarification | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    confirmation_data: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+def source_branch_text(branch: SourceBranch) -> str:
+    line = f"{branch.target}：{branch.summary}"
+    timestamp = branch.observed_at or branch.read_at
+    if timestamp is not None:
+        label = (
+            SOURCE_OBSERVED_TIME_LABEL if branch.observed_at is not None else SOURCE_READ_TIME_LABEL
+        )
+        return f"{line}（{label} {timestamp}）"
+    return line
+
+
+def source_display_data(value: Any) -> Any:
+    """Keep display facts for model and history without live navigation handles."""
+    if isinstance(value, dict):
+        return {
+            key: source_display_data(item) for key, item in value.items()
+            if key not in {"notification_link", "download_url", "source_page_reference"}
+        }
+    if isinstance(value, list):
+        return [source_display_data(item) for item in value]
+    return value
+
+
+def history_projection(
+    message: str,
+    result: ResponseEnvelope,
+    *,
+    temporary: bool,
+) -> tuple[str, ResponseEnvelope]:
+    summary = "本轮含仅临时展示的来源，受限内容未保存。"
+    if not result.data or result.data.get("kind") != "multi_source_result":
+        if not temporary:
+            return message, result
+        data = None
+    else:
+        projected = MultiSourceResult.model_validate(result.data)
+        temporary = (
+            temporary or projected.retention == "temporary" or projected.clarification is not None
+        )
+        branches = [
+            branch.model_copy(update={
+                "data": source_display_data(branch.data),
+                "actions": [
+                    action.model_copy(update={"reference": None, "resource_id": None})
+                    if action.destination in {
+                        "emobile_attachment", "zulip_attachment", "file_download",
+                    }
+                    else action.model_copy(update={"reference": None})
+                    for action in branch.actions
+                ] if not temporary else [],
+            })
+            for branch in projected.branches
+            if not temporary or branch.retention == "normal"
+        ]
+        if not temporary:
+            return message, result.model_copy(update={
+                "data": projected.model_copy(update={"branches": branches}).model_dump(mode="json"),
+            })
+        if branches:
+            summary = "\n".join([summary, *(source_branch_text(branch) for branch in branches)])
+        data = projected.model_copy(
+            update={
+                "branches": branches,
+                "completion": "partial" if branches else "none",
+                "confirmation_data": None,
+                "clarification": None,
+            }
+        ).model_dump(mode="json")
+    return "受限来源查询", result.model_copy(
+        update={
+            "message": summary,
+            "fallback_text": summary,
+            "data": data,
+            "trace_summary": None,
+            "ui": UIComponent(component_type="none"),
+        }
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SourceReadDefinition:
+    spec: CapabilitySpec
+    source: str
+    retention: SourceRetention = "normal"
+
+
+_PAGE = {"type": "integer", "minimum": 1, "maximum": 1000}
+_PAGE_SIZE = {"type": "integer", "minimum": 1, "maximum": 50}
+_PAGE_ARGUMENTS = {"page": _PAGE, "page_size": _PAGE_SIZE}
+_GATE_ARGUMENTS = {
+    "gate_id": {"type": "string", "minLength": 1, "maxLength": 64},
+    "gate_name": {"type": "string", "minLength": 1, "maxLength": 64},
+    "all_gates": {"type": "boolean", "description": "明确要求全部门岗时传 true"},
+}
+_METRIC_ARGUMENT = {"type": "string", "enum": list(get_args(ZhywMetricKey))}
+_NAME_ARGUMENT = {"type": "string", "minLength": 1, "maxLength": 80, "pattern": r"\S"}
+
+
+def _read(
+    capability_id: str,
+    name: str,
+    description: str,
+    *,
+    source: str,
+    target: CapabilityTargetSystem | None,
+    properties: dict[str, Any] | None = None,
+    required: tuple[str, ...] = (),
+    retention: SourceRetention = "normal",
+) -> SourceReadDefinition:
+    inputs = {
+        "type": "object",
+        "properties": properties or {},
+        "required": list(required),
+        "additionalProperties": False,
+    }
+    outputs = SourceReadView.model_json_schema()
+    return SourceReadDefinition(
+        CapabilitySpec(
+            capability_id=capability_id,
+            name=name,
+            type="query",
+            intent_tags=[capability_id],
+            input_schema=inputs,
+            output_schema=outputs,
+            input_schema_digest=canonical_schema_digest(inputs),
+            output_schema_digest=canonical_schema_digest(outputs),
+            risk_level="low",
+            owner="eternalai-platform",
+            version="1.0.0",
+            status="active",
+            short_description=description,
+            target_system=target,
+            execution_identity="system_scope" if target == "menjin" else "user_delegated",
+            binding_required=target in {"oa", "zhyw", "u8"} or source == "emobile",
+        ),
+        source,
+        retention,
+    )
+
+
+_ID = {"type": "string", "minLength": 1, "maxLength": 96, "pattern": "^[A-Za-z0-9_-]+$"}
+_UUID = {
+    "type": "string",
+    "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
+}
+_HISTORY_ID = {
+    "type": "string", "minLength": 1, "maxLength": 256,
+    "pattern": rf"^(?:sid_v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|{_UUID['pattern'][1:-1]})$",
+}
+_TEXT = {"type": "string", "minLength": 1, "maxLength": 300, "pattern": r"\S"}
+_CURSOR = {"type": "string", "minLength": 1, "maxLength": 2048}
+_LIMIT = {"type": "integer", "minimum": 1, "maximum": 30}
+_ACTION_DESTINATIONS = {
+    "assign_work", "change_work_status", "edit_work_remark", "manage_work_attachment",
+    "manage_work_series", "create_memo", "edit_memo", "complete_memo", "remove_memo",
+    "prepare_delivery", "confirm_delivery", "verify_delivery", "publish_artifact",
+    "manage_memory", "manage_history", "manage_preferences", "manage_skill",
+    "manage_assistant", "send_message",
+}
+
+
+def _platform_read(
+    capability_id: str,
+    label: str,
+    description: str,
+    properties: dict[str, Any] | None = None,
+    *,
+    required: tuple[str, ...] = (),
+    retention: SourceRetention = "normal",
+) -> SourceReadDefinition:
+    return _read(
+        capability_id, label, description, target=None,
+        source=capability_id.split(".", 1)[0], properties=properties,
+        required=required, retention=retention,
+    )
+
+
+PLATFORM_READS = (
+    _platform_read(
+        "work.item_detail", "工作事项详情", "查看本人有权事项、期限和当前可用办理动作。",
+        {"work_object_id": _ID, "query": _TEXT},
+    ),
+    _platform_read(
+        "work.item_history", "事项流转和备注", "读取指定事项的事件、当前备注与备注历史。",
+        {"work_object_id": _ID, "query": _TEXT, "limit": _LIMIT, "cursor": _CURSOR,
+         "after_version": {"type": "integer", "minimum": 0},
+         "view": {"type": "string", "enum": ["events", "remark", "remark_history"]}},
+    ),
+    _platform_read(
+        "work.item_attachments", "事项附件", "查看指定获准事项的附件元数据和下载入口。",
+        {"work_object_id": _ID, "query": _TEXT},
+    ),
+    _platform_read(
+        "work.series_history", "周期事项历史", "查询本人周期安排的变更和已发生事项。",
+        {"series_id": _UUID, "limit": _LIMIT, "cursor": _CURSOR,
+         "view": {"type": "string", "enum": ["history", "occurrences"]}},
+        required=("series_id",),
+    ),
+    _platform_read(
+        "directory.dispatch_candidates", "任务交办候选", "按本人交办权限查询可选部门、监区和人员。",
+        {"kind": {"type": "string", "enum": ["department", "person", "prison_area"]},
+         "query": _TEXT, "department_id": _ID, "cursor": _CURSOR, "limit": _LIMIT},
+        required=("kind",),
+    ),
+    _platform_read(
+        "directory.snapshot_status", "组织目录快照", "已配置租户的目录版本、取数时间和新鲜度。",
+    ),
+    _platform_read(
+        "directory.dispatch_leaders", "交办领导名册", "按现有管理权限查询交办领导名单。",
+    ),
+    _platform_read(
+        "identity.self_profile", "本人组织和资料", "本人单位、科室、OA资料状态和头像可用性。",
+    ),
+    _platform_read(
+        "identity.bindings", "本人连接绑定状态", "查看本人账号及浏览器绑定状态。",
+        {"target": {"type": "string", "enum": ["oa", "u8", "zhyw", "browser"]}},
+    ),
+    _platform_read(
+        "delivery.records", "IM 送核记录", "查看本人发起或收到的送核及核实结果。",
+        {"delivery_id": _UUID, "limit": _LIMIT},
+    ),
+    _platform_read(
+        "delivery.recipients", "送核候选接收人", "查看原送核服务当前允许的接收人。",
+    ),
+    _platform_read(
+        "browser_runs.current", "浏览器任务状态", "读取本人当前对话的指定浏览器任务和值守状态。",
+        {"task_id": _ID, "run_id": _ID}, required=("task_id", "run_id"),
+    ),
+    _platform_read(
+        "browser_runs.artifacts", "浏览器任务产物", "查看指定本人浏览器运行的获准产物。",
+        {"task_id": _ID, "run_id": _ID}, required=("task_id", "run_id"),
+    ),
+    _platform_read(
+        "files.chat_artifacts", "当前对话文件", "查看已选或有引用的本会话文件，继续访问原件。",
+        {"artifact_id": _UUID},
+    ),
+    _platform_read(
+        "files.sheet_intake", "对话表格结构", "查看当前附件的表名、尺寸及允许的首行列名。",
+        {"artifact_id": _UUID},
+    ),
+    _platform_read(
+        "files.jobs_status", "我的后台任务", "本人后台任务及已生成报表的状态、行数和下载入口。",
+        {"job_id": _UUID, "limit": _LIMIT, "reports_only": {"type": "boolean"}},
+    ),
+    _platform_read(
+        "history.conversations", "本人对话历史", "查看本人的历史会话或已保存的指定会话内容。",
+        {
+            "conversation_id": _HISTORY_ID,
+            "limit": _LIMIT,
+            "cursor": {"type": "string", "minLength": 1, "maxLength": 128},
+        },
+    ),
+    _platform_read(
+        "history.memories", "本人记忆", "按类别查看本人的已保存记忆。",
+        {"category": _TEXT, "limit": _LIMIT},
+    ),
+    _platform_read(
+        "history.preferences", "本人工作台偏好", "读取本人的工作台布局和外观设置。",
+    ),
+    _platform_read(
+        "knowledge.fixed_documents", "固定文档查阅", "按有权资料回答指定制度问题并给出核验出处。",
+        {"question": _TEXT}, required=("question",),
+    ),
+    _platform_read(
+        "knowledge.basic_terms", "基础业务术语", "查业务术语、适用限制或规范名称。",
+        {"question": _TEXT}, required=("question",),
+    ),
+    _platform_read(
+        "knowledge.assistant_material", "已授权个人助手资料", "按当前读者有效授权查看发布资料。",
+        {"agent_id": _UUID, "question": _TEXT}, retention="temporary",
+    ),
+    _platform_read(
+        "history.my_skills", "我的已保存功能", "查看本人已发布功能、版本及启用状态。",
+    ),
+    _platform_read(
+        "platform.action_entry", "在原页面办理", "定位已有安全操作入口，仍由原表单和确认规则办理。",
+        {"operation": {"type": "string", "enum": sorted(_ACTION_DESTINATIONS)},
+         "resource_id": _ID},
+        required=("operation",),
+    ),
+)
+
+
+_ZULIP_SCOPE = {
+    "channel_id": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    "topic": _TEXT,
+    "peer_ids": {
+        "type": "array", "minItems": 1, "maxItems": 20,
+        "items": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    },
+}
+_IM_CURSOR = {"type": "string", "pattern": r"^[0-9]{1,20}$"}
+_EMOBILE_TARGET = {
+    "target_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "is_group": {"type": "boolean"},
+    "cursor": _IM_CURSOR,
+}
+
+INTEGRATION_READS = (
+    _platform_read(
+        "zulip.conversations", "Zulip 本人会话和话题",
+        "列出本人近期可见会话，或列出指定频道当前话题。",
+        {"channel_id": _ZULIP_SCOPE["channel_id"], "limit": _LIMIT, "cursor": _IM_CURSOR},
+    ),
+    _platform_read(
+        "zulip.history", "Zulip 会话历史与搜索",
+        "在本人可见的指定频道话题或私聊参与者范围内读取或搜索消息。选一种范围。",
+        {
+            **_ZULIP_SCOPE, "target_name": _TEXT, "query": _TEXT,
+            "cursor": _IM_CURSOR, "limit": _LIMIT,
+        },
+        retention="temporary",
+    ),
+    _platform_read(
+        "zulip.attachments", "Zulip 会话附件",
+        "查找指定频道话题或私聊本人可见的附件，打开前由原文件服务再次验证。",
+        {
+            **_ZULIP_SCOPE, "query": _TEXT, "limit": _LIMIT,
+            "cursor": {"type": "string", "pattern": r"^[0-9]{1,20}(?::[0-9]{1,20}:[0-9]{1,7})?$"},
+        },
+    ),
+    _platform_read(
+        "emobile.conversations", "E-Mobile 本人会话", "读取已连接的本人可见会话。",
+        {"cursor": _IM_CURSOR},
+    ),
+    _platform_read(
+        "emobile.contacts", "E-Mobile 联系人与群", "按名称搜索本人可见的联系人及群。",
+        {"query": _TEXT}, required=("query",),
+    ),
+    _platform_read(
+        "emobile.history", "E-Mobile 会话历史和页内搜索",
+        "对已可见的指定会话读取一页，按需匹配页内正文。",
+        {**_EMOBILE_TARGET, "target_name": _TEXT, "query": _TEXT}, retention="temporary",
+    ),
+    _platform_read(
+        "emobile.notification_history", "E-Mobile 通知历史与卡片",
+        "读取已可见的指定应用通知及原通知卡片。可按消息编号查看当前页内详情。",
+        {
+            "target_id": _EMOBILE_TARGET["target_id"], "target_name": _TEXT,
+            "cursor": _IM_CURSOR, "message_id": _ID,
+        },
+    ),
+    _platform_read(
+        "emobile.attachments", "E-Mobile 会话附件",
+        "在已可见的指定会话读取一页附件资料，由原文件服务验证后打开。",
+        _EMOBILE_TARGET, required=("target_id", "is_group"),
+    ),
+    _platform_read(
+        "mcp_status.connections", "业务 MCP 本人连接",
+        "查看本人连接状态和本环境实际装配的服务。",
+    ),
+    _platform_read(
+        "mcp_status.operations", "业务 MCP 本人操作记录",
+        "读取本人已授权的受控操作状态，或查看一个操作的原办理入口。",
+        {"operation_id": _ID},
+    ),
+)
+
+LOCAL_READS = {
+    item.spec.capability_id: item
+    for item in (
+        _read(
+            "oa.list_pending_documents",
+            "OA 待阅公文",
+            "本人待阅公文总数、当前页与拟稿信息。",
+            source="oa",
+            target="oa",
+            properties={"page": _PAGE},
+        ),
+        _read(
+            "zhyw.get_summary",
+            "综合业务押犯态势",
+            "在押、在册、寄押、重点类别和释放预警人数。",
+            source="zhyw",
+            target="zhyw",
+            properties={"metric_key": _METRIC_ARGUMENT},
+        ),
+        _read(
+            "zhyw.list_todos",
+            "综合业务待办",
+            "本人综合业务待办流程、总数及分页。",
+            source="zhyw",
+            target="zhyw",
+            properties=_PAGE_ARGUMENTS,
+        ),
+        _read(
+            "zhyw.search_inmates",
+            "综合业务人员查询",
+            "按姓名或业务编号查询本人范围内的人员。",
+            source="zhyw",
+            target="zhyw",
+            properties={"query": _NAME_ARGUMENT, "page": _PAGE},
+            required=("query",),
+            retention="temporary",
+        ),
+        _read(
+            "zhyw.drilldown",
+            "综合业务指标下钻",
+            "展开在押、寄押、分类或释放指标的人员名单。",
+            source="zhyw",
+            target="zhyw",
+            properties={**_PAGE_ARGUMENTS, "metric_key": _METRIC_ARGUMENT},
+            required=("metric_key",),
+            retention="temporary",
+        ),
+        _read(
+            "menjin.list_gates",
+            "智能门禁门岗",
+            "读取当前试点可见的门岗名称和分组。",
+            source="menjin",
+            target="menjin",
+        ),
+        _read(
+            "menjin.get_stats",
+            "智能门禁期间进出统计",
+            f"今天或本月的{'、'.join(MENJIN_FLOW_CATEGORIES[:-1])}和"
+            f"{MENJIN_FLOW_CATEGORIES[-1]}进出人次。",
+            source="menjin",
+            target="menjin",
+            properties={
+                **_GATE_ARGUMENTS,
+                "period": {"type": "string", "enum": ["today", "month"]},
+            },
+        ),
+        _read(
+            "menjin.get_in_prison",
+            "智能门禁当前在内",
+            "门岗当前在内的外来人员、内部人员和车辆。",
+            source="menjin",
+            target="menjin",
+            properties=_GATE_ARGUMENTS,
+        ),
+        _read(
+            "menjin.search_access",
+            "智能门禁人员进出记录",
+            "按姓名和门岗查今日、近七天或本月进出记录。",
+            source="menjin",
+            target="menjin",
+            properties={
+                **_GATE_ARGUMENTS,
+                **_PAGE_ARGUMENTS,
+                "name": _NAME_ARGUMENT,
+                "range": {"type": "string", "enum": ["today", "7d", "month"]},
+            },
+            required=("name",),
+            retention="temporary",
+        ),
+        _read(
+            "u8.get_budget",
+            "U8 预算执行",
+            "本账套预算总览、月度走势、指标排名和表合计。",
+            source="u8",
+            target="u8",
+            properties={
+                **_PAGE_ARGUMENTS,
+                "view": {"type": "string", "enum": ["summary", "months", "rows", "total", "all"]},
+                "order_by": {
+                    "type": "string",
+                    "enum": ["budget_amount", "exec_amount", "remaining_amount", "exec_rate"],
+                },
+                "descending": {"type": "boolean"},
+                "fiscal_year": {"type": "string", "pattern": "^[0-9]{4}$"},
+            },
+        ),
+        _read(
+            "desk.list_memos",
+            "我的备忘录",
+            "按完成状态和标签查看本人的案头备忘。",
+            source="desk",
+            target=None,
+            properties={"done": {"type": "boolean"}, "tag": {"type": "string", "maxLength": 20}},
+        ),
+        _read(
+            "desk.list_applications",
+            "常用应用与绑定状态",
+            "查看系统入口是否可用及本人绑定状态。",
+            source="desk",
+            target=None,
+        ),
+        _read(
+            "work.list_assigned",
+            "工作台到期与待办分类",
+            "今日、超期、明天、未来七天及办理方式统计。",
+            source="work",
+            target=None,
+        ),
+        _read(
+            "work.list_sent",
+            "我交办的事项",
+            "查看本人交办未办结事项、承办进度及截止时间。",
+            source="work",
+            target=None,
+        ),
+        _read(
+            "work.list_completed",
+            "工作台近三十天办结",
+            "显示已办结的内部事项及按期办结分母。",
+            source="work",
+            target=None,
+        ),
+        _read(
+            "work.list_series",
+            "周期事项",
+            "查看本人可见的周期计划与下次到期时间。",
+            source="work",
+            target=None,
+            properties={"cursor": _CURSOR},
+        ),
+        _read(
+            "emobile.latest_notifications",
+            "E-Mobile 最新通知",
+            "读取旧版 IM 应用通知的最新摘要。",
+            source="emobile",
+            target=None,
+            properties={"cursor": _IM_CURSOR},
+        ),
+        *PLATFORM_READS,
+        *INTEGRATION_READS,
+    )
+}
+
+COMPOSITE_READ_SOURCES = {
+    "oa.list_pending_workflows": "oa",
+    "oa.list_system_messages": "oa",
+    **{key: definition.source for key, definition in LOCAL_READS.items()},
+}
+
+
+def expected_desk_chat_capabilities() -> tuple[CapabilitySpec, ...]:
+    return tuple(read.spec.model_copy(deep=True) for read in LOCAL_READS.values())
+
+
+def source_retention(capability_id: str) -> SourceRetention:
+    declaration = LOCAL_READS.get(capability_id)
+    if declaration is not None:
+        return declaration.retention
+    if (
+        capability_id.startswith("business.")
+        and not capability_id.endswith(".business_context_get")
+    ):
+        return "temporary"
+    return "normal"
+
+
+def mcp_paging_service(capability_id: str) -> str | None:
+    sections = capability_id.split(".")
+    if len(sections) == 3 and sections[0] == "business" and sections[2] in {
+        "person_find", "talk_tasks_list",
+    }:
+        return sections[1]
+    return None
+
+
+def continuation_source(capability_id: str) -> str | None:
+    if definition := LOCAL_READS.get(capability_id):
+        return definition.source
+    if service := mcp_paging_service(capability_id):
+        return f"business_platform:{service}"
+    return None
+
+
+def mcp_page_coverage(data: dict[str, Any]) -> SourceCoverage | None:
+    def count(value: Any) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    page, size, total = (
+        count(data.get("page")), count(data.get("pageSize")), count(data.get("total")),
+    )
+    rows = data.get("items", data.get("tasks"))
+    returned = len(rows) if isinstance(rows, list) else None
+    more = data.get("hasMore")
+    basis = "source_has_more" if isinstance(more, bool) else None
+    if basis is None and total is not None and page and size:
+        more, basis = page * size < total, "source_total"
+    if page is None and returned is None and total is None:
+        return None
+    return SourceCoverage(
+        page=page, page_size=size, total=total, returned_count=returned,
+        has_more=more if isinstance(more, bool) else None, has_more_basis=basis,
+    )

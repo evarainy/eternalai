@@ -1,4 +1,5 @@
 import { ApiError, requestWithResponse } from '../../../api/mutator';
+import { IM_CLIENT_PREFIX } from '../../../api/imLinks';
 import type {
   ImIdentity, ZulipDraft, ZulipEmojiRef, ZulipEventsResponse, ZulipMessage, ZulipMessagesQuery, ZulipMessagesResponse,
   ZulipNarrowTerm, ZulipTopic, ZulipUserGroup,
@@ -51,7 +52,7 @@ export interface ImTransport {
   reportPresence(status: 'active' | 'idle'): Promise<void>;
 }
 
-export const IM_CLIENT_PREFIX = '/api/v1/im-client';
+export { IM_CLIENT_PREFIX };
 
 /** 合同 §3.1 冻结的 register 参数。lane 3 只能在集合内删减。 */
 export const REGISTER_FETCH_EVENT_TYPES = [

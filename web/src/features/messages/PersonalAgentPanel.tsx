@@ -241,9 +241,16 @@ function AgentRequests() {
   </section>;
 }
 
-function OwnedAgents() {
+function OwnedAgents({
+  targetAgentId = null,
+  onShowRequests,
+}: {
+  targetAgentId?: string | null;
+  onShowRequests: () => void;
+}) {
   const current = useCurrentIdentity();
   const [agents, setAgents] = useState<PersonalAgent[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const refresh = useCallback(async () => {
@@ -255,21 +262,68 @@ function OwnedAgents() {
     finally { if (current()) setBusy(false); }
   }, [current]);
   useEffect(() => { void refresh(); }, [refresh]);
-  const agent = agents[0];
+
+  const normalizedTarget = targetAgentId?.toLowerCase() ?? null;
+  const targetMissing = normalizedTarget !== null && !busy && error === null
+    && !agents.some((item) => item.agent_id.toLowerCase() === normalizedTarget);
+  const agent = normalizedTarget !== null
+    ? agents.find((item) => item.agent_id.toLowerCase() === normalizedTarget)
+    : (selectedId !== null ? agents.find((item) => item.agent_id === selectedId) : undefined) ?? agents[0];
+
   return <div>
     {error ? <Alert type="warning" showIcon title={error} action={<Button onClick={() => { void refresh(); }}>重新读取</Button>} /> : null}
     {busy ? <p role="status">正在读取我的助手。</p> : null}
-    {!busy && agents.length === 0 && error === null ? <p>你的个人助手尚未开通，请联系维护人员核验并绑定具名助手账号。开通后可在这里发布资料和授权。</p> : null}
+    {targetMissing ? (
+      <Alert
+        type="warning"
+        showIcon
+        title="当前账号没有该个人助手的管理权限，或该助手不存在。"
+        description="如果你仅获授权查阅该助手的已发布资料，请通过对话提问，或在「我的提问」中查看本人提问记录。"
+        action={<Button size="small" onClick={onShowRequests}>查看我的提问</Button>}
+      />
+    ) : null}
+    {!busy && normalizedTarget === null && agents.length === 0 && error === null ? (
+      <p>你的个人助手尚未开通，请联系维护人员核验并绑定具名助手账号。开通后可在这里发布资料和授权。</p>
+    ) : null}
+    {!busy && normalizedTarget === null && agents.length > 1 ? (
+      <div className={styles.form}>
+        <label htmlFor="owned-personal-agent">选择本人可管理的助手</label>
+        <Select
+          id="owned-personal-agent"
+          value={agent?.agent_id}
+          options={agents.map((item) => ({
+            value: item.agent_id,
+            label: `${item.display_name}（${item.status === 'active' ? '已开通' : '已停用'}）`,
+          }))}
+          onChange={setSelectedId}
+        />
+      </div>
+    ) : null}
     {agent ? <AgentMaterials key={agent.agent_id} agent={agent} /> : null}
   </div>;
 }
 
-export function PersonalAgentPanel() {
+export function PersonalAgentPanel({ targetAgentId = null }: { targetAgentId?: string | null } = {}) {
+  const [activeTab, setActiveTab] = useState<'materials' | 'requests'>('materials');
   return <section className={styles.workspace} aria-label="个人助手资料与提问">
     <h2>个人助手</h2>
-    <Tabs destroyOnHidden items={[
-      { key: 'materials', label: '我的助手资料', children: <OwnedAgents /> },
-      { key: 'requests', label: '我的提问', children: <AgentRequests /> },
-    ]} />
+    <Tabs
+      activeKey={activeTab}
+      destroyOnHidden
+      onChange={(key) => setActiveTab(key === 'requests' ? 'requests' : 'materials')}
+      items={[
+        {
+          key: 'materials',
+          label: '我的助手资料',
+          children: (
+            <OwnedAgents
+              targetAgentId={targetAgentId}
+              onShowRequests={() => setActiveTab('requests')}
+            />
+          ),
+        },
+        { key: 'requests', label: '我的提问', children: <AgentRequests /> },
+      ]}
+    />
   </section>;
 }

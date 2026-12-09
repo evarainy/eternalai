@@ -82,6 +82,9 @@ M1_TURN_LIMITS = TurnLimits(
     max_groups_per_reset=3,
     max_tool_tokens=12000,
 )
+COMPOUND_READ_EXTRA_MODELS = 2
+COMPOUND_READ_EXTRA_EXECUTIONS = 6
+COMPOUND_READ_MAX_BATCH = 6
 
 # Decides whether an ERROR tool result is a discovery error (the model may go
 # on) or a business error (tool use stops for the reply). Arguments: tool call
@@ -212,6 +215,8 @@ def create_bounded_agent(
     limits: TurnLimits,
     extra_middlewares: Sequence[MiddlewareBase] = (),
     classify_tool_error: ToolErrorClassifier | None = None,
+    compound_read_active: Callable[[], bool] | None = None,
+    admit_read_response: Callable[[list[ToolCallBlock], frozenset[str]], bool] | None = None,
 ) -> Agent:
     """Create an agent with the fixed retry, compression and iteration bounds.
 
@@ -225,13 +230,18 @@ def create_bounded_agent(
         toolkit=toolkit,
         middlewares=[
             *extra_middlewares,
-            BoundedModelGuard(limits, classify_tool_error=classify_tool_error),
+            BoundedModelGuard(
+                limits, classify_tool_error=classify_tool_error,
+                compound_read_active=compound_read_active, admit_read_response=admit_read_response,
+            ),
         ],
         state=state,
         model_config=ModelConfig(max_retries=0, fallback_model=None),
         context_config=ContextConfig(compression_tool_enabled=False),
         react_config=ReActConfig(
-            max_iters=limits.max_model_calls,
+            max_iters=limits.max_model_calls + (
+                COMPOUND_READ_EXTRA_MODELS if compound_read_active is not None else 0
+            ),
             interruption_message=INTERRUPTION_MESSAGE,
             interruption_raise_cancelled_error=True,
         ),
@@ -384,13 +394,17 @@ def tool_halt_reason(state: AgentState) -> str | None:
     return reason if isinstance(reason, str) else None
 
 
-def reserve_tool_execution(state: AgentState, limits: TurnLimits) -> bool:
+def reserve_tool_execution(
+    state: AgentState, limits: TurnLimits, *, compound_read: bool = False,
+) -> bool:
     """Claim one real tool execution for this reply within the turn limit."""
 
     reply_id = state.reply_id
     record = state.middle_context.get(_EXECUTION_KEY)
     count = record.get(reply_id, 0) if isinstance(record, dict) else 0
-    if count >= limits.max_tool_executions:
+    if count >= limits.max_tool_executions + (
+        COMPOUND_READ_EXTRA_EXECUTIONS if compound_read else 0
+    ):
         return False
     state.middle_context[_EXECUTION_KEY] = {reply_id: count + 1}
     return True
@@ -411,9 +425,13 @@ class BoundedModelGuard(MiddlewareBase):
         limits: TurnLimits,
         *,
         classify_tool_error: ToolErrorClassifier | None = None,
+        compound_read_active: Callable[[], bool] | None = None,
+        admit_read_response: Callable[[list[ToolCallBlock], frozenset[str]], bool] | None = None,
     ) -> None:
         self._limits = limits
         self._classify = classify_tool_error
+        self._compound_read_active = compound_read_active
+        self._admit_read_response = admit_read_response
 
     async def on_reply(
         self,
@@ -465,7 +483,11 @@ class BoundedModelGuard(MiddlewareBase):
         tool_choice: ToolChoice | None = input_kwargs.get("tool_choice")
         started = monotonic()
         limits = self._limits
-        if call_index > limits.max_model_calls:
+        extended = call_index > limits.max_model_calls
+        if extended and (
+            self._compound_read_active is None or not self._compound_read_active()
+            or call_index > limits.max_model_calls + COMPOUND_READ_EXTRA_MODELS
+        ):
             _reject("model_call_budget_exceeded", call_index, started)
         if any(_tool_name(tool) in _FORBIDDEN_TOOL_NAMES for tool in tools):
             _reject("forbidden_request_shape", call_index, started)
@@ -495,8 +517,17 @@ class BoundedModelGuard(MiddlewareBase):
             # wall clock is spent, that is this guard's timeout.
             if monotonic() - started >= limits.model_call_timeout_seconds:
                 _reject("timeout", call_index, started)
-        tool_calls = sum(1 for block in response.content if isinstance(block, ToolCallBlock))
-        if tool_calls > limits.max_tool_calls_per_response:
+        calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
+        exposed = frozenset(name for tool in tools if (name := _tool_name(tool)) is not None)
+        read_response = self._admit_read_response is not None and self._admit_read_response(
+            calls, exposed
+        )
+        if not read_response and (
+            (extended and calls) or (self._admit_read_response is not None and len(calls) > 1)
+        ):
+            _reject("tool_call_budget_exceeded", call_index, started)
+        cap = COMPOUND_READ_MAX_BATCH if read_response else limits.max_tool_calls_per_response
+        if len(calls) > cap:
             _reject("tool_call_budget_exceeded", call_index, started)
         _log_model_call(call_index, started, response)
         return response

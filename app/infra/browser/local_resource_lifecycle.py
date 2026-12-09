@@ -426,7 +426,7 @@ def local_deployment_configuration_digest(
     *, provider_key: str, node_executable: Path, playwright_package: Path,
     browsers_path: Path, assets_root: Path, helper_digest: bytes,
     node_digest: bytes, chromium_digest: bytes, enabled: bool,
-    timeout_seconds: float, immutable_assets: bool,
+    timeout_seconds: float, immutable_assets: bool, chromium_sandbox: bool = True,
 ) -> str:
     """Bind an offline lock to this exact installed runtime configuration."""
     payload = [
@@ -435,6 +435,8 @@ def local_deployment_configuration_digest(
         helper_digest.hex(), node_digest.hex(), chromium_digest.hex(),
         enabled, timeout_seconds, immutable_assets,
     ]
+    if chromium_sandbox is False:
+        payload.append("chromium_sandbox=false")
     return hashlib.sha256(_json(payload)).hexdigest()
 
 
@@ -453,6 +455,7 @@ class LocalChromiumDeployment:
     assets_root: Path | None = None
     offline_manifest: LocalOfflineManifest | None = None
     immutable_assets: bool = False
+    chromium_sandbox: bool = True
 
     def __post_init__(self) -> None:
         if (
@@ -472,6 +475,7 @@ class LocalChromiumDeployment:
             )
             or type(self.enabled) is not bool
             or type(self.immutable_assets) is not bool
+            or type(self.chromium_sandbox) is not bool
             or ((self.assets_root is None) != (self.offline_manifest is None))
             or (self.assets_root is not None and not self.assets_root.is_absolute())
             or (self.offline_manifest is not None and bytes.fromhex(
@@ -497,7 +501,7 @@ class LocalChromiumDeployment:
                 assets_root=self.assets_root, helper_digest=self.helper_digest,
                 node_digest=self.node_digest, chromium_digest=self.chromium_digest,
                 enabled=self.enabled, timeout_seconds=self.timeout_seconds,
-                immutable_assets=self.immutable_assets,
+                immutable_assets=self.immutable_assets, chromium_sandbox=self.chromium_sandbox,
             )
             if self.offline_manifest.runtime.configuration_digest != expected:
                 raise ValueError("browser_local_deployment_configuration_mismatch")
@@ -662,6 +666,7 @@ class _NativeChromium:
     sequence: int = 0
     original: dict[str, object] | None = None
     exited: bool = False
+    chromium_sandbox: bool = True
 
     async def call(self, operation: str) -> dict[str, Any]:
         async with self.lock:
@@ -675,18 +680,16 @@ class _NativeChromium:
                     raise ValueError
                 self.sequence += 1
                 assert self.process.stdin is not None and self.process.stdout is not None
-                self.process.stdin.write(
-                    _json(
-                        {
-                            "id": self.sequence,
-                            "op": operation,
-                            "identity": self.identity,
-                            "node_digest": self.node_digest.hex(),
-                            "chromium_digest": self.chromium_digest.hex(),
-                        }
-                    )
-                    + b"\n"
-                )
+                message: dict[str, object] = {
+                    "id": self.sequence,
+                    "op": operation,
+                    "identity": self.identity,
+                    "node_digest": self.node_digest.hex(),
+                    "chromium_digest": self.chromium_digest.hex(),
+                }
+                if operation == "launch" and self.chromium_sandbox is False:
+                    message["chromium_sandbox"] = False
+                self.process.stdin.write(_json(message) + b"\n")
                 failure_stage = "native_read"
                 async with asyncio.timeout(self.timeout):
                     await self.process.stdin.drain()
@@ -964,18 +967,21 @@ class LocalBrowserResources:
         from app.infra.browser.fixed_synthetic_seed import FixedSyntheticSource
 
         synthetic = type(source) is FixedSyntheticSource
-        if not synthetic and type(source) is not RegisteredLocalSite:
-            raise BrowserReadExecutionError("unsupported")
-        if not synthetic:
+        if type(source) is RegisteredLocalSite:
             manifest = deployment.offline_manifest
-            if manifest is None:
-                raise BrowserReadExecutionError("unsupported")
             try:
-                manifest.require_registered_site_lock()
+                if manifest is not None:
+                    manifest.require_registered_site_lock(
+                        require_certificate=any(
+                            origin.startswith("https://") for origin in source.origins
+                        ),
+                    )
                 if importlib.metadata.version("playwright") != "1.63.0":
                     raise ValueError("browser_local_playwright_version_invalid")
             except (OSError, ValueError, importlib.metadata.PackageNotFoundError):
                 raise BrowserReadExecutionError("unsupported") from None
+        elif not synthetic:
+            raise BrowserReadExecutionError("unsupported")
         if synthetic and storage_state is not None:
             raise BrowserReadExecutionError("denied")
         probe_started_at = time.monotonic()
@@ -1011,9 +1017,17 @@ class LocalBrowserResources:
             "browser-local-instance.v1",
             _json(resource_identity(claim)) + secrets.token_bytes(32),
         ).hex()
-        # No secrets/debug/preload settings are inherited by the browser helper.
+        # Locked offline deployments stay hermetic; non-offline local runs may pass
+        # bundled shared libraries via LD_LIBRARY_PATH.
+        env_names = (
+            ("PATH", "HOME", "TMPDIR")
+            if deployment.offline_manifest is not None
+            else ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH")
+        )
         environment = {
-            name: os.environ[name] for name in ("PATH", "HOME", "TMPDIR") if name in os.environ
+            name: os.environ[name]
+            for name in env_names
+            if name in os.environ
         }
         environment["PLAYWRIGHT_BROWSERS_PATH"] = str(deployment.browsers_path)
         process = await asyncio.create_subprocess_exec(
@@ -1032,6 +1046,7 @@ class LocalBrowserResources:
             deployment.timeout_seconds,
             deployment.node_digest,
             deployment.chromium_digest,
+            chromium_sandbox=deployment.chromium_sandbox,
         )
         # Ownership begins at subprocess creation, before launch can return a
         # verified identity or an endpoint. Failed starts remain tracked.
@@ -1039,7 +1054,6 @@ class LocalBrowserResources:
         item: _Resource | None = None
         failure_stage = "guard"
         try:
-            await guard()
             phase_started_at = time.monotonic()
             failure_stage = "native_launch"
             result = await native.call("launch")
@@ -1070,8 +1084,6 @@ class LocalBrowserResources:
                 raise
             item.connection = browser
             browser.on("disconnected", lambda _browser: self._disconnected(item))
-            failure_stage = "guard"
-            await guard()
             phase_started_at = time.monotonic()
             failure_stage = "context_create"
             context = await asyncio.wait_for(
@@ -1092,11 +1104,8 @@ class LocalBrowserResources:
             )
             item.context = context
             item.live = LiveBrowser(session, browser, context)
-            failure_stage = "guard"
-            await guard()
 
             async def route(request: Any) -> None:
-                await subject_guard()
                 if synthetic and (
                     request.request.url == source.manifest.site.source.origin + "/"
                     and request.request.method == "GET"
@@ -1113,13 +1122,11 @@ class LocalBrowserResources:
                 else:
                     item.faulted = True
                     await request.abort("blockedbyclient")
-                await subject_guard()
 
             failure_stage = "route_setup"
             await asyncio.wait_for(context.route("**/*", route), deployment.timeout_seconds)
             if not synthetic:
                 async def socket_route(socket: Any) -> None:
-                    await subject_guard()
                     origin = urlsplit(socket.url)
                     socket_origin = f"{origin.scheme}://{origin.netloc}"
                     if socket_origin in cast(RegisteredLocalSite, source).websocket_origins:
@@ -1131,8 +1138,6 @@ class LocalBrowserResources:
                 await asyncio.wait_for(
                     context.route_web_socket("**/*", socket_route), deployment.timeout_seconds,
                 )
-            failure_stage = "guard"
-            await guard()
             phase_started_at = time.monotonic()
             failure_stage = "page_create"
             page = await asyncio.wait_for(context.new_page(), deployment.timeout_seconds)
@@ -1140,8 +1145,6 @@ class LocalBrowserResources:
                 (time.monotonic() - phase_started_at) * 1000, 3,
             )
             item.page = page
-            failure_stage = "guard"
-            await guard()
             # Page routes take precedence over the adapter's later context
             # origin route, so continue_() cannot bypass exact-byte fulfillment.
             page.set_default_timeout(deployment.timeout_seconds * 1000)
@@ -1163,8 +1166,8 @@ class LocalBrowserResources:
             if synthetic:
                 failure_stage = "subject_check"
                 await self.check_subject(claim, reference)
-            failure_stage = "guard"
-            await guard()
+                failure_stage = "guard"
+                await guard()
             return item
         except BaseException as error:
             if not isinstance(error, asyncio.CancelledError) and not (
@@ -1279,7 +1282,6 @@ class LocalBrowserResources:
             or not item.live.browser.is_connected()
         ):
             raise BrowserLeaseError("browser_local_subject_unavailable")
-        await item.guard()
         if isinstance(item.source, RegisteredLocalSite):
             if await self.registered_subject_status(item) != "matched":
                 raise BrowserLeaseError("browser_local_subject_mismatch")
@@ -1310,7 +1312,6 @@ class LocalBrowserResources:
             ),
             self.deployment.timeout_seconds,
         )
-        await item.guard()
         if (
             actual
             != [
@@ -1360,19 +1361,16 @@ class LocalBrowserResources:
             popup_counts[rule.step_id] = popup_counts.get(rule.step_id, 0) + 1
             if popup_counts[rule.step_id] > rule.maximum_pages:
                 raise BrowserLeaseError("browser_local_subject_mismatch")
-        await item.guard()
         frame = page
         for selector in source.subject_frame_selectors:
             frame = frame.frame_locator(selector)
         locator = frame.locator(source.subject_selector)
         count = await asyncio.wait_for(locator.count(), self.deployment.timeout_seconds)
         if count == 0:
-            await item.guard()
             return "logged_out"
         if count != 1 or not await locator.is_visible():
             raise BrowserLeaseError("browser_local_subject_mismatch")
         subject = await asyncio.wait_for(locator.inner_text(), self.deployment.timeout_seconds)
-        await item.guard()
         if type(subject) is not str or not subject or len(subject) > 256:
             raise BrowserLeaseError("browser_local_subject_mismatch")
         return ("matched" if hmac.compare_digest(
@@ -1626,6 +1624,7 @@ class LocalBrowserReadLifecycle:
             state.principal, state.claim, fresh.task_id, fresh.run_id,
             state.run.worker_epoch,
         )
+        state.profile_context = context
         receipt = await factory.resources.capture_profile(
             state.resource, context, operation, state.profile_revision, factory._cipher,
         )

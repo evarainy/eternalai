@@ -302,6 +302,7 @@ export function MenjinStatsCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="今天和本月 AB 门各类人员、车辆进出情况有什么变化？"
+      deskContext={{ card_id: 'mj_stats', period, gate_id: gateId || null }}
       mono={MENJIN_MONO}
       onAsk={onAsk}
       size={size}
@@ -504,6 +505,7 @@ export function MenjinInPrisonCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="现在监内还有多少外来人员和外来车辆未出？有没有滞留预警？"
+      deskContext={{ card_id: 'mj_in', gate_id: gateId || null }}
       mono={MENJIN_MONO}
       onAsk={onAsk}
       size={size}
@@ -1012,6 +1014,7 @@ export function MenjinSearchCard({ onAsk, size }: CardProps) {
   return (
     <DeskCard
       ask="门禁进出门核验记录的查询口径和异常滞留核查要点是什么？"
+      deskContext={{ card_id: 'mj_search', period: range, gate_id: gateId || null, page }}
       foot={foot}
       mono={MENJIN_MONO}
       onAsk={onAsk}

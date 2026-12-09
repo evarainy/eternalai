@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ClipboardEvent, DragEvent, KeyboardEvent, PointerEvent, ReactNode } from 'react';
 import { AutoComplete, Dropdown, Popover } from 'antd';
 import { ApiError } from '../../../api/mutator';
+import { randomUuid } from '../../../shared/lib/randomUuid';
 import { Icon } from '../../../shared/ui/Icon';
 import { sendOld, sendOldMedia, settleOldDraftSend, targetKey, useEMobile } from '../emobile/store';
 import type { Channel, OldTarget } from '../emobile/store';
@@ -692,7 +693,7 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
           setError(oldPhase === 'captcha' ? '旧端要求本人完成验证码，草稿已保留。' : '暂时无法确认旧端收件人或连接，草稿已保留。');
           return;
         }
-        const messageId = crypto.randomUUID().replace(/-/g, '');
+        const messageId = randomUuid().replace(/-/g, '');
         if (draftSends[memoryKey]) return;
         if (sending.length) {
           useEMobile.setState({ draftSends: {

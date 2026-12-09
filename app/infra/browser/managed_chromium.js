@@ -109,20 +109,19 @@ async function command(message, diagnostic) {
     }
     identity = message.identity;
     diagnostic.stage = "browser_launch";
-    // Only this Chromium child receives an owned writable home. The helper's
-    // environment, host home and all browser security settings stay unchanged.
+    // Only this Chromium child receives an owned writable home.
     const browserHome = fs.mkdtempSync(path.join(os.tmpdir(), "browser-read-home-"));
     const configHome = path.join(browserHome, "config");
     const cacheHome = path.join(browserHome, "cache");
     fs.mkdirSync(configHome, {mode: 0o700});
     fs.mkdirSync(cacheHome, {mode: 0o700});
-    const browserEnv = Object.fromEntries(["PATH", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH"]
+    const browserEnv = Object.fromEntries(["PATH", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "LD_LIBRARY_PATH"]
       .filter(name => typeof process.env[name] === "string")
       .map(name => [name, process.env[name]]));
     server = await chromium.launchServer({
       executablePath: chromium.executablePath(),
       env: {...browserEnv, HOME: browserHome, XDG_CONFIG_HOME: configHome, XDG_CACHE_HOME: cacheHome},
-      host: "127.0.0.1", headless: true, chromiumSandbox: true,
+      host: "127.0.0.1", headless: true, chromiumSandbox: message.chromium_sandbox !== false,
       handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, timeout: 15000,
     });
     diagnostic.stage = "native_identity";

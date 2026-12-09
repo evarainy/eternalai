@@ -30,8 +30,8 @@ x-runtime: &runtime
     OA_PENDING_WORKFLOWS_CONTRACT_PACK_DIR: /run/browser-operator/oa/pending-workflows
     OA_SYSTEM_MESSAGES_CONTRACT_PACK_DIR: /run/browser-operator/oa/system-messages
     SESSION_COOKIE_TTL_S: ${SESSION_COOKIE_TTL_S:?Set the session TTL}
-    SESSION_COOKIE_SECURE: "true"
-    CSRF_ALLOWED_ORIGINS: ${CSRF_ALLOWED_ORIGINS:?Set the approved HTTPS origins}
+    SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
+    CSRF_ALLOWED_ORIGINS: ${CSRF_ALLOWED_ORIGINS:?Set the approved HTTP(S) origins}
     LLM_BASE_URL: ${LLM_BASE_URL:?Set the internal vLLM origin}
     LLM_MODEL: ${LLM_MODEL:?Set the approved local main model}
     RUNTIME_ENGINE: ${RUNTIME_ENGINE:-agentscope}

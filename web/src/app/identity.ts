@@ -5,6 +5,7 @@ import { customInstance } from '../api/mutator';
 import { readMeApiV1MeGet } from '../generated/me/me';
 import type { MeResponse } from '../generated/me/me.schemas';
 import { useAuthStore } from '../stores/authStore';
+import { clearLogoutNotice } from './logoutNotice';
 import { withAuthCookieLock } from './sessionKeepalive';
 import {
   beginIMLogin, imBridgeBlocked, imLogoutInProgress, suspendIMIdentity,
@@ -78,6 +79,8 @@ export function useIdentityBootstrap(): void {
     if (!switching && !imLogoutInProgress() && data !== undefined && status === 'unknown' &&
         useAuthStore.getState().status === 'unknown' &&
         useAuthStore.getState().generation === generation) {
+      beginIMLogin();
+      clearLogoutNotice();
       useAuthStore.getState().markAuthenticated();
       seedConfirmedIdentity(queryClient, data);
     }
@@ -87,9 +90,14 @@ export function useIdentityBootstrap(): void {
 const AUTH_CHANNEL = 'eternalai-auth';
 const RECHECK_MESSAGE = 'recheck-identity';
 const SWITCH_MESSAGE = 'switch-identity';
+let activeChannel: BroadcastChannel | null = null;
 
 function notifyIdentityChange(message: string): void {
   try {
+    if (activeChannel !== null) {
+      activeChannel.postMessage(message);
+      return;
+    }
     if (typeof BroadcastChannel === 'undefined') return;
     const channel = new BroadcastChannel(AUTH_CHANNEL);
     channel.postMessage(message);
@@ -245,12 +253,12 @@ export function useIdentityRevalidation(): boolean {
     try {
       if (typeof BroadcastChannel !== 'undefined') {
         channel = new BroadcastChannel(AUTH_CHANNEL);
+        activeChannel = channel;
         channel.onmessage = (event: MessageEvent<unknown>) => {
           if (imLogoutInProgress()) return;
           if (event.data === SWITCH_MESSAGE) void recheck('switching');
           if (event.data === RECHECK_MESSAGE) {
             if (imBridgeBlocked() && useAuthStore.getState().status === 'unauthenticated') {
-              beginIMLogin();
               useAuthStore.getState().invalidateIdentity();
             } else { void recheck('rechecking'); }
           }
@@ -265,6 +273,7 @@ export function useIdentityRevalidation(): boolean {
       // Nothing can confirm a hold once its only revalidator is gone.
       setIdentityPending(null);
       if (recheckNow === ownRecheck) recheckNow = null;
+      if (activeChannel === channel) activeChannel = null;
       channel?.close();
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);

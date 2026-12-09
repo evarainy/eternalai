@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
+from cryptography.exceptions import InvalidTag
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.admin.actions import (
@@ -39,6 +41,7 @@ from app.background_jobs import (
     build_oa_session_probe,
     oa_pending_report_kind,
 )
+from app.chat_sources import SourceCoverage, SourceReadView
 from app.config import (
     MCP_TLS_CA_OAUTH_ENDPOINTS,
     ProductionSettings,
@@ -67,6 +70,7 @@ from app.im_deliveries import IMDeliveryService
 from app.infra.adapters.business_mcp.adapter import BusinessMcpAdapter
 from app.infra.adapters.business_mcp.catalog import catalog as mcp_catalog
 from app.infra.adapters.business_mcp.catalog import workflow_definitions as mcp_definitions
+from app.infra.adapters.business_mcp.fixed_query_contracts import fixed_query_output_contracts
 from app.infra.adapters.business_mcp.fixed_read_profile import (
     QUERY_TOOLS as FIXED_QUERY_TOOLS,
 )
@@ -81,6 +85,10 @@ from app.infra.adapters.business_mcp.fixed_read_profile import (
     load_fixed_read_profile,
     prepare_fixed_read_definition,
 )
+from app.infra.adapters.chat_communication import CommunicationChatReads
+from app.infra.adapters.chat_mcp import McpChatReads
+from app.infra.adapters.chat_platform import PlatformChatReads
+from app.infra.adapters.chat_reads import DeskChatReadAdapter, SourceReadUnavailable
 from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
 from app.infra.adapters.oa.adapter import OAReadAdapter
 from app.infra.adapters.oa.desk_oa import DeskOAReader
@@ -109,6 +117,8 @@ from app.infra.auth.postgresql import (
 from app.infra.auth.secret_provider import CredentialStoreSecretProvider
 from app.infra.auth.session_revocations import PostgreSQLSessionRevocationStore
 from app.infra.auth.u8 import U8Login
+from app.infra.chat_continuation import ChatContinuationStore
+from app.infra.chat_progress import ChatProgressStore
 from app.infra.communication.composition import build_im_delivery, build_personal_agents
 from app.infra.communication.emobile import EMobileConnector
 from app.infra.communication.zulip import ZulipCommunicationAdapter
@@ -130,6 +140,7 @@ from app.infra.observability.postgresql_trace import (
     PostgreSQLTraceWriter,
 )
 from app.infra.orchestration.agent_adapter import AgentOrchestrationAdapter
+from app.infra.organization_directory.oa_source import make_oa_directory_transport_factory
 from app.infra.organization_directory.postgresql import PostgreSQLOrganizationDirectory
 from app.infra.organization_directory.reader import read_directory_snapshot
 from app.infra.organization_directory.source_binding import BoundOrganizationDirectorySourceFactory
@@ -144,6 +155,7 @@ from app.infra.persistence.file_artifacts import build_file_artifact_service
 from app.infra.persistence.im_context import PostgreSQLIMAccountBindingStore
 from app.infra.persistence.mcp.repository import PostgreSQLMcpStore
 from app.infra.persistence.mcp.workflow_repository import PostgreSQLWorkflowStore
+from app.infra.persistence.personal_agents import PostgreSQLPersonalAgentStore
 from app.infra.persistence.task_store.postgresql import (
     PostgreSQLSessionStore,
     PostgreSQLTaskStore,
@@ -194,8 +206,10 @@ from app.personal_agents import PersonalAgentService
 from app.ports.adapter import AdapterPort
 from app.ports.auth import (
     AuthenticationPort,
+    CredentialStoreError,
     CredentialStorePort,
     OASessionCredential,
+    Principal,
     SessionRevocationStorePort,
     SessionTokenPort,
     authenticated_session,
@@ -225,6 +239,7 @@ from app.ports.request_context import RequestOrgContext
 from app.ports.response_projection_contract import ApprovedResponseProjection
 from app.ports.runtime import RuntimePort
 from app.ports.structured_output import StructuredOutputPort
+from app.ports.system_entry import SystemEntryError
 from app.ports.task_store import DFormCollectionStorePort, SessionStorePort, TaskStorePort
 from app.ports.trace import TracePort, TraceQueryPort
 from app.ports.user_memories import UserMemoryStore
@@ -238,6 +253,7 @@ from app.system_entry.service import SystemEntryService
 from app.user_skills.runner import UserSkillRunner
 from app.user_skills.service import UserSkillService
 from app.work_dispatch.attachments import WorkObjectAttachmentService
+from app.work_dispatch.desk_summary import query_desk_work
 from app.work_dispatch.recurrence import WorkObjectSeriesScheduler, WorkObjectSeriesService
 from app.work_dispatch.service import WorkDispatchService
 from app.workflow.definitions import production_workflow_definitions
@@ -309,6 +325,9 @@ class ProductionComponents:
     desk_u8: DeskU8ReaderPort | None = None
     desk_memos: DeskMemoStorePort | None = None
     desk_menjin: DeskMenjinReaderPort | None = None
+    chat_progress: ChatProgressStore | None = None
+    chat_continuations: ChatContinuationStore | None = None
+    platform_chat: PlatformChatReads | None = None
 
 
 def build_user_skill_service(
@@ -776,6 +795,7 @@ def _build_agentscope_runtime(
     user_skills: UserSkillService | None = None,
     chat_history: ConversationHistoryPort | None = None,
     personal_memory: PersonalMemory | None = None,
+    first_turn_reads: bool = False,
 ) -> tuple[RuntimePort, Callable[..., None]]:
     """The single wiring of the AgentScope path; AgentScope is imported only here.
 
@@ -842,6 +862,7 @@ def _build_agentscope_runtime(
             user_skills=user_skills,
             chat_history=chat_history,
             personal_memory=personal_memory,
+            first_turn_reads=first_turn_reads,
         )
     )
     return runtime, runtime.install_browser
@@ -1007,9 +1028,13 @@ def build_production_components(
         if fixed_read_service is not None
         else None
     )
+    supplied_mcp_contracts = {
+        **(fixed_query_output_contracts() if fixed_read_service is not None else {}),
+        **(mcp_contracts or {}),
+    }
     fixed_query_contracts = {
         tool: contract
-        for (service, tool), contract in (mcp_contracts or {}).items()
+        for (service, tool), contract in supplied_mcp_contracts.items()
         if service == FIXED_READ_SERVICE_CONFIG_ID and tool in FIXED_QUERY_TOOLS
     }
     fixed_read = load_fixed_read_profile(
@@ -1091,19 +1116,23 @@ def build_production_components(
     governed_manifests = {
         key: value.policy for key, value in governed_definitions.items() if value.policy is not None
     }
+    def permits_mcp_candidate(
+        user: str, capability: str, context: RequestOrgContext,
+    ) -> bool:
+        parts = capability.split(".")
+        profile = mcp_profiles.get(parts[1]) if len(parts) >= 3 else None
+        if profile is None or not profile.enabled or profile.tenant_id != context.tenant_id:
+            return False
+        if fixed_read is not None:
+            return fixed_read.permits_candidate(
+                ai_user_id=user, capability_id=capability, request_context=context,
+            )
+        return profile.service_config_id != FIXED_READ_SERVICE_CONFIG_ID
+
     policy_guard = MinimalPolicyGuard(
         governed_outer_ids=governed_manifests,
         governed_leaf_ids=[policy.leaf_capability_id for policy in governed_manifests.values()],
-        mcp_candidate_allowed=(
-            lambda user, capability, context: (
-                fixed_read is not None
-                and fixed_read.permits_candidate(
-                    ai_user_id=user, capability_id=capability, request_context=context
-                )
-            )
-        )
-        if fixed_read is not None
-        else None,
+        mcp_candidate_allowed=permits_mcp_candidate,
     )
     gateway = CapabilityGateway(
         capability_registry=capability_registry,
@@ -1387,6 +1416,7 @@ def build_production_components(
             sheet_fill=sheet_fill,
             user_skills=user_skills,
             chat_history=chat_history,
+            first_turn_reads=settings.agentscope_first_turn_reads,
             personal_memory=PersonalMemory(
                 user_memories, chat_model_factory, settings.session_binding_key
             ),
@@ -1441,7 +1471,19 @@ def build_production_components(
             tenant_id=settings.source_tenant_id,
         ),
         credential_store=credential_store,
-        transport_factory=None,
+        transport_factory=(
+            make_oa_directory_transport_factory(
+                base_url=settings.oa_base_url,
+                timeout_seconds=settings.oa_timeout_seconds,
+                profile_path=settings.oa_user_profile_path,
+                unit_id=settings.organization_directory_unit_id,
+                unit_name=settings.organization_directory_unit_name,
+                virtual_company_id=settings.organization_directory_virtual_company_id,
+            )
+            if settings.oa_read_adapter_mode == "live"
+            and settings.organization_directory_sync_source_ai_user_id is not None
+            else None
+        ),
         tenant_id=settings.source_tenant_id,
     )
     organization_directory = PostgreSQLOrganizationDirectory(session_factory)
@@ -1533,11 +1575,75 @@ def build_production_components(
     desk_menjin = (
         DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
     )
+    chat_redis = (
+        make_entry_redis(settings.redis_url) if settings.runtime_engine == "agentscope" else None
+    )
+    chat_progress = ChatProgressStore(chat_redis) if chat_redis is not None else None
+
+    async def continuation_binding(principal: Principal, source: str) -> str | None:
+        tenant, user = principal.org_ctx.tenant_id, principal.ai_user_id
+        try:
+            if source == "u8" and u8_session_store is not None:
+                scope = await u8_session_store.current_scope(tenant, user)
+                return f"{scope.binding_id}:{scope.binding_revision}" if scope is not None else None
+            if source == "oa":
+                binding = await credential_store.snapshot(user, "oa", tenant_id=tenant)
+                return (
+                    f"{binding.binding_id}:{binding.binding_revision}"
+                    if not binding.absent
+                    else None
+                )
+            if source == "zhyw" and zhyw_entry is not None:
+                _, digest = await zhyw_entry.verify_and_digest_binding(principal)
+                return digest
+            if source in {"zulip", "emobile"}:
+                return await communication_chat.binding_version(principal, source)
+            if source.startswith("business_platform:"):
+                service = source.removeprefix("business_platform:")
+                profile = mcp_profiles.get(service)
+                session = authenticated_session.get()
+                if (
+                    profile is None or not profile.enabled or profile.tenant_id != tenant
+                    or session is None or session.principal != principal
+                ):
+                    return None
+                connection = await mcp_store.connection(
+                    tenant_id=tenant, user_id=user, service_config_id=service,
+                )
+                if (
+                    connection is None or connection.state != "ACTIVE"
+                    or connection.login_session_fingerprint != session.fingerprint.hex()
+                    or connection.service_config_version != profile.service_config_version
+                    or not connection.identity_evidence or connection.expires_at is None
+                    or connection.expires_at <= datetime.now(UTC)
+                ):
+                    return None
+                return (
+                    f"{connection.connection_id}:{connection.service_config_version}:"
+                    f"{connection.binding_epoch}:{connection.grant_epoch}"
+                )
+            if source in {"work", "directory", "files", "history"}:
+                # Reading the next page rechecks the bound login and the same resource ACL.
+                return "owner-scoped"
+            if source == "menjin" and settings.menjin is not None:
+                return f"pilot:{tenant}"
+        except (CredentialStoreError, SystemEntryError, InvalidTag, ValueError):
+            return None
+        return None
+
+    chat_continuations = (
+        ChatContinuationStore(chat_redis, settings.credential_encryption_key, continuation_binding)
+        if chat_redis is not None else None
+    )
 
     async def close_system_entry() -> None:
         try:
-            if oa_tickets is not None:
-                await oa_tickets.aclose()
+            try:
+                if oa_tickets is not None:
+                    await oa_tickets.aclose()
+            finally:
+                if chat_progress is not None:
+                    await chat_progress.aclose()
         finally:
             try:
                 if zhyw_redis is not None:
@@ -1588,6 +1694,49 @@ def build_production_components(
         u8_login=u8_login,
         u8_session_lifecycle=u8_session_store,
     )
+    desk_memo_store = PostgreSQLDeskMemoStore(session_factory)
+
+    async def read_applications(principal: Principal) -> SourceReadView:
+        oa, u8, zhyw = await asyncio.gather(
+            credential_binding_service.get(principal, "oa"),
+            credential_binding_service.get(principal, "u8"),
+            system_entry_service.zhyw_binding(principal),
+        )
+        configured = system_entry_service.availability()
+        return SourceReadView(
+            summary="已读取系统目录及本人的 OA、U8 和综合业务绑定状态",
+            scope={"kind": "self"},
+            data={
+                "items": [
+                    {
+                        "id": "oa",
+                        "name": "OA 办公",
+                        "entry_configured": configured["oa"],
+                        "bound": oa.bound,
+                    },
+                    {
+                        "id": "u8",
+                        "name": "财务系统",
+                        "entry_configured": configured["u8"],
+                        "bound": u8.bound,
+                        "card_session_status": u8.card_session_status,
+                    },
+                    {
+                        "id": "zhyw",
+                        "name": "综合业务平台",
+                        "entry_configured": zhyw.configured,
+                        "bound": zhyw.bound,
+                    },
+                    {"id": "data_platform", "name": "数据中台", "kind": "directory_entry"},
+                    {"id": "case_platform", "name": "执法办案平台", "kind": "directory_entry"},
+                ]
+            },
+        )
+
+    communication_chat = CommunicationChatReads(
+        im_client, emobile, zulip_origin=settings.zulip.origin if settings.zulip else None,
+    )
+
     user_profile = build_user_profile_port(
         settings=settings,
         credential_store=credential_store,
@@ -1668,6 +1817,233 @@ def build_production_components(
     ) if im_deliveries is not None else None
     if im_deliveries is not None:
         im_deliveries.set_agent_replies(personal_agents)
+    personal_store = PostgreSQLPersonalAgentStore(session_factory)
+
+    async def read_personal_material(
+        principal: Principal, agent_id: UUID | None, question: str | None, label: str | None,
+    ) -> SourceReadView:
+        selected = agent_id is not None or label is not None
+        wants_answer = selected and question is not None
+        if question is not None and not selected:
+            raise SourceReadUnavailable(
+                "needs_binding_scope", code="personal_agent_material_required",
+                summary="请用完整资料标题或本人的助手显示名来指定资料。",
+            )
+        rows = await personal_store.chat_materials(
+            principal, agent_id, with_body=False, label=label,
+        )
+        if selected and not rows:
+            if await personal_store.chat_materials(
+                principal, agent_id, with_body=False, label=label, expired=True,
+            ):
+                raise SourceReadUnavailable(
+                    "permission_denied", code="personal_agent_grant_expired",
+                    summary="本人的这项资料授权已过期，请从原入口重新取得授权。",
+                )
+            raise SourceReadUnavailable(
+                "permission_denied", code="personal_agent_grant_unavailable",
+                summary="当前登录没有有效的该资料授权。授权过期、撤回或换绑后需重新取得授权。",
+            )
+        if selected and len(rows) > 1:
+            raise SourceReadUnavailable(
+                "needs_binding_scope", code="personal_agent_material_ambiguous",
+                summary="有多项本人的资料授权符合条件，请用完整且唯一的资料标题。",
+            )
+        data: dict[str, Any] = {
+            "items": [
+                {
+                    "agent_id": str(item.agent_id),
+                    "agent_name": item.agent_display_name,
+                    "title": item.title,
+                    "version": item.version,
+                    "expires_at": item.expires_at.isoformat(),
+                }
+                for item in rows[:30]
+            ],
+        }
+        if wants_answer and len(rows) == 1:
+            if settings.runtime_engine != "agentscope" or settings.personal_agents is None:
+                raise SourceReadUnavailable(
+                    "not_configured", code="personal_agent_runtime_unavailable",
+                    summary="存在有效授权，但此试点暂未装配资料问答运行时。",
+                )
+            from app.infra.orchestration.agentscope_runtime.personal_agent import (
+                AgentScopePersonalAgentRuntime,
+            )
+            from app.ports.personal_agent_runtime import PersonalAgentRuntimeError
+
+            selected_material = rows[0]
+            current_rows = await personal_store.chat_materials(
+                principal, selected_material.agent_id, label=label,
+                version=selected_material.version, with_body=True,
+            )
+            material = next((item for item in current_rows if (
+                item.grant_id, item.version, item.digest
+            ) == (
+                selected_material.grant_id, selected_material.version, selected_material.digest
+            )), None)
+            if material is None or material.body is None:
+                raise SourceReadUnavailable(
+                    "permission_denied", code="personal_agent_grant_changed",
+                    summary="查询期间资料授权已失效。",
+                )
+            assert question is not None
+            try:
+                answer = await AgentScopePersonalAgentRuntime(chat_model_factory).answer_material(
+                    question, material.body, deadline=asyncio.get_running_loop().time() + 40,
+                )
+            except PersonalAgentRuntimeError as error:
+                raise SourceReadUnavailable(
+                    "upstream_error", code=error.code, summary="未能取得资料代答。",
+                ) from None
+            current = await personal_store.chat_materials(
+                principal, material.agent_id, label=label,
+                version=material.version, with_body=False,
+            )
+            if not any(
+                (item.grant_id, item.version, item.digest)
+                == (material.grant_id, material.version, material.digest) for item in current
+            ):
+                raise SourceReadUnavailable(
+                    "permission_denied", code="personal_agent_grant_changed",
+                    summary="查询期间资料授权已失效。",
+                )
+            data["answer"] = answer
+        return SourceReadView(
+            summary=(
+                str(data["answer"]) if "answer" in data
+                else f"当前有效的资料授权匹配 {len(rows[:30])} 条"
+            ),
+            data=data, scope={"kind": "current_material_grant"},
+            coverage=SourceCoverage(
+                returned_count=len(rows[:30]), has_more=len(rows) > 30,
+                has_more_basis="bounded_grant_list",
+            ),
+        )
+
+    async def read_fixed_document(
+        principal: Principal, args: dict[str, Any], context: dict[str, Any]
+    ) -> SourceReadView:
+        if document_qa is None:
+            raise SourceReadUnavailable("not_configured")
+        tenant, user = principal.org_ctx.tenant_id, principal.ai_user_id
+        if not document_qa.permits(tenant_id=tenant, ai_user_id=user):
+            raise SourceReadUnavailable(
+                "permission_denied", code="document_scope_denied",
+                summary="本登录未获准读取固定资料。",
+            )
+        result = await document_qa.answer(
+            question=args["question"],
+            tenant_id=tenant,
+            ai_user_id=user,
+            deadline=asyncio.get_running_loop().time() + 35,
+            trace_id=context["trace_id"],
+        )
+        if result.outcome == "failed":
+            raise SourceReadUnavailable(
+                "timeout" if result.error_code == "adapter_timeout" else "upstream_error",
+                code=result.reason,
+                summary=result.message,
+            )
+        return SourceReadView(
+            summary=result.message,
+            data={
+                "answer": result.message,
+                "version": result.version,
+                "outcome": result.outcome,
+                "citations": list(result.verbatim),
+            },
+            scope={"kind": "authorized_document"},
+        )
+
+    user_preferences = PostgreSQLUserPreferencesStore(session_factory)
+    platform_chat = PlatformChatReads(
+        work=work_object_service,
+        profile=user_profile,
+        credentials=credential_binding_service,
+        entries=system_entry_service,
+        directory=directory_sync_state,
+        directory_max_age=settings.organization_directory_max_age_s,
+        leaders=leader_roster_admin_service,
+        history=chat_history,
+        memory=user_memories,
+        preferences=user_preferences,
+        files=file_artifacts,
+        jobs=background_jobs,
+        memos=desk_memo_store,
+        knowledge=BasicKnowledge(static_items=knowledge_items),
+        fixed_document=read_fixed_document,
+        skills=user_skills,
+        deliveries=im_deliveries,
+        material_answer=read_personal_material,
+    )
+    mcp_service = McpApiService(
+        OAuthConnections(
+            mcp_profiles,
+            mcp_store,
+            BoundedOAuthHttp(tls_contexts=oauth_tls_contexts),
+            session_revocations,
+            fixed_read or mcp_identity_policy or PendingIdentityPolicy(),
+            cancel_authorization=mcp_store.cancel_authorization,
+            authorization_probe=(fixed_read.probe_authorization if fixed_read else None),
+            issuer_parameter_supported=(
+                {
+                    fixed_read.service.service_config_id: (
+                        fixed_read.approval.issuer_parameter_supported
+                    )
+                }
+                if fixed_read
+                else None
+            ),
+            authorization_allowed=(
+                lambda profile, session: fixed_read.permits_authorization(profile, session)
+            )
+            if fixed_read is not None
+            else (
+                lambda profile, session: (
+                    profile.service_config_id != FIXED_READ_SERVICE_CONFIG_ID
+                )
+            ),
+            # One lock and one attempt record, both owned by fixed_read.
+            authorization_lock=fixed_read.authorization_lock if fixed_read else None,
+            claim_authorization_attempt=(
+                fixed_read.claim_authorization_attempt if fixed_read else None
+            ),
+            authorization_transaction_attempt=(
+                fixed_read.authorization_transaction_attempt if fixed_read else None
+            ),
+        ),
+        governed_operations,
+        WorkflowEngineAdapter(workflow_engine),
+        bind_authorization_owner=(
+            partial(
+                fixed_read.bind_authorization_owner,
+                revocations=session_revocations,
+                store=mcp_store,
+            )
+            if fixed_read is not None
+            else None
+        ),
+        complete_authorization_owner=(
+            partial(
+                fixed_read.complete_authorization_owner,
+                store=mcp_store,
+                revocations=session_revocations,
+            )
+            if fixed_read is not None
+            else None
+        ),
+    )
+    gateway.install_local_reads(DeskChatReadAdapter(
+        oa=desk_oa, zhyw=desk_zhyw, menjin=desk_menjin, u8=desk_u8,
+        memos=desk_memo_store, work=partial(query_desk_work, work_object_service),
+        applications=read_applications,
+        additional={
+            **platform_chat.handlers(),
+            **communication_chat.handlers(),
+            **McpChatReads(mcp_service).handlers(),
+        },
+    ))
     return ProductionComponents(
         personal_agents=personal_agents,
         im_deliveries=im_deliveries,
@@ -1684,65 +2060,7 @@ def build_production_components(
         browser_intent_model=settings.llm_model,
         install_browser_handoff=install_browser_handoff,
         browser_credential_store=credential_store,
-        mcp_service=McpApiService(
-            OAuthConnections(
-                mcp_profiles,
-                mcp_store,
-                BoundedOAuthHttp(tls_contexts=oauth_tls_contexts),
-                session_revocations,
-                fixed_read or mcp_identity_policy or PendingIdentityPolicy(),
-                cancel_authorization=mcp_store.cancel_authorization,
-                authorization_probe=(fixed_read.probe_authorization if fixed_read else None),
-                issuer_parameter_supported=(
-                    {
-                        fixed_read.service.service_config_id: (
-                            fixed_read.approval.issuer_parameter_supported
-                        )
-                    }
-                    if fixed_read
-                    else None
-                ),
-                authorization_allowed=(
-                    lambda profile, session: fixed_read.permits_authorization(
-                        profile, session
-                    )
-                )
-                if fixed_read is not None
-                else (
-                    lambda profile, session: (
-                        profile.service_config_id != FIXED_READ_SERVICE_CONFIG_ID
-                    )
-                ),
-                # One lock and one attempt record, both owned by fixed_read.
-                authorization_lock=fixed_read.authorization_lock if fixed_read else None,
-                claim_authorization_attempt=(
-                    fixed_read.claim_authorization_attempt if fixed_read else None
-                ),
-                authorization_transaction_attempt=(
-                    fixed_read.authorization_transaction_attempt if fixed_read else None
-                ),
-            ),
-            governed_operations,
-            WorkflowEngineAdapter(workflow_engine),
-            bind_authorization_owner=(
-                partial(
-                    fixed_read.bind_authorization_owner,
-                    revocations=session_revocations,
-                    store=mcp_store,
-                )
-                if fixed_read is not None
-                else None
-            ),
-            complete_authorization_owner=(
-                partial(
-                    fixed_read.complete_authorization_owner,
-                    store=mcp_store,
-                    revocations=session_revocations,
-                )
-                if fixed_read is not None
-                else None
-            ),
-        ),
+        mcp_service=mcp_service,
         validate_workflows=validate_workflows,
         runtime=runtime,
         admin_registry_service=admin_registry_service,
@@ -1756,9 +2074,15 @@ def build_production_components(
         desk_zhyw=desk_zhyw,
         desk_u8=desk_u8,
         desk_menjin=desk_menjin,
+        chat_progress=chat_progress,
+        chat_continuations=chat_continuations,
+        platform_chat=platform_chat,
         close_system_entry=(
             close_system_entry
-            if any(item is not None for item in (oa_tickets, zhyw_redis, u8_redis, desk_menjin))
+            if any(
+                item is not None
+                for item in (oa_tickets, zhyw_redis, u8_redis, desk_menjin, chat_progress)
+            )
             else None
         ),
         credential_polling_job_queue=credential_polling_job_queue,
@@ -1774,8 +2098,8 @@ def build_production_components(
         organization_directory_scheduler=directory_scheduler,
         diagnostic_checks=dict(readonly_checks.diagnostics),
         user_profile=user_profile,
-        user_preferences=PostgreSQLUserPreferencesStore(session_factory),
-        desk_memos=PostgreSQLDeskMemoStore(session_factory),
+        user_preferences=user_preferences,
+        desk_memos=desk_memo_store,
         user_skills=user_skills,
         chat_history=chat_history,
         user_memories=user_memories,

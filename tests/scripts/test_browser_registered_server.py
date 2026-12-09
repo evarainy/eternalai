@@ -132,6 +132,9 @@ def test_production_api_installs_access_without_browser_supervisor(monkeypatch) 
         "im_context": None,
         "im_client": None,
         "personal_agents": None,
+        "chat_progress": None,
+        "chat_continuations": None,
+        "platform_chat": None,
     }
     components = SimpleNamespace(**values)
     vertical = SimpleNamespace(chat=None, submission=object())

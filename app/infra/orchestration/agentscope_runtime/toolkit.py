@@ -18,10 +18,9 @@ A turn that also carries chat attachments gets the fixed ``propose_sheet_fill`` 
 valid mapping proposal ends the turn on a confirmation card (no job until the user
 confirms); an invalid one returns a fixed, recoverable text (at most three attempts).
 
-An MCP authorization placeholder has no executor. A model response that calls
-one is replaced, before any of its tool calls is dispatched, by the terminal
-answer: the whole response is dropped and the turn ends on the authorization
-outcome, so no business call of that response runs.
+An MCP authorization placeholder never invokes the provider. A single selection
+keeps the original authorization card. An admitted compound read records only
+the MCP source as blocked and allows the other independent reads to finish.
 """
 
 from __future__ import annotations
@@ -61,11 +60,20 @@ from app.background_jobs import (
     BackgroundJobService,
     oa_pending_report_key,
 )
+from app.chat_sources import (
+    ChatReadCancelled,
+    SourceAction,
+    SourceBranch,
+    chat_read_request,
+    source_retention,
+)
 from app.infra.llm.agentscope_chat import (
+    COMPOUND_READ_MAX_BATCH,
     ToolErrorKind,
     TurnLimits,
     current_turn_id,
     halt_tool_use,
+    tool_halt_reason,
 )
 from app.infra.orchestration.agentscope_read_tools import (
     AgentScopeRuntimeDependencies,
@@ -73,8 +81,9 @@ from app.infra.orchestration.agentscope_read_tools import (
     ToolExecutor,
     session_matches,
 )
-from app.infra.orchestration.agentscope_runtime.catalog import GROUP_RULES, ToolCatalog
+from app.infra.orchestration.agentscope_runtime.catalog import GROUP_RULES, CatalogTool, ToolCatalog
 from app.infra.orchestration.agentscope_runtime.ledger import (
+    FIRST_TURN_READ_TOOLS,
     AuthorizationRequired,
     CallSnapshot,
     Clarify,
@@ -118,8 +127,8 @@ CONTROL_TOOLS = frozenset(
 )
 SHEET_FILL_MAX_ATTEMPTS = 3
 RESET_TOOLS = "reset_tools"
-# Reset results name the activated groups only; usage rules reach the model
-# through the system prompt while their group is active.
+# Reset results report the activated groups and any rejected declarations.
+# Usage rules reach the model through the system prompt while their group is active.
 M1_TEMPLATE = (
     "{% if groups | length == 0 %}已关闭全部工具组。"
     "{% else %}已激活：{{ groups | map(attribute='name') | join('、') }}{% endif %}"
@@ -221,13 +230,7 @@ async def build_turn_toolkit(
                 tools.append(SavedFlowTool(tool.name, tool.description, tool.input_schema))
                 continue
             if tool.kind == "authorization":
-                # Never a ToolExecutor: selecting it only ends the turn.
-                tools.append(
-                    AuthorizationPlaceholder(
-                        ledger, tool.name, tool.capability_id, tool.description,
-                        tool.input_schema,
-                    )
-                )
+                tools.append(AuthorizationPlaceholder(ledger, tool, authorization_recheck))
                 continue
             executor = ToolExecutor(scope, deps, ledger, tool.binding, tool.name, limits)
             tools.append(
@@ -236,7 +239,9 @@ async def build_turn_toolkit(
                     name=tool.name,
                     description=tool.description,
                     input_schema=tool.input_schema,
-                    is_concurrency_safe=False,
+                    is_concurrency_safe=(
+                        ledger.parallel_reads and ledger.batch_read_source(tool.name) is not None
+                    ),
                     is_read_only=True,
                     is_state_injected=True,
                     permission=_ALLOW,
@@ -353,9 +358,12 @@ class M1ResetTools(ResetTools):
             if any(key not in read_groups for key in kwargs):
                 return _error("存在未知的工具组。", "reset_unknown_group")
             target = [key for key, value in kwargs.items() if value]
-            if len(target) > self._limits.max_groups_per_reset:
+            sources = self._ledger.pure_read_groups
+            pure = bool(target) and all(key in sources for key in target)
+            limit = COMPOUND_READ_MAX_BATCH if pure else self._limits.max_groups_per_reset
+            if len(target) > limit:
                 return _error(
-                    f"一次最多激活 {self._limits.max_groups_per_reset} 个工具组。",
+                    f"一次最多激活 {limit} 个工具组。",
                     "reset_too_many_groups",
                 )
             reply_id = _agent_state.reply_id
@@ -369,9 +377,21 @@ class M1ResetTools(ResetTools):
             _agent_state.middle_context[_RESET_COUNT_KEY] = {reply_id: count + 1}
             _agent_state.tool_context.activated_groups.clear()
             _agent_state.tool_context.activated_groups.extend(target)
+            trace = self._ledger.first_turn_read_trace
+            if trace is not None and trace.reset_model_index is None:
+                snapshot = self._ledger.snapshot_for(current_tool_call_id.get())
+                if snapshot is not None:
+                    trace.reset_model_index = snapshot.call_index
+                    trace.reset_groups = len(target)
+            if pure:
+                for key in target:
+                    self._ledger.selected_sources[sources[key]] = None
+            if pure and len(target) > 1:
+                self._ledger.compound_read = True
         activated = [group for group in self.groups if group.name in target]
+        message = Template(self.response_template).render(groups=activated)
         return ToolChunk(
-            content=[TextBlock(text=Template(self.response_template).render(groups=activated))],
+            content=[TextBlock(text=message)],
             state=ToolResultState.SUCCESS,
         )
 
@@ -465,30 +485,52 @@ class _ControlTool(ToolBase):
 
 
 class AuthorizationPlaceholder(_ControlTool):
-    """MCP capability the current user has not authorized; selected, never run.
-
-    The middleware ends the turn before this is dispatched. Reaching ``call``
-    means that interception did not happen: the turn still ends, on the
-    denial path, and nothing is executed here.
-    """
+    """Emit a source-level authorization block only inside an admitted read turn."""
 
     def __init__(
         self,
         ledger: TurnLedger,
-        name: str,
-        capability_id: str,
-        description: str,
-        input_schema: dict[str, Any],
+        tool: CatalogTool,
+        recheck: Callable[[str], bool] | None,
     ) -> None:
         super().__init__(ledger)
-        self.name = name
-        self.description = description
-        self.input_schema = input_schema
-        self._capability_id = capability_id
+        self.name = tool.name
+        self.description = tool.description
+        self.input_schema = tool.input_schema
+        self.is_concurrency_safe = ledger.parallel_reads and tool.name in ledger.read_sources
+        self._tool = tool
+        self._recheck = recheck
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
-        if self._ledger.terminal is None:
-            self._ledger.terminal = AuthorizationRequired(self._capability_id, False)
+        ledger, tool = self._ledger, self._tool
+        call_id = current_tool_call_id.get()
+        snapshot = ledger.snapshot_for(call_id)
+        request = chat_read_request.get()
+        source = ledger.read_sources.get(tool.name)
+        if (
+            self.is_concurrency_safe and ledger.compound_read and source
+            and call_id is not None and snapshot is not None
+            and tool.name in snapshot.capability_fingerprints
+            and request is not None and await request.active()
+            and tool_halt_reason(_agent_state) is None
+        ):
+            passed = self._recheck is not None and self._recheck(tool.capability_id)
+            branch = SourceBranch(
+                id=ledger.branch_id(call_id), target="业务 MCP", source=source,
+                capability_id=tool.capability_id, capability_version=tool.binding.version,
+                status="blocked",
+                error_code="mcp_authorization_required" if passed else "policy_denied",
+                summary="需要先完成本人业务系统授权。" if passed else "当前登录无权查询此来源。",
+                retention=source_retention(tool.capability_id),
+                actions=[SourceAction(
+                    kind="open_source", label="打开业务连接入口", destination="mcp_connections",
+                )] if passed else [],
+            )
+            ledger.blocked_read_branches.append(branch)
+            await request.emit("settled", branch_id=branch.id, source=source, status="blocked")
+            return _error(branch.summary, branch.error_code or "policy_denied")
+        if ledger.terminal is None:
+            ledger.terminal = AuthorizationRequired(tool.capability_id, False)
         halt_tool_use(_agent_state, "turn_terminal")
         return _error("需要先完成业务系统授权。", "mcp_authorization_required")
 
@@ -536,12 +578,15 @@ class AskUser(_ControlTool):
         "一般回答、解释、闲聊和拒绝不合规请求都直接用文字，不要调用；"
         "不要和业务工具或 report_unsupported 同时调用。身份替换请求不要调用本工具。"
     )
-    input_schema: dict[str, Any] = {  # fixed, code-owned schema
-        "type": "object",
-        "properties": {"question": {"type": "string", "minLength": 1, "maxLength": 200}},
-        "required": ["question"],
-        "additionalProperties": False,
-    }
+    def __init__(self, ledger: TurnLedger) -> None:
+        super().__init__(ledger)
+        properties: dict[str, Any] = {
+            "question": {"type": "string", "minLength": 1, "maxLength": 200},
+        }
+        self.input_schema: dict[str, Any] = {
+            "type": "object", "properties": properties, "required": ["question"],
+            "additionalProperties": False,
+        }
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
         # Unlike report_unsupported, allowed after completed executions
@@ -772,8 +817,86 @@ class M1Middleware(MiddlewareBase):
         self._prompt_version = prompt_version
         self._fingerprints = {tool.name: tool.binding.fingerprint for tool in catalog.tools}
         self._call_index = 0
+        self._grouped_toolkit: Toolkit | None = None
+        self._initial_read_names: frozenset[str] = frozenset()
+
+    async def expose_first_turn_reads(
+        self, agent: Agent, model: ChatModelBase, max_tool_tokens: int,
+    ) -> None:
+        grouped = agent.toolkit
+        basic, *groups = grouped.tool_groups
+        eligible = {
+            tool.name for tool in self._catalog.tools
+            if tool.name in self._ledger.read_sources
+            and tool.kind == "read" and tool.binding.capability_type == "query"
+        }
+        tools = {tool.name: tool for group in groups for tool in group.tools}
+        ordered = [
+            name for name in FIRST_TURN_READ_TOOLS if name in eligible and name in tools
+        ]
+        while ordered:
+            names = frozenset(ordered)
+            initial = Toolkit(
+                tools=[*basic.tools, *(tools[name] for name in ordered)],
+                tool_groups=[
+                    ToolGroup(
+                        name=group.name, description=group.description,
+                        instructions=group.instructions,
+                        tools=[tool for tool in group.tools if tool.name not in names],
+                    )
+                    for group in groups
+                ],
+                meta_tool_response_template=M1_TEMPLATE,
+            )
+            # Reset validates the next model's schemas against the original grouped toolkit.
+            initial.builtin_meta_tool = grouped.builtin_meta_tool
+            schemas = await initial.get_tool_schemas([])
+            if await model.count_tokens([], schemas) <= max_tool_tokens:
+                self._grouped_toolkit = grouped
+                self._initial_read_names = names
+                agent.toolkit = initial
+                return
+            ordered.pop()
+
+    def admit_read_response(
+        self, calls: list[ToolCallBlock], exposed: frozenset[str],
+    ) -> bool:
+        ledger = self._ledger
+        names = [call.name for call in calls]
+        if not names or any(name not in exposed for name in names):
+            return False
+        if names == [RESET_TOOLS] and ledger.compound_read:
+            try:
+                requested = json.loads(calls[0].input)
+            except ValueError:
+                return False
+            if not isinstance(requested, dict):
+                return False
+            return all(
+                type(value) is bool and (not value or key in ledger.pure_read_groups)
+                for key, value in requested.items()
+            )
+        if names == [ASK_USER] and ledger.compound_read and ledger.executions:
+            # One terminal question may use the remaining read turn to preserve partial results.
+            return True
+        if len(names) > COMPOUND_READ_MAX_BATCH or any(
+            ledger.batch_read_source(name) is None for name in names
+        ):
+            return False
+        if len(names) > 1:
+            ledger.compound_read = True
+        return True
 
     async def on_system_prompt(self, agent: Agent, current_prompt: str) -> str:
+        if self._grouped_toolkit is not None:
+            if self._call_index:
+                # The SDK reads the next tool schemas after this prompt hook runs.
+                agent.toolkit = self._grouped_toolkit
+                self._grouped_toolkit = None
+            else:
+                current_prompt += (
+                    "\n首轮已提供的只读工具可直接调用，其他工具仍从目录选组。"
+                )
         active = agent.state.tool_context.activated_groups
         texts = [
             f'<group name="{group.name}">{group.instructions}</group>'
@@ -847,12 +970,35 @@ class M1Middleware(MiddlewareBase):
                 if isinstance(block, ToolCallBlock):
                     ledger.call_of[block.id] = index
                     names.append(block.name)
+                    if block.name in ledger.read_sources:
+                        ledger.admit_branch(block.id)
+                        if block.name in digests:
+                            ledger.selected_sources.setdefault(
+                                ledger.read_sources[block.name], None
+                            )
+                    capability_id = ledger.business_tools.get(block.name, "")
+                    request = chat_read_request.get()
+                    if request is not None and source_retention(capability_id) == "temporary":
+                        request.temporary = True
                     if (
                         block.name == "browser__form__fill_stop"
                         and block.name in ledger.browser_tools
                     ):
                         _log_d_input_shape(block)
             ledger.response_tools[index] = tuple(names)
+            request = chat_read_request.get()
+            if (
+                request is not None
+                and request.progress is not None
+                and any(
+                    name in {EXPORT_OA_PENDING_REPORT, PROPOSE_SHEET_FILL, PROPOSE_USER_SKILL}
+                    or name in ledger.browser_tools
+                    or name in ledger.user_skill_tools
+                    for name in names
+                )
+                and not await request.progress.seal()
+            ):
+                raise ChatReadCancelled("chat_read_cancelled")
             user_skill_turn = self._user_skill_turn
             if user_skill_turn is not None and any(
                 name in ledger.user_skill_tools for name in names
@@ -870,8 +1016,14 @@ class M1Middleware(MiddlewareBase):
                     finished_reason=FinishedReason.COMPLETED,
                 )
             selected = next((name for name in names if name in ledger.authorization_tools), None)
+            if selected is not None and selected in digests and ledger.parallel_reads and (
+                ledger.compound_read or len(names) > 1
+                or (ledger.executions and len(ledger.selected_sources) > 1)
+            ):
+                ledger.compound_read = True
+                return response
             if selected is not None:
-                # Whole response: no call of it, business or control, is dispatched.
+                # The legacy single-authorization path dispatches no model calls.
                 capability_id = ledger.authorization_tools[selected]
                 recheck = self._authorization_recheck
                 passed = recheck is not None and recheck(capability_id)
@@ -895,14 +1047,12 @@ class M1Middleware(MiddlewareBase):
         input_kwargs: dict[str, Any],
         next_handler: Callable[..., AsyncGenerator[Any, None]],
     ) -> AsyncGenerator[Any, None]:
-        # Tools run sequentially inside this iteration, in the same task.
-        previous = current_tool_call_id.get()
-        current_tool_call_id.set(input_kwargs["tool_call"].id)
+        token = current_tool_call_id.set(input_kwargs["tool_call"].id)
         try:
             async for item in next_handler(**input_kwargs):
                 yield item
         finally:
-            current_tool_call_id.set(previous)
+            current_tool_call_id.reset(token)
 
     def classify_tool_error(
         self,
@@ -917,6 +1067,14 @@ class M1Middleware(MiddlewareBase):
         code = metadata.get("error_code")
         if code in DISCOVERY_CODES or name == RESET_TOOLS:
             return "discovery"
+        request = chat_read_request.get()
+        if (
+            code is not None
+            and name in ledger.read_sources
+            and (request is None or not request.invalidated)
+        ):
+            # A callable source can reject independently of its peers.
+            return "discovery"
         if code is not None:
             # Executor or Gateway outcome; the executor already recorded it.
             return "business"
@@ -928,7 +1086,10 @@ class M1Middleware(MiddlewareBase):
             if (
                 snapshot is None
                 or name not in snapshot.tool_digests
-                or self._group_of.get(name) not in state.tool_context.activated_groups
+                or (
+                    self._group_of.get(name) not in state.tool_context.activated_groups
+                    and not (snapshot.call_index == 1 and name in self._initial_read_names)
+                )
             ):
                 return "discovery"
         # An exposed tool whose arguments the SDK rejected.
@@ -937,7 +1098,7 @@ class M1Middleware(MiddlewareBase):
             current_turn_id(),
         )
         ledger.record_pre_exec(tool_call_id, name, "tool_input_rejected", "schema_invalid")
-        return "business"
+        return "discovery" if name in ledger.read_sources else "business"
 
 
 __all__ = (

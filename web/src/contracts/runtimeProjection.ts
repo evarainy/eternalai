@@ -9,6 +9,14 @@ import {
 } from './userActionOutcome';
 import { parseSheetFillPlan, type SheetFillPlan } from './sheetFillPlan';
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
+import {
+  isDeterministicMultiSourceText,
+  isTemporaryMultiSource,
+  isValidSourceActionRef,
+  multiSourceSafeSummaryText,
+  parseMultiSourceResult,
+  type MultiSourceResultView,
+} from './multiSourceResult';
 
 export const SAFE_INCOMPATIBLE_TEXT = '当前响应无法安全显示，请稍后重试。';
 
@@ -39,6 +47,8 @@ const generatedTargetSystemMembership = {
   u8: true,
   hikvision_ivms: true,
   business_platform: true,
+  zhyw: true,
+  menjin: true,
 } as const satisfies Record<GeneratedTargetSystem, true>;
 const confirmPayloadKeys = new Set([
   'capability_id',
@@ -133,6 +143,16 @@ export interface ProjectedResponse {
   sheetFillPlan?: SheetFillPlan;
   /** A personal saved flow card or result (`data.user_skill`). */
   userSkill?: UserSkillPayload;
+  /** Structured v1 multi-source read projection (`data.kind === 'multi_source_result'`). */
+  multiSource?: MultiSourceResultView;
+  /** True when `text` is a safe concise model answer to render above `MultiSourceResultCard`. */
+  hasMultiSourceAnswer?: true;
+  /** A consumed continuation that must be removed from the current transcript. */
+  invalidatedSourceActionRef?: string;
+  /** The current-login reply used a selected private memo or sensitive card context. */
+  temporaryTurn?: true;
+  /** The entire turn came from an ephemeral private source (e.g. selected IM messages) and must never persist. */
+  ephemeralTurn?: true;
   /** The user cancelled this plan card (kept with the transcript; never submitted). An
    * accepted plan instead keeps its job in `reportJobId`. */
   sheetFillCancelled?: true;
@@ -642,6 +662,27 @@ const MCP_AUTHORIZATION_REASON = 'mcp_authorization_required';
 export const MCP_CONNECTIONS_ANCHOR = 'mcp-connections';
 const MCP_AUTHORIZATION_PATH = `/settings/bindings#${MCP_CONNECTIONS_ANCHOR}`;
 
+export function isTemporaryChatReply(reply: ProjectedResponse): boolean {
+  return (
+    reply.temporaryTurn === true ||
+    reply.ephemeralTurn === true ||
+    isTemporaryMultiSource(reply.multiSource)
+  );
+}
+
+export function shouldShowMultiSourceAnswer(entry: ProjectedResponse): boolean {
+  if (entry.multiSource === undefined) return false;
+  return (
+    entry.hasMultiSourceAnswer === true &&
+    entry.presentationKind === 'completed' &&
+    entry.confirm === null &&
+    !isTemporaryChatReply(entry) &&
+    entry.multiSource.completion !== 'none' &&
+    !entry.multiSource.hasConfirmationData &&
+    entry.text.trim().length > 0
+  );
+}
+
 export function projectResponse(
   value: unknown,
   navigationConfig: OaNavigationConfig | null = deployedOaNavigationConfig(),
@@ -762,7 +803,66 @@ export function projectResponse(
     return { ...base, records: null, presentationKind: 'completed', sheetFillPlan: plan };
   }
 
+  if (isRecord(value.data) && value.data.kind === 'multi_source_result') {
+    const multiSource = parseMultiSourceResult(value.data);
+    if (multiSource === null) return incompatibleResponse();
+    const sourceBase = {
+      ...base,
+      text: multiSource.clarification === undefined ? text : multiSourceSafeSummaryText(multiSource),
+      records: null,
+      multiSource,
+    };
+    if (status === 'waiting_user' && action === 'confirm') {
+      const confirm = projectConfirmCard(value.ui);
+      if (confirm === null) return incompatibleResponse();
+      return {
+        ...sourceBase,
+        ...mcpRecoveryReference(value.data.confirmation_data),
+        presentationKind: 'confirmation',
+        confirm,
+      };
+    }
+    if (
+      (status === 'completed' || status === 'blocked') &&
+      (action === 'none' || action === null) &&
+      value.ui.component_type === 'none'
+    ) {
+      const trimmedMessage = value.message.trim();
+      const hasMultiSourceAnswer =
+        status === 'completed' &&
+        !isTemporaryMultiSource(multiSource) &&
+        multiSource.completion !== 'none' &&
+        !multiSource.hasConfirmationData &&
+        trimmedMessage.length > 0 &&
+        trimmedMessage !== value.fallback_text.trim() &&
+        !isDeterministicMultiSourceText(trimmedMessage, multiSource);
+      return {
+        ...sourceBase,
+        ...(hasMultiSourceAnswer ? { hasMultiSourceAnswer: true as const } : {}),
+        presentationKind: status === 'completed' ? 'completed' : 'denied',
+      };
+    }
+    return incompatibleResponse();
+  }
+
   if (status === 'cancelled' || status === 'confirmation_invalidated') {
+    const invalidatedSourceActionRef = isRecord(value.data) && Object.keys(value.data).length === 1
+      && isValidSourceActionRef(value.data.invalidated_source_action_ref)
+      ? value.data.invalidated_source_action_ref : undefined;
+    if (
+      status === 'cancelled' &&
+      (action === 'none' || action === null) &&
+      value.ui.component_type === 'none' &&
+      (value.data == null || invalidatedSourceActionRef !== undefined)
+    ) {
+      return {
+        ...base,
+        records: null,
+        actionOutcome: null,
+        presentationKind: 'cancelled',
+        ...(invalidatedSourceActionRef === undefined ? {} : { invalidatedSourceActionRef }),
+      };
+    }
     if (
       (action !== 'none' && action !== null) ||
       value.ui.component_type !== 'none' ||
@@ -839,6 +939,7 @@ function historyDataSummary(data: Record<string, unknown>): string | undefined {
   if ('user_skill' in data) return '当时展示了「我的功能」卡片，这里只能查看。';
   if ('sheet_fill_plan' in data) return '当时给出了表格填写方案，这里只能查看。';
   if (data.kind === 'd_form_collection') return '当时在追问报修信息，这里不能继续填写。';
+  if (data.kind === 'multi_source_result') return undefined;
   return undefined;
 }
 
@@ -852,6 +953,10 @@ export function projectHistoryReply(
   navigationConfig: OaNavigationConfig | null = deployedOaNavigationConfig(),
 ): ProjectedResponse {
   if (reply === null) return { ...projectTextResponse(text, 'completed'), readOnly: true };
+  const multiSource =
+    isRecord(reply.data) && reply.data.kind === 'multi_source_result'
+      ? parseMultiSourceResult(reply.data, { readOnly: true }) ?? undefined
+      : undefined;
   const data = structuredData(reply.data, navigationConfig);
   const card = reply.ui.component_type;
   const waiting = reply.status === 'waiting_user' || reply.status === 'blocked';
@@ -864,6 +969,13 @@ export function projectHistoryReply(
         // As live: a refused-or-unknown export is "not confirmed", not "failed".
         : reply.status === 'failed' && reply.data !== null && 'report_job' in reply.data
           ? 'unconfirmed' : HISTORY_KINDS[reply.status];
+  const hasMultiSourceAnswer =
+    multiSource !== undefined &&
+    presentationKind === 'completed' &&
+    !isTemporaryMultiSource(multiSource) &&
+    multiSource.completion !== 'none' &&
+    !multiSource.hasConfirmationData &&
+    !isDeterministicMultiSourceText(text, multiSource);
   return {
     role: 'assistant',
     text,
@@ -871,9 +983,11 @@ export function projectHistoryReply(
     presentationKind,
     responseId: null,
     confirm: null,
-    records: data.records,
+    records: multiSource !== undefined ? null : data.records,
     actionOutcome: data.actionOutcome,
     readOnly: true,
+    ...(multiSource === undefined ? {} : { multiSource }),
+    ...(hasMultiSourceAnswer ? { hasMultiSourceAnswer: true as const } : {}),
     ...(cardSummary === undefined ? {} : { cardSummary }),
   };
 }

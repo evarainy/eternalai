@@ -1,6 +1,9 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { ZhywMetricKey } from '../../api/desk';
+import { ApiError } from '../../api/mutator';
+import type { DeskChatContext, DeskChatContextCardId } from '../../generated/runtime/runtime.schemas';
+import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { Icon } from '../../shared/ui/Icon';
 import type { IconName } from '../../shared/ui/Icon';
@@ -8,9 +11,15 @@ import type { OldNotificationsSnapshot } from './deskData';
 import type { CardSize } from './homeLayout';
 import styles from './Desk.module.css';
 
-export type Ask = (question: string) => void;
+export type Ask = (question: string, deskContext?: DeskChatContext) => void;
+
+export type ZhywSummaryCardId = Extract<
+  DeskChatContextCardId,
+  'zhyw_custody' | 'zhyw_release' | 'zhyw_key'
+>;
 
 export interface ZhywDrilldownTarget {
+  cardId: ZhywSummaryCardId;
   metricKey: ZhywMetricKey;
   label: string;
   count: number | null;
@@ -67,6 +76,13 @@ export function QueryBody<T>({
   }
   if (query.data !== undefined) return render(query.data);
   if (query.isError) {
+    const error = query.error;
+    if (error instanceof ApiError && error.status === 403) {
+      return <CardState icon="lock" text="当前账号无权查看该来源数据" />;
+    }
+    if (error instanceof ApiError && error.status === 503 && error.code === 'source_not_configured') {
+      return <CardState icon="alert" text="当前环境尚未配置该统计来源" />;
+    }
     return (
       <CardState
         action={(
@@ -86,6 +102,7 @@ export function DeskCard({
   ask,
   children,
   className,
+  deskContext,
   foot,
   mono,
   onAsk,
@@ -93,9 +110,10 @@ export function DeskCard({
   sub,
   title,
 }: {
-  ask: string;
+  ask?: string;
   children: ReactNode;
   className?: string;
+  deskContext?: DeskContextInput;
   foot?: ReactNode;
   mono?: readonly [string, string];
   onAsk: Ask;
@@ -122,11 +140,11 @@ export function DeskCard({
         )}
         <h2>{title}</h2>
         {!unconfirmed && sub !== undefined ? <small>{sub}</small> : null}
-        {!unconfirmed ? (
+        {!unconfirmed && ask !== undefined ? (
           <button
             aria-label={`就「${title}」问 AI`}
             className={styles.ask}
-            onClick={() => onAsk(ask)}
+            onClick={() => onAsk(ask, deskContext === undefined ? undefined : buildDeskChatContext(deskContext))}
             title="就这张卡片问 AI"
             type="button"
           >

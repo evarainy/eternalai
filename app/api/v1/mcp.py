@@ -210,9 +210,8 @@ class McpApiService:
             raise McpFailure("mcp_operation_unavailable")
         return self.view(updated)
 
-    async def readable_view(self, op: WorkflowOperation) -> OperationView:
+    async def _read_requires_takeover(self, op: WorkflowOperation) -> bool:
         # Enforce a current owner/service grant before exposing even a safe summary.
-        await self.workflows.finalize_governed_task(task_id=op.context.task_id)
         mapping = await self.operations.contexts.store.mapping(
             op.leaf_capability_id, op.leaf_version
         )
@@ -230,6 +229,15 @@ class McpApiService:
         except McpFailure as exc:
             if exc.code != "mcp_authorization_invalid":
                 raise
+            return True
+        return False
+
+    async def status_view(self, op: WorkflowOperation) -> OperationView:
+        return self.view(op, takeover=await self._read_requires_takeover(op))
+
+    async def readable_view(self, op: WorkflowOperation) -> OperationView:
+        await self.workflows.finalize_governed_task(task_id=op.context.task_id)
+        if await self._read_requires_takeover(op):
             return self.view(op, takeover=True)
         if op.state == "WAITING_LOCAL_CONFIRM":
             op = await self._read_confirmation(op)

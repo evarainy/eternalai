@@ -3,6 +3,7 @@ import type { MouseEvent, MouseEventHandler, ReactNode } from 'react';
 import { App as AntApp, Dropdown } from 'antd';
 import type { MenuProps } from 'antd';
 import { useNavigate } from 'react-router-dom';
+import { randomUuid } from '../../../shared/lib/randomUuid';
 import { Icon } from '../../../shared/ui/Icon';
 import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../../stores/messageDispatchHandoff';
 import { useDraftSession } from '../../../stores/sessionDraftStore';
@@ -24,6 +25,30 @@ import styles from './MessageMenu.module.css';
 
 function quoteBlock(text: string): string {
   return text.split('\n').map((line) => `> ${line}`).join('\n');
+}
+
+async function copyToClipboard(text: string): Promise<void> {
+  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.append(textarea);
+  textarea.focus();
+  textarea.select();
+  try {
+    if (!document.execCommand('copy')) {
+      throw new Error('copy_failed');
+    }
+  } finally {
+    textarea.remove();
+  }
 }
 
 function oldDispatchText(item: OldMessage): string | null {
@@ -71,7 +96,7 @@ export function MessageMenu(props: {
     action().catch(() => void toast.error(failure));
   };
   const copy = (text: string, done: string) => {
-    navigator.clipboard.writeText(text).then(() => void toast.success(done), () => void toast.error('复制失败，请手动选择文字复制'));
+    copyToClipboard(text).then(() => void toast.success(done), () => void toast.error('复制失败，请手动选择文字复制'));
   };
 
   const common: MenuProps['items'] = [
@@ -120,7 +145,7 @@ export function MessageMenu(props: {
           void toast.error('所选旧端消息已变化，请重新选择。');
           return;
         }
-        const messageDraftId = crypto.randomUUID();
+        const messageDraftId = randomUuid();
         if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text })) {
           void toast.error('请核对登录状态后再发送到交办。'); return;
         }

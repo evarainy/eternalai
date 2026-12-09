@@ -1,24 +1,39 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Modal, Select } from 'antd';
 import { ApiError } from '../../api/mutator';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAuthStore } from '../../stores/authStore';
 import { DeliveryPanel } from './DeliveryPanel';
-import { deliveryError, prepareDelivery, readDeliveryRecipients } from './deliveryApi';
+import {
+  deliveryError,
+  deliveryFileDownloadUrl,
+  prepareDelivery,
+  readDeliveryRecipients,
+} from './deliveryApi';
 import type { DeliveryRecipient, DeliveryView, PrepareDelivery } from './deliveryApi';
 import styles from './delivery.module.css';
+
+export interface LockedDeliveryAttachment {
+  readonly artifact_id: string;
+  readonly filename: string;
+  readonly job_id?: string;
+}
 
 interface ComposerProps {
   text: string;
   attachments?: readonly { artifact_id: string; filename: string }[];
+  /** Fixed verified original artifact (e.g. a succeeded report); cannot be swapped to another file. */
+  lockedAttachment?: LockedDeliveryAttachment;
 }
 
-function DeliveryComposer({ text, attachments = [] }: ComposerProps) {
+export function DeliveryComposer({ text, attachments = [], lockedAttachment }: ComposerProps) {
   const generation = useAuthStore((state) => state.generation);
   const [recipients, setRecipients] = useState<DeliveryRecipient[]>([]);
   const [recipient, setRecipient] = useState<string>();
   const [note, setNote] = useState(text);
   const [deadline, setDeadline] = useState('');
-  const [artifactId, setArtifactId] = useState('');
+  const [selectedArtifactId, setSelectedArtifactId] = useState(lockedAttachment?.artifact_id ?? '');
+  const artifactId = lockedAttachment?.artifact_id ?? selectedArtifactId;
   const [grantDeadline, setGrantDeadline] = useState('');
   const [view, setView] = useState<DeliveryView | null>(null);
   const [pending, setPending] = useState<PrepareDelivery | null>(null);
@@ -50,7 +65,7 @@ function DeliveryComposer({ text, attachments = [] }: ComposerProps) {
   const prepare = async () => {
     if (inFlight.current || !current() || pending === null && !valid) return;
     const request = pending ?? { recipient_ai_user_id: recipient!, note,
-      send_expires_at: new Date(expiresAt).toISOString(), idempotency_key: crypto.randomUUID(),
+      send_expires_at: new Date(expiresAt).toISOString(), idempotency_key: randomUuid(),
       ...(artifactId === '' ? {} : { artifact_id: artifactId,
         grant_expires_at: grantDeadline === '' ? null : new Date(grantExpiresAt).toISOString() }) };
     inFlight.current = true;
@@ -86,12 +101,21 @@ function DeliveryComposer({ text, attachments = [] }: ComposerProps) {
         label: `${person.display_name}（${person.ai_user_id}，IM ${person.im_user_id}）` }))}
       onChange={setRecipient} />
     {!loadingRecipients && error === null && recipients.length === 0 ? <p>当前没有可选的已核验 IM 收件人，请联系维护人员核对试点名单。</p> : null}
-    {attachments.length > 0 ? <>
+    {lockedAttachment !== undefined ? (
+      <div role="group" aria-label="原送核附件">
+        <p>
+          <strong>原报告/附件：</strong>
+          {lockedAttachment.filename}{' '}
+          <a href={deliveryFileDownloadUrl(lockedAttachment.artifact_id)} download>查看原件</a>
+        </p>
+        <p>已锁定为该原件（{lockedAttachment.artifact_id}），不会改选其他附件，也不会自动发送。</p>
+      </div>
+    ) : attachments.length > 0 ? <>
       <label htmlFor="delivery-file">本会话文件</label>
-      <Select id="delivery-file" value={artifactId} disabled={busy || pending !== null}
+      <Select id="delivery-file" value={selectedArtifactId} disabled={busy || pending !== null}
         options={[{ value: '', label: '无文件（文字）' }, ...attachments.map((file) => ({
           value: file.artifact_id, label: file.filename,
-        }))]} onChange={setArtifactId} />
+        }))]} onChange={setSelectedArtifactId} />
     </> : null}
     <label htmlFor="delivery-note">要发给同事核实的文字与留言</label>
     <Input.TextArea id="delivery-note" value={note} disabled={busy || pending !== null}

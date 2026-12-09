@@ -74,8 +74,8 @@ capabilities = sa.Table(
     ),
     sa.CheckConstraint(
         (
-            "target_system IS NULL OR target_system IN ('oa','u8','h"
-            "ikvision_ivms','business_platform')"
+            "target_system IS NULL OR target_system IN "
+            "('oa','u8','hikvision_ivms','business_platform','zhyw','menjin')"
         ),
         name="ck_capabilities_target_system",
     ),

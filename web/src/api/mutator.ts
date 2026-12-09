@@ -14,10 +14,27 @@ export const MEMORY_INPUT_INVALID_CODE = 'memory_input_invalid';
 const RUNTIME_CODE_ONLY_422_CODES = new Set([
   'runtime_request_input_invalid',
   'im_source_combination_invalid',
+  'desk_context_combination_invalid',
+  'source_reference_combination_invalid',
   'collection_not_found',
   'adapter_payload_invalid',
 ]);
-const RUNTIME_CODE_ONLY_503_CODES = new Set(['im_not_enabled']);
+const RUNTIME_CODE_ONLY_409_CODES = new Set([
+  'source_reference_stale',
+  'chat_progress_id_already_used',
+]);
+const RUNTIME_CODE_ONLY_503_CODES = new Set([
+  'im_not_enabled',
+  'source_reference_unavailable',
+  'desk_memo_unavailable',
+]);
+const CHAT_PROGRESS_CANCEL_CODE_ONLY_STATUSES = new Set([404, 409, 422, 503]);
+const CHAT_PROGRESS_CANCEL_CODES = new Set([
+  'chat_progress_not_cancellable',
+  'chat_progress_unavailable',
+  'runtime_request_input_invalid',
+]);
+const DESK_WORK_SUMMARY_503_CODES = new Set(['source_not_configured']);
 const D_FORM_COLLECTION_409_CODES = new Set([
   'collection_expired',
   'collection_version_conflict',
@@ -70,9 +87,32 @@ function runtimeHandleCodeOnlyError(status: number, value: unknown): string | nu
     return null;
   }
   if (status === 422 && RUNTIME_CODE_ONLY_422_CODES.has(detail.code)) return detail.code;
+  if (status === 409 && RUNTIME_CODE_ONLY_409_CODES.has(detail.code)) return detail.code;
+  if (status === 404 && detail.code === 'desk_memo_not_found') return detail.code;
   if (status === 503 && RUNTIME_CODE_ONLY_503_CODES.has(detail.code)) return detail.code;
   if (isDFormCollectionError(status, detail.code)) return detail.code;
   return null;
+}
+
+function chatProgressCancelCodeOnlyError(status: number, value: unknown): string | null {
+  if (!CHAT_PROGRESS_CANCEL_CODE_ONLY_STATUSES.has(status)
+      || typeof value !== 'object' || value === null || !('detail' in value)) return null;
+  const detail = value.detail;
+  if (typeof detail !== 'object' || detail === null || !('code' in detail) || typeof detail.code !== 'string') {
+    return null;
+  }
+  return CHAT_PROGRESS_CANCEL_CODES.has(detail.code) ? detail.code : null;
+}
+
+function deskWorkSummaryCodeOnlyError(status: number, value: unknown): string | null {
+  if (status !== 503 || typeof value !== 'object' || value === null || !('detail' in value)) {
+    return null;
+  }
+  const detail = value.detail;
+  if (typeof detail !== 'object' || detail === null || !('code' in detail) || typeof detail.code !== 'string') {
+    return null;
+  }
+  return DESK_WORK_SUMMARY_503_CODES.has(detail.code) ? detail.code : null;
 }
 
 function isAdminErrorEnvelope(value: unknown): value is AdminErrorEnvelope {
@@ -154,6 +194,17 @@ export const requestWithResponse = async <T>(
     const runtimeCode = isRuntimeHandle ? runtimeHandleCodeOnlyError(response.status, errorBody) : null;
     if (runtimeCode !== null) {
       throw new ApiError(response.status, runtimeCode, `HTTP ${response.status}: ${response.statusText}`);
+    }
+    const isProgressCancel = method.toUpperCase() === 'POST'
+      && /^\/api\/v1\/runtime\/progress\/[^/]+\/cancel$/.test(url);
+    const progressCode = isProgressCancel ? chatProgressCancelCodeOnlyError(response.status, errorBody) : null;
+    if (progressCode !== null) {
+      throw new ApiError(response.status, progressCode, `HTTP ${response.status}: ${response.statusText}`);
+    }
+    const isDeskWorkSummary = method.toUpperCase() === 'GET' && url === '/api/v1/desk/work-summary';
+    const workSummaryCode = isDeskWorkSummary ? deskWorkSummaryCodeOnlyError(response.status, errorBody) : null;
+    if (workSummaryCode !== null) {
+      throw new ApiError(response.status, workSummaryCode, `HTTP ${response.status}: ${response.statusText}`);
     }
     throw new ApiError(response.status, `http_${response.status}`, `HTTP ${response.status}: ${response.statusText}`);
   }

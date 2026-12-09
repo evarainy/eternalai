@@ -78,7 +78,7 @@ _CLIENT_ENDPOINTS = (
     ("/realm/emoji", "GET"),
     ("/user_groups", "GET"),
     ("/channels/create", "POST"),
-    ("/users/me/subscriptions", "POST DELETE"),
+    ("/users/me/subscriptions", "GET POST DELETE"),
     ("/users/me/subscriptions/properties", "POST"),
     ("/users/me/presence", "POST"),
     ("/user_uploads", "POST"),
@@ -558,7 +558,8 @@ class ZulipCommunicationAdapter:
                 if location is None or hop == self._client.max_redirects:
                     raise _client_protocol_error()
                 target = url.join(location)
-                if target.scheme != "https" or target.userinfo:
+                allowed_schemes = {"https"} if origin.scheme == "https" else {"http", "https"}
+                if target.scheme not in allowed_schemes or target.userinfo:
                     raise _client_protocol_error()
                 target_path = _client_path(target.raw_path.split(b"?", 1)[0].decode("ascii"))
                 if target_path.startswith(("/static/", "/accounts/", "/login")):
@@ -620,6 +621,8 @@ class ZulipCommunicationAdapter:
                     yield result
                 return
             endpoint = _match_client_endpoint(request.method, request.path)
+            if endpoint == "/users/me/subscriptions" and request.method == "GET" and request.query:
+                raise _endpoint_denied()
             if endpoint == "/register":
                 _check_register_content_type(request.headers.get("content-type", ""))
             media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()

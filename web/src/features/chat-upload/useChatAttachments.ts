@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAIDockStore } from '../../stores/aiDockStore';
 import type { ChatAttachment } from '../../stores/aiDockStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -41,6 +42,19 @@ export function useChatAttachments(): ChatAttachmentsController {
   uploadsRef.current = uploads;
 
   useEffect(() => {
+    const now = Date.now();
+    const expiredIds = attachments
+      .filter((item) => item.expires_at !== undefined && (!Number.isFinite(Date.parse(item.expires_at)) || Date.parse(item.expires_at) <= now))
+      .map((item) => item.artifact_id);
+    if (expiredIds.length === 0) return;
+    const store = useAIDockStore.getState();
+    const expiredSet = new Set(expiredIds);
+    store.setDraftAttachments(
+      store.draftAttachments.filter((entry) => !expiredSet.has(entry.artifact_id)),
+    );
+  }, [attachments]);
+
+  useEffect(() => {
     const stale = uploadsRef.current.filter((upload) =>
       upload.sessionId !== sessionId || upload.generation !== generation
       || upload.conversationGeneration !== conversationGeneration);
@@ -59,13 +73,13 @@ export function useChatAttachments(): ChatAttachmentsController {
     const startedConversation = useAIDockStore.getState().conversationGeneration;
     const controller = new AbortController();
     const upload: PendingUpload = {
-      uid: crypto.randomUUID(), filename: file.name, status: 'uploading', message: null,
+      uid: randomUuid(), filename: file.name, status: 'uploading', message: null,
       controller, sessionId: conversation, generation: startedGeneration,
       conversationGeneration: startedConversation,
     };
     setUploads((current) => [...current, upload]);
     // One fixed key per entry: the server answers a repeated request with the sealed result.
-    uploadChatFile(file, conversation, crypto.randomUUID(), controller.signal).then((result) => {
+    uploadChatFile(file, conversation, randomUuid(), controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       setUploads((current) => current.filter((entry) => entry.uid !== upload.uid));
       const store = useAIDockStore.getState();
@@ -77,6 +91,8 @@ export function useChatAttachments(): ChatAttachmentsController {
         artifact_id: result.artifact_id,
         filename: result.filename,
         sheetNames: result.sheets.map((sheet) => sheet.name),
+        expires_at: result.expires_at,
+        sessionId: conversation,
       }]);
     }, (error: unknown) => {
       if (controller.signal.aborted) return;

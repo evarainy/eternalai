@@ -56,6 +56,7 @@ const deskMock = vi.hoisted(() => ({
   getDeskU8Budget: vi.fn(),
   createDeskU8Session: vi.fn(),
   listDeskMemos: vi.fn(),
+  getDeskWorkSummary: vi.fn(),
 }));
 vi.mock('../../api/desk', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/desk')>(),
@@ -68,6 +69,7 @@ vi.mock('../../api/desk', async (importOriginal) => ({
   getDeskU8Budget: deskMock.getDeskU8Budget,
   createDeskU8Session: deskMock.createDeskU8Session,
   listDeskMemos: deskMock.listDeskMemos,
+  getDeskWorkSummary: deskMock.getDeskWorkSummary,
 }));
 vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../generated/work-objects/work-objects')>(),
@@ -357,6 +359,47 @@ beforeEach(() => {
   });
   deskMock.createDeskU8Session.mockResolvedValue({ status: 'ready' });
   deskMock.listDeskMemos.mockResolvedValue({ items: [] });
+  deskMock.getDeskWorkSummary.mockImplementation(async (view: string) => {
+    const coverage = {
+      page: null, page_size: null, total: 0, raw_count: null, distinct_count: null,
+      returned_count: 0, has_more: false, has_more_basis: 'work_store_limit', truncated: false,
+    };
+    const base = {
+      summary: '', scope: { kind: 'self', business_date: '2026-12-08' }, coverage,
+      observed_at: null, read_at: '2026-12-08T02:00:00+00:00', error_code: null, actions: [], retention: 'normal' as const,
+    };
+    if (view === 'list_sent') {
+      return { ...base, data: { items: [], active: 0, overdue: 0, due_today: 0 } };
+    }
+    if (view === 'list_completed') {
+      return {
+        ...base,
+        read_at: null,
+        scope: { kind: 'self', business_date: '2026-12-08', window_days: 30, source: 'internal' },
+        data: { completed: 0, with_due: 0, on_time: 0 },
+      };
+    }
+    return {
+      ...base,
+      data: {
+        due: { overdue: [], today: [], tomorrow: [] },
+        week: [
+          { date: '2026-12-08', count: 0 },
+          { date: '2026-12-09', count: 0 },
+          { date: '2026-12-10', count: 0 },
+          { date: '2026-12-11', count: 0 },
+          { date: '2026-12-12', count: 0 },
+          { date: '2026-12-13', count: 0 },
+          { date: '2026-12-14', count: 0 },
+        ],
+        without_due: 0,
+        handling: [],
+        oa_sync: { status: 'never', last_success_at: null },
+        oa_total: 0,
+        oa_recent: [],
+      },
+    };
+  });
   identityMock.readMe.mockReset();
   identityMock.readMe.mockResolvedValue({
     authenticated: true,
@@ -408,7 +451,7 @@ describe('ChatPage request boundary', () => {
     expect(url).toBe('/api/v1/runtime/handle');
     expect(JSON.parse(options.body)).toMatchObject({
       channel: 'web', message: '查询虚构记录 DEMO-731', client_request_id: SESSION_A,
-      client_capabilities: {},
+      client_capabilities: { chat_progress_v1: true },
     });
   });
 
@@ -522,7 +565,7 @@ describe('ChatPage request boundary', () => {
     expect(runtimeMock.handle).toHaveBeenCalledWith({
       channel: 'web',
       client_request_id: SESSION_A,
-      client_capabilities: {},
+      client_capabilities: { chat_progress_v1: true },
       message: '查询我的 OA 待办',
       session_id: SESSION_A,
     });
@@ -598,7 +641,7 @@ describe('ChatPage request boundary', () => {
     await sendMessage('只发送一次');
     expect(runtimeMock.handle).toHaveBeenCalledWith({
       channel: 'web', session_id: SESSION_A, client_request_id: SESSION_A,
-      message: '只发送一次', client_capabilities: {},
+      message: '只发送一次', client_capabilities: { chat_progress_v1: true },
     });
     expect(await screen.findByRole('status')).toHaveTextContent('正在办理');
     expect(screen.getByLabelText('办理请求')).toBeDisabled();
@@ -702,7 +745,7 @@ describe('ChatPage response projection', () => {
     expect(runtimeMock.handle.mock.calls[1]?.[0]).toEqual({
       channel: 'web',
       client_request_id: SESSION_A,
-      client_capabilities: {},
+      client_capabilities: { chat_progress_v1: true },
       message: '查询湖南账套的 U8-AP-0033 单据状态',
       session_id: SESSION_A,
     });

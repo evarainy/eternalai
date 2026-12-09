@@ -12,6 +12,7 @@ from uuid import UUID
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 
+from app.chat_sources import LOCAL_READS, chat_read_request
 from app.mcp.connections import McpExecutionContextFactory
 from app.mcp.diagnostics import record_mcp_event
 from app.mcp.models import McpFailure, ServiceConfig
@@ -186,6 +187,12 @@ class CapabilityGateway:
         self._human_gate_port = human_gate_port
         self._unbound_task_capability_ids = unbound_task_capability_ids
         self._browser_dispatch: tuple[BrowserGatewayRegistration, AdapterPort] | None = None
+        self._local_reads: AdapterPort | None = None
+
+    def install_local_reads(self, adapter: AdapterPort) -> None:
+        if self._local_reads is not None:
+            raise ValueError("local_read_adapter_already_installed")
+        self._local_reads = adapter
 
     def install_browser_dispatch(
         self, registration: BrowserGatewayRegistration, adapter: AdapterPort,
@@ -239,6 +246,37 @@ class CapabilityGateway:
         service_config_id: str | None = None
         if self._capability_registry is not None:
             capability_spec = await self._capability_registry.get(capability_id)
+        local_read = LOCAL_READS.get(capability_id)
+        local_adapter = self._local_reads if local_read is not None else None
+        request = chat_read_request.get()
+        if local_read is not None:
+            if (
+                local_adapter is None
+                or capability_spec is None
+                or capability_spec.status != "active"
+            ):
+                return ExecutionResult(
+                    status="no_capability_found",
+                    error_code="capability_not_found",
+                    trace_id=trace_id,
+                )
+            if capability_spec != local_read.spec:
+                return ExecutionResult(
+                    status="failed", error_code="capability_candidate_stale", trace_id=trace_id,
+                )
+            if (
+                request is None
+                or request_context.channel != "web"
+                or request.session_id != session_id
+                or request.login.principal.ai_user_id != ai_user_id
+                or request.login.principal.org_ctx.tenant_id != request_context.tenant_id
+                or not await request.active()
+            ):
+                if request is not None:
+                    request.invalidated = True
+                return ExecutionResult(
+                    status="denied", error_code="policy_denied", trace_id=trace_id
+                )
         browser_invocation: BrowserGatewayInvocation | None = None
         browser_adapter: AdapterPort | None = None
         if (
@@ -490,6 +528,9 @@ class CapabilityGateway:
             and capability_spec.target_system is not None
             and self._identity_mapping is not None
             and not d_form_identity_via_admission
+            # These exact Reader registrations resolve the current owner at the
+            # source. OA retains the existing mapping and GT-012.
+            and (local_read is None or local_read.source == "oa")
         ):
             if oa_read:
                 _record_chat_stage(trace_id, "identity", "start", capability_id=capability_id)
@@ -733,7 +774,9 @@ class CapabilityGateway:
                 error_code="confirm_required" if policy_decision.decision == "confirm" else None,
             )
 
-        if self._adapters is not None:
+        if local_adapter is not None:
+            selected_adapter = local_adapter
+        elif self._adapters is not None:
             target = capability_spec.target_system if capability_spec is not None else None
             if target is None or target not in self._adapters:
                 await self._record_step(
@@ -812,6 +855,15 @@ class CapabilityGateway:
             execution_context["workflow_authorization"] = workflow_authorization
         if credential_ref is not None:
             execution_context["credential_ref"] = credential_ref
+        if local_read is not None and request is not None:
+            execution_context["chat_read_principal"] = request.login.principal
+            execution_context["chat_read_cache"] = request.snapshots
+            execution_context["chat_read_started_at"] = request.started_at
+            execution_context["chat_read_session"] = request.session_id
+            if (capability_id in {"desk.list_memos", "platform.action_entry"}
+                    and request.selected_memo is not None):
+                execution_context["chat_read_memo"] = request.selected_memo
+            execution_context["trace_id"] = trace_id
         if "mock_error_mode" in arguments:
             execution_context["mock_error_mode"] = arguments["mock_error_mode"]
 
@@ -820,6 +872,8 @@ class CapabilityGateway:
             arguments,
             execution_context,
         )
+        if local_read is not None and request is not None and not await request.active():
+            adapter_result = AdapterResult(status="permission_denied", error_code="policy_denied")
         if adapter_result.status == "accepted" and (
             browser_invocation is None
             or type(adapter_result.browser_admission) is not BrowserGatewayAdmission

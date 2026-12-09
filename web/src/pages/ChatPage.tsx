@@ -3,15 +3,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { Alert, Button, Checkbox, Space, Typography } from 'antd';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Alert, Button, Checkbox, Drawer, Space, Typography } from 'antd';
 import { ConfirmCard } from '../components/ConfirmCard';
 import { RecordsList } from '../components/RecordsList';
+import { ChatProgressPanel } from '../features/chat-progress/ChatProgressPanel';
+import {
+  MultiSourceResultCard,
+  type MultiSourceBranchContinuationResult,
+} from '../features/chat-progress/MultiSourceResultCard';
 import { Desk, HomeCustomizeBar } from '../features/desk/Desk';
+import { MemoCard } from '../features/desk/DeskMemoCard';
 import type { OldNotificationItem, OldNotificationsSnapshot } from '../features/desk/deskData';
 import { useHomeLayoutStore } from '../features/desk/homeLayout';
 import { DeliveryComposerButton } from '../features/messages/DeliveryComposer';
 import { safeNotificationLink, targetKey, useEMobile } from '../features/messages/emobile/store';
+import { randomUuid } from '../shared/lib/randomUuid';
 import { Icon } from '../shared/ui/Icon';
 import { ApiError, isDFormCollectionError } from '../api/mutator';
 import {
@@ -20,6 +27,8 @@ import {
   projectResponse,
   projectTextResponse,
   isRecord,
+  isTemporaryChatReply,
+  shouldShowMultiSourceAnswer,
   type PresentationKind,
   type ProjectedResponse,
   type DFormCollectionReference,
@@ -27,7 +36,16 @@ import {
 import { projectRequestError } from '../contracts/runtimeRequestError';
 import { userActionOutcomeMessages } from '../contracts/userActionOutcome';
 import { fieldLabel, targetSystemLabels } from '../contracts/businessLabels';
+import {
+  describeDeskContext,
+  isPersistableNormalDeskContext,
+  isSensitiveDeskContext,
+  parseDeskMemoEntry,
+} from '../contracts/deskContext';
+import type { SourceBranchView } from '../contracts/multiSourceResult';
 import { compareBrowserRunUpdate } from '../contracts/browserRunProjection';
+import { continueSourceBranch } from '../features/chat-progress/continueSourceBranch';
+import { chatProgressHeadline, useChatProgress } from '../features/chat-progress/useChatProgress';
 import { BrowserRunCard } from '../features/browser/BrowserRunCard';
 import { ReportJobCard } from '../features/background-jobs/ReportJobCard';
 import { SheetFillPlanCard } from '../features/background-jobs/SheetFillPlanCard';
@@ -83,7 +101,7 @@ import {
   handleActionApiV1RuntimeActionPost,
   handleApiV1RuntimeHandlePost,
 } from '../generated/runtime/runtime';
-import type { UserAction } from '../generated/runtime/runtime.schemas';
+import type { DeskChatContext, UserAction } from '../generated/runtime/runtime.schemas';
 import type {
   ConversationMessages,
   ConversationSummary,
@@ -102,7 +120,11 @@ import { useAuthStore } from '../stores/authStore';
 import {
   currentIdentityPending, requestIdentityRecheck, useIdentityPending, useIdentityQuery,
 } from '../app/identity';
-import { returnUnsentMessage, useReauthSkillSelection } from '../app/reauthRestore';
+import {
+  clearChatRequestInFlight,
+  markChatRequestInFlight,
+  useReauthSkillSelection,
+} from '../app/reauthRestore';
 import { ChatAttachmentBar } from '../features/chat-upload/ChatAttachmentBar';
 import {
   attachmentDownloadUrl,
@@ -122,12 +144,16 @@ const USER_SKILL_REF_NOT_ALLOWED = 'user_skill_ref_not_allowed';
 const PRE_ACCEPTANCE_422_CODES = new Set([
   'runtime_request_input_invalid',
   'im_source_combination_invalid',
+  'desk_context_combination_invalid',
+  'source_reference_combination_invalid',
   'collection_not_found',
   'adapter_payload_invalid',
 ]);
 const PRE_ACCEPTANCE_503_CODES = new Set([
   'runtime_unavailable',
   'im_not_enabled',
+  'source_reference_unavailable',
+  'desk_memo_unavailable',
 ]);
 
 interface ChatPageProps {
@@ -158,6 +184,12 @@ interface ChatSubmission {
   readonly conversationGeneration: number;
   /** The saved flow the user named with `$` and its span in the message; frozen with it. */
   readonly userSkill: SkillSelection | null;
+  /** Non-credential card controls attached to this ordinary turn; frozen on send. */
+  readonly deskContext: DeskChatContext | null;
+  /** True when the submitted draft originated from a restricted/temporary prefill. */
+  readonly restrictedDraft: boolean;
+  /** Whether this ordinary turn declares `client_capabilities.chat_progress_v1 = true`. */
+  readonly enableChatProgress: boolean;
   readonly browser: null | {
     readonly skillId: string;
     readonly requestId: string;
@@ -499,10 +531,18 @@ function AssistantDetails({
   entry,
   onAction,
   terminalNotice,
+  busy,
+  sessionId,
+  onContinueBranch,
+  onClarifyScope,
 }: {
   entry: ProjectedResponse;
   onAction: (action: UserAction) => Promise<void>;
   terminalNotice: string | null;
+  busy: boolean;
+  sessionId: string | null;
+  onContinueBranch: (branchId: string, reference: string) => Promise<MultiSourceBranchContinuationResult>;
+  onClarifyScope: (branch: SourceBranchView) => void;
 }) {
   if (entry.presentationKind === 'clarification') {
     return (
@@ -520,7 +560,10 @@ function AssistantDetails({
           目标系统：{targetSystemLabels[entry.targetSystem]}
         </Text>
         {entry.mcpAuthorizationPath && <a href={entry.mcpAuthorizationPath}>去授权</a>}
-        {entry.targetSystem === 'oa' && <Link to="/settings/bindings">去绑定</Link>}
+        {(entry.targetSystem === 'oa' || entry.targetSystem === 'u8') && (
+          <Link to="/settings/bindings">去绑定</Link>
+        )}
+        {entry.targetSystem === 'zhyw' && <Link to="/apps">去软件中心绑定</Link>}
       </>
     );
   }
@@ -531,6 +574,15 @@ function AssistantDetails({
         <Text strong className={styles.outcomeNotice}>
           {userActionOutcomeMessages[entry.actionOutcome]}
         </Text>
+      )}
+      {entry.multiSource === undefined ? null : (
+        <MultiSourceResultCard
+          disabled={busy}
+          onClarifyScope={onClarifyScope}
+          onContinueBranch={onContinueBranch}
+          result={entry.multiSource}
+          sessionId={sessionId}
+        />
       )}
       {entry.confirm === null ? null : (
         <ConfirmCard
@@ -557,6 +609,9 @@ function HistoryDetails({ entry }: { entry: ProjectedResponse }) {
           {userActionOutcomeMessages[entry.actionOutcome]}
         </Text>
       )}
+      {entry.multiSource === undefined ? null : (
+        <MultiSourceResultCard readOnly result={entry.multiSource} />
+      )}
       {entry.cardSummary === undefined ? null : <Text type="secondary">{entry.cardSummary}</Text>}
       {entry.records === null ? null : <RecordsList records={entry.records} />}
     </>
@@ -564,7 +619,18 @@ function HistoryDetails({ entry }: { entry: ProjectedResponse }) {
 }
 
 export default function ChatPage({ browserSkillId }: ChatPageProps) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const memoEntryState: unknown = isRecord(location.state) ? location.state.deskMemoEntry : undefined;
+  const memoEntry = useMemo(() => isRecord(memoEntryState)
+    ? parseDeskMemoEntry(memoEntryState.operation, memoEntryState.memoId)
+    : null, [memoEntryState]);
+  const closeMemoEntry = () => navigate(
+    { pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true },
+  );
   const draft = useAIDockStore((state) => state.draft);
+  const pendingDeskContext = useAIDockStore((state) => state.pendingDeskContext);
+  const setPendingDeskContext = useAIDockStore((state) => state.setPendingDeskContext);
   const transcript = useAIDockStore((state) => state.transcript);
   const draftAttachments = useAIDockStore((state) => state.draftAttachments);
   const deliveryAttachments = useMemo(() => [...new Map([
@@ -619,11 +685,23 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   }, [customizing, setChatSheetOpen]);
   const deskRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  // 首页上的数字、卡片和快捷指令都只做一件事：把一句现成的话填进输入框，由用户自己发出去。
-  const askFromDesk = useCallback((question: string) => {
-    setDraft(question);
+  // 首页上的数字、卡片和快捷指令把问题与（可选）卡片非凭据语境填进输入框，由用户自己发出去。
+  const askFromDesk = useCallback((question: string, deskContext?: DeskChatContext) => {
+    if (isPersistableNormalDeskContext(deskContext)) {
+      useAIDockStore.getState().setVerifiedNormalDraft(question, 'normal_desk_card', deskContext);
+    } else if (isSensitiveDeskContext(deskContext)) {
+      useAIDockStore.getState().setRestrictedDraft(question, deskContext);
+    } else {
+      setDraft(question);
+      setPendingDeskContext(deskContext ?? null);
+    }
     inputRef.current?.focus();
-  }, [setDraft]);
+  }, [setDraft, setPendingDeskContext]);
+  const { progress, beginProgress, stopProgress, cancelProgress } = useChatProgress(
+    authGeneration,
+    currentSessionId,
+    conversationGeneration,
+  );
   // `$` 指定调用与「我的功能」面板；与浏览器只读技能二选一，选了一个就取消另一个并提示。
   const [mentionNotice, setMentionNotice] = useState('');
   const [skillsPanelOpen, setSkillsPanelOpen] = useState(false);
@@ -643,6 +721,15 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   mentionRef.current = mention;
   // Switching the browser-skill mode voids a `$` check under way: the click was in the other mode.
   useEffect(() => { mentionRef.current.voidCheck(); }, [browserOptIn]);
+  // Non-ordinary modes cannot combine with desk_context; safe uploaded attachments keep ordinary draft restore.
+  useEffect(() => {
+    if (browserOptIn || draftAttachments.length > 0 || mention.binding !== null) {
+      if (pendingDeskContext !== null) setPendingDeskContext(null);
+    }
+    if (browserOptIn || mention.binding !== null) {
+      useAIDockStore.getState().invalidateDraftClassification();
+    }
+  }, [pendingDeskContext, browserOptIn, draftAttachments.length, mention.binding, setPendingDeskContext]);
   const [browserTarget, setBrowserTarget] = useState<BrowserTarget | null>(null);
   const [browserTerminal, setBrowserTerminal] = useState(false);
   // Sealed handoff (§8.4): releases ordinary chat only; reset wherever browserTerminal resets.
@@ -703,6 +790,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const currentCollection = collection !== null && collection.sessionId === currentSessionId
     && collection.authGeneration === authGeneration && collection.ownerKey === ownerKey
     && authStatus === 'authenticated' ? collection.reference : null;
+  useEffect(() => {
+    if (pendingDeskContext !== null && currentCollection !== null) {
+      setPendingDeskContext(null);
+    }
+  }, [pendingDeskContext, currentCollection, setPendingDeskContext]);
   // The submission in flight; one of a replaced conversation no longer blocks sending.
   const inFlight = useRef<ChatSubmission | null>(null);
   // Only a first send may be withdrawn on 401; a retry follows an unconfirmed outcome.
@@ -820,7 +912,10 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         `${submission.owner.tenant_id}/${submission.owner.user_id}`);
   };
 
-  const sendBrowserSubmission = async (submission: ChatSubmission): Promise<unknown> => {
+  const sendBrowserSubmission = async (
+    submission: ChatSubmission,
+    enableChatProgress: boolean,
+  ): Promise<unknown> => {
     const browser = submission.browser;
     const owner = submission.owner;
     if (owner === null) throw new Error('browser_submission_invalid');
@@ -845,6 +940,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           submission.collection, submission.attachments.map((item) => item.artifact_id),
           submission.userSkill === null ? null
             : { skill_id: submission.userSkill.skillId, name: submission.userSkill.name },
+          submission.deskContext,
+          null,
+          enableChatProgress,
         )
         : await submitBrowserMessage(
           submission.message, submission.sessionId, browser.skillId, browser.requestId,
@@ -872,13 +970,16 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       // Consumed here: checking the original request reuses this object after an outcome that
       // may already have been accepted, and that attempt must never withdraw the message.
       const firstAttempt = freshSubmissions.current.delete(submission);
+      // Retries reuse client_request_id to inspect an unconfirmed outcome and must not re-claim chat progress.
+      const enableChatProgress = firstAttempt && submission.enableChatProgress;
       const reference = /^(?:确认|confirm)\s+(\S+)$/i.exec(message)?.[1] ?? null;
       try {
         const response = submission.owner === null
           ? await handleApiV1RuntimeHandlePost({
             channel: 'web', session_id: sessionId, message, client_request_id: submission.requestId,
-            client_capabilities: {},
+            client_capabilities: enableChatProgress ? { chat_progress_v1: true } : {},
             ...(submission.collection === null ? {} : { d_form_collection: submission.collection }),
+            ...(submission.deskContext === null ? {} : { desk_context: submission.deskContext }),
             ...(submission.userSkill === null ? {} : {
               user_skill_ref: {
                 skill_id: submission.userSkill.skillId, name: submission.userSkill.name,
@@ -888,7 +989,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               attachment_ids: submission.attachments.map((item) => item.artifact_id),
             }),
           })
-          : await sendBrowserSubmission(submission);
+          : await sendBrowserSubmission(submission, enableChatProgress);
         const boundSessionId = isRecord(response) && typeof response.session_id === 'string'
           ? response.session_id : '';
         if (submission.boundSessionId !== null && boundSessionId !== submission.boundSessionId) {
@@ -949,7 +1050,10 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         const projected = uncertain ? unconfirmedSubmission() : projectResponse(response);
         const unconfirmedSuccess = uncertain
           || (submission.owner !== null && projected.presentationKind === 'incompatible');
-        const result = unconfirmedSuccess ? unconfirmedSubmission() : projected;
+        const responseView = unconfirmedSuccess ? unconfirmedSubmission() : projected;
+        const result: ProjectedResponse = isSensitiveDeskContext(submission.deskContext)
+          ? { ...responseView, temporaryTurn: true }
+          : responseView;
         if (result.dFormCollection !== undefined
             && !/^sid_v1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(boundSessionId)) {
           throw new Error('collection_session_mismatch');
@@ -984,6 +1088,15 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         refreshConversations();
         return result;
       } catch (error) {
+        const sensitiveSubmission =
+          submission.restrictedDraft || isSensitiveDeskContext(submission.deskContext);
+        const returnDraftToComposer = (store: ReturnType<typeof useAIDockStore.getState>, value: string) => {
+          if (sensitiveSubmission) {
+            store.setRestrictedDraft(value, null);
+          } else {
+            store.setDraft(value);
+          }
+        };
         if (error instanceof ApiError && error.status === 404 && error.code === 'session_not_found') {
           // Refused before any work: the conversation was deleted (here or in another tab),
           // so the text goes back to the box of a new one.
@@ -997,7 +1110,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           startFreshSession();
           const notice = projectTextResponse(SESSION_NOT_FOUND_NOTICE, 'session');
           const store = useAIDockStore.getState();
-          store.setDraft(typedSince.length > 0 ? [message, typedSince].join('\n') : message);
+          returnDraftToComposer(store, typedSince.length > 0 ? [message, typedSince].join('\n') : message);
           store.appendTranscript(notice);
           return notice;
         }
@@ -1011,7 +1124,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           }
           if (!submissionIsCurrent(submission)) return null;
           const store = useAIDockStore.getState();
-          store.setDraft(store.draft.length > 0 ? [message, store.draft].join('\n') : message);
+          returnDraftToComposer(store, store.draft.length > 0 ? [message, store.draft].join('\n') : message);
           const notice = projectTextResponse(chatUploadMessage(error), 'validation');
           store.applyConfirmationResult(sessionId, reference, notice);
           return notice;
@@ -1025,7 +1138,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           if (!submissionIsCurrent(submission)) return null;
           const store = useAIDockStore.getState();
           const restored = store.draft.length > 0 ? [message, store.draft].join('\n') : message;
-          store.setDraft(restored);
+          returnDraftToComposer(store, restored);
           mentionRef.current.restore(restored, submission.userSkill);
           if (submission.attachments.length > 0) {
             store.setDraftAttachments(
@@ -1048,7 +1161,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           if (!submissionIsCurrent(submission)) return null;
           const store = useAIDockStore.getState();
           const restored = store.draft.length > 0 ? [message, store.draft].join('\n') : message;
-          store.setDraft(restored);
+          returnDraftToComposer(store, restored);
           mentionRef.current.restore(restored, submission.userSkill);
           const notice = projectTextResponse(error.message, 'validation');
           store.applyConfirmationResult(sessionId, reference, notice);
@@ -1071,20 +1184,14 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           return notice;
         }
         const projectedError = projectRequestError(error);
-        // Ordinary runtime handling authenticates before any work, and the browser request shell
-        // turns later browser failures into an unconfirmed reply rather than an HTTP 401, so a 401
-        // on the first attempt means this send never happened. It only returns to the input and
-        // nothing is resent. Explicit browser-skill sends stay unconfirmed.
-        if (projectedError === null && submission.browser === null
-            && error instanceof ApiError && error.status === 401 && firstAttempt) {
-          returnUnsentMessage({
-            generation: submission.authGeneration, sessionId, requestId: submission.requestId,
-          }, message, submission.attachments, submission.userSkill);
-        }
+        // Unclassified in-flight ordinary requests never write their prompt back to sessionStorage
+        // on 401; ordinary unsent drafts stay protected by captureForReauth.
         if (projectedError === null && submission.owner === null) throw error;
         const rejectedBeforeAcceptance = submission.browser === null && firstAttempt
           && error instanceof ApiError && (
             (error.status === 403 && error.code === 'csrf_validation_failed')
+            || (error.status === 404 && error.code === 'desk_memo_not_found')
+            || (error.status === 409 && error.code === 'source_reference_stale')
             || (error.status === 422 && PRE_ACCEPTANCE_422_CODES.has(error.code))
             || (error.status === 503 && PRE_ACCEPTANCE_503_CODES.has(error.code))
           );
@@ -1099,6 +1206,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         useAIDockStore.getState().applyConfirmationResult(sessionId, reference, result);
         return result;
       } finally {
+        clearChatRequestInFlight(submission.requestId);
+        stopProgress(submission.requestId);
         if (inFlight.current === submission) inFlight.current = null;
       }
     },
@@ -1131,7 +1240,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const submit = (retry?: ChatSubmission, checked?: MentionResolution) => {
     const message = retry?.message ?? draft.trim();
     const flight = inFlight.current;
-    if (!message || viewOnly || (flight !== null && submissionIsCurrent(flight))
+    if (!message || viewOnly || progress.active || (flight !== null && submissionIsCurrent(flight))
         || mention.isChecking() || currentIdentityPending() === 'switching') {
       return;
     }
@@ -1177,13 +1286,21 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     const sessionId = retry?.sessionId ?? useAIDockStore.getState().ensureSession();
     const browser = retry?.browser ?? (currentCollection === null && browserOptIn && browserOwner !== null
       && activeSkillId !== null ? {
-        skillId: activeSkillId, requestId: crypto.randomUUID(), owner: browserOwner,
+        skillId: activeSkillId, requestId: randomUuid(), owner: browserOwner,
       } : null);
+    const currentAttachments = useAIDockStore.getState().draftAttachments;
+    const ordinaryWeb = browser === null && userSkill === null && currentCollection === null;
+    const deskContext = retry === undefined && ordinaryWeb && currentAttachments.length === 0
+      ? useAIDockStore.getState().pendingDeskContext : null;
+    const restrictedDraft = retry === undefined && useAIDockStore.getState().draftRestricted;
     const submission: ChatSubmission = retry ?? {
-      attachments: useAIDockStore.getState().draftAttachments,
+      attachments: currentAttachments,
       message, sessionId, authGeneration: useAuthStore.getState().generation, browser, userSkill,
+      deskContext,
+      restrictedDraft,
+      enableChatProgress: ordinaryWeb,
       conversationGeneration: useAIDockStore.getState().conversationGeneration,
-      requestId: browser?.requestId ?? crypto.randomUUID(),
+      requestId: browser?.requestId ?? randomUuid(),
       owner: browserAvailable ? browserOwner : null,
       collection: currentCollection === null ? null : { ...currentCollection },
       boundSessionId: currentCollection !== null && collection !== null
@@ -1191,14 +1308,27 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     };
     inFlight.current = submission;
     stickToBottom.current = true;
+    markChatRequestInFlight(submission.requestId);
+    if (retry === undefined && submission.enableChatProgress) {
+      beginProgress(
+        submission.requestId,
+        sessionId,
+        submission.authGeneration,
+        submission.conversationGeneration,
+      );
+    }
     if (retry === undefined) {
       setRetrySubmission(null);
       freshSubmissions.current.add(submission);
       appendTranscript({
         role: 'user', text: message, requestId: submission.requestId,
         ...(submission.attachments.length === 0 ? {} : { attachments: submission.attachments }),
+        ...(isSensitiveDeskContext(submission.deskContext) || submission.restrictedDraft
+          ? { temporaryTurn: true as const }
+          : {}),
       });
       setDraft('');
+      setPendingDeskContext(null);
       useAIDockStore.getState().setDraftAttachments([]);
       mention.reset();
       setMentionNotice('');
@@ -1244,6 +1374,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
 
   /** Page-local state of the conversation being left (the dock store resets its own part). */
   const leaveConversation = () => {
+    stopProgress();
     clearBrowserAccepted();
     setBrowserTarget(null);
     setBrowserTerminal(false);
@@ -1252,6 +1383,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     setRetrySubmission(null);
     setBrowserStorageError(false);
     setBrowserOptIn(false);
+    setPendingDeskContext(null);
     mention.reset();
     setMentionNotice('');
   };
@@ -1290,7 +1422,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const attachmentsAllowed = !browserOptIn && currentCollection === null && !viewOnly;
   const attachmentsOpen = (attachmentsToggled && attachmentsAllowed)
     || chatAttachments.attachments.length > 0 || chatAttachments.uploads.length > 0;
-  const canSend = Boolean(draft.trim()) && !requestPending && !viewOnly && !identitySwitching
+  const turnBusy = requestPending || progress.active;
+  const canSend = Boolean(draft.trim()) && !turnBusy && !viewOnly && !identitySwitching
     && !browserSubmissionBlocked && requestMetadataReady && !chatAttachments.busy
     && (attachmentsAllowed || chatAttachments.attachments.length === 0);
 
@@ -1313,12 +1446,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     UNSUCCESSFUL_KINDS.has(lastEntry.presentationKind);
 
   // 只要有任何要给用户看的东西（消息、进行中的任务、待恢复的作业），就有一张对话纸。
-  const inConversation = transcript.length > 0 || requestPending
+  const inConversation = transcript.length > 0 || turnBusy
     || visibleBrowserTarget !== null || pendingSubmission !== null || retrySubmission !== null
     || recoveredReportJobIds.length > 0 || recoveredSheetFills.length > 0
     || (!browserIdentityReady && browserTarget !== null);
   const sheetShown = inConversation && chatSheetOpen;
-  const composerOpen = draft.trim() !== '' || attachmentsOpen || historyOpen;
+  const composerOpen = draft.trim() !== '' || pendingDeskContext !== null || attachmentsOpen || historyOpen;
   const topic = transcript.find((entry) => entry.role === 'user')?.text ?? null;
   const askedCount = transcript.filter((entry) => entry.role === 'user').length;
 
@@ -1394,6 +1527,22 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       {/* 所在页由左侧窄栏高亮表明，标题只留给读屏软件定位，不占版面。 */}
       <h1 className={styles.pageTitle}>AI 助手</h1>
 
+      {memoEntryState !== undefined ? (
+        <Drawer open onClose={closeMemoEntry} title="办理备忘">
+          {memoEntry === null ? <Alert type="warning" title="备忘办理入口不可用，请重新查询。" /> : (
+            <MemoCard
+              entry={memoEntry}
+              key={`${authGeneration}/${memoEntry.operation}/${memoEntry.memoId ?? ''}`}
+              onAsk={(question, context) => {
+                closeMemoEntry();
+                askFromDesk(question, context);
+              }}
+              size="auto"
+            />
+          )}
+        </Drawer>
+      ) : null}
+
       {/* 首页一直在；对话纸摊开时它退到后面。 */}
       <div className={styles.scroll} ref={deskRef}>
         <div className={styles.deskWrap}>
@@ -1449,7 +1598,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               }}
             >
             <section
-              aria-busy={requestPending}
+              aria-busy={turnBusy}
               aria-label="办理会话"
               aria-live="polite"
               className={styles.thread}
@@ -1495,7 +1644,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           </ul>
                         ) : null}
                         {entry.role === 'assistant'
-                          ? <AnswerText className={styles.messageText} text={entry.text} />
+                          ? (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)
+                            ? <AnswerText className={styles.messageText} text={entry.text} />
+                            : null)
                           : <p className={styles.messageText}>{entry.text}</p>}
                         {entry.role === 'assistant' && entry.reportJobId !== undefined ? (
                           <ReportJobCard jobId={entry.reportJobId} />
@@ -1528,6 +1679,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                         ) : null}
                         {entry.role === 'assistant' && entry.presentationKind === 'completed'
                           && entry.readOnly === undefined
+                          && !isTemporaryChatReply(entry)
+                          && entry.multiSource?.completion !== 'none'
                           && entry.userSkill === undefined && entry.reportJobId === undefined
                           && entry.sheetFillPlan === undefined && index === transcript.length - 1
                           && entry.text.trim() ? (
@@ -1538,6 +1691,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                         ) : null}
                         {entry.role === 'assistant' && entry.presentationKind === 'completed'
                           && entry.readOnly === undefined
+                          && !isTemporaryChatReply(entry)
+                          && entry.multiSource?.completion !== 'none'
                           && entry.reportJobId === undefined && entry.sheetFillPlan === undefined
                           && entry.userSkill === undefined && entry.text.trim() ? (
                           <DeliveryComposerButton key={`${authGeneration}/${currentSessionId}/${index}`}
@@ -1547,8 +1702,41 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           <HistoryDetails entry={entry} />
                         ) : (
                           <AssistantDetails
+                            busy={requestPending || progress.active}
                             entry={entry}
                             onAction={submitConfirmation}
+                            sessionId={currentSessionId}
+                            onClarifyScope={(branch) => {
+                              setPendingDeskContext(null);
+                              const prompt = `请补充「${branch.target}」的明确范围：`;
+                              if (branch.retention === 'normal') {
+                                useAIDockStore
+                                  .getState()
+                                  .setVerifiedNormalDraft(prompt, 'normal_branch_clarify', null);
+                              } else {
+                                useAIDockStore.getState().setRestrictedDraft(prompt, null);
+                              }
+                              inputRef.current?.focus();
+                            }}
+                            onContinueBranch={(branchId, reference) => {
+                              if (currentSessionId === null || viewOnly || requestPending || progress.active) {
+                                return Promise.resolve({
+                                  status: 'failed',
+                                  message: '当前状态暂不可继续查询，请稍后再试。',
+                                });
+                              }
+                              return continueSourceBranch({
+                                entry,
+                                branchId,
+                                reference,
+                                sessionId: currentSessionId,
+                                authGeneration,
+                                conversationGeneration,
+                                useBrowserTransport: browserAvailable,
+                                beginProgress,
+                                stopProgress,
+                              });
+                            }}
                             terminalNotice={confirmationNotice(entry.responseId)}
                           />
                         ) : null}
@@ -1614,11 +1802,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                     onClick={() => submit(retrySubmission)}>检查原请求</Button>} />
               ) : null}
 
-              {requestPending ? (
-                <div className={styles.pendingNotice} role="status">
-                  <span className={styles.pendingDot} aria-hidden="true" />
-                  正在办理，请稍候…
-                </div>
+              {requestPending || progress.active ? (
+                <ChatProgressPanel
+                  onCancel={progress.active ? () => { void cancelProgress(); } : undefined}
+                  progress={progress}
+                />
               ) : null}
 
               {lastEntryFailed && !requestPending
@@ -1652,7 +1840,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             <span aria-hidden="true" className={styles.resumeDot} data-busy={requestPending ? 'true' : 'false'} />
             <b>回到对话</b>
             <span className={styles.resumeTopic}>
-              {requestPending ? '正在办理…' : topic ?? '有一件事在等你处理'}
+              {requestPending || progress.active
+                ? chatProgressHeadline(progress)
+                : topic ?? '有一件事在等你处理'}
             </span>
             {askedCount > 1 ? <small className="wb-num">{`${askedCount} 问`}</small> : null}
             <Icon name="up" size={15} strokeWidth={2} />
@@ -1702,17 +1892,34 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                 text="" attachments={deliveryAttachments} /> : null}
             </div>
           ) : null}
+          {pendingDeskContext !== null ? (
+            <div className={styles.deskContextChip} role="note">
+              <span>来自卡片：{describeDeskContext(pendingDeskContext)}</span>
+              <button
+                aria-label="清除卡片语境"
+                className={styles.deskContextClear}
+                onClick={() => setPendingDeskContext(null)}
+                title="改为空白普通提问"
+                type="button"
+              >
+                <Icon name="close" size={13} />
+              </button>
+            </div>
+          ) : null}
           <SkillMentionTag mention={mention} />
           <SkillMentionList mention={mention} />
           {mentionNotice ? <Text type="warning" role="status">{mentionNotice}</Text> : null}
           <textarea
             aria-label="办理请求"
             className={styles.input}
-            disabled={requestPending}
+            disabled={turnBusy}
             id="chat-request"
             onChange={(event) => {
               const value = event.target.value;
               setDraft(value);
+              if (value.trim() === '' && pendingDeskContext !== null) {
+                setPendingDeskContext(null);
+              }
               mention.sync(value, event.target.selectionStart);
               if (mentionNotice) setMentionNotice('');
               if (retrySubmission !== null && value.trim() !== retrySubmission.message) {
@@ -1740,7 +1947,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               aria-label="添加表格"
               aria-pressed={attachmentsOpen}
               className={`wb-btn wb-btn-quiet wb-btn-sm ${styles.clip}`}
-              disabled={!attachmentsAllowed || requestPending}
+              disabled={!attachmentsAllowed || turnBusy}
               onClick={() => { setAttachmentsToggled((open) => !open); }}
               title="添加表格"
               type="button"
@@ -1793,12 +2000,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             <button
               aria-label="发送"
               className={`wb-btn wb-btn-primary ${styles.send}`}
-              data-loading={requestPending ? 'true' : 'false'}
+              data-loading={turnBusy ? 'true' : 'false'}
               disabled={!canSend}
               title="发送"
               type="submit"
             >
-              <Icon name={requestPending ? 'retry' : 'up'} size={18} strokeWidth={2} />
+              <Icon name={turnBusy ? 'retry' : 'up'} size={18} strokeWidth={2} />
             </button>
           </div>
         </form>

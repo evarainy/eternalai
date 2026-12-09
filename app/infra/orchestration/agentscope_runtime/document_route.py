@@ -1,7 +1,7 @@
 """Fixed-document questions on the AgentScope path (M2 §4.2).
 
-An explicit "请问" question runs the document service directly: no agent, no
-AgentScope model call, no AgentState. The turn task is closed once by the
+An explicit document query with "请问" runs the document service directly:
+no agent, no AgentScope model call, no AgentState. The turn task is closed once by the
 turn's ``close_once``; this module only builds the envelope and the close,
 with the same trace attributes as the legacy document route.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.infra.orchestration.agentscope_read_tools import ReadToolScope, TaskClose
+from app.infra.orchestration.agentscope_runtime.read_goals import requests_fixed_material
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.ports.capability_gateway import ExecutionResult
 from app.ports.error_codes import ErrorCode
@@ -47,10 +48,15 @@ def document_question(
         service is None
         or not text.startswith(_DOCUMENT_PREFIX)
         or confirmations.has_pending(owner)
+    ):
+        return None
+    question = text[len(_DOCUMENT_PREFIX) :].lstrip(_QUESTION_LEAD)
+    if (
+        not requests_fixed_material(question)
         or not service.permits(tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id)
     ):
         return None
-    return text[len(_DOCUMENT_PREFIX) :].lstrip(_QUESTION_LEAD)
+    return question
 
 
 def failure_reason(error: BaseException) -> str:

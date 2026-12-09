@@ -140,6 +140,7 @@ class MenjinAccessSearchResult(BaseModel):
     page: int = 1
     page_size: int = 20
     total_pages: int = 0
+    raw_count: int | None = None
     synced_at: str | None = None
     message: str | None = None
 

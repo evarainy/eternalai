@@ -1,4 +1,5 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { UseQueryOptions, UseQueryResult } from '@tanstack/react-query';
 import {
   getDeskMenjinGates,
   getDeskMenjinInPrison,
@@ -6,14 +7,29 @@ import {
   getDeskOaPendingDocuments,
   getDeskOaSystemMessages,
   getDeskU8Budget,
+  getDeskWorkSummary,
   getDeskZhywSummary,
   getDeskZhywTodos,
   listDeskMemos,
 } from '../../api/desk';
 import type { MenjinPeriod } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
-import { listWorkObjectsApiV1WorkObjectsGet as listWorkObjects } from '../../generated/work-objects/work-objects';
 import { useAuthStore } from '../../stores/authStore';
+import {
+  isDeskSummaryOlderThan,
+  nextDeskWorkSummaryBoundaryMs,
+  parseAssignedWorkSummary,
+  parseCompletedWorkSummary,
+  parseSentWorkSummary,
+  parseShanghaiTimestampMs,
+} from './deskWorkSummary';
+import type {
+  DeskAssignedSummaryView,
+  DeskCompletedSummaryView,
+  DeskSentSummaryView,
+  DeskWorkSummaryData,
+  DeskWorkSummaryViewKind,
+} from './deskWorkSummary';
 
 /**
  * 案头卡片的数据。每张卡片各取各的：一个来源不通只影响用它的那几张，别的照常。
@@ -23,6 +39,28 @@ import { useAuthStore } from '../../stores/authStore';
 export * from '../../shared/work/workSummaries';
 
 const STALE_TIME_MS = 60_000;
+const BOUNDARY_GRACE_MS = 1_000;
+
+/**
+ * 距离当前快照下一次服务端到期/Asia/Shanghai 跨日边界的毫秒数（以服务端 `read_at` 与
+ * TanStack Query 记录的 `dataUpdatedAt` 对齐，客户端时钟不自行修改展示数字）。
+ */
+function workSummaryBoundaryRemainingMs(
+  view: DeskWorkSummaryViewKind,
+  data: DeskWorkSummaryData | undefined,
+  dataUpdatedAt: number,
+): number | null {
+  if (data === undefined || dataUpdatedAt <= 0) return null;
+  const boundaryMs = nextDeskWorkSummaryBoundaryMs(view, data);
+  if (boundaryMs === null) return null;
+  const readAtMs = data.readAt === null ? Number.NaN : parseShanghaiTimestampMs(data.readAt);
+  if (Number.isFinite(readAtMs)) {
+    const serverDelayMs = boundaryMs - readAtMs + BOUNDARY_GRACE_MS;
+    if (serverDelayMs <= 0) return null;
+    return serverDelayMs - (Date.now() - dataUpdatedAt);
+  }
+  return boundaryMs - Date.now() + BOUNDARY_GRACE_MS;
+}
 
 export interface OldNotificationItem {
   sourceKey: string;
@@ -44,7 +82,13 @@ export interface OldNotificationsSnapshot {
 export function useDeskQuery<T>(
   name: string | readonly unknown[],
   queryFn: (context: { signal: AbortSignal }) => Promise<T>,
-  options?: { enabled?: boolean; retry?: boolean | number; refetchOnWindowFocus?: boolean },
+  options?: {
+    enabled?: boolean;
+    retry?: boolean | number;
+    refetchOnWindowFocus?: UseQueryOptions<T>['refetchOnWindowFocus'];
+    refetchInterval?: UseQueryOptions<T>['refetchInterval'];
+    refetchOnMount?: 'always';
+  },
 ) {
   const generation = useAuthStore((state) => state.generation);
   const unconfirmed = useIdentityUnconfirmed();
@@ -59,22 +103,84 @@ export function useDeskQuery<T>(
     ...(options?.refetchOnWindowFocus !== undefined
       ? { refetchOnWindowFocus: options.refetchOnWindowFocus }
       : {}),
+    ...(options?.refetchInterval !== undefined
+      ? { refetchInterval: options.refetchInterval }
+      : {}),
+    ...(options?.refetchOnMount === undefined ? {} : { refetchOnMount: options.refetchOnMount }),
   });
 }
 
-/** 没办完的事：OA 待办和内部工作事项。 */
-export function useOpenWork() {
-  return useDeskQuery('open-work', () => listWorkObjects({ oa_view: 'active', completion: 'active' }));
-}
-
-/** 近 30 天办结的内部事项（OA 已办结数据还没有接入）。 */
-export function useCompletedWork() {
-  return useDeskQuery('completed-work', () => listWorkObjects({ oa_view: 'active', completion: 'completed' }));
-}
-
-/** 我交办出去、还在办的事。 */
-export function useSentWork() {
-  return useDeskQuery('sent-work', () => listWorkObjects({ queue: 'mine_sent', completion: 'active' }));
+/**
+ * 首页与普通 Chat 共享的确定性工作台统计（Asia/Shanghai 业务日口径，按登录代次隔离）。
+ * 同 view 的卡片与顶部统计共享同一条 React Query 缓存；活动页越过已知截止点或
+ * Asia/Shanghai 跨日时由原生 `refetchInterval` 触发单次共享重取，回到可见页由
+ * `refetchOnWindowFocus` 刷新。
+ */
+export function useDeskWorkSummary(
+  view: 'list_assigned',
+  enabled?: boolean,
+): UseQueryResult<DeskAssignedSummaryView>;
+export function useDeskWorkSummary(
+  view: 'list_sent',
+  enabled?: boolean,
+): UseQueryResult<DeskSentSummaryView>;
+export function useDeskWorkSummary(
+  view: 'list_completed',
+  enabled?: boolean,
+): UseQueryResult<DeskCompletedSummaryView>;
+export function useDeskWorkSummary(
+  view: DeskWorkSummaryViewKind,
+  enabled = true,
+): UseQueryResult<DeskWorkSummaryData> {
+  const queryClient = useQueryClient();
+  const generation = useAuthStore((state) => state.generation);
+  return useDeskQuery<DeskWorkSummaryData>(
+    ['work-summary', view] as const,
+    async ({ signal }) => {
+      const requestGeneration = generation;
+      const raw = await getDeskWorkSummary(view, signal);
+      const parsed: DeskWorkSummaryData =
+        view === 'list_assigned'
+          ? parseAssignedWorkSummary(raw)
+          : view === 'list_sent'
+            ? parseSentWorkSummary(raw)
+            : parseCompletedWorkSummary(raw);
+      if (useAuthStore.getState().generation !== requestGeneration) {
+        return parsed;
+      }
+      const existing = queryClient.getQueryData<DeskWorkSummaryData>([
+        'desk',
+        requestGeneration,
+        'work-summary',
+        view,
+      ]);
+      if (existing !== undefined && isDeskSummaryOlderThan(parsed, existing)) {
+        return existing;
+      }
+      return parsed;
+    },
+    {
+      enabled,
+      retry: false,
+      refetchInterval: (query) => {
+        if (query.state.status === 'error') return false;
+        const remaining = workSummaryBoundaryRemainingMs(
+          view,
+          query.state.data,
+          query.state.dataUpdatedAt,
+        );
+        return remaining !== null && remaining > 0 ? remaining : false;
+      },
+      refetchOnWindowFocus: (query) => {
+        const remaining = workSummaryBoundaryRemainingMs(
+          view,
+          query.state.data,
+          query.state.dataUpdatedAt,
+        );
+        return remaining !== null && remaining <= 0 ? 'always' : true;
+      },
+    },
+  );
 }
 
 /** OA 待阅公文（按页只读）。 */
@@ -127,11 +233,11 @@ export function deskMemosQueryKey(generation: number) {
 }
 
 /** 案头备忘录（服务端持久化，按登录代次隔离，切回标签页不抢跑重取）。 */
-export function useDeskMemos(enabled = true) {
+export function useDeskMemos(enabled = true, refetchOnMount?: 'always') {
   return useDeskQuery(
     'memos',
     ({ signal }) => listDeskMemos(signal),
-    { enabled, retry: false, refetchOnWindowFocus: false },
+    { enabled, retry: false, refetchOnWindowFocus: false, refetchOnMount },
   );
 }
 

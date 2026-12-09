@@ -1,0 +1,695 @@
+"""Adapter over the same authenticated readers used by the workbench."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from time import monotonic
+from typing import Any, cast
+
+from app.chat_sources import (
+    U8_BUDGET_VIEW_FIELDS,
+    ZHYW_METRIC_LABELS,
+    SourceAction,
+    SourceCoverage,
+    SourceReadView,
+    gate_name_key,
+)
+from app.ports.adapter import AdapterResult
+from app.ports.auth import Principal
+from app.ports.desk import (
+    DeskOAReaderPort,
+    DeskU8ReaderPort,
+    DeskZhywReaderPort,
+    U8BudgetResult,
+    ZhywMetricKey,
+)
+from app.ports.desk_memos import DeskMemoItem, DeskMemoStoreError, DeskMemoStorePort
+from app.ports.desk_menjin import DeskMenjinReaderPort, MenjinPeriod, MenjinSearchRange
+from app.ports.error_codes import ErrorCode
+from app.ports.work_object_dispatch import WorkDispatchError
+
+_LOG = logging.getLogger("uvicorn.error.chat_sources")
+_SELF = {"kind": "self"}
+_BIND_ACTIONS = {
+    "oa": SourceAction(kind="bind_oa", label="核对 OA 绑定"),
+    "zhyw": SourceAction(kind="bind_zhyw", label="核对综合业务绑定"),
+    "u8": SourceAction(kind="bind_u8", label="核对财务绑定"),
+    "emobile": SourceAction(kind="connect_emobile", label="打开旧版消息连接"),
+}
+_VERIFY_U8 = SourceAction(kind="u8_verify", label="验证财务会话")
+_SOURCE_ERRORS: dict[str, tuple[str, ErrorCode, str]] = {
+    "not_configured": ("source_not_configured", "capability_not_found", "当前环境未配置此来源"),
+    "unbound": ("identity_unbound", "identity_unbound", "当前人未绑定此来源"),
+    "expired": ("identity_expired", "identity_expired", "此来源会话已过期"),
+    "oa_login_required": ("source_session_required", "identity_expired", "需先验证本人 OA 会话"),
+    "account_mismatch": (
+        "source_account_mismatch",
+        "upstream_permission_denied",
+        "来源账号与本人绑定不一致",
+    ),
+    "fiscal_year_unavailable": (
+        "u8_fiscal_year_unavailable", "adapter_error", "当前 U8 账套未返回所问年度",
+    ),
+    "budget_no_scheme": (
+        "u8_budget_no_scheme", "adapter_error", "本账套当前年度没有预算方案",
+    ),
+    "invalid_cursor": (
+        "work_object_series_request_invalid", "adapter_payload_invalid", "续页位置无效，请重新查询",
+    ),
+    "permission_denied": (
+        "upstream_permission_denied",
+        "upstream_permission_denied",
+        "源系统拒绝此范围的查询",
+    ),
+    "protocol_error": (
+        "adapter_payload_invalid",
+        "adapter_payload_invalid",
+        "源返回的字段不符合现有查询合同",
+    ),
+    "timeout": ("adapter_timeout", "adapter_timeout", "源查询超时"),
+    "upstream_error": ("adapter_error", "adapter_error", "此来源暂未能返回数据"),
+    "needs_binding_scope": (
+        "needs_binding_scope",
+        "needs_binding_scope",
+        "请先选择本人绑定的查询范围",
+    ),
+    "captcha_required": ("u8_captcha_required", "identity_expired", "财务会话需要验证码"),
+    "stale_captcha_required": (
+        "u8_captcha_required",
+        "identity_expired",
+        "财务会话需要验证码，显示上次同步结果",
+    ),
+}
+
+ReadWork = Callable[[Principal, str, datetime, str | None], Awaitable[SourceReadView]]
+ReadPersonal = Callable[[Principal], Awaitable[SourceReadView]]
+AdditionalRead = Callable[[Principal, dict[str, Any], dict[str, Any]], Awaitable[SourceReadView]]
+
+
+class SourceReadUnavailable(Exception):
+    """Controlled failure from a platform-side reader, without provider values."""
+
+    def __init__(self, status: str, *, code: str | None = None, summary: str | None = None) -> None:
+        self.status = status
+        self.code = code
+        self.summary = summary
+        super().__init__(status)
+
+
+def _read_outcome(
+    status: str,
+    *,
+    view: SourceReadView | None = None,
+    source: str,
+) -> AdapterResult:
+    if status in {"ok", "live"} and view is not None:
+        return AdapterResult(status="success", data=view.model_dump(mode="json"))
+    source_error, error, summary = _SOURCE_ERRORS.get(status, _SOURCE_ERRORS["upstream_error"])
+    action = (
+        _VERIFY_U8
+        if source_error == "u8_captcha_required"
+        else _BIND_ACTIONS.get("oa" if status == "oa_login_required" else source)
+        if status in {"unbound", "expired", "oa_login_required", "account_mismatch"}
+        else SourceAction(kind="clarify_scope", label="选择查询范围")
+        if status == "needs_binding_scope"
+        else None
+    )
+    if view is None:
+        view = SourceReadView(summary=summary)
+    view.error_code = view.error_code or source_error
+    if action is not None:
+        view.actions = [action]
+    view.read_at = view.read_at or datetime.now(UTC).isoformat()
+    return AdapterResult(
+        status="timeout"
+        if error == "adapter_timeout"
+        else "permission_denied"
+        if error == "upstream_permission_denied"
+        else "error",
+        error_code=error,
+        data=view.model_dump(mode="json"),
+    )
+
+
+def _coverage(
+    page: int,
+    page_size: int,
+    total: int | None,
+    returned: int,
+    *,
+    has_more: bool | None = None,
+    basis: str = "source_total",
+    raw_count: int | None = None,
+    distinct_count: int | None = None,
+    truncated: bool = False,
+) -> SourceCoverage:
+    return SourceCoverage(
+        page=page,
+        page_size=page_size,
+        total=total,
+        raw_count=raw_count,
+        distinct_count=distinct_count,
+        returned_count=returned,
+        has_more=page * page_size < total if has_more is None and total is not None else has_more,
+        has_more_basis=basis,
+        truncated=truncated,
+    )
+
+
+def _total_label(total: int | None) -> str:
+    return "来源总数未知" if total is None else f"来源共 {total} 条"
+
+
+def _page_summary(title: str, coverage: SourceCoverage) -> str:
+    return (
+        f"{title}第 {coverage.page} 页，返回 {coverage.returned_count} 条"
+        f"（{_total_label(coverage.total)}）"
+    )
+
+
+def _page_view(
+    title: str,
+    items: list[dict[str, Any]],
+    coverage: SourceCoverage,
+    *,
+    observed_at: str | None,
+    scope: dict[str, Any],
+) -> SourceReadView:
+    return SourceReadView(
+        summary=_page_summary(title, coverage),
+        scope=scope,
+        data={"items": items},
+        observed_at=observed_at,
+        coverage=coverage,
+    )
+
+
+def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceReadView | None:
+    snapshot = result.data
+    if snapshot is None:
+        return None
+    view = arguments.get("view", "summary")
+    data: dict[str, Any] = {"fiscal_year": snapshot.fiscal_year, "schemes": snapshot.schemes}
+    if view in {"summary", "all"}:
+        data[U8_BUDGET_VIEW_FIELDS["summary"]] = snapshot.summary.model_dump()
+    if view in {"months", "all"}:
+        data[U8_BUDGET_VIEW_FIELDS["months"]] = [row.model_dump() for row in snapshot.months]
+    if view in {"total", "rows", "all"}:
+        data[U8_BUDGET_VIEW_FIELDS["total"]] = snapshot.total_row.model_dump()
+    coverage = None
+    summary = f"本账套 {snapshot.fiscal_year} 年预算执行率 {snapshot.summary.exec_rate:g}%"
+    if view in {"rows", "all"}:
+        rows = list(snapshot.rows)
+        order_by = arguments.get("order_by")
+        descending = arguments.get("descending", True)
+        if order_by is not None:
+            rows.sort(key=lambda row: row.zbid)
+            rows.sort(key=lambda row: getattr(row, order_by), reverse=descending)
+        page, size = arguments.get("page", 1), arguments.get("page_size", 20)
+        page_rows = rows[(page - 1) * size : page * size]
+        data[U8_BUDGET_VIEW_FIELDS["rows"]] = [row.model_dump() for row in page_rows]
+        data["order_by"] = order_by
+        data["descending"] = descending if order_by is not None else None
+        coverage = _coverage(
+            page,
+            size,
+            len(rows),
+            len(page_rows),
+            basis="snapshot_rows",
+            raw_count=len(page_rows),
+            distinct_count=len(page_rows),
+        )
+        page_summary = _page_summary(f"{snapshot.fiscal_year} 年预算指标", coverage)
+        summary = f"{summary}\n{page_summary}" if view == "all" else page_summary
+    elif view == "months":
+        summary = f"{snapshot.fiscal_year} 年预算月度执行记录 {len(snapshot.months)} 个月"
+    elif view == "total":
+        summary = (
+            f"{snapshot.fiscal_year} 年指标表合计执行金额 {snapshot.total_row.exec_amount:g} 万元"
+        )
+    stale = result.status == "stale_captcha_required"
+    if stale:
+        summary = f"{summary}（上次同步 {snapshot.synced_at}，当前需验证）"
+    return SourceReadView(
+        summary=summary,
+        data=data,
+        scope={"kind": "current_account_set", "unit": snapshot.unit},
+        observed_at=snapshot.synced_at,
+        coverage=coverage,
+        stale=stale,
+    )
+
+
+def _u8_view(
+    result: U8BudgetResult, arguments: dict[str, Any],
+) -> tuple[str, SourceReadView | None]:
+    snapshot = result.data
+    if snapshot is None:
+        return result.status, None
+    year = arguments.get("fiscal_year")
+    returned_year = snapshot.fiscal_year
+    stale = result.status == "stale_captcha_required"
+    if year is not None and year != returned_year:
+        restriction = "fiscal_year_unavailable"
+        available = "上次同步" if stale else "只返回"
+        message = f"当前账套{available} {returned_year} 年，未取得 {year} 年预算。"
+        hint = "请验证后核对当前账套年度。" if stale else (
+            f"可改查 {returned_year} 年，或在原 U8 入口选择需要的年度后核对。"
+        )
+    elif not snapshot.schemes:
+        restriction = "budget_no_scheme"
+        message = f"{returned_year} 年{'的上次快照' if stale else '的当前账套'}没有返回预算方案。"
+        hint = "请验证后重新查询。" if stale else "请在原 U8 入口核对账套的预算方案。"
+    else:
+        return result.status, _budget_view(result, arguments)
+
+    return (result.status if stale else restriction), SourceReadView(
+        summary=f"{message}{hint}",
+        data={
+            "requested_fiscal_year": year,
+            "available_fiscal_year": returned_year,
+            "budget_scope_status": restriction,
+            "snapshot_stale": stale,
+        },
+        scope={"kind": "current_account_set", "unit": snapshot.unit},
+        observed_at=snapshot.synced_at,
+    )
+
+
+class DeskChatReadAdapter:
+    def __init__(
+        self,
+        *,
+        oa: DeskOAReaderPort | None,
+        zhyw: DeskZhywReaderPort | None,
+        menjin: DeskMenjinReaderPort | None,
+        u8: DeskU8ReaderPort | None,
+        memos: DeskMemoStorePort,
+        work: ReadWork,
+        applications: ReadPersonal,
+        additional: dict[str, AdditionalRead] | None = None,
+    ) -> None:
+        self._oa = oa
+        self._zhyw = zhyw
+        self._menjin = menjin
+        self._u8 = u8
+        self._memos = memos
+        self._work = work
+        self._applications = applications
+        self._additional = dict(additional or {})
+
+    async def execute(
+        self,
+        capability_id: str,
+        arguments: dict[str, Any],
+        execution_context: dict[str, Any],
+    ) -> AdapterResult:
+        principal = execution_context.get("chat_read_principal")
+        if not isinstance(principal, Principal):
+            return AdapterResult(status="permission_denied", error_code="policy_denied")
+        started = monotonic()
+        source, operation = capability_id.split(".", 1)
+        try:
+            status, view = await self._read(
+                principal,
+                source,
+                operation,
+                arguments,
+                execution_context,
+            )
+        except SourceReadUnavailable as error:
+            status = error.status
+            view = (
+                SourceReadView(summary=error.summary, error_code=error.code)
+                if error.summary is not None else None
+            )
+        except DeskMemoStoreError:
+            status, view = "upstream_error", None
+        if view is not None and view.read_at is None:
+            view.read_at = datetime.now(UTC).isoformat()
+        result = _read_outcome(status, view=view, source=source)
+        _LOG.info(
+            "chat_source source=%s capability=%s state=%s code=%s elapsed_ms=%d",
+            source,
+            capability_id,
+            status,
+            result.error_code or "none",
+            (monotonic() - started) * 1000,
+        )
+        return result
+
+    async def _read(
+        self,
+        principal: Principal,
+        source: str,
+        operation: str,
+        arguments: dict[str, Any],
+        context: dict[str, Any],
+    ) -> tuple[str, SourceReadView | None]:
+        additional = self._additional.get(f"{source}.{operation}")
+        if additional is not None:
+            return "ok", await additional(principal, arguments, context)
+        if source == "oa":
+            return await self._oa_documents(principal, arguments)
+        if source == "zhyw":
+            return await self._zhyw_read(principal, operation, arguments)
+        if source == "menjin":
+            return await self._menjin_read(principal, operation, arguments)
+        if source == "u8":
+            if self._u8 is None:
+                return "not_configured", None
+            # The cache is owned by this authenticated request and released with it.
+            cache = context.get("chat_read_cache")
+            if cache is None:
+                budget = await self._u8.get_budget(principal)
+            else:
+                if "u8.budget" not in cache:
+                    cache["u8.budget"] = asyncio.create_task(self._u8.get_budget(principal))
+                budget = await cache["u8.budget"]
+            return _u8_view(budget, arguments)
+        if source == "work":
+            try:
+                view = await self._work(
+                    principal, operation, context["chat_read_started_at"], arguments.get("cursor"),
+                )
+            except WorkDispatchError as error:
+                if error.code == "work_object_series_request_invalid":
+                    return "invalid_cursor", None
+                raise SourceReadUnavailable("upstream_error", code=error.code) from None
+            return "ok", view
+        if source == "desk":
+            if operation == "list_applications":
+                return "ok", await self._applications(principal)
+            return "ok", await self._memo_view(principal, arguments, context.get("chat_read_memo"))
+        return "not_configured", None
+
+    async def _oa_documents(
+        self,
+        principal: Principal,
+        arguments: dict[str, Any],
+    ) -> tuple[str, SourceReadView | None]:
+        if self._oa is None:
+            return "not_configured", None
+        result = await self._oa.list_pending_documents(principal, page=arguments.get("page", 1))
+        if result.status != "ok":
+            return result.status, None
+        items = [
+            item.model_dump(include={"title", "drafter", "drafted_at"}) for item in result.items
+        ]
+        coverage = _coverage(
+            result.page,
+            result.page_size,
+            result.total,
+            len(items),
+            distinct_count=len(items),
+            has_more=result.page < result.page_count,
+        )
+        return "ok", _page_view(
+            "OA 待阅公文",
+            items,
+            coverage,
+            observed_at=result.synced_at,
+            scope=_SELF,
+        )
+
+    async def _zhyw_read(
+        self,
+        principal: Principal,
+        operation: str,
+        arguments: dict[str, Any],
+    ) -> tuple[str, SourceReadView | None]:
+        if self._zhyw is None:
+            return "not_configured", None
+        metric = cast(ZhywMetricKey | None, arguments.get("metric_key"))
+        scope: dict[str, Any] = {"kind": "delegated_scope", "unit": "人"}
+        if operation == "get_summary":
+            result = await self._zhyw.get_summary(principal)
+            if result.status != "ok" or result.counts is None:
+                return "protocol_error" if result.status == "ok" else result.status, None
+            counts = result.counts.model_dump()
+            scope["label"] = result.scope_label
+            if metric is not None:
+                counts = {metric: counts[metric]}
+            labels = {str(key): label for key, label in ZHYW_METRIC_LABELS.items() if key in counts}
+            values = "；".join(
+                f"{labels[key]} {value} 人" if value is not None else f"{labels[key]}未知"
+                for key, value in counts.items()
+            )
+            summary = values if metric is not None else "综合业务汇总：" + values
+            return "ok", SourceReadView(
+                summary=summary,
+                data={"counts": counts, "metric_labels": labels},
+                scope=scope,
+                observed_at=result.synced_at,
+            )
+        page, size = arguments.get("page", 1), arguments.get("page_size", 20)
+        if operation == "list_todos":
+            todos = await self._zhyw.list_todos(principal, page=page, page_size=size)
+            if todos.status != "ok":
+                return todos.status, None
+            items = [
+                item.model_dump(
+                    include={"proc_inst_name", "proc_def_name", "create_time", "start_dept_name"}
+                )
+                for item in todos.items
+            ]
+            coverage = _coverage(todos.page, todos.page_size, todos.total, len(items))
+            return "ok", _page_view(
+                "综合业务待办",
+                items,
+                coverage,
+                observed_at=todos.synced_at,
+                scope=_SELF,
+            )
+        if operation == "search_inmates":
+            people = await self._zhyw.search_inmates(
+                principal,
+                query=arguments["query"].strip(),
+                page=page,
+            )
+            title = "综合业务人员"
+            basis = "nonempty_source_page"
+        else:
+            assert metric is not None
+            people = await self._zhyw.drilldown(
+                principal, metric_key=metric, page=page, page_size=size
+            )
+            scope["metric_key"] = metric
+            title = ZHYW_METRIC_LABELS[metric] + "名单"
+            basis = "source_total"
+        if people.status != "ok":
+            return people.status, None
+        scope["label"] = people.scope_label
+        items = [
+            item.model_dump(
+                include={"xm", "bh", "jq_name", "zf_zt1_label", "zf_zt2_label", "release_date"}
+            )
+            for item in people.items
+        ]
+        coverage = _coverage(
+            people.page,
+            people.page_size,
+            people.total,
+            len(items),
+            has_more=people.has_more,
+            basis=basis,
+            raw_count=people.raw_count,
+            distinct_count=len(items),
+        )
+        return "ok", _page_view(title, items, coverage, observed_at=people.synced_at, scope=scope)
+
+    async def _menjin_read(
+        self,
+        principal: Principal,
+        operation: str,
+        arguments: dict[str, Any],
+    ) -> tuple[str, SourceReadView | None]:
+        if self._menjin is None:
+            return "not_configured", None
+        gate_id, gate_name = arguments.get("gate_id"), arguments.get("gate_name")
+        all_gates = arguments.get("all_gates") is True
+        gates = await self._menjin.list_gates(principal)
+        if gates.status != "ok":
+            return gates.status, None
+        if operation == "list_gates":
+            return "ok", SourceReadView(
+                summary=f"当前范围可见 {len(gates.items)} 个门岗",
+                data={"items": [item.model_dump() for item in gates.items]},
+                scope={"kind": "approved_pilot"},
+                observed_at=gates.synced_at,
+            )
+        named_gate = gate_id is not None or gate_name is not None
+        if all_gates and named_gate:
+            return "needs_binding_scope", SourceReadView(
+                summary="不能同时指定单个门岗和全部门岗合计，请明确其一。",
+            )
+        if not named_gate:
+            all_gates = True
+        if named_gate:
+            needle = gate_name_key(gate_name) if gate_name is not None else ""
+            if gate_id is not None:
+                matches = [
+                    item for item in gates.items if item.id == gate_id
+                    and (gate_name is None or gate_name_key(item.name) == needle)
+                ]
+            elif needle:
+                matches = [item for item in gates.items if gate_name_key(item.name) == needle]
+                if not matches:
+                    matches = [item for item in gates.items if needle in gate_name_key(item.name)]
+            else:
+                matches = []
+            if len(matches) != 1:
+                return "needs_binding_scope", SourceReadView(
+                    summary=(
+                        "当前范围有多个匹配门岗，请指定门岗编号。"
+                        if matches else "请核对门岗编号和名称，或从当前可见门岗中选择。"
+                    ),
+                    data={"candidates": [
+                        {"id": item.id, "name": item.name} for item in matches or gates.items
+                    ]},
+                )
+            gate_id, gate_name = matches[0].id, matches[0].name
+        gate_scope = gate_name or "当前账号可见的全部门岗"
+        scope = {
+            "kind": "approved_pilot", "gate_id": gate_id, "gate_name": gate_name,
+            "all_gates": all_gates,
+        }
+        if operation == "get_stats":
+            period = cast(MenjinPeriod | None, arguments.get("period"))
+            if period is None:
+                return "needs_binding_scope", SourceReadView(summary="请指定今日或本月。")
+            stats = await self._menjin.get_stats(principal, period=period, gate_id=gate_id)
+            if stats.status != "ok":
+                return stats.status, None
+            if stats.gate_id != gate_id or stats.period != period:
+                return "protocol_error", SourceReadView(summary="来源返回的门岗或期间不一致。")
+            aggregate_scope = f"{gate_scope}所属管控区" if gate_id is not None else gate_scope
+            return "ok", SourceReadView(
+                summary=(
+                    f"{aggregate_scope}{'今日' if period == 'today' else '本月'}"
+                    f"人员进 {stats.person_in_total} 人次、出 {stats.person_out_total} 人次，"
+                    f"车辆进 {stats.vehicle_in_total} 辆次、出 {stats.vehicle_out_total} 辆次，"
+                    f"物品进 {stats.item_in_total} 次、出 {stats.item_out_total} 次"
+                ),
+                data=stats.model_dump(exclude={"status", "message", "synced_at", "gate_id"}),
+                scope={
+                    **scope, "period": period, "person_flow_unit": "人次",
+                    "aggregation": "gate_control_area" if gate_id is not None else "visible_gates",
+                },
+                observed_at=stats.synced_at,
+            )
+        if operation == "get_in_prison":
+            current = await self._menjin.get_in_prison(principal, gate_id=gate_id)
+            if current.status != "ok":
+                return current.status, None
+            if current.gate_id != gate_id:
+                return "protocol_error", SourceReadView(summary="来源返回的门岗范围不一致。")
+            aggregate_scope = f"{gate_scope}所属管控区" if gate_id is not None else gate_scope
+            alarms = sum(category.is_alarm for category in current.categories)
+            return "ok", SourceReadView(
+                summary=(
+                    f"{aggregate_scope}当前在内外来人员 {current.external_person_total} 人，"
+                    f"外部车辆 {current.external_vehicle_total} 辆，"
+                    f"内部人员 {current.internal_person_total} 人、"
+                    f"内部车辆 {current.internal_vehicle_total} 辆，滞留预警 {alarms} 类"
+                ),
+                data=current.model_dump(exclude={"status", "message", "synced_at", "gate_id"}),
+                scope={
+                    **scope,
+                    "aggregation": "gate_control_area" if gate_id is not None else "visible_gates",
+                },
+                observed_at=current.synced_at,
+            )
+        search_range = cast(MenjinSearchRange | None, arguments.get("range"))
+        if search_range is None:
+            return "needs_binding_scope", SourceReadView(summary="请指定今日、近七天或本月。")
+        requested_name = arguments["name"].strip()
+        if not requested_name:
+            return "needs_binding_scope", SourceReadView(summary="请指定要查询的人员姓名。")
+        access = await self._menjin.search_access(
+            principal,
+            name=requested_name,
+            gate_id=gate_id,
+            search_range=search_range,
+            page=arguments.get("page", 1),
+            page_size=arguments.get("page_size", 20),
+        )
+        if access.status != "ok":
+            return access.status, None
+        if access.page != arguments.get("page", 1):
+            return "protocol_error", SourceReadView(summary="来源返回的进出记录页码不一致。")
+        if any(
+            item.name.strip().casefold() != requested_name.casefold()
+            or gate_name is not None and not any(
+                value is not None and gate_name_key(value) == gate_name_key(gate_name)
+                for value in (item.in_gate, item.out_gate)
+            )
+            for item in access.items
+        ):
+            return "protocol_error", SourceReadView(
+                summary="来源记录的人员名称或进出门岗与所问范围不符。",
+            )
+        items = [
+            item.model_dump(
+                include={
+                    "name",
+                    "type_label",
+                    "org_name",
+                    "in_time",
+                    "in_gate",
+                    "out_time",
+                    "out_gate",
+                    "staying",
+                    "duration_minutes",
+                    "person_num",
+                }
+            )
+            for item in access.items
+        ]
+        coverage = _coverage(
+            access.page,
+            access.page_size,
+            access.total,
+            len(items),
+            has_more=access.page < access.total_pages,
+            basis="source_total_pages",
+            raw_count=access.raw_count,
+            distinct_count=len(items),
+        )
+        period_name = {"today": "今日", "7d": "近七天", "month": "本月"}[search_range]
+        return "ok", _page_view(
+            f"{gate_scope}{period_name}人员进出记录",
+            items,
+            coverage,
+            observed_at=access.synced_at,
+            scope={**scope, "range": search_range},
+        )
+
+    async def _memo_view(
+        self, principal: Principal, arguments: dict[str, Any], selected: DeskMemoItem | None = None,
+    ) -> SourceReadView:
+        records = [selected] if selected is not None else await self._memos.list_memos(principal)
+        items = [
+            record.model_dump(
+                mode="json", include={"content", "tag", "done", "created_at", "updated_at"}
+            )
+            for record in records
+            if ("done" not in arguments or arguments["done"] is record.done)
+            and ("tag" not in arguments or arguments["tag"] == record.tag)
+        ]
+        page = items[:30]
+        return SourceReadView(
+            summary=f"本人备忘录符合条件共 {len(items)} 条，展示 {len(page)} 条",
+            data={"items": page},
+            scope=_SELF,
+            coverage=SourceCoverage(
+                total=len(items),
+                raw_count=len(records),
+                distinct_count=len(items),
+                returned_count=len(page),
+                truncated=len(page) < len(items),
+            ),
+        )

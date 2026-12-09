@@ -50,7 +50,14 @@ EXPECTED_IDENTITY_BIND_STATUS_VALUES = (
     "needs_binding_scope",
 )
 
-EXPECTED_TARGET_SYSTEM_VALUES = ("oa", "u8", "hikvision_ivms", "business_platform")
+EXPECTED_TARGET_SYSTEM_VALUES = (
+    "oa",
+    "u8",
+    "hikvision_ivms",
+    "business_platform",
+    "zhyw",
+    "menjin",
+)
 
 EXPECTED_EXECUTION_IDENTITY_VALUES = (
     "user_delegated",

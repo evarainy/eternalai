@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
@@ -481,10 +481,17 @@ class Binding:
     def parse(cls, value: object) -> Binding:
         # Built by the trusted host from its own owned browser; only origin facts here.
         binding = cls(**cast(BindingData, value))
+        host = binding.host
+        if not isinstance(host, str) or not host:
+            raise Stop("CONFIG_FAILED")
         try:
-            ipaddress.ip_address(binding.host)
+            ipaddress.ip_address(host)
         except ValueError:
-            raise Stop("CONFIG_FAILED") from None
+            if not host.isascii() or len(host) > 253 or any(
+                ch.isspace() or ord(ch) < 33 or ch in "/:@?#[]" for ch in host
+            ):
+                raise Stop("CONFIG_FAILED") from None
+            binding = replace(binding, host=host.lower())
         need(binding.scheme in ("http", "https"), "CONFIG_FAILED")
         need(
             binding.source_port is None

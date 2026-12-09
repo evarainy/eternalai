@@ -16,6 +16,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import type { Rule } from 'antd/es/form';
 import { ApiError } from '../../api/mutator';
+import { targetSystemLabels } from '../../contracts/businessLabels';
 import {
   createCapability,
   disableCapability,
@@ -65,6 +66,13 @@ interface CreateFormValues {
 
 function selectOptions(values: Record<string, string>) {
   return Object.values(values).map((value) => ({ label: value, value }));
+}
+
+function targetSystemOptions() {
+  return Object.values(CapabilityTargetSystem).map((value) => ({
+    label: targetSystemLabels[value] ? `${targetSystemLabels[value]} (${value})` : value,
+    value,
+  }));
 }
 
 function parseJsonObject(value: string): Record<string, unknown> {
@@ -167,7 +175,16 @@ export default function RegistryPage() {
       title: '目标系统',
       dataIndex: 'target_system',
       key: 'target_system',
-      render: (value: AdminCapabilityView['target_system']) => value ?? '-',
+      render: (value: AdminCapabilityView['target_system']) => {
+        if (value === null) return '-';
+        const label = targetSystemLabels[value];
+        return label ? (
+          <span>
+            <span>{value}</span>
+            <Text type="secondary">{`（${label}）`}</Text>
+          </span>
+        ) : value;
+      },
     },
     {
       title: '执行身份',
@@ -372,7 +389,7 @@ export default function RegistryPage() {
             <TextArea rows={2} />
           </Form.Item>
           <Form.Item label="目标系统" name="target_system">
-            <Select allowClear options={selectOptions(CapabilityTargetSystem)} />
+            <Select allowClear options={targetSystemOptions()} />
           </Form.Item>
           <Form.Item
             label="执行身份"

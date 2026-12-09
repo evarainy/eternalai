@@ -316,8 +316,6 @@ class IMDeliverySettings:
             raise RuntimeError("im_provider_unsupported")
         origin = _canonical_http_origin(_required(source, "IM_ZULIP_ORIGIN"), "IM_ZULIP_ORIGIN")
         host = _canonical_http_origin(_required(source, "IM_HOST_ORIGIN"), "IM_HOST_ORIGIN")
-        if not origin.startswith("https://") or not host.startswith("https://"):
-            raise RuntimeError("im_delivery_https_required")
         try:
             recipients = TypeAdapter(tuple[_DeliveryRecipientConfig, ...]).validate_json(
                 _required(source, "IM_DELIVERY_RECIPIENTS_JSON")
@@ -349,9 +347,10 @@ class ZulipSettings:
     def __post_init__(self) -> None:
         for origin in (self.origin, self.host_origin):
             parsed = urlsplit(origin)
-            if (parsed.scheme != "https" or not parsed.hostname or parsed.username
-                    or parsed.password or parsed.path or parsed.query or parsed.fragment
-                    or origin != f"https://{parsed.netloc}"):
+            if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None
+                    or parsed.path or parsed.query or parsed.fragment
+                    or origin != f"{parsed.scheme}://{parsed.netloc}"):
                 raise ValueError("im_origin_invalid")
         helper = urlsplit(self.helper_url)
         if (self.origin == self.host_origin or self.helper_url != self.origin + helper.path
@@ -536,6 +535,7 @@ class ProductionSettings:
     session_renew_min_interval_seconds: int = _DEFAULT_SESSION_RENEW_MIN_INTERVAL_SECONDS
     # Runtime behind /api/v1/runtime; AgentScope is the default, legacy stays selectable.
     runtime_engine: RuntimeEngine = "agentscope"
+    agentscope_first_turn_reads: bool = True
     oa_read_adapter_mode: OAReadAdapterMode = "mock"
     oa_read_contract_pack_dir: Path | None = None
     oa_pending_workflows_contract_pack_dir: Path | None = None
@@ -579,6 +579,9 @@ class ProductionSettings:
     oa_recovery_kick_window_seconds: int = _DEFAULT_OA_RECOVERY_KICK_WINDOW_SECONDS
     organization_directory_max_age_s: int = 172800
     organization_directory_sync_source_ai_user_id: str | None = field(default=None, repr=False)
+    organization_directory_unit_id: str | None = field(default=None, repr=False)
+    organization_directory_unit_name: str | None = field(default=None, repr=False)
+    organization_directory_virtual_company_id: str = "0"
     # Upper bound for the self-check ``hold_seconds`` parameter; 0 forbids holding.
     background_self_check_max_hold_seconds: int = 0
     im_delivery: IMDeliverySettings | None = field(default=None, repr=False)
@@ -600,7 +603,7 @@ class ProductionSettings:
 
     def __post_init__(self) -> None:
         if self.zulip is not None and (
-            self.source_tenant_id != "default" or not self.session_cookie_secure
+            self.source_tenant_id != "default"
             or self.zulip.host_origin not in self.csrf_allowed_origins
         ):
             raise ValueError("im_host_configuration_invalid")
@@ -807,12 +810,20 @@ class ProductionSettings:
             ),
             organization_directory_max_age_s=_directory_max_age(source),
             organization_directory_sync_source_ai_user_id=_directory_source_user(source),
+            organization_directory_unit_id=source.get("ORGANIZATION_DIRECTORY_UNIT_ID"),
+            organization_directory_unit_name=source.get("ORGANIZATION_DIRECTORY_UNIT_NAME"),
+            organization_directory_virtual_company_id=source.get(
+                "ORGANIZATION_DIRECTORY_VIRTUAL_COMPANY_ID", "0"
+            ),
             background_self_check_max_hold_seconds=_self_check_max_hold(source),
             file_artifacts=_file_artifact_settings(source),
             im_delivery=IMDeliverySettings.from_env(source),
             personal_agents=PersonalAgentSettings.from_env(source),
             csrf_allowed_origins=csrf_allowed_origins,
             runtime_engine=_runtime_engine(source),
+            agentscope_first_turn_reads=_boolean(
+                source, "AGENTSCOPE_FIRST_TURN_READS", default=True,
+            ),
             zulip=_zulip_settings(source),
             emobile_socket_path=source.get("EMOBILE_SOCKET_PATH") or None,
             oa_read_adapter_mode=oa_read_adapter_mode,

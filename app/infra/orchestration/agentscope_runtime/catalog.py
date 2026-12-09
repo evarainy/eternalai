@@ -59,8 +59,18 @@ GROUP_BY_TARGET: dict[str | None, str] = {
     "oa": "oa_query",
     "business_platform": "business_query",
     "u8": "u8_query",
+    "zhyw": "zhyw_query",
+    "menjin": "menjin_query",
     "hikvision_ivms": "ivms_query",
     None: "general_query",
+}
+LOCAL_GROUP_BY_SOURCE = {
+    "desk": "desk_query", "work": "work_query", "emobile": "emobile_query",
+    "directory": "directory_query", "identity": "identity_query",
+    "delivery": "delivery_query", "browser_runs": "browser_runs_query",
+    "files": "files_query", "history": "history_query",
+    "knowledge": "knowledge_query", "platform": "platform_entry",
+    "zulip": "zulip_query", "mcp_status": "mcp_status_query",
 }
 # Workflow capabilities only; a write tool never joins a read group.
 WRITE_GROUP_BY_TARGET: dict[str | None, str] = {
@@ -91,7 +101,22 @@ FAMILY_KEY_RULE = "namespace+stem"
 _GROUP_PURPOSES: dict[str, str] = {
     "oa_query": "查询 OA 办公系统中当前用户本人的数据。",
     "business_query": "查询业务平台中的业务数据和平台信息。",
-    "u8_query": "查询 U8 系统中的业务数据。",
+    "u8_query": "本账套预算执行率、月度走势、预算指标排行及表合计。",
+    "zhyw_query": "综合业务的在押、在册、寄押、释放预警、本人待办和人员查询。",
+    "menjin_query": "智能门禁门岗、期间进出人次、当前在内人数和车辆、人员进出记录。",
+    "desk_query": "案头备忘录、常用应用与本人的绑定状态。",
+    "work_query": "工作台事项的到期、超期、办理方式、交办情况、办结和周期。",
+    "emobile_query": "本人已连接的旧版消息会话、联系人群组、历史、通知和附件。",
+    "zulip_query": "本人可见的新版消息会话、话题、消息搜索和附件。",
+    "mcp_status_query": "本人业务 MCP 连接与受控操作状态。",
+    "directory_query": "组织快照、交办候选人员部门及有权领导名册。",
+    "identity_query": "本人单位、科室、资料和账户绑定状态。",
+    "delivery_query": "本人送核进度、核实和可选接收人。",
+    "browser_runs_query": "本人浏览器任务状态和已获准产物。",
+    "files_query": "当前对话文件、表格列、报表和后台任务。",
+    "history_query": "本人历史对话、记忆、界面偏好和已发布个人功能。",
+    "knowledge_query": "获准文档、业务术语和已授权个人助手资料。",
+    "platform_entry": "进入工作事项、IM 送核、备忘录等原业务办理页。",
     "ivms_query": "查询海康 iVMS 平台中的数据。",
     "general_query": "查询其他系统中的数据。",
     "oa_action": "在 OA 中发起需确认的流程。调用后只生成确认卡片，用户确认后才执行。",
@@ -105,7 +130,7 @@ WRITE_GROUP_INSTRUCTIONS = (
     "写入类工具一次只调用一个，并且要单独调用，不要与查询或其他工具放在同一次回复里；"
     "调用后本轮结束并展示确认卡片，不要声称已经提交。"
 )
-# Usage rules by capability suffix, attached to the group holding that
+# Usage rules by capability ID or suffix, attached to the group holding that
 # capability and shown only while the group is active.
 GROUP_INSTRUCTIONS: dict[str, str] = {
     "person_find": (
@@ -116,6 +141,11 @@ GROUP_INSTRUCTIONS: dict[str, str] = {
     "clothing_options_get": (
         "查询被服选项只需要 jyId；jqId 是可选的监区 ID，"
         "用户没有给出时不要填写，也不要向用户索要。"
+    ),
+    "zhyw.get_summary": (
+        "查询综合业务汇总或多个指标时，调用一次 zhyw__get_summary，省略 metric_key，"
+        "从同一份本人范围的快照回答各项，缺值保留未知。单项查询可用 metric_key 限定输出。"
+        "只问能否下钻时仍查汇总，由平台按当前可见能力说明入口；明确请求某项人员名单时使用下钻。"
     ),
 }
 if (
@@ -129,6 +159,7 @@ def _rules_digest() -> str:
     canonical = canonical_json(
         {
             "map": {str(key) if key else "none": value for key, value in GROUP_BY_TARGET.items()},
+            "local_map": LOCAL_GROUP_BY_SOURCE,
             "write_map": {
                 str(key) if key else "none": value for key, value in WRITE_GROUP_BY_TARGET.items()
             },
@@ -314,6 +345,8 @@ def build_tool_catalog(
         group = (WRITE_GROUP_BY_TARGET if kind == "write" else GROUP_BY_TARGET).get(
             spec.target_system
         )
+        if kind == "read" and spec.target_system is None:
+            group = LOCAL_GROUP_BY_SOURCE.get(spec.capability_id.split(".", 1)[0], group)
         if group is None:
             _count(excluded, "group_unmapped")
             continue
@@ -372,7 +405,9 @@ def build_tool_catalog(
     }
     groups: list[CatalogGroup] = []
     grouped: list[CatalogTool] = []
-    primaries = (*GROUP_BY_TARGET.values(), *WRITE_GROUP_BY_TARGET.values())
+    primaries = (
+        *GROUP_BY_TARGET.values(), *LOCAL_GROUP_BY_SOURCE.values(), *WRITE_GROUP_BY_TARGET.values(),
+    )
     for primary in dict.fromkeys(primaries):
         members = [tool for tool in tools if tool.group == primary]
         for group_name, chunk in _split(primary, members, spec_names, excluded):
@@ -702,8 +737,8 @@ def _group_instructions(primary: str, members: Sequence[CatalogTool]) -> str | N
     texts = [WRITE_GROUP_INSTRUCTIONS] if primary in WRITE_GROUP_BY_TARGET.values() else []
     texts += [
         text
-        for suffix, text in GROUP_INSTRUCTIONS.items()
-        if any(_suffix(tool) == suffix for tool in members)
+        for key, text in GROUP_INSTRUCTIONS.items()
+        if any(key in (tool.capability_id, _suffix(tool)) for tool in members)
     ]
     return "\n".join(texts) if texts else None
 

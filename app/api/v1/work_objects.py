@@ -20,6 +20,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    PrivateAttr,
     TypeAdapter,
     ValidationError,
     field_serializer,
@@ -46,6 +47,7 @@ from app.ports.trace import TracePort
 from app.ports.work_object import (
     WORK_OBJECT_LIST_FETCH_LIMIT,
     WORK_OBJECT_LIST_LIMIT,
+    DeskOASnapshotSummary,
     DispatchKind,
     InternalWorkObjectRecord,
     OAObservation,
@@ -253,6 +255,11 @@ class WorkObjectListResponse(BaseModel):
     limit: int
     limit_exceeded: bool
     next_cursor: str | None = None
+    _desk_oa: DeskOASnapshotSummary | None = PrivateAttr(default=None)
+
+    @property
+    def desk_oa(self) -> DeskOASnapshotSummary | None:
+        return self._desk_oa
 
 
 class SetHandlingMarkRequest(BaseModel):
@@ -361,6 +368,7 @@ class WorkObjectService:
         history_from: datetime | None = None,
         history_to: datetime | None = None,
         cursor: str | None = None,
+        include_desk_oa: bool = False,
     ) -> WorkObjectListResponse:
         scope = await self.dispatch.build_scope(principal)
         while True:
@@ -375,6 +383,7 @@ class WorkObjectService:
                     history_from=history_from,
                     history_to=history_to,
                     cursor=cursor,
+                    **({"include_desk_oa": True} if include_desk_oa else {}),
                 )
                 capabilities = await self._projection_capabilities(batch.records)
             except WorkDispatchError as exc:
@@ -387,6 +396,7 @@ class WorkObjectService:
                 continue
             break
         result = _list_response(batch.records, capabilities, batch.oa_sync)
+        result._desk_oa = batch.desk_oa
         if result.limit_exceeded and completion in {"completed", "withdrawn"}:
             last = batch.records[WORK_OBJECT_LIST_LIMIT - 1]
             if isinstance(last, InternalWorkObjectRecord):

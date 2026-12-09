@@ -99,7 +99,7 @@ async def test_expiration_query_is_bound_to_storage_scope_and_unknown_records_ar
     assert parameters["scope"] == authority.storage_scope
     assert "e.payload->>'storage_scope'=:scope" in sql
     assert "e.payload->>'storage_scope' IS NULL" in sql
-    assert "jsonb_typeof(e.payload->'storage_scope')<>'string'" in sql
+    assert "jsonb_typeof((e.payload::jsonb)->'storage_scope')<>'string'" in sql
     assert "e.payload->>'storage_scope' !~ :scope_pattern" in sql
     assert parameters["scope_pattern"] == "^[0-9a-f]{64}$"
     assert "removed.payload->>'storage_scope'=e.payload->>'storage_scope'" in sql

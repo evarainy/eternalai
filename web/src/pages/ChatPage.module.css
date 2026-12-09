@@ -706,6 +706,36 @@
   border-bottom: 1px solid var(--line);
 }
 
+.deskContextChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: 100%;
+  margin: 0 0 6px 4px;
+  padding: 0.2rem 0.55rem 0.2rem 0.65rem;
+  font-size: 0.8rem;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-radius: 999px;
+}
+
+.deskContextClear {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.deskContextClear:hover {
+  background: rgb(36 80 200 / 12%);
+}
+
 .composer:is([data-open='true'], :focus-within) .attachments {
   display: block;
 }

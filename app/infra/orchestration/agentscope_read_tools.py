@@ -10,6 +10,7 @@ session; the model supplies business arguments only.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 from collections.abc import Callable, Collection
@@ -25,7 +26,22 @@ from uuid import uuid4
 from agentscope.message import TextBlock, ToolResultState
 from agentscope.state import AgentState
 from agentscope.tool import ToolChunk
+from pydantic import ValidationError
 
+from app.chat_sources import (
+    LOCAL_READS,
+    BudgetOverrunScope,
+    ChatReadRequest,
+    SourceAction,
+    SourceContinuation,
+    SourceContinuationUnavailable,
+    SourceReadView,
+    chat_read_request,
+    mcp_page_coverage,
+    mcp_paging_service,
+    source_display_data,
+    source_retention,
+)
 from app.evaluator import TerminalBusinessStatus, TerminalEvaluator
 from app.evaluator.overview import OverviewPostconditionEvaluator, evaluate_required_postconditions
 from app.evaluator.trace import terminal_evaluation_attributes
@@ -153,6 +169,7 @@ class AgentScopeRuntimeDependencies:
     user_skills: UserSkillService | None = None
     chat_history: ConversationHistoryPort | None = None
     personal_memory: PersonalMemory | None = None
+    first_turn_reads: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,7 +248,7 @@ class TaskClose:
     verification: BusinessVerification | None = None
     # Only the turn task records response_envelope_created, once, first.
     envelope_created: bool = False
-    # Value-free attributes of response_envelope_created; only the document turn sets them.
+    # Value-free attributes of response_envelope_created.
     response_attributes: dict[str, Any] | None = None
 
 
@@ -426,6 +443,24 @@ class ToolExecutor:
             # it, but the model never saw this tool. A discovery error.
             self._log("not_exposed", "tool_not_exposed", 0.0)
             return _chunk(_NOT_EXPOSED_TEXT, error_code="tool_not_exposed")
+        source = ledger.read_sources.get(self._name)
+        if source is None:
+            return await self._run_read(_agent_state, call_id, snapshot, arguments)
+        request = chat_read_request.get()
+        if request is not None and not await request.active():
+            return self._reject(call_id, "chat_session_invalid", _SESSION_INVALID_TEXT)
+        async with ledger.read_locks.setdefault(source, asyncio.Lock()):
+            return await self._run_read(_agent_state, call_id, snapshot, arguments, source=source)
+
+    async def _run_read(
+        self, state: AgentState, call_id: str, snapshot: CallSnapshot,
+        arguments: dict[str, Any], *, source: str | None = None,
+    ) -> ToolChunk:
+        ledger = self._ledger
+        request = chat_read_request.get()
+        if request is not None and request.card_context is not None:
+            if self._binding.capability_id in request.card_capabilities:
+                arguments = self._card_arguments(arguments, request.card_context.model_dump())
         call = _CallKey(
             snapshot.capability_fingerprints[self._name],
             sha256(canonical_json(arguments).encode("utf-8")).hexdigest(),
@@ -440,15 +475,52 @@ class ToolExecutor:
             # a stop signal for the model; no task, no budget, no failure.
             self._log("duplicate", "duplicate_success_call", 0.0)
             return _chunk(_DUPLICATE_TEXT, error_code="duplicate_success_call")
-        if not reserve_tool_execution(_agent_state, self._limits):
+        if not reserve_tool_execution(
+            state, self._limits,
+            compound_read=(
+                ledger.compound_read and ledger.batch_read_source(self._name) is not None
+            ),
+        ):
             return self._reject(call_id, "tool_execution_budget_exceeded", _HALTED_TEXT)
         if not self._session_matches():
             return self._reject(call_id, "internal_error", _SESSION_INVALID_TEXT)
+        if source is not None and request is not None:
+            branch_id = ledger.branch_id(call_id)
+            await request.emit("reading", branch_id=branch_id, source=source, status="running")
+            # Read branches own their query tasks. The turn task stays available
+            # for an ordinary confirmation proposal after the reads.
+            chunk = await self._own(state, call_id, snapshot, arguments, call)
+            item = next(
+                (item for item in reversed(ledger.executions) if item.call_id == call_id), None
+            )
+            status = item.execution.status if item is not None else "failed"
+            await request.emit("settled", branch_id=branch_id, source=source, status=status)
+            return chunk
         # Claimed synchronously, with no await since the check.
         if not ledger.turn_task_claimed:
             ledger.turn_task_claimed = True
-            return await self._attach(_agent_state, call_id, snapshot, arguments, call)
-        return await self._own(_agent_state, call_id, snapshot, arguments, call)
+            return await self._attach(state, call_id, snapshot, arguments, call)
+        return await self._own(state, call_id, snapshot, arguments, call)
+
+    def _card_arguments(self, supplied: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
+        definition = LOCAL_READS.get(self._binding.capability_id)
+        if definition is None:
+            return supplied
+        properties = definition.spec.input_schema["properties"]
+        arguments = dict(supplied)
+        values = (
+            ("metric_key", card.get("metric")), ("page", card.get("page")),
+            ("range" if "range" in properties else "period", card.get("period")),
+        )
+        for name, value in values:
+            if value is not None and name in properties:
+                arguments.setdefault(name, value)
+        if (
+            "gate_id" in properties and card.get("gate_id") is not None
+            and "gate_name" not in arguments and arguments.get("all_gates") is not True
+        ):
+            arguments.setdefault("gate_id", card["gate_id"])
+        return arguments
 
     async def run_claimed(
         self,
@@ -517,7 +589,7 @@ class ToolExecutor:
                 tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id,
                 event_type="intent_parsed", status="ok", attributes=attributes,
             )
-            outcome = await self._run_task(
+            outcome = await self._run_with_read_deadline(
                 ledger.task_id, ledger.trace_id, ledger.response_id, snapshot, arguments
             )
         except Exception:
@@ -567,7 +639,9 @@ class ToolExecutor:
                 event_type="task_created", status="ok",
                 attributes={"turn_task_id": ledger.task_id, "turn_id": current_turn_id()},
             )
-            outcome = await self._run_task(task_id, trace_id, str(uuid4()), snapshot, arguments)
+            outcome = await self._run_with_read_deadline(
+                task_id, trace_id, str(uuid4()), snapshot, arguments,
+            )
         except asyncio.CancelledError:
             execution = outcome.execution if outcome else _failed("internal_error", trace_id)
             closing = close_once(
@@ -605,27 +679,44 @@ class ToolExecutor:
         """Keep a completed ordinary-chat read for a later save; never affects the call."""
 
         service, scope = self._deps.user_skills, self._scope
+        request = chat_read_request.get()
         data = outcome.envelope.data
         if (
             service is None
             or scope.im_source is not None
+            or (request is not None and (request.selected_memo is not None or request.temporary))
+            or "cursor" in arguments
+            or source_retention(self._binding.capability_id) == "temporary"
+            or (
+                self._binding.capability_id in LOCAL_READS
+                and LOCAL_READS[self._binding.capability_id].spec.execution_identity
+                != "user_delegated"
+            )
             or outcome.execution.status != "completed"
             or not isinstance(data, dict)
         ):
             return
-        try:
-            await service.record_call(
-                (scope.tenant_id, scope.ai_user_id, scope.session_id),
-                turn_id=current_turn_id(),
-                capability_id=self._binding.capability_id,
-                capability_type=self._binding.capability_type,
-                fingerprint=self._binding.fingerprint,
-                arguments=arguments,
-                data=data,
-            )
-        except Exception as exc:
-            # Recording is an aid for saving; a failure never changes the read result.
-            _TOOL_LOGGER.info("user_skill.record_failed error=%s", type(exc).__name__)
+        turn_id = current_turn_id()
+
+        async def record() -> None:
+            try:
+                await service.record_call(
+                    (scope.tenant_id, scope.ai_user_id, scope.session_id),
+                    turn_id=turn_id,
+                    capability_id=self._binding.capability_id,
+                    capability_type=self._binding.capability_type,
+                    fingerprint=self._binding.fingerprint,
+                    arguments=arguments,
+                    data=data,
+                )
+            except Exception as exc:
+                # Recording is an aid for saving; a failure never changes the read result.
+                _TOOL_LOGGER.info("user_skill.record_failed error=%s", type(exc).__name__)
+
+        if request is None:
+            await record()
+        else:
+            request.pending_skill_records.append(record)
 
     def _record(
         self,
@@ -654,6 +745,9 @@ class ToolExecutor:
                 projected=outcome.envelope.data if completed else None,
                 args_digest=call.args_digest,
                 exposed_fingerprint=call.fingerprint,
+                call_id=call_id, branch_id=ledger.read_call_order.get(call_id),
+                capability_version=self._binding.version,
+                read_at=datetime.now(UTC).isoformat(),
             )
         )
         self._log(execution.status, execution.error_code or "none", started,
@@ -661,6 +755,17 @@ class ToolExecutor:
         if completed:
             return _chunk(outcome.text, error_code=None, task_id=task_id)
         code = execution.error_code or execution.status
+        request = chat_read_request.get()
+        if self._name in ledger.read_sources and (request is None or not request.invalidated):
+            # Independent failures are represented by this retained branch. A
+            # lone legacy OA binding still renders its fixed card on settlement.
+            if (
+                self._binding.capability_id not in LOCAL_READS
+                and not ledger.compound_read and execution.status == "binding_required"
+                and ledger.terminal is None and len(ledger.selected_sources) <= 1
+            ):
+                ledger.terminal = BindingCard(index)
+            return _chunk(outcome.text, error_code=code, task_id=task_id)
         ledger.failures.append(LedgerFailure("execution", call_id, self._name, code, index))
         if execution.status == "binding_required" and ledger.terminal is None:
             # The binding card ends the turn: no further model reasoning.
@@ -676,7 +781,10 @@ class ToolExecutor:
         error_code: ErrorCode,
         text: str,
     ) -> _TaskOutcome:
-        execution = _failed(error_code, trace_id)
+        execution = (
+            ExecutionResult(status="timeout", error_code=error_code, trace_id=trace_id)
+            if error_code == "adapter_timeout" else _failed(error_code, trace_id)
+        )
         envelope = self._deps.orchestration.build_response(
             context=self._context(response_id, task_id, trace_id),
             execution=execution,
@@ -689,6 +797,22 @@ class ToolExecutor:
             response_id=response_id, task_id=task_id, session_id=self._scope.session_id,
             trace_id=trace_id, capability_id=self._binding.capability_id,
         )
+
+    async def _run_with_read_deadline(
+        self, task_id: str, trace_id: str, response_id: str, snapshot: CallSnapshot,
+        arguments: dict[str, Any],
+    ) -> _TaskOutcome:
+        remaining = turn_seconds_remaining()
+        if self._name not in self._ledger.read_sources or remaining is None:
+            return await self._run_task(task_id, trace_id, response_id, snapshot, arguments)
+        # Settle the source's task and ledger before the work deadline cancels the batch.
+        try:
+            async with asyncio.timeout(max(0.0, remaining - min(1.0, remaining / 5))):
+                return await self._run_task(task_id, trace_id, response_id, snapshot, arguments)
+        except TimeoutError:
+            return self._failed_outcome(
+                task_id, trace_id, response_id, "adapter_timeout", "来源查询超时。",
+            )
 
     async def _run_task(
         self,
@@ -765,6 +889,33 @@ class ToolExecutor:
             resource_scope=_optional_str_argument(arguments, "resource_scope"),
             device_domain_id=_optional_str_argument(arguments, "device_domain_id"),
         )
+        current_request = chat_read_request.get()
+        if current_request is not None and not await current_request.active():
+            return self._failed_outcome(
+                task_id, trace_id, response_id, "policy_denied", _SESSION_INVALID_TEXT,
+            )
+        ref_binding = None
+        continuation = current_request.continuation if current_request is not None else None
+        if (continuation is not None and current_request is not None
+                and current_request.consumed_continuation_reference is not None):
+            # Claiming a reference already rechecked the live binding just before this read.
+            ref_binding = continuation.binding_version
+        elif (
+            current_request is not None and current_request.continuations is not None
+            and (capability_id in LOCAL_READS or mcp_paging_service(capability_id))
+        ):
+            try:
+                ref_binding = await current_request.continuations.binding_version(
+                    current_request.login, capability_id,
+                )
+            except SourceContinuationUnavailable:
+                # The source gateway still authorizes the current read. No pager is issued.
+                pass
+        if continuation is not None and continuation.binding_version != ref_binding:
+            return self._failed_outcome(
+                task_id, trace_id, response_id, "capability_candidate_stale",
+                "来源绑定已改变，请重新查询。",
+            )
         try:
             if scope.im_source is not None:
                 source_session = authenticated_session.get()
@@ -787,6 +938,28 @@ class ToolExecutor:
             )
         except VersionBindingMismatchError:
             execution = _failed("internal_error", trace_id)
+        if current_request is not None and not await current_request.active():
+            return self._failed_outcome(
+                task_id, trace_id, response_id, "policy_denied", _SESSION_INVALID_TEXT,
+            )
+        if (
+            ref_binding is not None and current_request is not None
+            and current_request.continuations is not None
+        ):
+            try:
+                live_binding = await current_request.continuations.binding_version(
+                    current_request.login, capability_id,
+                )
+            except SourceContinuationUnavailable:
+                return self._failed_outcome(
+                    task_id, trace_id, response_id, "adapter_error",
+                    "暂时无法复验来源绑定，请稍后重试。",
+                )
+            if live_binding != ref_binding:
+                return self._failed_outcome(
+                    task_id, trace_id, response_id, "capability_candidate_stale",
+                    "来源绑定已改变，请重新查询。",
+                )
         response_id, execution, confirmation = await self._stage_card(
             task_id, trace_id, response_id, capability, arguments, execution, manifest,
             snapshot, projection,
@@ -802,22 +975,139 @@ class ToolExecutor:
             evaluator=deps.overview_evaluator,
         )
         context = self._context(response_id, task_id, trace_id)
+        definition = LOCAL_READS.get(capability_id)
+        branch_id = self._ledger.read_call_order.get(current_tool_call_id.get() or "continuation")
         try:
-            envelope = deps.orchestration.build_response(
-                context=context, execution=execution, projection=projection,
-                confirmation=confirmation,
-                business_verification=verification if verification.rule_id else None,
-            )
-        except ApprovedResponseProjectionError:
+            if definition is not None and execution.data is not None:
+                view = SourceReadView.model_validate(execution.data)
+                cursor = view.data.pop("next_cursor", None) if view.data is not None else None
+                next_arguments = arguments
+                if capability_id == "zulip.history" and "target_name" in arguments:
+                    # The Reader resolved the name under the owner's lease. Subsequent
+                    # pages stay on that object and need no new display-name lookup.
+                    selected_scope = {
+                        key: view.scope.pop(key)
+                        for key in ("channel_id", "peer_ids") if key in view.scope
+                    }
+                    if selected_scope:
+                        next_arguments = {
+                            key: value for key, value in arguments.items() if key != "target_name"
+                        } | selected_scope
+                if current_request is not None and ref_binding is not None:
+                    await self._issue_actions(
+                        current_request, capability, next_arguments, view, ref_binding,
+                        cursor=cursor,
+                        budget_overrun=(
+                            self._ledger.budget_overrun if capability_id == "u8.get_budget"
+                            and isinstance((view.data or {}).get("items"), list) else None
+                        ),
+                        branch_id=branch_id,
+                    )
+                envelope = deps.response_builder.build_message(
+                    response_id, task_id, scope.session_id, view.summary, view.summary, trace_id,
+                    status="completed" if execution.status == "completed" else "blocked",
+                    data=view.model_dump(mode="json"),
+                )
+            else:
+                envelope = deps.orchestration.build_response(
+                    context=context, execution=execution, projection=projection,
+                    confirmation=confirmation,
+                    business_verification=verification if verification.rule_id else None,
+                )
+        except (ApprovedResponseProjectionError, ValidationError):
             execution = _failed("adapter_payload_invalid", trace_id)
             envelope = deps.orchestration.build_response(
                 context=context, execution=execution, projection=projection
             )
         # The model sees the builder-sanitized message, never fallback text.
+        model_data = envelope.data
+        model_message = envelope.message
+        if source_retention(capability_id) == "temporary" or (
+            capability_id == "desk.list_memos" and current_request is not None
+            and current_request.selected_memo is not None
+        ):
+            model_data = {
+                key: value for key, value in (model_data or {}).items()
+                if key in {"coverage", "observed_at", "read_at", "stale", "total", "total_count"}
+            }
+            model_message = (
+                "来源已返回仅供本人临时浏览的结果，详情见来源分支。"
+                if execution.status == "completed" else "临时来源查询未完成，详情见来源分支。"
+            )
+        elif model_data is not None:
+            model_data = {
+                key: value for key, value in source_display_data(model_data).items()
+                if key != "actions"
+            }
         text = _model_text(
-            execution, envelope.message, envelope.data, capability_id, allowed=self._allowed
+            execution, model_message, model_data, capability_id, allowed=self._allowed
         )
+        if (
+            current_request is not None and current_request.continuations is not None
+            and ref_binding is not None and execution.status == "completed"
+            and envelope.data is not None and mcp_paging_service(capability_id)
+        ):
+            coverage = mcp_page_coverage(envelope.data)
+            if coverage and coverage.has_more and coverage.page and coverage.page < 100000:
+                reference = await current_request.issue_continuation(
+                    SourceContinuation(
+                        capability_id=capability_id, version=capability.version,
+                        fingerprint=self._binding.fingerprint,
+                        arguments={**arguments, "page": coverage.page + 1},
+                    ),
+                    ref_binding, branch_id=branch_id, action="next_page",
+                )
+                if reference is not None:
+                    envelope = envelope.model_copy(update={
+                        "data": {**envelope.data, "source_page_reference": reference},
+                    })
         return _TaskOutcome(execution, raw_execution, verification, envelope, text)
+
+    @staticmethod
+    async def _issue_actions(
+        request: ChatReadRequest, capability: CapabilitySpec, arguments: dict[str, Any],
+        view: SourceReadView, binding_version: str, *, cursor: Any = None,
+        budget_overrun: BudgetOverrunScope | None = None,
+        branch_id: str | None = None,
+    ) -> None:
+        store = request.continuations
+        assert store is not None
+        coverage = view.coverage
+        properties = capability.input_schema["properties"]
+        next_input = None
+        if not view.stale and coverage is not None and coverage.has_more:
+            if (
+                isinstance(cursor, str) and "cursor" in properties
+                and cursor != arguments.get("cursor")
+            ):
+                next_input = {**arguments, "cursor": cursor}
+            elif type(cursor) is int and "after_version" in properties:
+                next_input = {**arguments, "after_version": cursor}
+            elif coverage.page is not None and 0 < coverage.page < 1000 and "page" in properties:
+                next_input = {**arguments, "page": coverage.page + 1}
+        if next_input is not None:
+            if budget_overrun is not None and view.data and "fiscal_year" in view.data:
+                next_input["fiscal_year"] = view.data["fiscal_year"]
+            continuation = SourceContinuation(
+                capability_id=capability.capability_id, version=capability.version,
+                arguments=next_input, budget_overrun="page" if budget_overrun else None,
+            )
+            ref = await request.issue_continuation(
+                continuation, binding_version, branch_id=branch_id, action="next_page",
+            )
+            if ref is not None:
+                view.actions.append(
+                    SourceAction(kind="next_page", label="继续查询下一页", reference=ref)
+                )
+        for action in view.actions:
+            if action.kind == "u8_verify":
+                continuation = SourceContinuation(
+                    capability_id=capability.capability_id, version=capability.version,
+                    arguments=arguments, budget_overrun=budget_overrun,
+                )
+                action.reference = await request.issue_continuation(
+                    continuation, binding_version, branch_id=branch_id, action="u8_verify",
+                )
 
     def _log(
         self,
@@ -881,6 +1171,8 @@ def _model_text(
     # Only the approved projection reaches the model, never raw provider data.
     # The completion note precedes data so truncation never cuts it.
     payload: dict[str, Any] = {"status": execution.status, "message": message}
+    if execution.error_code is not None:
+        payload["error_code"] = execution.error_code
     if execution.status == "completed":
         payload["note"] = _COMPLETED_NOTE
     payload["data"] = data
@@ -889,8 +1181,29 @@ def _model_text(
     truncated = len(raw) > MAX_TOOL_RESULT_BYTES
     final_text = text
     if truncated:
-        cut = raw[:MAX_TOOL_RESULT_BYTES].decode("utf-8", errors="ignore")
-        final_text = cut + "\n[结果已截断，未展示部分不得推断]"
+        projected = copy.deepcopy(data) or {}
+        payload["data"] = projected
+        payload["message"] = message[:500]
+        payload["truncated"] = True
+        payload["truncation_note"] = "结果已截断，未展示部分不得推断"
+        rows = [
+            value for container in (projected, projected.get("data"))
+            if isinstance(container, dict)
+            for value in container.values() if isinstance(value, list)
+        ]
+        for group in rows:
+            del group[16:]
+        final_text = json.dumps(payload, ensure_ascii=False, default=str)
+        while len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES and any(rows):
+            largest = max(rows, key=len)
+            del largest[len(largest) // 2:]
+            final_text = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+            payload["data"] = {
+                key: projected[key] for key in ("coverage", "observed_at", "read_at")
+                if key in projected
+            }
+            final_text = json.dumps(payload, ensure_ascii=False, default=str)
     # Symbolic sizes only: no content reaches the log.
     counts = [len(v) for v in data.values() if isinstance(v, list)] if data else []
     _TOOL_LOGGER.info(

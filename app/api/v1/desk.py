@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Coroutine
-from typing import Annotated, Any, Self
+from collections.abc import Awaitable, Callable, Coroutine
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -21,6 +22,7 @@ from pydantic import (
 
 from app.api.v1.auth import PrincipalDependency
 from app.api.v1.system_entry import system_entry_failure
+from app.chat_sources import SourceReadView
 from app.ports.auth import Principal
 from app.ports.desk import (
     DeskOAReaderPort,
@@ -53,6 +55,7 @@ from app.ports.desk_menjin import (
     MenjinStatsResult,
 )
 from app.ports.system_entry import SystemEntryError, U8CaptchaAnswer
+from app.ports.work_object_dispatch import WorkDispatchError
 
 DESK_RESPONSE_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _MEMO_LOG = logging.getLogger("uvicorn.error.desk_memos")
@@ -177,8 +180,30 @@ def make_router(
     desk_u8: DeskU8ReaderPort | None = None,
     desk_memos: DeskMemoStorePort | None = None,
     desk_menjin: DeskMenjinReaderPort | None = None,
+    desk_work: Callable[[Principal, str, datetime, str | None], Awaitable[SourceReadView]]
+    | None = None,
 ) -> APIRouter:
     router = APIRouter()
+
+    @router.get("/work-summary")
+    async def work_summary(
+        view: Literal[
+            "list_assigned", "list_sent", "list_completed", "list_series"
+        ] = "list_assigned",
+        cursor: str | None = Query(None, min_length=1, max_length=2048),
+        principal: Principal = Depends(require_principal),
+    ) -> SourceReadView:
+        if desk_work is None:
+            raise HTTPException(status_code=503, detail={"code": "source_not_configured"})
+        if cursor is not None and view != "list_series":
+            raise HTTPException(
+                status_code=422, detail={"code": "work_object_series_request_invalid"},
+            )
+        try:
+            return await desk_work(principal, view, datetime.now(UTC), cursor)
+        except WorkDispatchError as error:
+            status = 422 if error.code == "work_object_series_request_invalid" else 503
+            raise HTTPException(status_code=status, detail={"code": error.code}) from None
 
     @router.get("/oa/pending-documents")
     async def pending_documents(

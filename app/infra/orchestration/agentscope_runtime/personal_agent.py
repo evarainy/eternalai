@@ -44,27 +44,36 @@ class AgentScopePersonalAgentRuntime:
     async def answer_published_material(
         self, request: PublishedMaterialRequest,
     ) -> PublishedMaterialAnswer:
-        # No SessionCoordinator, ordinary memory, capability catalog, OA session
-        # or business toolkit is involved; every call owns a fresh state.
-        agent = create_bounded_agent(
-            name="published_material_assistant", system_prompt=_PROMPT,
-            model=self._model_factory(), toolkit=None, state=AgentState(),
-            limits=M1_TURN_LIMITS,
-        )
         _LOGGER.info(
             "personal_agent_model_started inbox_id=%s initiator=%s execution_subject=%s "
             "target_agent_id=%s channel=%s",
             request.inbox_id, request.principal.ai_user_id, request.principal.ai_user_id,
             request.target_agent_id, request.org_context.channel,
         )
+        text = await self.answer_material(
+            request.question, request.material, deadline=new_turn_deadline(M1_TURN_LIMITS),
+        )
+        _LOGGER.info("personal_agent_model_completed inbox_id=%s", request.inbox_id)
+        return PublishedMaterialAnswer(
+            text=text, result_code="answered", material_version=request.material_version,
+            content_sha256=request.content_sha256,
+        )
+
+    async def answer_material(self, question: str, material: str, *, deadline: float) -> str:
+        # A private transient turn with no business tools or memory.
+        agent = create_bounded_agent(
+            name="published_material_assistant", system_prompt=_PROMPT,
+            model=self._model_factory(), toolkit=None, state=AgentState(),
+            limits=M1_TURN_LIMITS,
+        )
         try:
             response = await run_bounded_turn(
                 agent,
                 UserMsg(name="requester", content=json.dumps({
-                    "requester_question": request.question,
-                    "published_material": request.material,
+                    "requester_question": question,
+                    "published_material": material,
                 }, ensure_ascii=False)),
-                deadline=new_turn_deadline(M1_TURN_LIMITS),
+                deadline=deadline,
             )
         except AgentScopeModelError as error:
             raise PersonalAgentRuntimeError(error.code) from None
@@ -74,8 +83,4 @@ class AgentScopePersonalAgentRuntime:
         ).strip()
         if not text or response.finished_reason == ReplyFinishedReason.EXCEED_MAX_ITERS:
             raise PersonalAgentRuntimeError("personal_agent_model_response_invalid")
-        _LOGGER.info("personal_agent_model_completed inbox_id=%s", request.inbox_id)
-        return PublishedMaterialAnswer(
-            text=text, result_code="answered", material_version=request.material_version,
-            content_sha256=request.content_sha256,
-        )
+        return text
