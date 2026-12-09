@@ -174,12 +174,31 @@ class PlatformChatReads:
             try:
                 return await handler(principal, args, context)
             except WorkDispatchError as error:
-                message = (
-                    "现有组织快照已过期，暂时不能按目录计算派发范围。"
-                    if error.code == "organization_directory_stale"
-                    else "当前权限或事项状态无法完成这一查询。"
-                )
-                raise _blocked(error.code, message) from None
+                code = error.code
+                status_code = getattr(error, "status_code", None)
+                if status_code == 403 or code in {
+                    "permission_denied",
+                    "work_object_forbidden",
+                    "work_object_action_forbidden",
+                    "directory_scope_denied",
+                    "directory_membership_missing",
+                    "directory_membership_ambiguous",
+                    "cross_department_dispatch_denied",
+                    "not_department_head",
+                    "dispatch_target_membership_ambiguous",
+                    "dispatch_target_forbidden",
+                }:
+                    raise _blocked(code, "当前权限无法完成这一查询。") from None
+                if status_code == 404 or code in {"not_found", "work_object_not_found"}:
+                    code = "work_object_not_found"
+                    message = "在本人可见事项中找不到该条记录。"
+                elif code == "work_object_lifecycle_unsupported":
+                    message = "仅内部手工交办事项支持读取流转历史和附件。"
+                elif code == "organization_directory_stale":
+                    message = "现有组织快照已过期，暂时不能按目录计算派发范围。"
+                else:
+                    message = "当前无法完成此查询。"
+                raise SourceReadUnavailable("upstream_error", code=code, summary=message) from None
             except (
                 AdminLeaderRosterError,
                 BrowserChatError,
@@ -213,7 +232,11 @@ class PlatformChatReads:
         if args.get("work_object_id") is not None:
             item = await self.work.get_for_principal(args["work_object_id"], principal)
             if item is None:
-                raise _blocked("work_object_not_found", "在本人可见事项中找不到该条记录。")
+                raise SourceReadUnavailable(
+                    "upstream_error",
+                    code="work_object_not_found",
+                    summary="在本人可见事项中找不到该条记录。",
+                )
             return item
         if not args.get("query"):
             raise _blocked("work_object_reference_required", "请指定事项标题或编号。")
@@ -303,6 +326,7 @@ class PlatformChatReads:
                     include={
                         "event_type",
                         "command",
+                        "operation",
                         "previous_status",
                         "next_status",
                         "from_status",
@@ -310,6 +334,7 @@ class PlatformChatReads:
                         "occurred_at",
                         "created_at",
                         "version",
+                        "result_version",
                     },
                 )
                 for row in events.items
