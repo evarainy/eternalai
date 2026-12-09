@@ -2,31 +2,31 @@ import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { createDeskU8Session } from '../api/desk';
-import { systemEntryErrorMessage, type U8CaptchaAnswer } from '../api/systemEntry';
-import { isSafeBrowserId } from '../contracts/browserRunProjection';
-import { parseDeskMemoEntry, ZHYW_METRIC_LABELS, type DeskMemoEntry } from '../contracts/deskContext';
-import type {
-  MultiSourceResultView,
-  SourceActionView,
-  SourceBranchStatus,
-  SourceBranchView,
-  SourceCoverageView,
-} from '../contracts/multiSourceResult';
-import { isRecord, MCP_CONNECTIONS_ANCHOR, oaLinkNavigation } from '../contracts/runtimeProjection';
-import { attachmentDownloadUrl } from '../features/chat-upload/chatUploadApi';
-import { parseShanghaiTimestampMs } from '../features/desk/deskWorkSummary';
+import { attachmentDownloadUrl } from '../../api/chatUpload';
 import {
   DELIVERY_STATE_LABELS,
   deliveryFileDownloadUrl,
   deliveryResultReason,
   prepareDeliveryHref,
   type DeliveryState,
-} from '../features/messages/deliveryApi';
-import { imDownloadUrl, imFileUrl } from '../features/messages/zulip/links';
-import { deskU8BudgetQueryKey } from '../shared/systems/passwordAccounts';
-import { U8EntryCaptcha } from '../shared/systems/U8Captcha';
-import { useAuthStore } from '../stores/authStore';
+} from '../../api/delivery';
+import { createDeskU8Session } from '../../api/desk';
+import { imDownloadUrl, imFileUrl } from '../../api/imLinks';
+import { systemEntryErrorMessage, type U8CaptchaAnswer } from '../../api/systemEntry';
+import { isSafeBrowserId } from '../../contracts/browserRunProjection';
+import { parseDeskMemoEntry, ZHYW_METRIC_LABELS, type DeskMemoEntry } from '../../contracts/deskContext';
+import type {
+  MultiSourceResultView,
+  SourceActionView,
+  SourceBranchStatus,
+  SourceBranchView,
+  SourceCoverageView,
+} from '../../contracts/multiSourceResult';
+import { isRecord, MCP_CONNECTIONS_ANCHOR, oaLinkNavigation } from '../../contracts/runtimeProjection';
+import { parseShanghaiTimestampMs } from '../../shared/lib/shanghaiTime';
+import { deskU8BudgetQueryKey } from '../../shared/systems/passwordAccounts';
+import { U8EntryCaptcha } from '../../shared/systems/U8Captcha';
+import { useAuthStore } from '../../stores/authStore';
 import styles from './MultiSourceResultCard.module.css';
 
 const SOURCE_LABELS: Record<string, string> = {

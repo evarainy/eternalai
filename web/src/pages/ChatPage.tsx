@@ -7,11 +7,11 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Alert, Button, Checkbox, Drawer, Space, Typography } from 'antd';
 import { ConfirmCard } from '../components/ConfirmCard';
 import { RecordsList } from '../components/RecordsList';
-import { ChatProgressPanel } from '../components/ChatProgressPanel';
+import { ChatProgressPanel } from '../features/chat-progress/ChatProgressPanel';
 import {
   MultiSourceResultCard,
   type MultiSourceBranchContinuationResult,
-} from '../components/MultiSourceResultCard';
+} from '../features/chat-progress/MultiSourceResultCard';
 import { Desk, HomeCustomizeBar } from '../features/desk/Desk';
 import { MemoCard } from '../features/desk/DeskMemoCard';
 import type { OldNotificationItem, OldNotificationsSnapshot } from '../features/desk/deskData';

@@ -3,7 +3,7 @@ import {
   clearChatRequestInFlight,
   markChatRequestInFlight,
 } from '../../app/reauthRestore';
-import type { MultiSourceBranchContinuationResult } from '../../components/MultiSourceResultCard';
+import type { MultiSourceBranchContinuationResult } from './MultiSourceResultCard';
 import {
   isTemporaryMultiSource,
   isValidSourceActionRef,
@@ -18,7 +18,7 @@ import { handleApiV1RuntimeHandlePost } from '../../generated/runtime/runtime';
 import { randomUuid } from '../../shared/lib/randomUuid';
 import { useAIDockStore, type TranscriptEntry } from '../../stores/aiDockStore';
 import { useAuthStore } from '../../stores/authStore';
-import { submitOrdinaryBrowserCapableMessage } from '../browser/api';
+import { submitOrdinaryBrowserCapableMessage } from '../../api/browser';
 
 export interface ContinueSourceBranchOptions {
   readonly entry: TranscriptEntry;

@@ -953,6 +953,9 @@ def test_production_app_warns_when_session_cookie_secure_is_disabled(
         im_client=None,
         emobile=None,
         personal_agents=None,
+        chat_progress=None,
+        chat_continuations=None,
+        platform_chat=None,
     )
     application = object()
     monkeypatch.setattr(

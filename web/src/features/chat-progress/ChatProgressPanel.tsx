@@ -1,8 +1,8 @@
-import type { ChatProgressStage } from '../api/chatProgress';
+import type { ChatProgressStage } from '../../api/chatProgress';
 import {
   chatProgressHeadline,
   type ChatProgressState,
-} from '../features/chat-progress/useChatProgress';
+} from './useChatProgress';
 import styles from './ChatProgressPanel.module.css';
 
 const SOURCE_LABELS: Record<string, string> = {

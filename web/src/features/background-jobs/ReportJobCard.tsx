@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { Alert, Button, Card, Flex, Space, Tag, Typography } from 'antd';
 import { Link } from 'react-router-dom';
 import { ApiError } from '../../api/mutator';
-import { prepareDeliveryHref } from '../messages/deliveryApi';
+import { prepareDeliveryHref } from '../../api/delivery';
 import type { BackgroundJobResponse } from '../../generated/background-jobs/background-jobs.schemas';
 import { cancelJob, isActive, readJob } from './selfCheckApi';
 import {
