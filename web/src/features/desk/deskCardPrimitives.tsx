@@ -26,11 +26,17 @@ export interface ZhywDrilldownTarget {
   scopeLabel: string | null;
 }
 
+export type ZhzxDrilldownTarget =
+  | { kind: 'situation'; date: string; portalUrl?: string | null }
+  | { kind: 'custody'; date: string; portalUrl?: string | null }
+  | { kind: 'unit'; unit: string; date: string; portalUrl?: string | null };
+
 export interface CardProps {
   onAsk: Ask;
   size: CardSize | 'auto';
   oldNotifications?: OldNotificationsSnapshot;
   onDrilldown?: (target: ZhywDrilldownTarget) => void;
+  onZhzxDrilldown?: (target: ZhzxDrilldownTarget) => void;
 }
 
 /** 取数的三种非正常状态都画在卡片里，卡片位置和大小不变。 */
@@ -104,6 +110,7 @@ export function DeskCard({
   className,
   deskContext,
   foot,
+  headExtra,
   mono,
   onAsk,
   size,
@@ -115,6 +122,7 @@ export function DeskCard({
   className?: string;
   deskContext?: DeskContextInput;
   foot?: ReactNode;
+  headExtra?: ReactNode;
   mono?: readonly [string, string];
   onAsk: Ask;
   size: CardSize | 'auto';
@@ -140,6 +148,9 @@ export function DeskCard({
         )}
         <h2>{title}</h2>
         {!unconfirmed && sub !== undefined ? <small>{sub}</small> : null}
+        {!unconfirmed && headExtra !== undefined ? (
+          <div className={styles.cardHeadExtra}>{headExtra}</div>
+        ) : null}
         {!unconfirmed && ask !== undefined ? (
           <button
             aria-label={`就「${title}」问 AI`}

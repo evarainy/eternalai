@@ -1,0 +1,779 @@
+/* 指挥中心首页卡片与下钻抽屉样式（对齐 workbench-v9.html 定稿，遵守 Chrome 101 CSS 约束） */
+
+.dateCtl {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--paper-2);
+  border-radius: 8px;
+}
+
+.dateBtn {
+  display: inline-flex;
+  min-width: 1.42rem;
+  height: 1.42rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0.34rem;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.dateBtn:hover:not(:disabled) {
+  color: var(--text);
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(16 26 46 / 12%);
+}
+
+.dateBtn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.datePick {
+  position: relative;
+  display: inline-flex;
+  height: 1.42rem;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0 0.48rem;
+  color: var(--text);
+  font-size: 0.74rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  background: #fff;
+  border-radius: 6px;
+  box-shadow: 0 1px 2px rgb(16 26 46 / 12%), 0 0 0 1px var(--line);
+}
+
+.datePickPast {
+  color: #7d2e46;
+  background: #f7e8ec;
+  box-shadow: 0 0 0 1px rgb(125 46 70 / 22%);
+}
+
+.dateInput {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  cursor: pointer;
+  border: 0;
+  opacity: 0;
+}
+
+.todayBtn {
+  padding: 0 0.38rem;
+  color: #7d2e46;
+  font-weight: 700;
+}
+
+.histBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  margin-bottom: 0.44rem;
+  padding: 0.26rem 0.52rem;
+  color: #7d2e46;
+  font-size: 0.74rem;
+  font-weight: 600;
+  background: #f7e8ec;
+  border-radius: 8px;
+}
+
+.histBar button {
+  padding: 0;
+  color: #7d2e46;
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+
+/* ── 卡片 1：监管态势 ── */
+.hero2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 0.42rem;
+}
+
+.hbox {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0.52rem 0.66rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: var(--paper-2);
+  border: 0;
+  border-radius: 11px;
+  transition: background-color 0.15s;
+}
+
+.hbox:hover {
+  background: var(--paper-3);
+}
+
+.hboxStatic {
+  cursor: default;
+}
+
+.hboxStatic:hover {
+  background: var(--paper-2);
+}
+
+.hboxFocus {
+  background: #f8eef1;
+}
+
+.hboxFocus:hover {
+  background: #f3e2e7;
+}
+
+.hboxFocus.hboxStatic:hover {
+  background: #f8eef1;
+}
+
+.hlbl {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.3rem;
+  color: var(--text-2);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.hdelta {
+  color: var(--text-3);
+  font-size: 0.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hdeltaUp {
+  color: #7d2e46;
+}
+
+.hdeltaDn {
+  color: var(--ok);
+}
+
+.hval {
+  display: flex;
+  align-items: baseline;
+  gap: 0.24rem;
+  margin-top: 0.12rem;
+}
+
+.hval b {
+  color: var(--text);
+  font-size: 1.72rem;
+  font-weight: 800;
+  line-height: 1.08;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.hboxFocus .hval b {
+  color: #7d2e46;
+}
+
+.hboxEmpty .hval b {
+  color: var(--text-3);
+  font-size: 1.35rem;
+}
+
+.hval span {
+  color: var(--text-3);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.hbox small {
+  display: block;
+  margin-top: 0.14rem;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ratio {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.46rem;
+  color: var(--text-3);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ratioTrack {
+  flex: 1;
+  height: 5px;
+  overflow: hidden;
+  background: var(--paper-3);
+  border-radius: 3px;
+}
+
+.ratioTrack i {
+  display: block;
+  height: 100%;
+  background: #7d2e46;
+  border-radius: 3px;
+  transition: width 0.28s var(--ease);
+}
+
+.nullBox {
+  margin-bottom: 0.45rem;
+  padding: 0.52rem 0.65rem;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  background: var(--paper-2);
+  border-radius: 10px;
+}
+
+.nullBox b {
+  color: var(--text);
+}
+
+.noticeLine {
+  margin: 0 0 0.42rem;
+  color: var(--warn);
+  font-size: 0.74rem;
+  line-height: 1.4;
+}
+
+.duty4 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 0.48rem;
+}
+
+.dcell {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.34rem 0.54rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: var(--paper-2);
+  border: 0;
+  border-radius: 9px;
+  transition: background-color 0.14s;
+}
+
+.dcell:hover {
+  background: var(--paper-3);
+}
+
+.dcellStatic {
+  cursor: default;
+}
+
+.dcellStatic:hover {
+  background: var(--paper-2);
+}
+
+.dcellCmd {
+  background: var(--primary-soft);
+}
+
+.dcellCmd:hover {
+  background: #dfe8ff;
+}
+
+.dcellCmd.dcellStatic:hover {
+  background: var(--primary-soft);
+}
+
+.dcellKey {
+  flex: none;
+  color: var(--text-3);
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
+
+.dcellCmd .dcellKey {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.dcellVal {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.86rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.secHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  margin: 0.35rem 0 0.28rem;
+  color: var(--text-3);
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.linkAct {
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+  font-size: 0.73rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+
+.linkAct:hover {
+  text-decoration: underline;
+}
+
+.lgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+}
+
+.litem {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.24rem 0.42rem;
+  color: inherit;
+  font: inherit;
+  font-size: 0.78rem;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 7px;
+  transition: background-color 0.14s;
+}
+
+.litem:hover {
+  background: var(--paper-2);
+}
+
+.lunit {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.litem b {
+  flex: none;
+  color: var(--text);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* ── 卡片 2：押犯情况 ── */
+.cusTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.44rem;
+  padding: 0.36rem 0.55rem;
+  color: var(--text-2);
+  font-size: 0.76rem;
+  background: var(--paper-2);
+  border-radius: 9px;
+}
+
+.cusTop b {
+  color: var(--text);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.cusGap {
+  color: #7d2e46;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cusBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.42rem;
+}
+
+.cusLeg {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  color: var(--text-3);
+  font-size: 0.72rem;
+}
+
+.cusLeg span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.26rem;
+  white-space: nowrap;
+}
+
+.cusLeg i {
+  display: inline-block;
+  width: 9px;
+  height: 6px;
+  border-radius: 2px;
+}
+
+.legIn {
+  background: #7d2e46;
+}
+
+.legReg {
+  background: #decad0;
+}
+
+.sortGroup {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  background: var(--paper-2);
+  border-radius: 7px;
+}
+
+.sortGroup button {
+  height: 1.35rem;
+  padding: 0 0.45rem;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 5px;
+}
+
+.sortGroup button[data-on='true'] {
+  color: var(--text);
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(16 26 46 / 12%);
+}
+
+.ulist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.urow {
+  display: grid;
+  width: calc(100% + 0.6rem);
+  grid-template-columns: 4.5rem minmax(0, 1fr) 5.8rem;
+  align-items: center;
+  gap: 0.48rem;
+  margin: 0 -0.3rem;
+  padding: 0.24rem 0.3rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  transition: background-color 0.14s;
+}
+
+.urow:hover {
+  background: var(--paper-2);
+}
+
+.ulab {
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 0.8rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.utrk {
+  position: relative;
+  height: 9px;
+  overflow: hidden;
+  background: var(--paper-2);
+  border-radius: 4px;
+}
+
+.urow:hover .utrk {
+  background: var(--paper-3);
+}
+
+.ubReg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: #e2cfd5;
+  border-radius: 4px;
+  transition: width 0.28s var(--ease);
+}
+
+.ubIn {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  background: #7d2e46;
+  border-radius: 4px;
+  transition: width 0.28s var(--ease);
+}
+
+.unum {
+  color: var(--text-3);
+  font-size: 0.77rem;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.unum b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.footRow {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.emptyHint {
+  margin: 0.3rem 0;
+  color: var(--text-3);
+  font-size: 0.78rem;
+}
+
+/* ── 抽屉内 7 日趋势条与明细表 ── */
+.drawerSectionTitle {
+  margin: 0.65rem 0 0.35rem;
+  color: var(--text-3);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.drawerSectionTitleFirst {
+  margin-top: 0;
+}
+
+.trendBars {
+  display: flex;
+  height: 112px;
+  align-items: flex-end;
+  gap: 8px;
+  margin-bottom: 0.35rem;
+  padding: 0.5rem 0.4rem 0;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.tcol {
+  display: flex;
+  flex: 1;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+}
+
+.tcol:hover {
+  background: var(--paper-2);
+}
+
+.tnum {
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tcolCur .tnum {
+  color: #7d2e46;
+  font-weight: 700;
+}
+
+.tpair {
+  display: flex;
+  width: 100%;
+  height: 74px;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+}
+
+.tbarIn,
+.tbarReg {
+  width: 10px;
+  min-height: 3px;
+  border-radius: 3px 3px 0 0;
+}
+
+.tbarIn {
+  background: #7d2e46;
+}
+
+.tbarReg {
+  background: #decad0;
+}
+
+.tbarNull {
+  background: var(--paper-3);
+}
+
+.tcolCur .tbarIn:not(.tbarNull) {
+  background: var(--primary);
+}
+
+.tx {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 0.85rem;
+}
+
+.tx span {
+  flex: 1;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.txCur {
+  color: var(--text) !important;
+  font-weight: 700;
+}
+
+.drawerTableWrap {
+  overflow-x: auto;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.drawerTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.drawerTable th,
+.drawerTable td {
+  padding: 0.44rem 0.55rem;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+
+.drawerTable th {
+  color: var(--text-3);
+  font-size: 0.74rem;
+  font-weight: 700;
+  white-space: nowrap;
+  background: var(--paper-2);
+}
+
+.drawerTable tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.drawerTable tfoot td {
+  color: var(--text);
+  font-weight: 700;
+  background: var(--paper-2);
+  border-top: 1px solid var(--line-2);
+  border-bottom: 0;
+}
+
+.unitLinkBtn {
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+
+.unitLinkBtn:hover {
+  text-decoration: underline;
+}
+
+.drawerBottomBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  margin-top: 0.9rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
+.drawerSpacer {
+  flex: 1;
+}

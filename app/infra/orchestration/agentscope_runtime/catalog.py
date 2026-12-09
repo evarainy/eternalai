@@ -61,6 +61,7 @@ GROUP_BY_TARGET: dict[str | None, str] = {
     "u8": "u8_query",
     "zhyw": "zhyw_query",
     "menjin": "menjin_query",
+    "zhzx": "zhzx_query",
     "hikvision_ivms": "ivms_query",
     None: "general_query",
 }
@@ -104,6 +105,9 @@ _GROUP_PURPOSES: dict[str, str] = {
     "u8_query": "本账套预算执行率、月度走势、预算指标排行及表合计。",
     "zhyw_query": "综合业务的在押、在册、寄押、释放预警、本人待办和人员查询。",
     "menjin_query": "智能门禁门岗、期间进出人次、当前在内人数和车辆、人员进出记录。",
+    "zhzx_query": (
+        "指挥中心监管态势、每日在册在押日报、月度值班表、值班日志、督察、隐患与协调处置报表。"
+    ),
     "desk_query": "案头备忘录、常用应用与本人的绑定状态。",
     "work_query": "工作台事项的到期、超期、办理方式、交办情况、办结和周期。",
     "emobile_query": "本人已连接的旧版消息会话、联系人群组、历史、通知和附件。",
@@ -133,6 +137,10 @@ WRITE_GROUP_INSTRUCTIONS = (
 # Usage rules by capability ID or suffix, attached to the group holding that
 # capability and shown only while the group is active.
 GROUP_INSTRUCTIONS: dict[str, str] = {
+    "menjin.search_access": (
+        "查多人（含指挥中心各单位主班领导）进出时，单次调用 menjin__search_access，"
+        "把姓名传入 names（最多50人）。"
+    ),
     "person_find": (
         "按姓名查人员时，用户没有指定页码或每页条数就不要填写 page、pageSize，"
         "用户指定了就按原值填写；不要为了只取一个结果缩小每页条数。"

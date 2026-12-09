@@ -26,6 +26,7 @@ from app.ports.credential_binding import (
     PasswordBindingCredential,
 )
 from app.ports.desk import U8CardSessionLifecyclePort
+from app.ports.desk_zhzx import ZhzxSessionLifecyclePort
 from app.ports.system_entry import SystemEntryError, U8CaptchaAnswer, U8LoginPort
 
 _U8_LOG = logging.getLogger("uvicorn.error.desk_u8")
@@ -69,12 +70,14 @@ class CredentialBindingService:
         oa_session_keeper: OASessionRenewalPort | None = None,
         u8_login: U8LoginPort | None = None,
         u8_session_lifecycle: U8CardSessionLifecyclePort | None = None,
+        zhzx_session: ZhzxSessionLifecyclePort | None = None,
     ) -> None:
         self._store = store
         self._verifier = verifier
         self._oa_session_keeper = oa_session_keeper
         self._u8_login = u8_login
         self._u8_session_lifecycle = u8_session_lifecycle
+        self._zhzx_session = zhzx_session
 
     async def get(
         self,
@@ -95,6 +98,8 @@ class CredentialBindingService:
         credential: PasswordBindingCredential,
         *, u8_captcha: U8CaptchaAnswer | None = None,
     ) -> CredentialBindingView:
+        if target_system == "zhzx":
+            return await self._bind_zhzx(principal, credential)
         lifecycle = self._u8_session_lifecycle if target_system == "u8" else None
         session = None
         if target_system == "u8":
@@ -162,6 +167,44 @@ class CredentialBindingService:
         except Exception:
             _raise_binding_failed()
 
+    async def _bind_zhzx(
+        self, principal: Principal, credential: PasswordBindingCredential,
+    ) -> CredentialBindingView:
+        lifecycle = self._zhzx_session
+        if lifecycle is None:
+            _raise_binding_unavailable()
+        try:
+            token = await lifecycle.verify_and_login(credential)
+        except SystemEntryError as error:
+            if error.code == "entry_credentials_rejected":
+                _raise_binding_failed()
+            raise HTTPException(
+                status_code=504 if error.code == "entry_timeout" else 502,
+                detail={"code": error.code, "message": "指挥中心暂时无法验证绑定。"},
+            ) from None
+        tenant, user = principal.org_ctx.tenant_id, principal.ai_user_id
+        cached = False
+        try:
+            async with self._store.poll_lock(user, "zhzx", tenant_id=tenant) as acquired:
+                if not acquired:
+                    _raise_binding_failed()
+                snapshot = await self._store.snapshot(user, "zhzx", tenant_id=tenant)
+                stamp = await self._store.claim_write(snapshot)
+                binding = await self._store.bind_password(
+                    user, "zhzx", credential, tenant_id=tenant, expected_write=stamp,
+                )
+                committed = await self._store.snapshot(user, "zhzx", tenant_id=tenant)
+                await lifecycle.save_bound_session(committed, token)
+                cached = True
+                return binding
+        except HTTPException:
+            raise
+        except Exception:
+            _raise_binding_failed()
+        finally:
+            if not cached:
+                await lifecycle.revoke_token(token)
+
     async def unbind(
         self,
         principal: Principal,
@@ -171,6 +214,15 @@ class CredentialBindingService:
             lifecycle = self._u8_session_lifecycle if target_system == "u8" else None
             tenant_id = principal.org_ctx.tenant_id
             user_id = principal.ai_user_id
+            if target_system == "zhzx" and self._zhzx_session is not None:
+                async with self._store.poll_lock(user_id, "zhzx", tenant_id=tenant_id) as acquired:
+                    if not acquired:
+                        _raise_binding_unavailable()
+                    binding = await self._store.unbind_password(
+                        user_id, "zhzx", tenant_id=tenant_id,
+                    )
+                    await self._zhzx_session.clear_bound_session(principal)
+                    return binding
             if lifecycle is None:
                 return await self._store.unbind_password(
                     user_id, target_system, tenant_id=tenant_id,

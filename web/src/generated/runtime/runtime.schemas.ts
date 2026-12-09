@@ -79,7 +79,7 @@ export interface CancelUserAction {
 
 export type ConfirmCardReasonCode = string | null;
 
-export type ConfirmCardTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | null;
+export type ConfirmCardTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | 'zhzx' | null;
 
 export interface ConfirmCard {
   action: 'confirm';
@@ -91,7 +91,7 @@ export interface ConfirmCard {
 
 export type ConfirmCardPayloadDisplayedArgumentValues = {[key: string]: string};
 
-export type ConfirmCardPayloadTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | null;
+export type ConfirmCardPayloadTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | 'zhzx' | null;
 
 /**
  * Runtime-owned payload contract for operation confirmation cards.
@@ -156,7 +156,11 @@ export const DeskChatContextCardId = {
   mj_stats: 'mj_stats',
   mj_in: 'mj_in',
   mj_search: 'mj_search',
+  zhzx_situation: 'zhzx_situation',
+  zhzx_custody: 'zhzx_custody',
 } as const;
+
+export type DeskChatContextDate = string | null;
 
 export type DeskChatContextGateId = string | null;
 
@@ -170,6 +174,7 @@ export type DeskChatContextPeriod = 'today' | '7d' | 'month' | null;
 
 export interface DeskChatContext {
   card_id: DeskChatContextCardId;
+  date?: DeskChatContextDate;
   gate_id?: DeskChatContextGateId;
   memo_id?: DeskChatContextMemoId;
   metric?: DeskChatContextMetric;
@@ -306,7 +311,7 @@ export type UIComponentPayload = { [key: string]: unknown };
 
 export type UIComponentReasonCode = string | null;
 
-export type UIComponentTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | null;
+export type UIComponentTargetSystem = 'oa' | 'u8' | 'hikvision_ivms' | 'business_platform' | 'zhyw' | 'menjin' | 'zhzx' | null;
 
 export interface UIComponent {
   action?: UIComponentAction;

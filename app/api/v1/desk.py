@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
@@ -53,6 +53,13 @@ from app.ports.desk_menjin import (
     MenjinPeriod,
     MenjinSearchRange,
     MenjinStatsResult,
+)
+from app.ports.desk_zhzx import (
+    ZHZX_DATE_PATTERN,
+    DeskZhzxReaderPort,
+    ZhzxCustodyTrendResult,
+    ZhzxSituationResult,
+    zhzx_today,
 )
 from app.ports.system_entry import SystemEntryError, U8CaptchaAnswer
 from app.ports.work_object_dispatch import WorkDispatchError
@@ -174,6 +181,13 @@ class _ZhywSearchRoute(APIRoute):
         return handler
 
 
+def _parse_zhzx_date(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise HTTPException(status_code=422, detail={"code": "zhzx_date_invalid"}) from None
+
+
 def make_router(
     desk_oa: DeskOAReaderPort | None, require_principal: PrincipalDependency,
     desk_zhyw: DeskZhywReaderPort | None = None,
@@ -182,6 +196,7 @@ def make_router(
     desk_menjin: DeskMenjinReaderPort | None = None,
     desk_work: Callable[[Principal, str, datetime, str | None], Awaitable[SourceReadView]]
     | None = None,
+    desk_zhzx: DeskZhzxReaderPort | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -268,6 +283,41 @@ def make_router(
         if desk_zhyw is None:
             return ZhywTodosResult(status="not_configured", page=page, page_size=page_size)
         return await desk_zhyw.list_todos(principal, page=page, page_size=page_size)
+
+    @router.get("/zhzx/situation")
+    async def zhzx_situation(
+        response: Response,
+        date: str | None = Query(None, pattern=ZHZX_DATE_PATTERN),
+        principal: Principal = Depends(require_principal),
+    ) -> ZhzxSituationResult:
+        today = zhzx_today()
+        day = _parse_zhzx_date(date) if date is not None else today
+        response.headers.update(DESK_RESPONSE_HEADERS)
+        if desk_zhzx is None:
+            return ZhzxSituationResult(
+                status="not_configured", date=day.isoformat(), is_today=day == today,
+            )
+        return await desk_zhzx.get_situation(principal, target_date=day)
+
+    @router.get("/zhzx/custody-trend")
+    async def zhzx_custody_trend(
+        response: Response,
+        date_from: str = Query(pattern=ZHZX_DATE_PATTERN),
+        date_to: str = Query(pattern=ZHZX_DATE_PATTERN),
+        unit: str | None = Query(None, min_length=1, max_length=300),
+        principal: Principal = Depends(require_principal),
+    ) -> ZhzxCustodyTrendResult:
+        start, end = _parse_zhzx_date(date_from), _parse_zhzx_date(date_to)
+        if not 0 <= (end - start).days < 31:
+            raise HTTPException(status_code=422, detail={"code": "zhzx_date_range_invalid"})
+        response.headers.update(DESK_RESPONSE_HEADERS)
+        if desk_zhzx is None:
+            return ZhzxCustodyTrendResult(
+                status="not_configured", date_from=date_from, date_to=date_to, unit=unit,
+            )
+        return await desk_zhzx.get_custody_trend(
+            principal, date_from=start, date_to=end, unit=unit,
+        )
 
     @router.get("/menjin/gates")
     async def menjin_gates(

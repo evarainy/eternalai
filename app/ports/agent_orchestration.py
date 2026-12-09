@@ -60,7 +60,7 @@ class ConfirmationPreview:
         if self.target_system is not None and (
             type(self.target_system) is not str
             or self.target_system not in (
-                "oa", "u8", "hikvision_ivms", "business_platform", "zhyw", "menjin"
+                "oa", "u8", "hikvision_ivms", "business_platform", "zhyw", "menjin", "zhzx"
             )
         ):
             raise TypeError("Confirmation preview target must be a supported system or None")

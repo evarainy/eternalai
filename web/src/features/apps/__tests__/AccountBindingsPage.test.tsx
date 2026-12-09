@@ -60,7 +60,7 @@ describe('AccountBindingsPage', () => {
 
     expect(screen.getByRole('heading', { level: 1, name: '账号绑定' })).toBeInTheDocument();
     expect(screen.getAllByRole('region').map((node) => node.getAttribute('aria-label')))
-      .toEqual(['OA 办公系统', '财务软件', '综合业务平台', '业务服务连接', '数据中台', '执法办案平台', '查看原操作']);
+      .toEqual(['OA 办公系统', '财务软件', '综合业务平台', '业务服务连接', '指挥中心', '数据中台', '执法办案平台', '查看原操作']);
     expect(within(screen.getByRole('region', { name: '综合业务平台' })).getByRole('region', { name: '业务服务连接' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: '查看原操作' })).toBeInTheDocument();
     await waitFor(() => expect(client.isFetching()).toBe(0));

@@ -138,6 +138,21 @@
   white-space: nowrap;
 }
 
+.cardHeadExtra {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  margin-left: auto;
+}
+
+.cardHeadExtra + .ask {
+  margin-left: 0;
+}
+
+.desk[data-customizing='true'] .cardHeadExtra {
+  display: none;
+}
+
 /* 「问 AI」：鼠标移到卡片上才出现；键盘聚焦时也出现。 */
 .ask {
   display: grid;

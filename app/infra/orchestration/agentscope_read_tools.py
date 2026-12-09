@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     from app.user_skills.service import UserSkillService
 
 MAX_TOOL_RESULT_BYTES = 8192
+_CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw"})
 _READ_FAILED_TEXT = "读取失败。"
 _CLOSE_TIMEOUT_SECONDS = 5.0
 _PENDING_CLOSES: set[asyncio.Future[None]] = set()
@@ -449,7 +450,8 @@ class ToolExecutor:
         request = chat_read_request.get()
         if request is not None and not await request.active():
             return self._reject(call_id, "chat_session_invalid", _SESSION_INVALID_TEXT)
-        async with ledger.read_locks.setdefault(source, asyncio.Lock()):
+        capacity = 4 if source in _CONCURRENT_READ_SOURCES else 1
+        async with ledger.read_locks.setdefault(source, asyncio.Semaphore(capacity)):
             return await self._run_read(_agent_state, call_id, snapshot, arguments, source=source)
 
     async def _run_read(
@@ -510,6 +512,7 @@ class ToolExecutor:
         arguments = dict(supplied)
         values = (
             ("metric_key", card.get("metric")), ("page", card.get("page")),
+            ("date", card.get("date") if not {"date_from", "date_to"} & arguments.keys() else None),
             ("range" if "range" in properties else "period", card.get("period")),
         )
         for name, value in values:
@@ -1186,16 +1189,23 @@ def _model_text(
         payload["message"] = message[:500]
         payload["truncated"] = True
         payload["truncation_note"] = "结果已截断，未展示部分不得推断"
-        rows = [
-            value for container in (projected, projected.get("data"))
+        overview_fields = (
+            {"unit_leader_names", "daily_totals"} if capability_id.startswith("zhzx.") else set()
+        )
+        lists = [
+            (key, value) for container in (projected, projected.get("data"))
             if isinstance(container, dict)
-            for value in container.values() if isinstance(value, list)
+            for key, value in container.items() if isinstance(value, list)
         ]
+        rows = [value for key, value in lists if key not in overview_fields]
+        overview = [value for key, value in lists if key in overview_fields]
         for group in rows:
             del group[16:]
         final_text = json.dumps(payload, ensure_ascii=False, default=str)
-        while len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES and any(rows):
-            largest = max(rows, key=len)
+        while len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES and (
+            any(rows) or any(overview)
+        ):
+            largest = max(rows if any(rows) else overview, key=len)
             del largest[len(largest) // 2:]
             final_text = json.dumps(payload, ensure_ascii=False, default=str)
         if len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES:

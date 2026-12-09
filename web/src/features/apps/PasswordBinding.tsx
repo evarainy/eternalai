@@ -12,7 +12,9 @@ import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import {
   deskU8BudgetQueryKey,
+  deskZhzxQueryKeyPrefix,
   notifyU8BindingChanged,
+  notifyZhzxBindingChanged,
   passwordBindingQueryKey,
   usePasswordBinding,
 } from './passwordAccounts';
@@ -63,13 +65,25 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
   const current = () => useAuthStore.getState().generation === generation;
 
   const fail = (error: unknown, verb: string) => {
-    setMessage({
-      tone: 'error',
-      text: target === 'u8' ? `${verb}没有成功：${systemEntryErrorMessage(error)}`
-        : error instanceof ApiError && error.status >= 400 && error.status < 500
-        ? `${verb}没有成功：${name}没有通过这次验证，请核对账号和密码。`
-        : `${verb}没有成功：凭证服务暂时不可用，请稍后再试。`,
-    });
+    let text: string;
+    if (target === 'u8') {
+      text = `${verb}没有成功：${systemEntryErrorMessage(error)}`;
+    } else if (target === 'zhzx' && error instanceof ApiError) {
+      if (error.status >= 400 && error.status < 500) {
+        text = `${verb}没有成功：${name}没有通过这次验证，请核对账号和密码。`;
+      } else if (error.status === 504) {
+        text = `${verb}没有成功：${name}响应超时，请稍后重试。`;
+      } else if (error.status === 502) {
+        text = `${verb}没有成功：${name}服务暂时不可用，请稍后重试。`;
+      } else {
+        text = `${verb}没有成功：凭证服务暂时不可用，请稍后再试。`;
+      }
+    } else if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+      text = `${verb}没有成功：${name}没有通过这次验证，请核对账号和密码。`;
+    } else {
+      text = `${verb}没有成功：凭证服务暂时不可用，请稍后再试。`;
+    }
+    setMessage({ tone: 'error', text });
   };
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -118,6 +132,12 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
         await queryClient.resetQueries({ queryKey: u8DeskKey });
         notifyU8BindingChanged();
       }
+      if (target === 'zhzx') {
+        const zhzxDeskKey = deskZhzxQueryKeyPrefix(generation);
+        await queryClient.cancelQueries({ queryKey: zhzxDeskKey });
+        await queryClient.resetQueries({ queryKey: zhzxDeskKey });
+        notifyZhzxBindingChanged();
+      }
       if (!current()) return;
       const u8SessionUnavailable = target === 'u8'
         && updated.card_session_status === 'unavailable';
@@ -155,6 +175,12 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
         await queryClient.cancelQueries({ queryKey: u8DeskKey });
         await queryClient.resetQueries({ queryKey: u8DeskKey });
         notifyU8BindingChanged();
+      }
+      if (target === 'zhzx') {
+        const zhzxDeskKey = deskZhzxQueryKeyPrefix(generation);
+        await queryClient.cancelQueries({ queryKey: zhzxDeskKey });
+        await queryClient.resetQueries({ queryKey: zhzxDeskKey });
+        notifyZhzxBindingChanged();
       }
       if (!current()) return;
       setMessage({ tone: 'ok', text: '已解除绑定。' });

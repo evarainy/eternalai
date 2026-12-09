@@ -17,7 +17,7 @@ import { customInstance } from '../../api/mutator';
  * @summary Unbind Password
  */
 export const unbindPasswordApiV1CredentialBindingsTargetSystemDelete = (
-    targetSystem: 'oa' | 'u8' | 'hikvision_ivms',
+    targetSystem: 'oa' | 'u8' | 'hikvision_ivms' | 'zhzx',
  ) => {
       return customInstance<CredentialBindingView>(
       {url: `/api/v1/credential-bindings/${targetSystem}`, method: 'DELETE'
@@ -29,7 +29,7 @@ export const unbindPasswordApiV1CredentialBindingsTargetSystemDelete = (
  * @summary Get Binding
  */
 export const getBindingApiV1CredentialBindingsTargetSystemGet = (
-    targetSystem: 'oa' | 'u8' | 'hikvision_ivms',
+    targetSystem: 'oa' | 'u8' | 'hikvision_ivms' | 'zhzx',
  ) => {
       return customInstance<CredentialBindingView>(
       {url: `/api/v1/credential-bindings/${targetSystem}`, method: 'GET'
@@ -41,7 +41,7 @@ export const getBindingApiV1CredentialBindingsTargetSystemGet = (
  * @summary Bind Password
  */
 export const bindPasswordApiV1CredentialBindingsTargetSystemPut = (
-    targetSystem: 'oa' | 'u8' | 'hikvision_ivms',
+    targetSystem: 'oa' | 'u8' | 'hikvision_ivms' | 'zhzx',
     bindPasswordApiV1CredentialBindingsTargetSystemPutBody: BindPasswordApiV1CredentialBindingsTargetSystemPutBody,
  ) => {
       return customInstance<CredentialBindingView>(

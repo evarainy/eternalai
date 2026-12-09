@@ -10,6 +10,8 @@ import {
   getDeskWorkSummary,
   getDeskZhywSummary,
   getDeskZhywTodos,
+  getDeskZhzxCustodyTrend,
+  getDeskZhzxSituation,
   listDeskMemos,
 } from '../../api/desk';
 import type { MenjinPeriod } from '../../api/desk';
@@ -265,5 +267,32 @@ export function useDeskMenjinInPrison(gateId?: string, enabled = true) {
     ['menjin-in-prison', gateId ?? ''] as const,
     ({ signal }) => getDeskMenjinInPrison(gateId || undefined, signal),
     { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** 指挥中心监管态势与押犯汇总（按日期区分缓存，按登录代次隔离）。 */
+export function useDeskZhzxSituation(date?: string, enabled = true) {
+  return useDeskQuery(
+    ['zhzx', 'situation', date ?? ''] as const,
+    ({ signal }) => getDeskZhzxSituation(date || undefined, signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** 指挥中心押犯情况区间趋势（按起止日期与单位区分缓存，按登录代次隔离）。 */
+export function useDeskZhzxCustodyTrend(
+  dateFrom: string,
+  dateTo: string,
+  unit?: string,
+  enabled = true,
+) {
+  return useDeskQuery(
+    ['zhzx', 'custody-trend', dateFrom, dateTo, unit ?? ''] as const,
+    ({ signal }) => getDeskZhzxCustodyTrend(dateFrom, dateTo, unit || undefined, signal),
+    {
+      enabled: enabled && Boolean(dateFrom) && Boolean(dateTo),
+      retry: false,
+      refetchOnWindowFocus: false,
+    },
   );
 }

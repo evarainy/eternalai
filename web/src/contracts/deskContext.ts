@@ -21,6 +21,10 @@ const GATE_CARDS = new Set<DeskChatContextCardId>([
   'mj_in',
   'mj_search',
 ]);
+const ZHZX_DATE_CARDS = new Set<DeskChatContextCardId>([
+  'zhzx_situation',
+  'zhzx_custody',
+]);
 const PAGE_CARDS = new Set<DeskChatContextCardId>([
   'oa_read',
   'zhyw_custody',
@@ -58,9 +62,20 @@ const PERSISTABLE_NORMAL_DESK_CARDS = new Set<DeskChatContextCardId>([
   'u8_table',
   'mj_stats',
   'mj_in',
+  'zhzx_situation',
+  'zhzx_custody',
 ]);
 const GATE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MEMO_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidIsoDate(value: string): boolean {
+  if (!ISO_DATE_PATTERN.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  if (y === undefined || m === undefined || d === undefined) return false;
+  const parsed = new Date(Date.UTC(y, m - 1, d));
+  return parsed.getUTCFullYear() === y && parsed.getUTCMonth() === m - 1 && parsed.getUTCDate() === d;
+}
 
 export type DeskMemoEntry =
   | { readonly operation: 'create_memo'; readonly memoId: null }
@@ -98,6 +113,8 @@ export const DESK_CARD_LABELS: Record<DeskChatContextCardId, string> = {
   mj_stats: '进出分类统计',
   mj_in: '在监人员与车辆',
   mj_search: '人员进出门查询',
+  zhzx_situation: '监管态势',
+  zhzx_custody: '押犯情况',
 };
 
 export const ZHYW_METRIC_LABELS: Record<ZhywMetricKey, string> = {
@@ -153,6 +170,7 @@ export interface DeskContextInput {
   readonly gate_id?: string | null;
   readonly period?: 'today' | '7d' | 'month' | null;
   readonly page?: number | null;
+  readonly date?: string | null;
 }
 
 /**
@@ -195,6 +213,13 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
   ) {
     result.page = input.page;
   }
+  if (
+    typeof input.date === 'string' &&
+    ZHZX_DATE_CARDS.has(input.card_id) &&
+    isValidIsoDate(input.date)
+  ) {
+    result.date = input.date;
+  }
   return result;
 }
 
@@ -234,6 +259,9 @@ export function describeDeskContext(context: DeskChatContext): string {
   }
   if (context.page != null) {
     parts.push(`第 ${context.page} 页`);
+  }
+  if (context.date != null) {
+    parts.push(context.date);
   }
   return parts.join(' · ');
 }

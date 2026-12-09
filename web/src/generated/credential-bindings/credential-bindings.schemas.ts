@@ -26,6 +26,7 @@ export const CredentialBindingViewTargetSystem = {
   oa: 'oa',
   u8: 'u8',
   hikvision_ivms: 'hikvision_ivms',
+  zhzx: 'zhzx',
 } as const;
 
 export type CredentialBindingViewUpdatedAt = string | null;

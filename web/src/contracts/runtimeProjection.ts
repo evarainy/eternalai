@@ -49,6 +49,7 @@ const generatedTargetSystemMembership = {
   business_platform: true,
   zhyw: true,
   menjin: true,
+  zhzx: true,
 } as const satisfies Record<GeneratedTargetSystem, true>;
 const confirmPayloadKeys = new Set([
   'capability_id',

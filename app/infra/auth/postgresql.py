@@ -66,7 +66,7 @@ _WRITE_WHERE = (
     _SNAPSHOT_WHERE + " AND refresh_operation_id=:operation_id"
     " AND refresh_deadline=:deadline AND refresh_deadline > clock_timestamp()"
 )
-_SUPPORTED_TARGET_SYSTEMS = frozenset({"oa", "u8", "hikvision_ivms"})
+_SUPPORTED_TARGET_SYSTEMS = frozenset({"oa", "u8", "hikvision_ivms", "zhzx"})
 
 
 class PostgreSQLCredentialStore:

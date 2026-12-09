@@ -30,8 +30,10 @@ import { WORKBENCH_BUTTON_CONFIG, buildWorkbenchTheme } from './app/theme';
 import { getReturnPath } from './pages/loginNavigation';
 import {
   deskU8BudgetQueryKey,
+  deskZhzxQueryKeyPrefix,
   passwordBindingQueryKey,
   subscribeU8BindingChanged,
+  subscribeZhzxBindingChanged,
 } from './shared/systems/passwordAccounts';
 import {
   deskZhywDrilldownQueryPrefix,
@@ -110,9 +112,19 @@ export function AuthenticationEffects() {
         activeQueryClient.resetQueries({ queryKey: drilldownKey }),
       ]));
     });
+    const offZhzx = subscribeZhzxBindingChanged(() => {
+      const gen = useAuthStore.getState().generation;
+      const zhzxPrefix = deskZhzxQueryKeyPrefix(gen);
+      const bindKey = passwordBindingQueryKey(gen, 'zhzx');
+      void activeQueryClient.cancelQueries({ queryKey: zhzxPrefix }).then(() => Promise.all([
+        activeQueryClient.invalidateQueries({ queryKey: bindKey }),
+        activeQueryClient.resetQueries({ queryKey: zhzxPrefix }),
+      ]));
+    });
     return () => {
       offU8();
       offZhyw();
+      offZhzx();
     };
   }, [activeQueryClient]);
 

@@ -103,6 +103,7 @@ from app.infra.adapters.oa.profile import (
 from app.infra.adapters.oa.provider import OASessionHeartbeat
 from app.infra.adapters.u8.desk_u8 import DeskU8Reader
 from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
+from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader
 from app.infra.auth.background import OAPasswordCredentialAcquirer
 from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder
 from app.infra.auth.oa import (
@@ -223,6 +224,7 @@ from app.ports.credential_binding import CredentialBindingVerifierPort, OASessio
 from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
 from app.ports.desk_memos import DeskMemoStorePort
 from app.ports.desk_menjin import DeskMenjinReaderPort
+from app.ports.desk_zhzx import DeskZhzxReaderPort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
@@ -325,6 +327,7 @@ class ProductionComponents:
     desk_u8: DeskU8ReaderPort | None = None
     desk_memos: DeskMemoStorePort | None = None
     desk_menjin: DeskMenjinReaderPort | None = None
+    desk_zhzx: DeskZhzxReaderPort | None = None
     chat_progress: ChatProgressStore | None = None
     chat_continuations: ChatContinuationStore | None = None
     platform_chat: PlatformChatReads | None = None
@@ -1575,6 +1578,10 @@ def build_production_components(
     desk_menjin = (
         DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
     )
+    desk_zhzx = DeskZhzxReader(
+        base_url=settings.zhzx_base_url, timeout_seconds=settings.zhzx_timeout_seconds,
+        binding_store=credential_store, password_reader=credential_store,
+    )
     chat_redis = (
         make_entry_redis(settings.redis_url) if settings.runtime_engine == "agentscope" else None
     )
@@ -1653,8 +1660,11 @@ def build_production_components(
                     if u8_redis is not None:
                         await u8_redis.aclose()
                 finally:
-                    if desk_menjin is not None:
-                        await desk_menjin.close()
+                    try:
+                        if desk_menjin is not None:
+                            await desk_menjin.close()
+                    finally:
+                        await desk_zhzx.close()
 
     oa_entry_verifier = OAEntryVerifier(resolved_binding_verifier)
     system_entry_service = SystemEntryService(
@@ -1693,6 +1703,7 @@ def build_production_components(
         oa_session_keeper=oa_session_keeper,
         u8_login=u8_login,
         u8_session_lifecycle=u8_session_store,
+        zhzx_session=desk_zhzx,
     )
     desk_memo_store = PostgreSQLDeskMemoStore(session_factory)
 
@@ -2035,7 +2046,7 @@ def build_production_components(
         ),
     )
     gateway.install_local_reads(DeskChatReadAdapter(
-        oa=desk_oa, zhyw=desk_zhyw, menjin=desk_menjin, u8=desk_u8,
+        oa=desk_oa, zhyw=desk_zhyw, menjin=desk_menjin, u8=desk_u8, zhzx=desk_zhzx,
         memos=desk_memo_store, work=partial(query_desk_work, work_object_service),
         applications=read_applications,
         additional={
@@ -2074,17 +2085,11 @@ def build_production_components(
         desk_zhyw=desk_zhyw,
         desk_u8=desk_u8,
         desk_menjin=desk_menjin,
+        desk_zhzx=desk_zhzx,
         chat_progress=chat_progress,
         chat_continuations=chat_continuations,
         platform_chat=platform_chat,
-        close_system_entry=(
-            close_system_entry
-            if any(
-                item is not None
-                for item in (oa_tickets, zhyw_redis, u8_redis, desk_menjin, chat_progress)
-            )
-            else None
-        ),
+        close_system_entry=close_system_entry,
         credential_polling_job_queue=credential_polling_job_queue,
         credential_polling_scheduler=credential_polling_scheduler,
         authentication=resolved_authentication,
