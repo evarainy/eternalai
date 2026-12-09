@@ -128,6 +128,8 @@ export function imBridgeBlocked(): boolean { return bridgeBlocked; }
 export function blockIMBridge(): void { bridgeBlocked = true; }
 export function hasIMConfiguration(): boolean { return configuration !== null; }
 export function completeIMLogout(): void { loggingOut = false; bridgeBlocked = false; }
+/** Host logout confirmed while IM logout could not be confirmed (e.g. mixed content): end logout state but keep IM bridge frozen until a confirmed login. */
+export function finishHostLogoutKeepIMBlocked(): void { loggingOut = false; bridgeBlocked = true; }
 /** A completed host transition allows a new IM cycle once the host identity is confirmed. */
 export function beginIMLogin(): void { loggingOut = false; bridgeBlocked = false; }
 

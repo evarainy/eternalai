@@ -622,22 +622,23 @@ class PlaywrightWebAdapter:
         rule: ExpectedDownload,
         *, observed_content_length: int | None = None,
     ) -> None:
-        sink = self._registration(session, context).download_sink
-        if sink is None or download.page is not page:
-            raise failure("denied")
-        if (not navigation_allowed(download.url, context.navigation_origins)
-                or await download.failure() is not None):
-            raise failure("denied")
-        if observed_content_length is not None and observed_content_length > rule.max_bytes:
-            cancel = getattr(download, "cancel", None)
-            if callable(cancel):
-                try:
-                    await cancel()
-                except Exception:
-                    pass
-            raise failure("denied")
         temp_dir: tempfile.TemporaryDirectory[str] | None = None
         try:
+            sink = self._registration(session, context).download_sink
+            if sink is None or download.page is not page:
+                raise failure("denied")
+            if not navigation_allowed(download.url, context.navigation_origins):
+                raise failure("denied")
+            if observed_content_length is not None and observed_content_length > rule.max_bytes:
+                cancel = getattr(download, "cancel", None)
+                if callable(cancel):
+                    try:
+                        await cancel()
+                    except Exception:
+                        pass
+                raise failure("denied")
+            if await download.failure() is not None:
+                raise failure("denied")
             save_as = getattr(download, "save_as", None)
             if callable(save_as):
                 temp_dir = tempfile.TemporaryDirectory(prefix="browser-download-")
@@ -653,6 +654,22 @@ class PlaywrightWebAdapter:
             await self._authority(session, context, command)
             check_liveness(context)
             artifact = await sink(source, rule)
+            registered_source = self._popup_sources.get(session.session_ref)
+            binding = context.expected_binding
+            if (
+                not isinstance(artifact, StoredFileArtifact)
+                or artifact.media_type != rule.media_type
+                or artifact.size_bytes > rule.max_bytes
+                or registered_source is None
+                or artifact.owner.tenant_id != binding.owner.tenant_id
+                or artifact.owner.ai_user_id != binding.owner.user_id
+                or artifact.owner.session_id != binding.owner.session_id
+                or artifact.owner.binding_id != binding.binding_id
+                or artifact.owner.binding_revision != binding.binding_revision
+                or artifact.owner.target_system
+                != registered_source.manifest.capability.target_system
+            ):
+                raise failure("denied")
         finally:
             if temp_dir is not None:
                 temp_dir.cleanup()
@@ -662,22 +679,6 @@ class PlaywrightWebAdapter:
                     await delete()
                 except Exception:
                     pass
-        registered_source = self._popup_sources.get(session.session_ref)
-        binding = context.expected_binding
-        if (
-            not isinstance(artifact, StoredFileArtifact)
-            or artifact.media_type != rule.media_type
-            or artifact.size_bytes > rule.max_bytes
-            or registered_source is None
-            or artifact.owner.tenant_id != binding.owner.tenant_id
-            or artifact.owner.ai_user_id != binding.owner.user_id
-            or artifact.owner.session_id != binding.owner.session_id
-            or artifact.owner.binding_id != binding.binding_id
-            or artifact.owner.binding_revision != binding.binding_revision
-            or artifact.owner.target_system
-            != registered_source.manifest.capability.target_system
-        ):
-            raise failure("denied")
 
     async def _adopt_popup(
         self, session: BrowserSessionRef, context: ExecutionContext,

@@ -16,12 +16,7 @@ const ACTIVE_WINDOW_MS = 10 * 60_000;
 const UNAVAILABLE_BANNER_AFTER = 3;
 const ACTIVITY_EVENTS = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
 const AUTH_COOKIE_LOCK = 'eternalai-auth-cookie';
-const AUTH_COOKIE_LOCK_STORAGE_KEY = 'eternalai:auth-cookie-lock:v1';
 const AUTH_LOCK_WAIT_MS = 10_000;
-const AUTH_LOCK_LEASE_MS = 5_000;
-const AUTH_LOCK_RENEW_MS = 1_500;
-const AUTH_LOCK_VERIFY_MS = 20;
-const AUTH_LOCK_POLL_MS = 50;
 const EXPIRY_GRACE_MS = 2_000;
 // Mirrors the server's default SESSION_RENEW_MIN_INTERVAL_S; only gates the immediate check.
 const RENEW_MIN_INTERVAL_MS = 300_000;
@@ -49,147 +44,107 @@ function watchInput(listener?: () => void): () => void {
   };
 }
 
-interface StoredAuthLock {
-  owner: string;
-  expiresAt: number;
+interface SharedAuthLockClient {
+  readonly port: MessagePort;
+  readonly pending: Map<string, { resolve: () => void; reject: (error: Error) => void }>;
+  dispose: (error: Error) => void;
 }
 
-let inTabLockTail: Promise<void> = Promise.resolve();
+let sharedLockClient: SharedAuthLockClient | null = null;
 
-function getAuthLockStorage(): Storage {
+function getSharedAuthLockClient(): SharedAuthLockClient {
+  if (sharedLockClient !== null) return sharedLockClient;
+  if (typeof SharedWorker !== 'function') throw new Error('auth_cookie_lock_unavailable');
+  let worker: SharedWorker;
   try {
-    const storage = window.localStorage;
-    storage.getItem(AUTH_COOKIE_LOCK_STORAGE_KEY);
-    return storage;
+    worker = new SharedWorker(new URL('./authLock.sharedWorker.ts', import.meta.url), {
+      name: AUTH_COOKIE_LOCK,
+    });
   } catch {
     throw new Error('auth_cookie_lock_unavailable');
   }
-}
-
-function readStoredAuthLock(storage: Storage): StoredAuthLock | null {
-  let raw: string | null;
-  try {
-    raw = storage.getItem(AUTH_COOKIE_LOCK_STORAGE_KEY);
-  } catch {
-    throw new Error('auth_cookie_lock_unavailable');
-  }
-  if (raw === null) return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      const record = parsed as Record<string, unknown>;
-      if (typeof record.owner === 'string' && record.owner.length > 0
-          && typeof record.expiresAt === 'number' && Number.isFinite(record.expiresAt)) {
-        return { owner: record.owner, expiresAt: record.expiresAt };
-      }
+  const { port } = worker;
+  const pending = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
+  let disposed = false;
+  const onPageHide = () => {
+    try { port.postMessage({ type: 'disconnect' }); } catch { /* closing */ }
+    dispose(new Error('auth_cookie_lock_unavailable'));
+  };
+  const dispose = (error: Error) => {
+    if (disposed) return;
+    disposed = true;
+    if (sharedLockClient === client) sharedLockClient = null;
+    window.removeEventListener('pagehide', onPageHide);
+    worker.onerror = null;
+    port.onmessage = null;
+    port.onmessageerror = null;
+    try { port.close(); } catch { /* already closed */ }
+    for (const waiter of pending.values()) waiter.reject(error);
+    pending.clear();
+  };
+  const client: SharedAuthLockClient = { port, pending, dispose };
+  worker.onerror = () => { dispose(new Error('auth_cookie_lock_unavailable')); };
+  port.onmessageerror = () => { dispose(new Error('auth_cookie_lock_unavailable')); };
+  port.onmessage = (event: MessageEvent<unknown>) => {
+    const data = event.data;
+    if (typeof data !== 'object' || data === null) return;
+    const msg = data as Record<string, unknown>;
+    if (msg.type !== 'granted' || typeof msg.id !== 'string') return;
+    const waiter = pending.get(msg.id);
+    if (waiter !== undefined) {
+      pending.delete(msg.id);
+      waiter.resolve();
+    } else {
+      // Waiter timed out before granted arrived: immediately release so the worker never stalls.
+      try { port.postMessage({ type: 'release', id: msg.id }); } catch { /* closed */ }
     }
-  } catch {
-    // Malformed lock payload is treated as absent so it can be replaced.
-  }
-  return null;
+  };
+  window.addEventListener('pagehide', onPageHide, { once: true });
+  sharedLockClient = client;
+  return client;
 }
 
-function writeStoredAuthLock(storage: Storage, lock: StoredAuthLock): void {
-  try {
-    storage.setItem(AUTH_COOKIE_LOCK_STORAGE_KEY, JSON.stringify(lock));
-  } catch {
-    throw new Error('auth_cookie_lock_unavailable');
-  }
-}
-
-function releaseStoredAuthLock(storage: Storage, owner: string): void {
-  try {
-    if (readStoredAuthLock(storage)?.owner === owner) {
-      storage.removeItem(AUTH_COOKIE_LOCK_STORAGE_KEY);
-    }
-  } catch { /* Best-effort cleanup; lease expires automatically. */ }
-}
-
-function waitForStorageOrDelay(delayMs: number): Promise<void> {
-  if (delayMs <= 0) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const done = () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('storage', onStorage);
-      resolve();
-    };
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === AUTH_COOKIE_LOCK_STORAGE_KEY) done();
-    };
-    const timer = window.setTimeout(done, delayMs);
-    window.addEventListener('storage', onStorage);
-  });
-}
-
-async function acquireStoredAuthLock(storage: Storage, owner: string, deadline: number): Promise<void> {
-  for (;;) {
-    const now = Date.now();
-    if (now >= deadline) throw new Error('auth_cookie_lock_timeout');
-    const existing = readStoredAuthLock(storage);
-    if (existing === null || existing.expiresAt <= now) {
-      writeStoredAuthLock(storage, { owner, expiresAt: now + AUTH_LOCK_LEASE_MS });
-      if (readStoredAuthLock(storage)?.owner === owner) {
-        const settleMs = Math.min(AUTH_LOCK_VERIFY_MS, Math.max(0, deadline - Date.now()));
-        await waitForStorageOrDelay(settleMs);
-        if (readStoredAuthLock(storage)?.owner === owner) {
-          if (Date.now() >= deadline) {
-            releaseStoredAuthLock(storage, owner);
-            throw new Error('auth_cookie_lock_timeout');
-          }
-          return;
-        }
-      }
-    }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error('auth_cookie_lock_timeout');
-    await waitForStorageOrDelay(Math.min(AUTH_LOCK_POLL_MS, remaining));
-  }
-}
-
-async function withStorageAuthLock<T>(operation: () => Promise<T>): Promise<T> {
-  const storage = getAuthLockStorage();
-  const owner = randomUuid();
-  const deadline = Date.now() + AUTH_LOCK_WAIT_MS;
-  const previous = inTabLockTail;
-  let releaseInTab = () => {};
-  const current = new Promise<void>((resolve) => { releaseInTab = resolve; });
-  inTabLockTail = current;
-  let inTabAcquired = false;
-  let inTabTimedOut = false;
-  let waitTimer: number | undefined;
-  let renewTimer: number | undefined;
-  let storageAcquired = false;
+async function withSharedWorkerAuthLock<T>(
+  operation: () => Promise<T>, mode: LockMode,
+): Promise<T> {
+  const client = getSharedAuthLockClient();
+  const id = randomUuid();
+  let acquired = false;
+  let timer: number | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
-      waitTimer = window.setTimeout(() => {
-        inTabTimedOut = true;
+      timer = window.setTimeout(() => {
+        if (!client.pending.delete(id)) return;
+        try { client.port.postMessage({ type: 'cancel', id }); } catch { /* closed */ }
         reject(new Error('auth_cookie_lock_timeout'));
       }, AUTH_LOCK_WAIT_MS);
-      void previous.then(() => {
-        window.clearTimeout(waitTimer);
-        if (inTabTimedOut) {
-          releaseInTab();
-          return;
-        }
-        inTabAcquired = true;
-        resolve();
+      client.pending.set(id, {
+        resolve: () => {
+          window.clearTimeout(timer);
+          acquired = true;
+          resolve();
+        },
+        reject: (error) => {
+          window.clearTimeout(timer);
+          reject(error);
+        },
       });
-    });
-    await acquireStoredAuthLock(storage, owner, deadline);
-    storageAcquired = true;
-    renewTimer = window.setInterval(() => {
       try {
-        if (readStoredAuthLock(storage)?.owner === owner) {
-          writeStoredAuthLock(storage, { owner, expiresAt: Date.now() + AUTH_LOCK_LEASE_MS });
-        }
-      } catch { /* Retry lease renewal on next tick. */ }
-    }, AUTH_LOCK_RENEW_MS);
+        client.port.postMessage({ type: 'acquire', id, mode });
+      } catch {
+        client.pending.delete(id);
+        window.clearTimeout(timer);
+        const unavailable = new Error('auth_cookie_lock_unavailable');
+        client.dispose(unavailable);
+        reject(unavailable);
+      }
+    });
     return await operation();
   } finally {
-    window.clearTimeout(waitTimer);
-    window.clearInterval(renewTimer);
-    if (storageAcquired) releaseStoredAuthLock(storage, owner);
-    if (inTabAcquired) releaseInTab();
+    window.clearTimeout(timer);
+    if (acquired) {
+      try { client.port.postMessage({ type: 'release', id }); } catch { /* closed */ }
+    }
   }
 }
 
@@ -204,7 +159,7 @@ export async function withAuthCookieLock<T>(
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
   if (locks === undefined || typeof locks.request !== 'function') {
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
-      return withStorageAuthLock(operation);
+      return withSharedWorkerAuthLock(operation, mode);
     }
     throw new Error('auth_cookie_lock_unavailable');
   }

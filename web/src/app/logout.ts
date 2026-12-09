@@ -1,38 +1,26 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { logoutApiV1AuthLogoutPost } from '../generated/auth/auth';
 import { configurationApiV1ImContextConfigurationGet } from '../generated/im-context/im-context';
 import { useAuthStore } from '../stores/authStore';
 import { notifyIdentityRecheck, notifyIdentitySwitch } from './identity';
+import {
+  IM_LOGOUT_UNCONFIRMED_NOTICE,
+  clearLogoutNotice,
+  setLogoutNotice,
+  useLogoutNotice,
+} from './logoutNotice';
 import { discardReauthSnapshot } from './reauthRestore';
 import { withAuthCookieLock } from './sessionKeepalive';
-import { beginIMLogout, blockIMBridge, completeIMLogout, logoutIM } from '../features/messages/hostBridge';
+import {
+  beginIMLogout,
+  blockIMBridge,
+  completeIMLogout,
+  finishHostLogoutKeepIMBlocked,
+  logoutIM,
+} from '../features/messages/hostBridge';
 import { customInstance, ApiError } from '../api/mutator';
 
-export const IM_LOGOUT_UNCONFIRMED_NOTICE = '工作台已退出，IM 退出未确认';
-
-let logoutNotice: string | null = null;
-const logoutNoticeListeners = new Set<() => void>();
-
-function setLogoutNotice(next: string | null): void {
-  if (logoutNotice === next) return;
-  logoutNotice = next;
-  for (const listener of logoutNoticeListeners) listener();
-}
-
-export function clearLogoutNotice(): void {
-  setLogoutNotice(null);
-}
-
-export function useLogoutNotice(): string | null {
-  return useSyncExternalStore(
-    (listener) => {
-      logoutNoticeListeners.add(listener);
-      return () => { logoutNoticeListeners.delete(listener); };
-    },
-    () => logoutNotice,
-    () => null,
-  );
-}
+export { IM_LOGOUT_UNCONFIRMED_NOTICE, clearLogoutNotice, useLogoutNotice };
 
 export function useLogout() {
   const generation = useAuthStore((state) => state.generation);
@@ -101,6 +89,7 @@ export function useLogout() {
         discardReauthSnapshot('logged_out');
         useAuthStore.getState().markUnauthenticated(expectedGeneration);
         if (imLogoutUnconfirmed) {
+          finishHostLogoutKeepIMBlocked();
           setLogoutNotice(IM_LOGOUT_UNCONFIRMED_NOTICE);
         } else {
           completeIMLogout();

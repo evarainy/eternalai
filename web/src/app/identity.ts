@@ -5,6 +5,7 @@ import { customInstance } from '../api/mutator';
 import { readMeApiV1MeGet } from '../generated/me/me';
 import type { MeResponse } from '../generated/me/me.schemas';
 import { useAuthStore } from '../stores/authStore';
+import { clearLogoutNotice } from './logoutNotice';
 import { withAuthCookieLock } from './sessionKeepalive';
 import {
   beginIMLogin, imBridgeBlocked, imLogoutInProgress, suspendIMIdentity,
@@ -78,6 +79,8 @@ export function useIdentityBootstrap(): void {
     if (!switching && !imLogoutInProgress() && data !== undefined && status === 'unknown' &&
         useAuthStore.getState().status === 'unknown' &&
         useAuthStore.getState().generation === generation) {
+      beginIMLogin();
+      clearLogoutNotice();
       useAuthStore.getState().markAuthenticated();
       seedConfirmedIdentity(queryClient, data);
     }
@@ -250,7 +253,6 @@ export function useIdentityRevalidation(): boolean {
           if (event.data === SWITCH_MESSAGE) void recheck('switching');
           if (event.data === RECHECK_MESSAGE) {
             if (imBridgeBlocked() && useAuthStore.getState().status === 'unauthenticated') {
-              beginIMLogin();
               useAuthStore.getState().invalidateIdentity();
             } else { void recheck('rechecking'); }
           }
