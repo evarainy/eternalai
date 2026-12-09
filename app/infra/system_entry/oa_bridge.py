@@ -6,6 +6,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from http.cookies import SimpleCookie
+from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
 import httpx2
@@ -162,9 +163,12 @@ def create_oa_bridge(
                         continue
                     # Drop upstream Domain, normalize Path; preserve renew/delete and JS access.
                     cookie_secure = secure or bool(cookie["secure"])
-                    samesite = cookie["samesite"] or "lax"
-                    if not cookie_secure and samesite.strip().lower() == "none":
-                        samesite = "lax"
+                    raw_samesite = (cookie["samesite"] or "lax").strip().lower()
+                    samesite: Literal["lax", "strict", "none"] = (
+                        "strict" if raw_samesite == "strict"
+                        else "none" if raw_samesite == "none" and cookie_secure
+                        else "lax"
+                    )
                     response.set_cookie(
                         name, cookie.value, path="/",
                         max_age=int(cookie["max-age"]) if cookie["max-age"] else None,

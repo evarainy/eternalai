@@ -1624,6 +1624,7 @@ class LocalBrowserReadLifecycle:
             state.principal, state.claim, fresh.task_id, fresh.run_id,
             state.run.worker_epoch,
         )
+        state.profile_context = context
         receipt = await factory.resources.capture_profile(
             state.resource, context, operation, state.profile_revision, factory._cipher,
         )

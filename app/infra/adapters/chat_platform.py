@@ -211,9 +211,9 @@ class PlatformChatReads:
                 raise _blocked(error.code, "原系统未提供有权的对象或当前服务不可用。") from None
             except HTTPException as error:
                 detail = error.detail
-                code = detail.get("code") if isinstance(detail, dict) else None
+                http_code = detail.get("code") if isinstance(detail, dict) else None
                 raise _blocked(
-                    code if isinstance(code, str) else "platform_access_unavailable",
+                    http_code if isinstance(http_code, str) else "platform_access_unavailable",
                     "本人服务状态当前不可查询。",
                 ) from None
             except (
