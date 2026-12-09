@@ -283,7 +283,6 @@ function zhzxTodayRolloverRemainingMs(
   const syncedAtMs = data.synced_at === null ? Number.NaN : parseShanghaiTimestampMs(data.synced_at);
   if (Number.isFinite(syncedAtMs)) {
     const serverDelayMs = boundaryMs - syncedAtMs + BOUNDARY_GRACE_MS;
-    if (serverDelayMs <= 0) return null;
     return serverDelayMs - (Date.now() - dataUpdatedAt);
   }
   return boundaryMs - Date.now() + BOUNDARY_GRACE_MS;
@@ -305,7 +304,10 @@ export function useDeskZhzxSituation(date?: string, enabled = true) {
               query.state.data,
               query.state.dataUpdatedAt,
             );
-            return remaining !== null && remaining > 0 ? remaining : false;
+            if (remaining === null) return false;
+            if (remaining > 0) return remaining;
+            // 请求跨零点完成时触发一次重取；若服务端时钟持续落后则降频至 60s 防热循环。
+            return remaining <= -60_000 ? 60_000 : BOUNDARY_GRACE_MS;
           }
         : undefined,
       refetchOnWindowFocus: isTodayQuery

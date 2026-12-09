@@ -270,23 +270,39 @@ class DeskZhzxReader:
 
     async def _replace_token(self, owner: _Owner, key: _BindingKey, token: ZhzxToken) -> None:
         previous = self._tokens.get(owner)
+        self._tokens[owner] = (key, token)
         if previous is not None:
             old_token = previous[1]
             if (
                 old_token.expires_at > datetime.now(UTC)
                 and old_token.value.get_secret_value() != token.value.get_secret_value()
             ):
-                await self.revoke_token(old_token)
-        self._tokens[owner] = (key, token)
+                await self._logout(old_token)
 
     async def clear_bound_session(self, principal: Principal) -> None:
         owner = (principal.org_ctx.tenant_id, principal.ai_user_id)
         async with self._locks.setdefault(owner, asyncio.Lock()):
             previous = self._tokens.pop(owner, None)
             if previous is not None and previous[1].expires_at > datetime.now(UTC):
-                await self.revoke_token(previous[1])
+                await self._logout(previous[1])
 
-    async def revoke_token(self, token: ZhzxToken) -> None:
+    async def revoke_token(
+        self, token: ZhzxToken, *, principal: Principal | None = None,
+    ) -> None:
+        if principal is not None:
+            owner = (principal.org_ctx.tenant_id, principal.ai_user_id)
+            async with self._locks.setdefault(owner, asyncio.Lock()):
+                current = self._tokens.get(owner)
+                if (
+                    current is not None
+                    and current[1].value.get_secret_value() == token.value.get_secret_value()
+                ):
+                    return
+                await self._logout(token)
+            return
+        await self._logout(token)
+
+    async def _logout(self, token: ZhzxToken) -> None:
         try:
             await self._request("logout", method="POST", token=token)
         except _ReadError as error:
@@ -339,7 +355,12 @@ class DeskZhzxReader:
             try:
                 await self._check_scope(principal, key)
             except _ReadError:
-                await self.revoke_token(token)
+                current = self._tokens.get(owner)
+                if (
+                    current is None
+                    or current[1].value.get_secret_value() != token.value.get_secret_value()
+                ):
+                    await self._logout(token)
                 raise
             await self._replace_token(owner, key, token)
             return token

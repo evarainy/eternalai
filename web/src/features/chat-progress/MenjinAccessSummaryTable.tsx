@@ -183,9 +183,14 @@ function extractSummaryData(branches: readonly SourceBranchView[]): {
       }
     } else {
       const branchOk = branch.status === 'completed' || branch.status === 'stale';
-      const queryNames = Array.isArray(data?.query_names)
-        ? data.query_names.map(cleanText).filter((v): v is string => v !== null)
-        : [];
+      const rawQueryNames = Array.isArray(data?.query_names)
+        ? data.query_names
+        : Array.isArray(branch.scope.query_names)
+          ? branch.scope.query_names
+          : [];
+      const queryNames = rawQueryNames
+        .map(cleanText)
+        .filter((v): v is string => v !== null);
       const singleName = cleanText(branch.scope.query_name);
       const fallbackNames =
         queryNames.length > 0

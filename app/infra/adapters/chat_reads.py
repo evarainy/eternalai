@@ -594,23 +594,42 @@ class DeskChatReadAdapter:
         if self._menjin is None:
             return "not_configured", None
         names: list[str] = []
-        if operation == "search_access" and "names" in arguments:
-            requested = [*arguments["names"]]
-            if "name" in arguments:
-                requested.append(arguments["name"])
-            unique: dict[str, str] = {}
-            for name in requested:
-                if cleaned := clean_person_name(name):
-                    unique.setdefault(cleaned.casefold(), cleaned)
-            names = list(unique.values())
-            if len(names) > 50:
-                return "needs_binding_scope", SourceReadView(summary="一次最多查 50 人。")
-            if not names:
-                return "needs_binding_scope", SourceReadView(summary="请指定要查询的人员姓名。")
+        single_query_name: str | None = None
+        if operation == "search_access":
+            if "names" in arguments:
+                requested = [*arguments["names"]]
+                if "name" in arguments:
+                    requested.append(arguments["name"])
+                unique: dict[str, str] = {}
+                for name in requested:
+                    if cleaned := clean_person_name(name):
+                        unique.setdefault(cleaned.casefold(), cleaned)
+                names = list(unique.values())
+                if len(names) > 50:
+                    return "needs_binding_scope", SourceReadView(summary="一次最多查 50 人。")
+                if not names:
+                    return "needs_binding_scope", SourceReadView(summary="请指定要查询的人员姓名。")
+                if len(names) == 1:
+                    single_query_name = names[0]
+            elif isinstance(arguments.get("name"), str) and arguments["name"].strip():
+                single_query_name = arguments["name"].strip()
         gate_id, gate_name = arguments.get("gate_id"), arguments.get("gate_name")
         all_gates = arguments.get("all_gates") is True
         gates = await self._menjin.list_gates(principal)
         if gates.status != "ok":
+            if operation == "search_access" and (single_query_name is not None or len(names) > 1):
+                early_scope: dict[str, Any] = {"kind": "approved_pilot"}
+                if single_query_name is not None:
+                    early_scope["query_name"] = single_query_name
+                else:
+                    early_scope["query_names"] = names
+                    early_scope["batch"] = True
+                if isinstance(arguments.get("range"), str):
+                    early_scope["range"] = arguments["range"]
+                return gates.status, SourceReadView(
+                    summary=_SOURCE_ERRORS.get(gates.status, _SOURCE_ERRORS["upstream_error"])[2],
+                    scope=early_scope,
+                )
             return gates.status, None
         if operation == "list_gates":
             return "ok", SourceReadView(

@@ -1512,9 +1512,9 @@ function renderBranchData(
       ? data.daily_totals.filter(isRecord)
       : [];
     const dailyNotice =
-      (typeof data.message === 'string' && data.message.trim()) ||
-      (typeof data.notice === 'string' && data.notice.trim()) ||
-      null;
+      typeof data.message === 'string' && data.message.trim()
+        ? data.message.trim()
+        : null;
     const services = items.length === 0 && Array.isArray(data.services)
       ? data.services.filter(isRecord)
       : [];

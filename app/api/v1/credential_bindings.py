@@ -216,7 +216,7 @@ class CredentialBindingService:
             _raise_binding_failed()
         finally:
             if not cached:
-                await lifecycle.revoke_token(token)
+                await lifecycle.revoke_token(token, principal=principal)
 
     async def unbind(
         self,
