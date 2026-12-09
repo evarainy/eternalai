@@ -116,9 +116,7 @@ class ZhzxSessionLifecyclePort(Protocol):
 
     async def clear_bound_session(self, principal: Principal) -> None: ...
 
-    async def revoke_token(
-        self, token: ZhzxToken, *, principal: Principal | None = None,
-    ) -> None: ...
+    async def revoke_token(self, token: ZhzxToken, *, principal: Principal) -> None: ...
 
 
 class DeskZhzxReaderPort(Protocol):

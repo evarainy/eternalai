@@ -286,21 +286,16 @@ class DeskZhzxReader:
             if previous is not None and previous[1].expires_at > datetime.now(UTC):
                 await self._logout(previous[1])
 
-    async def revoke_token(
-        self, token: ZhzxToken, *, principal: Principal | None = None,
-    ) -> None:
-        if principal is not None:
-            owner = (principal.org_ctx.tenant_id, principal.ai_user_id)
-            async with self._locks.setdefault(owner, asyncio.Lock()):
-                current = self._tokens.get(owner)
-                if (
-                    current is not None
-                    and current[1].value.get_secret_value() == token.value.get_secret_value()
-                ):
-                    return
-                await self._logout(token)
-            return
-        await self._logout(token)
+    async def revoke_token(self, token: ZhzxToken, *, principal: Principal) -> None:
+        owner = (principal.org_ctx.tenant_id, principal.ai_user_id)
+        async with self._locks.setdefault(owner, asyncio.Lock()):
+            current = self._tokens.get(owner)
+            if (
+                current is not None
+                and current[1].value.get_secret_value() == token.value.get_secret_value()
+            ):
+                return
+            await self._logout(token)
 
     async def _logout(self, token: ZhzxToken) -> None:
         try:

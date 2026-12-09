@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime
@@ -78,6 +79,7 @@ class CredentialBindingService:
         self._u8_login = u8_login
         self._u8_session_lifecycle = u8_session_lifecycle
         self._zhzx_session = zhzx_session
+        self._zhzx_bind_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     async def get(
         self,
@@ -174,49 +176,50 @@ class CredentialBindingService:
         if lifecycle is None:
             _raise_binding_unavailable()
         tenant, user = principal.org_ctx.tenant_id, principal.ai_user_id
-        try:
-            initial = await self._store.snapshot(user, "zhzx", tenant_id=tenant)
-        except Exception:
-            _raise_binding_failed()
-        try:
-            token = await lifecycle.verify_and_login(credential)
-        except SystemEntryError as error:
-            if error.code == "entry_credentials_rejected":
+        async with self._zhzx_bind_locks.setdefault((tenant, user), asyncio.Lock()):
+            try:
+                initial = await self._store.snapshot(user, "zhzx", tenant_id=tenant)
+            except Exception:
                 _raise_binding_failed()
-            raise HTTPException(
-                status_code=504 if error.code == "entry_timeout" else 502,
-                detail={"code": error.code, "message": "指挥中心暂时无法验证绑定。"},
-            ) from None
-        cached = False
-        try:
-            async with self._store.poll_lock(user, "zhzx", tenant_id=tenant) as acquired:
-                if not acquired:
+            try:
+                token = await lifecycle.verify_and_login(credential)
+            except SystemEntryError as error:
+                if error.code == "entry_credentials_rejected":
                     _raise_binding_failed()
-                snapshot = await self._store.snapshot(user, "zhzx", tenant_id=tenant)
-                # An absent snapshot carries a proposed ID for the first insert.
-                if (
-                    snapshot.absent, None if snapshot.absent else snapshot.binding_id,
-                    snapshot.binding_revision, snapshot.credential_write_revision,
-                ) != (
-                    initial.absent, None if initial.absent else initial.binding_id,
-                    initial.binding_revision, initial.credential_write_revision,
-                ):
-                    _raise_binding_failed()
-                stamp = await self._store.claim_write(snapshot)
-                binding = await self._store.bind_password(
-                    user, "zhzx", credential, tenant_id=tenant, expected_write=stamp,
-                )
-                committed = await self._store.snapshot(user, "zhzx", tenant_id=tenant)
-                await lifecycle.save_bound_session(committed, token)
-                cached = True
-                return binding
-        except HTTPException:
-            raise
-        except Exception:
-            _raise_binding_failed()
-        finally:
-            if not cached:
-                await lifecycle.revoke_token(token, principal=principal)
+                raise HTTPException(
+                    status_code=504 if error.code == "entry_timeout" else 502,
+                    detail={"code": error.code, "message": "指挥中心暂时无法验证绑定。"},
+                ) from None
+            cached = False
+            try:
+                async with self._store.poll_lock(user, "zhzx", tenant_id=tenant) as acquired:
+                    if not acquired:
+                        _raise_binding_failed()
+                    snapshot = await self._store.snapshot(user, "zhzx", tenant_id=tenant)
+                    # An absent snapshot carries a proposed ID for the first insert.
+                    if (
+                        snapshot.absent, None if snapshot.absent else snapshot.binding_id,
+                        snapshot.binding_revision, snapshot.credential_write_revision,
+                    ) != (
+                        initial.absent, None if initial.absent else initial.binding_id,
+                        initial.binding_revision, initial.credential_write_revision,
+                    ):
+                        _raise_binding_failed()
+                    stamp = await self._store.claim_write(snapshot)
+                    binding = await self._store.bind_password(
+                        user, "zhzx", credential, tenant_id=tenant, expected_write=stamp,
+                    )
+                    committed = await self._store.snapshot(user, "zhzx", tenant_id=tenant)
+                    await lifecycle.save_bound_session(committed, token)
+                    cached = True
+                    return binding
+            except HTTPException:
+                raise
+            except Exception:
+                _raise_binding_failed()
+            finally:
+                if not cached:
+                    await lifecycle.revoke_token(token, principal=principal)
 
     async def unbind(
         self,
