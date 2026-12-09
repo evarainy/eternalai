@@ -11,10 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.infra.orchestration.agentscope_read_tools import ReadToolScope, TaskClose
-from app.infra.orchestration.agentscope_runtime.read_goals import (
-    original_read_parts,
-    requests_fixed_material,
-)
+from app.infra.orchestration.agentscope_runtime.read_goals import requests_fixed_material
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.ports.capability_gateway import ExecutionResult
 from app.ports.error_codes import ErrorCode
@@ -54,9 +51,8 @@ def document_question(
     ):
         return None
     question = text[len(_DOCUMENT_PREFIX) :].lstrip(_QUESTION_LEAD)
-    parts = original_read_parts(question)
     if (
-        len(parts) != 1 or not requests_fixed_material(parts[0])
+        not requests_fixed_material(question)
         or not service.permits(tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id)
     ):
         return None

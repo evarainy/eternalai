@@ -40,119 +40,10 @@ def gate_name_key(value: str) -> str:
     return "".join(value.casefold().split())
 
 
-CHAT_NAMED_HISTORY = frozenset({"zulip.history", "emobile.history", "emobile.notification_history"})
-_IM_NAME_MENTION = re.compile(
-    r"(?:查阅|查看|查询|查一下|看看|查|看)\s*"
-    r"(?:(?:Zulip|E[- ]?Mobile|旧版消息)\s*(?:里|的|中)?\s*)?"
-    r"(?:[“「《\"]([^”」》\"，,。！？?]{1,100})[”」》\"]|#([^\s#，,。！？?]{1,100})|"
-    r"([^，,。！？?]{1,96}?(?:群|组|频道|通知)))"
-    r"(?:里|中|的)?\s*(?:最近|最新|这几天|历史|消息|会话|记录|通知)",
-    re.IGNORECASE,
-)
 _IM_CONTENT_REQUEST = re.compile(
     r"(?:群|频道|私聊|Zulip|E[- ]?Mobile).{0,36}(?:消息|会话历史|聊天记录)",
     re.IGNORECASE,
 )
-_IM_STATED_ID = re.compile(
-    r"(?:会话(?:编号|ID)|频道(?:编号|ID)|群(?:编号|ID)|target_id|channel_id)"
-    r"\s*[:：=]?\s*[\"“「]?([A-Za-z0-9_.:@-]{1,128})(?=$|[\s\"”」，,。！？?的里中])",
-    re.IGNORECASE,
-)
-_IM_STATED_PEERS = re.compile(r"(?:参与者ID|peer_ids)\s*[:：=]?\s*\[([0-9, ]{1,200})\]")
-
-ZulipHistoryKind = Literal["channel", "dm", "group_dm"]
-_ZULIP_TYPES = r"一对一私聊|多人私聊|私聊|单聊|频道|群组|群聊|群|组"
-_ZULIP_HISTORY_MENTION = re.compile(
-    r"(?:查阅|查看|查询|查一下|看看|查|看)\s*(?:Zulip\s*(?:里|中)?的?\s*)?"
-    rf"(?:(?P<before>{_ZULIP_TYPES})(?=[：:\s“「《\"#])[:：]?\s*)?"
-    r"(?:(?P<with>与|和|跟)\s*)?"
-    r"(?:[“「《\"](?P<quoted>[^”」》\"，,。！？?]{1,100})[”」》\"]"
-    r"|#(?P<hash>[^\s#，,。！？?]{1,100}?)|(?P<plain>[^，,。！？?]{1,96}?))"
-    rf"(?:(?P<link>\s*的\s*|\s+)?(?P<after>{_ZULIP_TYPES}))?"
-    r"\s*(?:里|中|的)?\s*"
-    rf"(?:(?:最近|最新|这几天)(?:\s*(?P<late>{_ZULIP_TYPES})(?:历史|消息|会话|记录))?"
-    r"|历史|消息|会话|记录)",
-    re.IGNORECASE,
-)
-_ZULIP_KIND: dict[str, ZulipHistoryKind] = {
-    "私聊": "dm", "单聊": "dm", "一对一私聊": "dm", "多人私聊": "group_dm",
-    "频道": "channel", "群组": "channel", "群聊": "channel", "群": "channel", "组": "channel",
-}
-
-
-def zulip_history_scope_separators(message: str) -> set[int]:
-    """Keep a named Zulip scope or an explicit participant list within one read goal."""
-    positions = {
-        pos for match in _IM_STATED_PEERS.finditer(message)
-        for pos in range(match.start(), match.end())
-    }
-    for match in _ZULIP_HISTORY_MENTION.finditer(message):
-        kinds = {_ZULIP_KIND[term] for term in (
-            match["before"], match["after"], match["late"],
-        ) if term is not None}
-        if match["quoted"] and kinds:
-            positions.update(range(*match.span("quoted")))
-        if match["with"] in {"和", "与"} and kinds & {"dm", "group_dm"}:
-            positions.add(match.start("with"))
-    return positions
-
-
-def chat_zulip_history_target(
-    message: str, hint: Any,
-) -> tuple[str, ZulipHistoryKind | None] | None:
-    """Resolve only a name and conversation category expressed in the original question."""
-    names: dict[str, set[ZulipHistoryKind | None]] = {}
-    for match in _ZULIP_HISTORY_MENTION.finditer(message):
-        name = match["quoted"] or match["hash"] or match["plain"]
-        kinds = {
-            _ZULIP_KIND[term] for term in (match["before"], match["after"], match["late"])
-            if term is not None
-        }
-        if match["hash"]:
-            kinds.add("channel")
-        if match["plain"] and match["after"] and not match["link"] and kinds == {"channel"}:
-            # An unquoted group name often includes its own suffix.
-            name += match["after"]
-        names.setdefault(name.strip(), set()).add(next(iter(kinds)) if len(kinds) == 1 else None)
-    selected = next(iter(names)) if len(names) == 1 else hint
-    if not isinstance(selected, str) or not (selected_kinds := names.get(selected)):
-        return None
-    return selected, next(iter(selected_kinds)) if len(selected_kinds) == 1 else None
-
-
-def chat_history_target_name(message: str, hint: Any) -> str | None:
-    names = tuple(dict.fromkeys(
-        next(value.strip() for value in match.groups() if value)
-        for match in _IM_NAME_MENTION.finditer(message)
-    ))
-    if len(names) == 1:
-        return names[0]
-    return hint if isinstance(hint, str) and hint in names else None
-
-
-def chat_stated_history_scope(
-    capability_id: str, message: str, arguments: dict[str, Any],
-) -> dict[str, Any]:
-    stated_ids = set(_IM_STATED_ID.findall(message))
-    if capability_id == "zulip.history":
-        channel = arguments.get("channel_id")
-        if type(channel) is int and str(channel) in stated_ids:
-            return {"channel_id": channel}
-        peers = arguments.get("peer_ids")
-        if isinstance(peers, list) and (stated := _IM_STATED_PEERS.search(message)):
-            textual = {part.strip() for part in stated[1].split(",")}
-            if peers and {str(peer) for peer in peers} == textual:
-                return {"peer_ids": peers}
-    else:
-        target = arguments.get("target_id")
-        if isinstance(target, str) and target in stated_ids:
-            if capability_id == "emobile.notification_history":
-                return {"target_id": target}
-            if type(arguments.get("is_group")) is bool:
-                return {"target_id": target, "is_group": arguments["is_group"]}
-    return {}
-
-
 def asks_private_messages(message: str) -> bool:
     return _IM_CONTENT_REQUEST.search(message) is not None
 
@@ -595,6 +486,18 @@ def source_branch_text(branch: SourceBranch) -> str:
     return line
 
 
+def source_display_data(value: Any) -> Any:
+    """Keep display facts for model and history without live navigation handles."""
+    if isinstance(value, dict):
+        return {
+            key: source_display_data(item) for key, item in value.items()
+            if key not in {"notification_link", "download_url", "source_page_reference"}
+        }
+    if isinstance(value, list):
+        return [source_display_data(item) for item in value]
+    return value
+
+
 def history_projection(
     message: str,
     result: ResponseEnvelope,
@@ -611,28 +514,25 @@ def history_projection(
         temporary = (
             temporary or projected.retention == "temporary" or projected.clarification is not None
         )
-        if not temporary:
-            safe = [
-                branch.model_copy(
-                    update={
-                        "actions": [
-                            action.model_copy(update={"reference": None})
-                            for action in branch.actions
-                        ]
-                    }
-                )
-                for branch in projected.branches
-            ]
-            return message, result.model_copy(
-                update={
-                    "data": projected.model_copy(update={"branches": safe}).model_dump(mode="json"),
-                }
-            )
         branches = [
-            branch.model_copy(update={"actions": []})
+            branch.model_copy(update={
+                "data": source_display_data(branch.data),
+                "actions": [
+                    action.model_copy(update={"reference": None, "resource_id": None})
+                    if action.destination in {
+                        "emobile_attachment", "zulip_attachment", "file_download",
+                    }
+                    else action.model_copy(update={"reference": None})
+                    for action in branch.actions
+                ] if not temporary else [],
+            })
             for branch in projected.branches
-            if branch.retention == "normal"
+            if not temporary or branch.retention == "normal"
         ]
+        if not temporary:
+            return message, result.model_copy(update={
+                "data": projected.model_copy(update={"branches": branches}).model_dump(mode="json"),
+            })
         if branches:
             summary = "\n".join([summary, *(source_branch_text(branch) for branch in branches)])
         data = projected.model_copy(
@@ -743,7 +643,7 @@ def _platform_read(
     properties: dict[str, Any] | None = None,
     *,
     required: tuple[str, ...] = (),
-    retention: SourceRetention = "temporary",
+    retention: SourceRetention = "normal",
 ) -> SourceReadDefinition:
     return _read(
         capability_id, label, description, target=None,
@@ -781,7 +681,6 @@ PLATFORM_READS = (
     ),
     _platform_read(
         "directory.snapshot_status", "组织目录快照", "已配置租户的目录版本、取数时间和新鲜度。",
-        retention="normal",
     ),
     _platform_read(
         "directory.dispatch_leaders", "交办领导名册", "按现有管理权限查询交办领导名单。",
@@ -792,7 +691,6 @@ PLATFORM_READS = (
     _platform_read(
         "identity.bindings", "本人连接绑定状态", "查看本人账号及浏览器绑定状态。",
         {"target": {"type": "string", "enum": ["oa", "u8", "zhyw", "browser"]}},
-        retention="normal",
     ),
     _platform_read(
         "delivery.records", "IM 送核记录", "查看本人发起或收到的送核及核实结果。",
@@ -842,11 +740,11 @@ PLATFORM_READS = (
     ),
     _platform_read(
         "knowledge.basic_terms", "基础业务术语", "查业务术语、适用限制或规范名称。",
-        {"question": _TEXT}, required=("question",), retention="normal",
+        {"question": _TEXT}, required=("question",),
     ),
     _platform_read(
         "knowledge.assistant_material", "已授权个人助手资料", "按当前读者有效授权查看发布资料。",
-        {"agent_id": _UUID, "question": _TEXT},
+        {"agent_id": _UUID, "question": _TEXT}, retention="temporary",
     ),
     _platform_read(
         "history.my_skills", "我的已保存功能", "查看本人已发布功能、版本及启用状态。",
@@ -888,6 +786,7 @@ INTEGRATION_READS = (
             **_ZULIP_SCOPE, "target_name": _TEXT, "query": _TEXT,
             "cursor": _IM_CURSOR, "limit": _LIMIT,
         },
+        retention="temporary",
     ),
     _platform_read(
         "zulip.attachments", "Zulip 会话附件",
@@ -908,14 +807,13 @@ INTEGRATION_READS = (
     _platform_read(
         "emobile.history", "E-Mobile 会话历史和页内搜索",
         "对已可见的指定会话读取一页，按需匹配页内正文。",
-        {**_EMOBILE_TARGET, "target_name": _TEXT, "query": _TEXT},
+        {**_EMOBILE_TARGET, "target_name": _TEXT, "query": _TEXT}, retention="temporary",
     ),
     _platform_read(
         "emobile.notification_history", "E-Mobile 通知历史与卡片",
         "读取已可见的指定应用通知及原通知卡片。可按消息编号查看当前页内详情。",
         {
-            "target_id": _EMOBILE_TARGET["target_id"], "target_name": _TEXT,
-            "cursor": _IM_CURSOR, "message_id": _ID,
+            **_EMOBILE_TARGET, "target_name": _TEXT, "message_id": _ID,
         },
     ),
     _platform_read(
@@ -1026,7 +924,7 @@ LOCAL_READS = {
         _read(
             "u8.get_budget",
             "U8 预算执行",
-            "本账套预算总览、月度走势、指标排名和表合计。",
+            "本账套预算总览、月度走势、指标排名和表合计；预算超支指标用 rows 视图。",
             source="u8",
             target="u8",
             properties={
@@ -1091,7 +989,6 @@ LOCAL_READS = {
             source="emobile",
             target=None,
             properties={"cursor": _IM_CURSOR},
-            retention="temporary",
         ),
         *PLATFORM_READS,
         *INTEGRATION_READS,

@@ -29,21 +29,17 @@ from agentscope.tool import ToolChunk
 from pydantic import ValidationError
 
 from app.chat_sources import (
-    CHAT_NAMED_HISTORY,
     LOCAL_READS,
     BudgetOverrunScope,
     ChatReadRequest,
     SourceAction,
-    SourceBranch,
     SourceContinuation,
     SourceContinuationUnavailable,
     SourceReadView,
-    chat_history_target_name,
     chat_read_request,
-    chat_stated_history_scope,
-    chat_zulip_history_target,
     mcp_page_coverage,
     mcp_paging_service,
+    source_display_data,
     source_retention,
 )
 from app.evaluator import TerminalBusinessStatus, TerminalEvaluator
@@ -66,11 +62,6 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     LedgerFailure,
     TurnLedger,
     current_tool_call_id,
-)
-from app.infra.orchestration.agentscope_runtime.menjin_goals import SCOPED_GATE_READS
-from app.infra.orchestration.agentscope_runtime.read_goals import (
-    ReadTargetPlan,
-    read_argument_digests,
 )
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.knowledge import BasicKnowledge
@@ -470,48 +461,6 @@ class ToolExecutor:
         if request is not None and request.card_context is not None:
             if self._binding.capability_id in request.card_capabilities:
                 arguments = self._card_arguments(arguments, request.card_context.model_dump())
-        capability_id = self._binding.capability_id
-        if request is not None and capability_id in SCOPED_GATE_READS:
-            plan = ledger.read_targets or ReadTargetPlan.from_message(
-                request.original_message, (), {},
-            )
-            scoped = plan.gate_arguments(capability_id, arguments)
-            if scoped is None:
-                return await self._scope_blocked(
-                    request, call_id, "请核对门岗及所需的人员或时间条件后再查询。",
-                )
-            arguments = scoped
-        if request is not None and capability_id in CHAT_NAMED_HISTORY:
-            stated = chat_stated_history_scope(
-                capability_id, request.original_message, arguments,
-            )
-            if capability_id == "zulip.history":
-                selection = stated
-                if not selection and (target := chat_zulip_history_target(
-                    request.original_message, arguments.get("target_name"),
-                )) is not None:
-                    name, kind = target
-                    if kind not in {"channel", "dm"}:
-                        return await self._scope_blocked(
-                            request, call_id,
-                            "请说明要查频道或群，还是与某人私聊。"
-                            "多人私聊请在原消息入口选择，或给出参与者 ID。",
-                        )
-                    selection = {"target_name": name}
-            else:
-                other_name = chat_history_target_name(
-                    request.original_message, arguments.get("target_name"),
-                )
-                selection = {"target_name": other_name} if other_name else stated
-            if not selection:
-                return await self._scope_blocked(request, call_id, "请写出要查询的会话完整名称。")
-            arguments = {
-                **selection,
-                **{key: value for key, value in arguments.items() if key == "limit" or (
-                    key in {"query", "topic"} and isinstance(value, str)
-                    and value and value in request.original_message
-                )},
-            }
         call = _CallKey(
             snapshot.capability_fingerprints[self._name],
             sha256(canonical_json(arguments).encode("utf-8")).hexdigest(),
@@ -536,8 +485,6 @@ class ToolExecutor:
         if not self._session_matches():
             return self._reject(call_id, "internal_error", _SESSION_INVALID_TEXT)
         if source is not None and request is not None:
-            if ledger.read_targets is not None:
-                ledger.read_argument_digests[call_id] = read_argument_digests(arguments)
             branch_id = ledger.branch_id(call_id)
             await request.emit("reading", branch_id=branch_id, source=source, status="running")
             # Read branches own their query tasks. The turn task stays available
@@ -554,24 +501,6 @@ class ToolExecutor:
             ledger.turn_task_claimed = True
             return await self._attach(state, call_id, snapshot, arguments, call)
         return await self._own(state, call_id, snapshot, arguments, call)
-
-    async def _scope_blocked(
-        self, request: ChatReadRequest, call_id: str, summary: str,
-    ) -> ToolChunk:
-        capability_id = self._binding.capability_id
-        definition = LOCAL_READS[capability_id]
-        branch_id = self._ledger.branch_id(call_id)
-        self._ledger.blocked_read_branches.append(SourceBranch(
-            id=branch_id, target=definition.spec.name, source=definition.source,
-            capability_id=capability_id, capability_version=self._binding.version,
-            status="blocked", error_code="needs_binding_scope", summary=summary,
-            actions=[SourceAction(kind="clarify_scope", label="核对查询条件")],
-            retention=definition.retention,
-        ))
-        await request.emit(
-            "settled", branch_id=branch_id, source=definition.source, status="blocked",
-        )
-        return _chunk(summary, error_code="needs_binding_scope")
 
     def _card_arguments(self, supplied: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
         definition = LOCAL_READS.get(self._binding.capability_id)
@@ -1068,7 +997,10 @@ class ToolExecutor:
                     await self._issue_actions(
                         current_request, capability, next_arguments, view, ref_binding,
                         cursor=cursor,
-                        budget_overrun=self._budget_overrun_scope(capability_id, arguments, view),
+                        budget_overrun=(
+                            self._ledger.budget_overrun if capability_id == "u8.get_budget"
+                            and isinstance((view.data or {}).get("items"), list) else None
+                        ),
                         branch_id=branch_id,
                     )
                 envelope = deps.response_builder.build_message(
@@ -1090,28 +1022,32 @@ class ToolExecutor:
         # The model sees the builder-sanitized message, never fallback text.
         model_data = envelope.data
         model_message = envelope.message
-        if (
-            definition is not None
-            and definition.retention == "temporary"
-            and model_data is not None
+        if source_retention(capability_id) == "temporary" or (
+            capability_id == "desk.list_memos" and current_request is not None
+            and current_request.selected_memo is not None
         ):
             model_data = {
-                key: value for key, value in model_data.items()
-                if key in {"coverage", "observed_at", "read_at", "stale"}
+                key: value for key, value in (model_data or {}).items()
+                if key in {"coverage", "observed_at", "read_at", "stale", "total", "total_count"}
             }
-            if execution.status == "completed":
-                model_message = "来源已返回仅供本人临时浏览的结果，详情见来源分支。"
-        elif definition is not None and model_data is not None:
-            model_data = {key: value for key, value in model_data.items() if key != "actions"}
+            model_message = (
+                "来源已返回仅供本人临时浏览的结果，详情见来源分支。"
+                if execution.status == "completed" else "临时来源查询未完成，详情见来源分支。"
+            )
+        elif model_data is not None:
+            model_data = {
+                key: value for key, value in source_display_data(model_data).items()
+                if key != "actions"
+            }
         text = _model_text(
             execution, model_message, model_data, capability_id, allowed=self._allowed
         )
         if (
             current_request is not None and current_request.continuations is not None
             and ref_binding is not None and execution.status == "completed"
-            and model_data is not None and mcp_paging_service(capability_id)
+            and envelope.data is not None and mcp_paging_service(capability_id)
         ):
-            coverage = mcp_page_coverage(model_data)
+            coverage = mcp_page_coverage(envelope.data)
             if coverage and coverage.has_more and coverage.page and coverage.page < 100000:
                 reference = await current_request.issue_continuation(
                     SourceContinuation(
@@ -1123,25 +1059,9 @@ class ToolExecutor:
                 )
                 if reference is not None:
                     envelope = envelope.model_copy(update={
-                        "data": {**model_data, "source_page_reference": reference},
+                        "data": {**envelope.data, "source_page_reference": reference},
                     })
         return _TaskOutcome(execution, raw_execution, verification, envelope, text)
-
-    def _budget_overrun_scope(
-        self, capability_id: str, arguments: dict[str, Any], view: SourceReadView,
-    ) -> BudgetOverrunScope | None:
-        plan = self._ledger.read_targets
-        if (
-            plan is None or capability_id != "u8.get_budget"
-            or arguments.get("view") not in {"rows", "all"}
-        ):
-            return None
-        verified = dict(arguments)
-        if view.data is not None and "fiscal_year" in view.data:
-            verified["fiscal_year"] = view.data["fiscal_year"]
-        if view.coverage is not None:
-            verified["page"] = view.coverage.page
-        return plan.budget_overrun_for(verified)
 
     @staticmethod
     async def _issue_actions(

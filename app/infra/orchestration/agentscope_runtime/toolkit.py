@@ -93,12 +93,6 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Unsupported,
     current_tool_call_id,
 )
-from app.infra.orchestration.agentscope_runtime.read_goals import (
-    MAX_READ_TARGETS,
-    READ_PROJECTIONS,
-    ReadTarget,
-    read_argument_digests,
-)
 from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
     PROPOSE_USER_SKILL,
     ProposeUserSkill,
@@ -335,73 +329,6 @@ def _error(text: str, code: str) -> ToolChunk:
     )
 
 
-_GOALS_FIELD = "read_goals"
-_GOALS_SCHEMA = {
-    "type": "array",
-    "maxItems": MAX_READ_TARGETS,
-    "description": "选组时同时登记 read_parts 中认得的查询。tool 填已知标识或组说明中的完整名称。"
-                   "同一份快照的呈现要求用相同 tool，并填写 anchor_part 和 projection；"
-                   "例如第2项要求同步时间，登记 part=2, anchor_part=1, projection=sync_time。"
-                   "另一来源、人员名单、办理和不确定的片段不得归入快照。",
-    "items": {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["part", "tool"],
-        "properties": {
-            "part": {"type": "integer", "minimum": 1, "maximum": MAX_READ_TARGETS},
-            "tool": {"type": "string", "minLength": 1, "maxLength": 120},
-            "phrase": {"type": "string", "maxLength": 200, "description": "可选的本项原文子片段"},
-            "filters": {
-                "type": "object", "maxProperties": 6,
-                "description": "从原问确定、能区分本项目标的查询参数。缺项或未知字段不要填。",
-            },
-            "anchor_part": {
-                "type": "integer", "minimum": 1, "maximum": MAX_READ_TARGETS,
-                "description": "展示要求所属的独立查询编号；与 projection 一起填写，不填 filters。",
-            },
-            "projection": {
-                "type": "string", "enum": list(READ_PROJECTIONS),
-                "description": "指标、缺值、同步或业务时点、读取时间、来源状态、下钻入口或总数。",
-            },
-        },
-    },
-}
-
-
-def _ready_read_calls(ledger: TurnLedger) -> tuple[tuple[ReadTarget, CatalogTool], ...]:
-    plan = ledger.read_targets
-    if plan is None:
-        return ()
-    attempts: dict[tuple[str, str], list[dict[str, str]]] = {}
-    for item in ledger.executions:
-        if item.call_id in ledger.read_argument_digests:
-            key = (item.capability_id, item.capability_version)
-            attempts.setdefault(key, []).append(ledger.read_argument_digests[item.call_id])
-    all_views = read_argument_digests({"view": "all"})["view"]
-
-    def attempted(goal: ReadTarget, tool: CatalogTool) -> bool:
-        scope_arguments = goal.menjin.arguments if goal.menjin is not None else None
-        expected = dict(goal.filters)
-        if scope_arguments is not None:
-            expected.update(read_argument_digests(scope_arguments))
-        single_metric = (
-            read_argument_digests({"metric_key": goal.zhyw_metrics[0]})["metric_key"]
-            if len(goal.zhyw_metrics) == 1 else None
-        )
-        for arguments in attempts.get((tool.capability_id, tool.binding.version), ()):
-            if "metric_key" in arguments and goal.zhyw_metrics and (
-                arguments["metric_key"] != single_metric
-            ):
-                continue
-            if all(arguments.get(key) == value or (
-                key == "view" and arguments.get(key) == all_views
-            ) for key, value in expected.items()):
-                return True
-        return False
-
-    return tuple((goal, tool) for goal, tool in plan.ready_reads() if not attempted(goal, tool))
-
-
 class M1ResetTools(ResetTools):
     """reset_tools with sequential execution and checks before any state change."""
 
@@ -423,63 +350,22 @@ class M1ResetTools(ResetTools):
         self._limits = limits
         self._model = model
 
-    @property
-    def input_schema(self) -> dict[str, Any]:  # type: ignore[override]
-        # AgentScope ResetTools exposes this as a computed property.
-        schema = super().input_schema
-        if self._ledger.read_targets is not None:
-            schema["properties"][_GOALS_FIELD] = _GOALS_SCHEMA
-        return schema
-
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
         read_groups = {group.name for group in self.groups if group.name != "basic"}
         async with self._ledger.reset_lock:
-            plan = self._ledger.read_targets
-            goals = kwargs.pop(_GOALS_FIELD, []) if plan is not None else []
-            pending, projections, rejected = (
-                plan.prepare(goals) if plan is not None else ({}, {}, {})
-            )
-            request = chat_read_request.get()
-            if request is not None and any(
-                source_retention(goal.capability_id or "") == "temporary"
-                for group in pending.values() for goal in group
-            ):
-                request.temporary = True
             if any(not isinstance(value, bool) for value in kwargs.values()):
                 return _error("参数必须是布尔值。", "reset_invalid_input")
             if any(key not in read_groups for key in kwargs):
                 return _error("存在未知的工具组。", "reset_unknown_group")
-            rejected_message = ""
-            if rejected:
-                entries = "、".join(
-                    f"第{index}条（{reason}）" for index, reason in rejected.items()
-                )
-                rejected_message = f"read_goals 未接受{entries}。"
-                # A rejected declaration alone is not an instruction to close all groups.
-                if not (kwargs or pending or projections):
-                    return _error(rejected_message, "reset_invalid_input")
             target = [key for key, value in kwargs.items() if value]
             sources = self._ledger.pure_read_groups
             pure = bool(target) and all(key in sources for key in target)
-            compound = pure and len({sources[key] for key in target}) > 1
-            limit = COMPOUND_READ_MAX_BATCH if compound else self._limits.max_groups_per_reset
+            limit = COMPOUND_READ_MAX_BATCH if pure else self._limits.max_groups_per_reset
             if len(target) > limit:
                 return _error(
                     f"一次最多激活 {limit} 个工具组。",
                     "reset_too_many_groups",
                 )
-            selected = target
-            if pure and plan is not None and not any(
-                goal.capability_id in self._ledger.write_tools.values() for goal in plan.ordered()
-            ):
-                combined = list(dict.fromkeys((
-                    *target, *(tool.group for _, tool in _ready_read_calls(self._ledger)
-                               if tool.group in sources),
-                )))
-                if len({sources[key] for key in combined}) > 1 and (
-                    len(combined) <= COMPOUND_READ_MAX_BATCH
-                ):
-                    target = combined
             reply_id = _agent_state.reply_id
             record = _agent_state.middle_context.get(_RESET_COUNT_KEY)
             count = record.get(reply_id, 0) if isinstance(record, dict) else 0
@@ -487,11 +373,7 @@ class M1ResetTools(ResetTools):
                 return _error("本轮切换工具组的次数已用完。", "reset_limit_reached")
             schemas = await self._toolkit.get_tool_schemas(target)
             if await self._model.count_tokens([], schemas) > self._limits.max_tool_tokens:
-                if target == selected or await self._model.count_tokens(
-                    [], await self._toolkit.get_tool_schemas(selected),
-                ) > self._limits.max_tool_tokens:
-                    return _error("所选工具组过大，请少选几组。", "reset_budget_exceeded")
-                target = selected
+                return _error("所选工具组过大，请少选几组。", "reset_budget_exceeded")
             _agent_state.middle_context[_RESET_COUNT_KEY] = {reply_id: count + 1}
             _agent_state.tool_context.activated_groups.clear()
             _agent_state.tool_context.activated_groups.extend(target)
@@ -501,33 +383,13 @@ class M1ResetTools(ResetTools):
                 if snapshot is not None:
                     trace.reset_model_index = snapshot.call_index
                     trace.reset_groups = len(target)
-                    trace.reset_goals = sum(map(len, pending.values()))
-            if plan is not None:
-                plan.projections.update(projections)
-                for part, goals_for_part in pending.items():
-                    positions = {goal.position for goal in goals_for_part}
-                    kept = [
-                        goal for goal in plan.bindings.get(part, ())
-                        if goal.position not in positions or any(
-                            item.execution.status == "completed" and goal.matches(
-                                item.capability_id,
-                                self._ledger.read_argument_digests.get(item.call_id, {}),
-                            )
-                            for item in self._ledger.executions
-                        )
-                    ]
-                    plan.bindings[part] = tuple(sorted(
-                        dict.fromkeys((*kept, *goals_for_part)), key=lambda goal: goal.position,
-                    ))
             if pure:
                 for key in target:
                     self._ledger.selected_sources[sources[key]] = None
-            if compound or pure and len({sources[key] for key in target}) > 1:
+            if pure and len(target) > 1:
                 self._ledger.compound_read = True
         activated = [group for group in self.groups if group.name in target]
         message = Template(self.response_template).render(groups=activated)
-        if rejected_message:
-            message = f"{message}\n{rejected_message}"
         return ToolChunk(
             content=[TextBlock(text=message)],
             state=ToolResultState.SUCCESS,
@@ -721,11 +583,6 @@ class AskUser(_ControlTool):
         properties: dict[str, Any] = {
             "question": {"type": "string", "minLength": 1, "maxLength": 200},
         }
-        if ledger.read_targets is not None:
-            properties["part"] = {
-                "type": "integer", "minimum": 1, "maximum": len(ledger.read_targets.parts),
-                "description": "需要用户补充条件的原问编号；不明确时省略。",
-            }
         self.input_schema: dict[str, Any] = {
             "type": "object", "properties": properties, "required": ["question"],
             "additionalProperties": False,
@@ -744,12 +601,7 @@ class AskUser(_ControlTool):
             call_id = current_tool_call_id.get() or "none"
             ledger.record_pre_exec(call_id, self.name, "tool_input_rejected", "schema_invalid")
             return _error("question 不能为空。", "tool_input_rejected")
-        selected_part = kwargs.get("part")
-        part = int(selected_part) if selected_part is not None else None
-        ledger.terminal = Clarify(question, part)
-        request = chat_read_request.get()
-        if request is not None and ledger.read_targets is not None:
-            request.temporary = True
+        ledger.terminal = Clarify(question)
         halt_tool_use(_agent_state, "turn_terminal")
         return ToolChunk(
             content=[TextBlock(text="已向用户提问，本轮结束。")],
@@ -971,36 +823,40 @@ class M1Middleware(MiddlewareBase):
     async def expose_first_turn_reads(
         self, agent: Agent, model: ChatModelBase, max_tool_tokens: int,
     ) -> None:
-        names = frozenset(
-            tool.name for tool in self._catalog.tools
-            if tool.name in FIRST_TURN_READ_TOOLS and tool.name in self._ledger.read_sources
-            and tool.kind == "read" and tool.binding.capability_type == "query"
-        )
-        if not names:
-            return
         grouped = agent.toolkit
         basic, *groups = grouped.tool_groups
-        initial_reads = [
-            tool for group in groups for tool in group.tools if tool.name in names
+        eligible = {
+            tool.name for tool in self._catalog.tools
+            if tool.name in self._ledger.read_sources
+            and tool.kind == "read" and tool.binding.capability_type == "query"
+        }
+        tools = {tool.name: tool for group in groups for tool in group.tools}
+        ordered = [
+            name for name in FIRST_TURN_READ_TOOLS if name in eligible and name in tools
         ]
-        initial = Toolkit(
-            tools=[*basic.tools, *initial_reads],
-            tool_groups=[
-                ToolGroup(
-                    name=group.name, description=group.description, instructions=group.instructions,
-                    tools=[tool for tool in group.tools if tool.name not in names],
-                )
-                for group in groups
-            ],
-            meta_tool_response_template=M1_TEMPLATE,
-        )
-        # Reset validates the next model's schemas against the original grouped toolkit.
-        initial.builtin_meta_tool = grouped.builtin_meta_tool
-        schemas = await initial.get_tool_schemas([])
-        if await model.count_tokens([], schemas) <= max_tool_tokens:
-            self._grouped_toolkit = grouped
-            self._initial_read_names = names
-            agent.toolkit = initial
+        while ordered:
+            names = frozenset(ordered)
+            initial = Toolkit(
+                tools=[*basic.tools, *(tools[name] for name in ordered)],
+                tool_groups=[
+                    ToolGroup(
+                        name=group.name, description=group.description,
+                        instructions=group.instructions,
+                        tools=[tool for tool in group.tools if tool.name not in names],
+                    )
+                    for group in groups
+                ],
+                meta_tool_response_template=M1_TEMPLATE,
+            )
+            # Reset validates the next model's schemas against the original grouped toolkit.
+            initial.builtin_meta_tool = grouped.builtin_meta_tool
+            schemas = await initial.get_tool_schemas([])
+            if await model.count_tokens([], schemas) <= max_tool_tokens:
+                self._grouped_toolkit = grouped
+                self._initial_read_names = names
+                agent.toolkit = initial
+                return
+            ordered.pop()
 
     def admit_read_response(
         self, calls: list[ToolCallBlock], exposed: frozenset[str],
@@ -1016,8 +872,6 @@ class M1Middleware(MiddlewareBase):
                 return False
             if not isinstance(requested, dict):
                 return False
-            if ledger.read_targets is not None:
-                requested.pop(_GOALS_FIELD, None)
             return all(
                 type(value) is bool and (not value or key in ledger.pure_read_groups)
                 for key, value in requested.items()
@@ -1025,13 +879,13 @@ class M1Middleware(MiddlewareBase):
         if names == [ASK_USER] and ledger.compound_read and ledger.executions:
             # One terminal question may use the remaining read turn to preserve partial results.
             return True
-        sources = {ledger.batch_read_source(name) for name in names}
-        if None in sources:
+        if len(names) > COMPOUND_READ_MAX_BATCH or any(
+            ledger.batch_read_source(name) is None for name in names
+        ):
             return False
-        if len(sources) == len(names) and 1 < len(names) <= COMPOUND_READ_MAX_BATCH:
+        if len(names) > 1:
             ledger.compound_read = True
-            return True
-        return ledger.compound_read and len(names) == 1
+        return True
 
     async def on_system_prompt(self, agent: Agent, current_prompt: str) -> str:
         if self._grouped_toolkit is not None:
@@ -1053,30 +907,6 @@ class M1Middleware(MiddlewareBase):
         if texts:
             block = "\n".join(texts)
             prompt = f"{prompt}\n<tool-instructions>\n{block}\n</tool-instructions>"
-        ledger = self._ledger
-        plan = ledger.read_targets
-        if plan is not None:
-            calls = _ready_read_calls(ledger)
-            ready = dict.fromkeys(
-                f"第{goal.part}项 {tool.name}" for goal, tool in calls
-                if tool.group in active or (
-                    self._grouped_toolkit is not None and tool.name in self._initial_read_names
-                )
-            )
-            if ready:
-                prompt += (
-                    "\n原问已有条件且本轮尚未尝试的已曝光只读工具："
-                    + "、".join(ready)
-                    + "。在剩余额度内先按原问发出原生调用，再总结；门岗目录不能替代统计。"
-                    "不同来源可同批，失败保留该分支，不重试已尝试的项。"
-                )
-            if ledger.executions:
-                unopened = dict.fromkeys(
-                    f"第{goal.part}项 {tool.group}" for goal, tool in calls
-                    if tool.group not in active
-                )
-                if unopened:
-                    prompt += "\n以下已明确的查询有待选组，在剩余额度内补查：" + "、".join(unopened)
         if self._knowledge:
             payload = json.dumps(
                 {"semantic_system_knowledge": list(self._knowledge)},
@@ -1186,18 +1016,12 @@ class M1Middleware(MiddlewareBase):
                     finished_reason=FinishedReason.COMPLETED,
                 )
             selected = next((name for name in names if name in ledger.authorization_tools), None)
-            if selected is not None and ledger.parallel_reads and (
+            if selected is not None and selected in digests and ledger.parallel_reads and (
                 ledger.compound_read or len(names) > 1
                 or (ledger.executions and len(ledger.selected_sources) > 1)
             ):
-                calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
-                if (
-                    len(names) == 1 and ledger.batch_read_source(names[0]) is not None
-                    and names[0] in digests
-                ):
-                    ledger.compound_read = True
-                if self.admit_read_response(calls, frozenset(digests)):
-                    return response
+                ledger.compound_read = True
+                return response
             if selected is not None:
                 # The legacy single-authorization path dispatches no model calls.
                 capability_id = ledger.authorization_tools[selected]
@@ -1274,7 +1098,7 @@ class M1Middleware(MiddlewareBase):
             current_turn_id(),
         )
         ledger.record_pre_exec(tool_call_id, name, "tool_input_rejected", "schema_invalid")
-        return "business"
+        return "discovery" if name in ledger.read_sources else "business"
 
 
 __all__ = (

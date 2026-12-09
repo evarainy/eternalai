@@ -20,9 +20,8 @@ from app.ports.response_envelope import ResponseEnvelope
 from app.ports.runtime import StagedWaiting
 
 if TYPE_CHECKING:
-    from app.chat_sources import SourceBranch
+    from app.chat_sources import BudgetOverrunScope, SourceBranch
     from app.infra.orchestration.agentscope_read_tools import TaskClose
-    from app.infra.orchestration.agentscope_runtime.read_goals import ReadTargetPlan
 
 ExecutionMode = Literal["attach", "own"]
 FailureKind = Literal["execution", "pre_exec"]
@@ -37,6 +36,8 @@ FIRST_TURN_READ_TOOLS = (
     "menjin__get_in_prison",
     "menjin__get_stats",
     "u8__get_budget",
+    "oa__list_pending_documents",
+    "menjin__list_gates",
 )
 
 
@@ -178,7 +179,6 @@ class Clarify:
     """The model asked the user for missing information with ask_user."""
 
     question: str = field(repr=False)
-    part: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,12 +197,8 @@ class CallSnapshot:
 class FirstTurnReadTrace:
     enabled: bool
     admitted_mask: int
-    planned_mask: int
-    planned_read_leaves: int
-    unbound_targets: int
     reset_model_index: int | None = None
     reset_groups: int | None = None
-    reset_goals: int | None = None
 
     def attributes(self, ledger: TurnLedger) -> dict[str, bool | int | None]:
         def exposure(index: int) -> int | None:
@@ -216,9 +212,6 @@ class FirstTurnReadTrace:
         return {
             "enabled": self.enabled,
             "admitted_mask": self.admitted_mask,
-            "planned_mask": self.planned_mask,
-            "planned_read_leaves": self.planned_read_leaves,
-            "unbound_targets": self.unbound_targets,
             "first_model_mask": exposure(1),
             "post_reset_model_mask": (
                 exposure(self.reset_model_index + 1) if self.reset_model_index is not None else None
@@ -227,7 +220,6 @@ class FirstTurnReadTrace:
                 names.count("reset_tools") for names in ledger.response_tools.values()
             ),
             "first_reset_groups": self.reset_groups,
-            "first_reset_goals": self.reset_goals,
         }
 
 
@@ -286,9 +278,8 @@ class TurnLedger:
     read_sources: dict[str, str] = field(default_factory=dict)
     pure_read_groups: dict[str, str] = field(default_factory=dict)
     selected_sources: dict[str, None] = field(default_factory=dict)
-    read_targets: ReadTargetPlan | None = field(default=None, repr=False)
+    budget_overrun: BudgetOverrunScope | None = None
     first_turn_read_trace: FirstTurnReadTrace | None = None
-    read_argument_digests: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
     blocked_read_branches: list[SourceBranch] = field(default_factory=list)
     read_call_order: dict[str, str] = field(default_factory=dict)
     read_branch_count: int = 0

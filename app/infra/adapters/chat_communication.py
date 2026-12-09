@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import AsyncIterator
 from html.parser import HTMLParser
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlencode, urlsplit
 
 from app.chat_sources import (
@@ -14,8 +14,6 @@ from app.chat_sources import (
     SourceContinuationUnavailable,
     SourceCoverage,
     SourceReadView,
-    chat_read_request,
-    chat_zulip_history_target,
 )
 from app.emobile import EMobileService
 from app.im_client import IMClientService
@@ -370,25 +368,15 @@ class CommunicationChatReads:
         name = args.get("target_name")
         selection: dict[str, Any] = {}
         lease = None
-        if isinstance(name, str):
-            request = chat_read_request.get()
-            target = chat_zulip_history_target(request.original_message, name) if request else None
-            kind = target[1] if target and target[0] == name else None
-            if kind != "channel" and kind != "dm":
-                raise SourceReadUnavailable(
-                    "needs_binding_scope", code="zulip_conversation_scope_required",
-                    summary="请指定要查的频道或群，或写明与哪位本人可见用户私聊。",
-                )
+        if isinstance(name, str) and "channel_id" not in args and "peer_ids" not in args:
             if self.zulip is None:
                 raise SourceReadUnavailable("not_configured")
             try:
                 lease = await self.zulip.acquire(principal)
             except IMClientError as error:
                 raise _unavailable(error) from None
-            selection = await self._zulip_named_scope(principal, name, kind, lease=lease)
-            args = {
-                key: value for key, value in args.items() if key not in {"channel_id", "peer_ids"}
-            } | selection
+            selection = await self._zulip_named_scope(principal, name, lease=lease)
+            args = {**args, **selection}
         narrow = self._zulip_scope(args)
         if query := args.get("query"):
             narrow.append({"operator": "search", "operand": query})
@@ -415,43 +403,32 @@ class CommunicationChatReads:
         )
 
     async def _zulip_named_scope(
-        self, principal: Principal, name: str, kind: Literal["channel", "dm"],
-        *, lease: _RequestLease,
+        self, principal: Principal, name: str, *, lease: _RequestLease,
     ) -> dict[str, Any]:
-        # The subscriptions API covers the user's channel list. The visible user
-        # directory identifies a one-to-one DM peer independently of message recency.
-        path, list_key, id_key, title_key = (
-            ("/users/me/subscriptions", "subscriptions", "stream_id", "name")
-            if kind == "channel" else ("/users", "members", "user_id", "full_name")
-        )
-        try:
-            listing = await self._zulip(principal, path, {}, lease=lease)
-        except SourceReadUnavailable as error:
-            if error.code != "zulip_result_too_large":
-                raise
-            raise SourceReadUnavailable(
-                "needs_binding_scope", code="zulip_conversation_scope_required",
-                summary="本人可见列表未能完整核对，请在原消息入口选择会话或给出准确编号。",
-            ) from None
-        candidates: set[int] = set()
-        for row in _rows(listing, list_key):
-            identifier, title = row.get(id_key), row.get(title_key)
-            if type(identifier) is not int or identifier <= 0 or not isinstance(title, str):
-                raise SourceReadUnavailable(
-                    "protocol_error",
-                    summary="本人可见列表未能完整核对，请在原消息入口选择会话。",
-                )
-            if _title_matches(title, name):
-                candidates.add(identifier)
-        if kind == "channel" and not candidates:
-            raise SourceReadUnavailable(
-                "needs_binding_scope", code="zulip_conversation_scope_required",
-                summary="当前订阅中没有核到该名称。请在原消息入口选择频道，或给出频道编号。",
-            )
-        if len(candidates) != 1:
-            raise _named_scope_error("zulip", ambiguous=bool(candidates))
-        identifier = next(iter(candidates))
-        return {"channel_id": identifier} if kind == "channel" else {"peer_ids": [identifier]}
+        matches: set[tuple[str, int]] = set()
+        for path, list_key, id_key, title_key in (
+            ("/users/me/subscriptions", "subscriptions", "stream_id", "name"),
+            ("/users", "members", "user_id", "full_name"),
+        ):
+            try:
+                listing = await self._zulip(principal, path, {}, lease=lease)
+            except SourceReadUnavailable as error:
+                if error.code != "zulip_result_too_large":
+                    raise
+                raise _named_scope_error("zulip", ambiguous=True) from None
+            for row in _rows(listing, list_key):
+                identifier, title = row.get(id_key), row.get(title_key)
+                if type(identifier) is not int or identifier <= 0 or not isinstance(title, str):
+                    raise SourceReadUnavailable(
+                        "protocol_error",
+                        summary="本人可见列表未能完整核对，请在原消息入口选择会话。",
+                    )
+                if _title_matches(title, name):
+                    matches.add((id_key, identifier))
+        if len(matches) != 1:
+            raise _named_scope_error("zulip", ambiguous=bool(matches))
+        kind, identifier = next(iter(matches))
+        return {"channel_id": identifier} if kind == "stream_id" else {"peer_ids": [identifier]}
 
     async def _zulip_attachment_page(
         self, principal: Principal, args: dict[str, Any], narrow: list[dict[str, Any]],
@@ -590,7 +567,10 @@ class CommunicationChatReads:
         page = await self._emobile(service, principal, "conversations", connection, **cursor)
         raw = _rows(page)
         items = [
-            _project(row, "targetId", "title", "isGroup", "isNotification", "timestamp", "unread")
+            {
+                **_project(row, "title", "isNotification", "timestamp", "unread"),
+                "target_id": row["targetId"], "is_group": row["isGroup"],
+            }
             for row in raw
         ]
         return _page(
@@ -613,9 +593,10 @@ class CommunicationChatReads:
         page = await self._emobile(service, principal, "conversations", connection, **cursor)
         raw = _rows(page)
         items = [
-            _project(item, "targetId", "title", "unread")
+            _project(item, "title", "unread")
             | {
-                "summary": item.get("notificationPreview"),
+                "target_id": item["targetId"],
+                "is_group": item["isGroup"],
                 "timestamp_ms": item.get("timestamp"),
             }
             for item in raw
@@ -645,7 +626,10 @@ class CommunicationChatReads:
             query=args["query"],
         )
         raw = _rows(page)
-        items = [_project(row, "targetId", "title", "isGroup") for row in raw[:30]]
+        items = [
+            {**_project(row, "title"), "target_id": row["targetId"], "is_group": row["isGroup"]}
+            for row in raw[:30]
+        ]
         return _page(
             "E-Mobile 联系人和群匹配",
             items,
@@ -664,7 +648,9 @@ class CommunicationChatReads:
     ) -> SourceReadView:
         service, connection, _state = await self._emobile_state(principal)
         notices = view == "notifications"
-        if name := args.get("target_name"):
+        if "target_id" in args and (notices or "is_group" in args):
+            target_id, is_group = args["target_id"], args.get("is_group", False)
+        elif name := args.get("target_name"):
             if notices:
                 page = await self._emobile(service, principal, "conversations", connection)
                 matches = {
@@ -685,8 +671,6 @@ class CommunicationChatReads:
             if len(matches) != 1:
                 raise _named_scope_error("emobile", ambiguous=bool(matches))
             target_id, is_group = next(iter(matches))
-        elif "target_id" in args and (notices or "is_group" in args):
-            target_id, is_group = args["target_id"], args.get("is_group", False)
         else:
             raise SourceReadUnavailable(
                 "needs_binding_scope", code="emobile_target_required",
@@ -750,7 +734,7 @@ class CommunicationChatReads:
             text = item.get("text")
             if query and (not isinstance(text, str) or query not in text.casefold()):
                 continue
-            if isinstance(text, str):
+            if not notices and isinstance(text, str):
                 projected["text"] = text[:800]
             card = item.get("card")
             if notices and isinstance(card, dict):
@@ -777,7 +761,7 @@ class CommunicationChatReads:
             actions=actions,
             truncated=bool(omitted)
             or (
-                view != "attachments"
+                view == "history"
                 and any(
                     len(row.get("text", "")) > 800
                     for row in raw

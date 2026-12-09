@@ -511,46 +511,43 @@ class DeskChatReadAdapter:
             return "not_configured", None
         gate_id, gate_name = arguments.get("gate_id"), arguments.get("gate_name")
         all_gates = arguments.get("all_gates") is True
+        gates = await self._menjin.list_gates(principal)
+        if gates.status != "ok":
+            return gates.status, None
+        if operation == "list_gates":
+            return "ok", SourceReadView(
+                summary=f"当前范围可见 {len(gates.items)} 个门岗",
+                data={"items": [item.model_dump() for item in gates.items]},
+                scope={"kind": "approved_pilot"},
+                observed_at=gates.synced_at,
+            )
         named_gate = gate_id is not None or gate_name is not None
-        if operation != "list_gates" and all_gates == named_gate:
+        if all_gates == named_gate:
             return "needs_binding_scope", SourceReadView(
                 summary="请指定一个可见门岗，或明确要求全部门岗合计。",
             )
-        if operation == "list_gates" or gate_id is not None or gate_name is not None:
-            gates = await self._menjin.list_gates(principal)
-            if gates.status != "ok":
-                return gates.status, None
-            if operation == "list_gates":
-                return "ok", SourceReadView(
-                    summary=f"当前范围可见 {len(gates.items)} 个门岗",
-                    data={"items": [item.model_dump() for item in gates.items]},
-                    scope={"kind": "approved_pilot"},
-                    observed_at=gates.synced_at,
-                )
-            matches = [
-                item
-                for item in gates.items
-                if (gate_id is None or item.id == gate_id)
-                and (
-                    gate_name is None
-                    or gate_name_key(item.name) == gate_name_key(gate_name)
-                )
-            ]
+        if named_gate:
+            needle = gate_name_key(gate_name) if gate_name is not None else ""
+            if gate_id is not None:
+                matches = [
+                    item for item in gates.items if item.id == gate_id
+                    and (gate_name is None or gate_name_key(item.name) == needle)
+                ]
+            elif needle:
+                matches = [item for item in gates.items if gate_name_key(item.name) == needle]
+                if not matches:
+                    matches = [item for item in gates.items if needle in gate_name_key(item.name)]
+            else:
+                matches = []
             if len(matches) != 1:
-                return (
-                    "needs_binding_scope" if matches else "permission_denied",
-                    SourceReadView(
-                        summary=(
-                            "当前范围有多个同名门岗，请指定门岗编号"
-                            if matches
-                            else "当前范围未找到所选门岗，请核对门岗名称"
-                        ),
-                        data={
-                            "candidates": [
-                                item.model_dump(include={"id", "name"}) for item in matches
-                            ]
-                        },
+                return "needs_binding_scope", SourceReadView(
+                    summary=(
+                        "当前范围有多个匹配门岗，请指定门岗编号。"
+                        if matches else "请核对门岗编号和名称，或从当前可见门岗中选择。"
                     ),
+                    data={"candidates": [
+                        {"id": item.id, "name": item.name} for item in matches or gates.items
+                    ]},
                 )
             gate_id, gate_name = matches[0].id, matches[0].name
         gate_scope = gate_name or "当前账号可见的全部门岗"
@@ -608,6 +605,8 @@ class DeskChatReadAdapter:
         if search_range is None:
             return "needs_binding_scope", SourceReadView(summary="请指定今日、近七天或本月。")
         requested_name = arguments["name"].strip()
+        if not requested_name:
+            return "needs_binding_scope", SourceReadView(summary="请指定要查询的人员姓名。")
         access = await self._menjin.search_access(
             principal,
             name=requested_name,

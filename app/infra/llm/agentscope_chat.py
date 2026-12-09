@@ -83,8 +83,8 @@ M1_TURN_LIMITS = TurnLimits(
     max_tool_tokens=12000,
 )
 COMPOUND_READ_EXTRA_MODELS = 2
-COMPOUND_READ_EXTRA_EXECUTIONS = 2
-COMPOUND_READ_MAX_BATCH = 4
+COMPOUND_READ_EXTRA_EXECUTIONS = 6
+COMPOUND_READ_MAX_BATCH = 6
 
 # Decides whether an ERROR tool result is a discovery error (the model may go
 # on) or a business error (tool use stops for the reply). Arguments: tool call
@@ -522,7 +522,9 @@ class BoundedModelGuard(MiddlewareBase):
         read_response = self._admit_read_response is not None and self._admit_read_response(
             calls, exposed
         )
-        if extended and calls and not read_response:
+        if not read_response and (
+            (extended and calls) or (self._admit_read_response is not None and len(calls) > 1)
+        ):
             _reject("tool_call_budget_exceeded", call_index, started)
         cap = COMPOUND_READ_MAX_BATCH if read_response else limits.max_tool_calls_per_response
         if len(calls) > cap:

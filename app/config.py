@@ -536,7 +536,7 @@ class ProductionSettings:
     session_renew_min_interval_seconds: int = _DEFAULT_SESSION_RENEW_MIN_INTERVAL_SECONDS
     # Runtime behind /api/v1/runtime; AgentScope is the default, legacy stays selectable.
     runtime_engine: RuntimeEngine = "agentscope"
-    agentscope_first_turn_reads: bool = False
+    agentscope_first_turn_reads: bool = True
     oa_read_adapter_mode: OAReadAdapterMode = "mock"
     oa_read_contract_pack_dir: Path | None = None
     oa_pending_workflows_contract_pack_dir: Path | None = None
@@ -815,7 +815,7 @@ class ProductionSettings:
             csrf_allowed_origins=csrf_allowed_origins,
             runtime_engine=_runtime_engine(source),
             agentscope_first_turn_reads=_boolean(
-                source, "AGENTSCOPE_FIRST_TURN_READS", default=False,
+                source, "AGENTSCOPE_FIRST_TURN_READS", default=True,
             ),
             zulip=_zulip_settings(source),
             emobile_socket_path=source.get("EMOBILE_SOCKET_PATH") or None,
