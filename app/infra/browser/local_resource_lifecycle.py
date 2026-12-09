@@ -426,7 +426,7 @@ def local_deployment_configuration_digest(
     *, provider_key: str, node_executable: Path, playwright_package: Path,
     browsers_path: Path, assets_root: Path, helper_digest: bytes,
     node_digest: bytes, chromium_digest: bytes, enabled: bool,
-    timeout_seconds: float, immutable_assets: bool,
+    timeout_seconds: float, immutable_assets: bool, chromium_sandbox: bool = True,
 ) -> str:
     """Bind an offline lock to this exact installed runtime configuration."""
     payload = [
@@ -435,6 +435,8 @@ def local_deployment_configuration_digest(
         helper_digest.hex(), node_digest.hex(), chromium_digest.hex(),
         enabled, timeout_seconds, immutable_assets,
     ]
+    if chromium_sandbox is False:
+        payload.append("chromium_sandbox=false")
     return hashlib.sha256(_json(payload)).hexdigest()
 
 
@@ -453,6 +455,7 @@ class LocalChromiumDeployment:
     assets_root: Path | None = None
     offline_manifest: LocalOfflineManifest | None = None
     immutable_assets: bool = False
+    chromium_sandbox: bool = True
 
     def __post_init__(self) -> None:
         if (
@@ -472,6 +475,7 @@ class LocalChromiumDeployment:
             )
             or type(self.enabled) is not bool
             or type(self.immutable_assets) is not bool
+            or type(self.chromium_sandbox) is not bool
             or ((self.assets_root is None) != (self.offline_manifest is None))
             or (self.assets_root is not None and not self.assets_root.is_absolute())
             or (self.offline_manifest is not None and bytes.fromhex(
@@ -497,7 +501,7 @@ class LocalChromiumDeployment:
                 assets_root=self.assets_root, helper_digest=self.helper_digest,
                 node_digest=self.node_digest, chromium_digest=self.chromium_digest,
                 enabled=self.enabled, timeout_seconds=self.timeout_seconds,
-                immutable_assets=self.immutable_assets,
+                immutable_assets=self.immutable_assets, chromium_sandbox=self.chromium_sandbox,
             )
             if self.offline_manifest.runtime.configuration_digest != expected:
                 raise ValueError("browser_local_deployment_configuration_mismatch")
@@ -662,6 +666,7 @@ class _NativeChromium:
     sequence: int = 0
     original: dict[str, object] | None = None
     exited: bool = False
+    chromium_sandbox: bool = True
 
     async def call(self, operation: str) -> dict[str, Any]:
         async with self.lock:
@@ -675,18 +680,16 @@ class _NativeChromium:
                     raise ValueError
                 self.sequence += 1
                 assert self.process.stdin is not None and self.process.stdout is not None
-                self.process.stdin.write(
-                    _json(
-                        {
-                            "id": self.sequence,
-                            "op": operation,
-                            "identity": self.identity,
-                            "node_digest": self.node_digest.hex(),
-                            "chromium_digest": self.chromium_digest.hex(),
-                        }
-                    )
-                    + b"\n"
-                )
+                message: dict[str, object] = {
+                    "id": self.sequence,
+                    "op": operation,
+                    "identity": self.identity,
+                    "node_digest": self.node_digest.hex(),
+                    "chromium_digest": self.chromium_digest.hex(),
+                }
+                if operation == "launch" and self.chromium_sandbox is False:
+                    message["chromium_sandbox"] = False
+                self.process.stdin.write(_json(message) + b"\n")
                 failure_stage = "native_read"
                 async with asyncio.timeout(self.timeout):
                     await self.process.stdin.drain()
@@ -964,18 +967,21 @@ class LocalBrowserResources:
         from app.infra.browser.fixed_synthetic_seed import FixedSyntheticSource
 
         synthetic = type(source) is FixedSyntheticSource
-        if not synthetic and type(source) is not RegisteredLocalSite:
-            raise BrowserReadExecutionError("unsupported")
-        if not synthetic:
+        if type(source) is RegisteredLocalSite:
             manifest = deployment.offline_manifest
-            if manifest is None:
-                raise BrowserReadExecutionError("unsupported")
             try:
-                manifest.require_registered_site_lock()
+                if manifest is not None:
+                    manifest.require_registered_site_lock(
+                        require_certificate=any(
+                            origin.startswith("https://") for origin in source.origins
+                        ),
+                    )
                 if importlib.metadata.version("playwright") != "1.63.0":
                     raise ValueError("browser_local_playwright_version_invalid")
             except (OSError, ValueError, importlib.metadata.PackageNotFoundError):
                 raise BrowserReadExecutionError("unsupported") from None
+        elif not synthetic:
+            raise BrowserReadExecutionError("unsupported")
         if synthetic and storage_state is not None:
             raise BrowserReadExecutionError("denied")
         probe_started_at = time.monotonic()
@@ -1013,7 +1019,9 @@ class LocalBrowserResources:
         ).hex()
         # No secrets/debug/preload settings are inherited by the browser helper.
         environment = {
-            name: os.environ[name] for name in ("PATH", "HOME", "TMPDIR") if name in os.environ
+            name: os.environ[name]
+            for name in ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH")
+            if name in os.environ
         }
         environment["PLAYWRIGHT_BROWSERS_PATH"] = str(deployment.browsers_path)
         process = await asyncio.create_subprocess_exec(
@@ -1032,6 +1040,7 @@ class LocalBrowserResources:
             deployment.timeout_seconds,
             deployment.node_digest,
             deployment.chromium_digest,
+            chromium_sandbox=deployment.chromium_sandbox,
         )
         # Ownership begins at subprocess creation, before launch can return a
         # verified identity or an endpoint. Failed starts remain tracked.

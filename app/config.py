@@ -316,8 +316,6 @@ class IMDeliverySettings:
             raise RuntimeError("im_provider_unsupported")
         origin = _canonical_http_origin(_required(source, "IM_ZULIP_ORIGIN"), "IM_ZULIP_ORIGIN")
         host = _canonical_http_origin(_required(source, "IM_HOST_ORIGIN"), "IM_HOST_ORIGIN")
-        if not origin.startswith("https://") or not host.startswith("https://"):
-            raise RuntimeError("im_delivery_https_required")
         try:
             recipients = TypeAdapter(tuple[_DeliveryRecipientConfig, ...]).validate_json(
                 _required(source, "IM_DELIVERY_RECIPIENTS_JSON")
@@ -349,9 +347,10 @@ class ZulipSettings:
     def __post_init__(self) -> None:
         for origin in (self.origin, self.host_origin):
             parsed = urlsplit(origin)
-            if (parsed.scheme != "https" or not parsed.hostname or parsed.username
-                    or parsed.password or parsed.path or parsed.query or parsed.fragment
-                    or origin != f"https://{parsed.netloc}"):
+            if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None
+                    or parsed.path or parsed.query or parsed.fragment
+                    or origin != f"{parsed.scheme}://{parsed.netloc}"):
                 raise ValueError("im_origin_invalid")
         helper = urlsplit(self.helper_url)
         if (self.origin == self.host_origin or self.helper_url != self.origin + helper.path
@@ -604,7 +603,7 @@ class ProductionSettings:
 
     def __post_init__(self) -> None:
         if self.zulip is not None and (
-            self.source_tenant_id != "default" or not self.session_cookie_secure
+            self.source_tenant_id != "default"
             or self.zulip.host_origin not in self.csrf_allowed_origins
         ):
             raise ValueError("im_host_configuration_invalid")

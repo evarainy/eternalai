@@ -650,8 +650,6 @@ def build_local_browser_vertical(
     elif isinstance(source, RegisteredLocalSite) and (
             source.manifest.source_kind != "registered_site"
             or source.manifest.capability.target_system != deps.binding.target_system
-            or deps.deployment.offline_manifest is None
-            or deps.deployment.assets_root is None
             or source.registration_digest()
             != source.manifest.site.source.fixture_digest):
         raise ValueError("browser_local_source_invalid")

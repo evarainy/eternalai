@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import re
 import subprocess
 import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
@@ -463,6 +464,10 @@ def need(value: object, code: str) -> None:
         raise Stop(code)
 
 
+_HTTP_PORTS = {"http": 80, "https": 443}
+_HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
 @dataclass(frozen=True)
 class Binding:
     pid: int
@@ -484,8 +489,12 @@ class Binding:
         try:
             ipaddress.ip_address(binding.host)
         except ValueError:
-            raise Stop("CONFIG_FAILED") from None
-        need(binding.scheme in ("http", "https"), "CONFIG_FAILED")
+            host = binding.host
+            if not (host.isascii() and len(host) <= 253
+                    and all(_HOST_LABEL.fullmatch(label) for label in host.split("."))):
+                raise Stop("CONFIG_FAILED") from None
+            binding = replace(binding, host=host.lower())
+        need(binding.scheme in _HTTP_PORTS, "CONFIG_FAILED")
         need(
             binding.source_port is None
             or type(binding.source_port) is int
@@ -493,6 +502,11 @@ class Binding:
             "CONFIG_FAILED",
         )
         return binding
+
+    def source_port_for_scheme(self, scheme: str) -> int | None:
+        if self.source_port == _HTTP_PORTS[self.scheme]:
+            return _HTTP_PORTS[scheme]
+        return self.source_port
 
 
 def origin(value: str) -> Origin:
@@ -679,11 +693,13 @@ class Flow:
             address = origin(value)
         except Stop:
             return False
+        scheme, host, port = address
+        if scheme not in _HTTP_PORTS or host != self.binding.host:
+            return False
+        expected_port = self.binding.source_port_for_scheme(scheme)
         return (
-            address[0] == self.binding.scheme
-            and address[1] == self.binding.host
-            and 0 < address[2] <= 65535
-            and (self.binding.source_port is None or address[2] == self.binding.source_port)
+            0 < port <= 65535
+            and (expected_port is None or port == expected_port)
             and (not locked or address in self.allowed)
         )
 
@@ -898,12 +914,24 @@ class Flow:
             try:
                 if frame["url"] != "about:blank":
                     address = origin(frame["url"])
-                    need(address[0] == self.binding.scheme, "SOURCE_URL_SCHEME")
-                    need(address[1] == self.binding.host, "SOURCE_URL_HOST")
-                    need(0 < address[2] <= 65535, "SOURCE_URL_PORT")
-                    if self.binding.source_port is not None:
-                        need(address[2] == self.binding.source_port, "SOURCE_URL_PORT")
+                    scheme, host, port = address
+                    need(scheme in _HTTP_PORTS, "SOURCE_URL_SCHEME")
+                    need(host == self.binding.host, "SOURCE_URL_HOST")
+                    expected_port = self.binding.source_port_for_scheme(scheme)
+                    need(
+                        0 < port <= 65535 and (expected_port is None or port == expected_port),
+                        "SOURCE_URL_PORT",
+                    )
                     result.add(address)
+                    if not locked:
+                        # Seed the peer origin so later redirects and child frames pass the lock.
+                        peer_scheme = "https" if scheme == "http" else "http"
+                        peer_port = self.binding.source_port_for_scheme(peer_scheme)
+                        if peer_port is None:
+                            peer_port = (
+                                _HTTP_PORTS[peer_scheme] if port == _HTTP_PORTS[scheme] else port
+                            )
+                        result.add((peer_scheme, host, peer_port))
             except Stop as error:
                 self.summary["frame_failure"] = {
                     "target_role": target_role,

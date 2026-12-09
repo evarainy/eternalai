@@ -558,7 +558,7 @@ class ZulipCommunicationAdapter:
                 if location is None or hop == self._client.max_redirects:
                     raise _client_protocol_error()
                 target = url.join(location)
-                if target.scheme != "https" or target.userinfo:
+                if target.scheme not in {"http", "https"} or target.userinfo:
                     raise _client_protocol_error()
                 target_path = _client_path(target.raw_path.split(b"?", 1)[0].decode("ascii"))
                 if target_path.startswith(("/static/", "/accounts/", "/login")):

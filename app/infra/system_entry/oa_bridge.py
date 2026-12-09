@@ -161,12 +161,16 @@ def create_oa_bridge(
                     if name not in OA_COOKIE_NAMES:
                         continue
                     # Drop upstream Domain, normalize Path; preserve renew/delete and JS access.
+                    cookie_secure = secure or bool(cookie["secure"])
+                    samesite = cookie["samesite"] or "lax"
+                    if not cookie_secure and samesite.strip().lower() == "none":
+                        samesite = "lax"
                     response.set_cookie(
                         name, cookie.value, path="/",
                         max_age=int(cookie["max-age"]) if cookie["max-age"] else None,
                         expires=cookie["expires"] or None,
-                        secure=secure or bool(cookie["secure"]), httponly=bool(cookie["httponly"]),
-                        samesite=cookie["samesite"] or "lax",
+                        secure=cookie_secure, httponly=bool(cookie["httponly"]),
+                        samesite=samesite,
                     )
             if result.status_code >= 400:
                 _log.warning("oa_bridge stage=proxy status=%s", result.status_code)

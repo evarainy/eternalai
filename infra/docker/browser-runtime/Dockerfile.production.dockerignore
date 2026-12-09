@@ -536,3 +536,18 @@ app/user_skills/*
 app/infra/user_skills/*
 !app/infra/user_skills/__init__.py
 !app/infra/user_skills/closing.py
+
+# Ordinary chat multi-source reads and OA orgdir live transport (P3-CHAT-DATA-001): exact source files only.
+!app/chat_sources.py
+!app/conversation_paging.py
+!app/infra/adapters/chat_communication.py
+!app/infra/adapters/chat_mcp.py
+!app/infra/adapters/chat_platform.py
+!app/infra/adapters/chat_reads.py
+!app/infra/chat_continuation.py
+!app/infra/chat_progress.py
+!app/infra/orchestration/agentscope_runtime/menjin_goals.py
+!app/infra/orchestration/agentscope_runtime/read_goals.py
+!app/infra/orchestration/agentscope_runtime/source_results.py
+!app/infra/organization_directory/oa_source.py
+!app/work_dispatch/desk_summary.py

@@ -201,11 +201,15 @@ class LocalOfflineManifest(Contract):
             raise ValueError("browser_local_asset_manifest_digest_invalid")
         return self
 
-    def require_registered_site_lock(self) -> LocalOfflineRuntime:
+    def require_registered_site_lock(
+        self, *, require_certificate: bool = True,
+    ) -> LocalOfflineRuntime:
         runtime = self.runtime
+        required_roles = {"node", "chromium", "playwright", "helper", "font"}
+        if require_certificate:
+            required_roles.add("certificate")
         if (runtime is None
-                or {"node", "chromium", "playwright", "helper", "font", "certificate"}
-                - {asset.role for asset in self.assets}
+                or required_roles - {asset.role for asset in self.assets}
                 or not runtime.matches_host()):
             raise ValueError("browser_local_offline_lock_incomplete")
         return runtime
