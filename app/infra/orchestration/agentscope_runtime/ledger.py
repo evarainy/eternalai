@@ -284,6 +284,7 @@ class TurnLedger:
     read_call_order: dict[str, str] = field(default_factory=dict)
     read_branch_count: int = 0
     read_locks: dict[str, asyncio.Semaphore] = field(default_factory=dict)
+    call_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
     compound_read: bool = False
     parallel_reads: bool = False
 

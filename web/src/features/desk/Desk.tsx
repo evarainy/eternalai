@@ -1,16 +1,11 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, DragEvent, ReactNode } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import { Modal } from 'antd';
 import { Link } from 'react-router-dom';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
-import {
-  deskZhzxQueryKeyPrefix,
-  subscribeZhzxBindingChanged,
-} from '../../shared/systems/passwordAccounts';
+import { subscribeZhzxBindingChanged } from '../../shared/systems/passwordAccounts';
 import { Icon } from '../../shared/ui/Icon';
-import { useAuthStore } from '../../stores/authStore';
 import {
   useDeskWorkSummary,
   useDeskZhywSummary,
@@ -733,7 +728,6 @@ export const Desk = memo(function Desk({
   const place = useHomeLayoutStore((state) => state.place);
   const resize = useHomeLayoutStore((state) => state.resize);
   const remove = useHomeLayoutStore((state) => state.remove);
-  const queryClient = useQueryClient();
   const [dragging, setDragging] = useState<CardId | null>(null);
   const [drop, setDrop] = useState<{ column: number; index: number } | null>(null);
   const [libraryState, setLibraryState] = useState<{ open: boolean; column: number }>({ open: false, column: 0 });
@@ -742,13 +736,8 @@ export const Desk = memo(function Desk({
   const placed = useMemo(() => new Set(columns.flat().map((slot) => slot.id)), [columns]);
 
   useEffect(() => subscribeZhzxBindingChanged(() => {
-    const gen = useAuthStore.getState().generation;
-    const prefix = deskZhzxQueryKeyPrefix(gen);
     setZhzxDrilldown(null);
-    void queryClient.cancelQueries({ queryKey: prefix }).then(() =>
-      queryClient.resetQueries({ queryKey: prefix }),
-    );
-  }), [queryClient]);
+  }), []);
 
   // 退出自定义时把拖放和卡片库的临时状态清掉。
   useEffect(() => {

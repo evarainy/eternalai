@@ -14,6 +14,7 @@ import copy
 import json
 import logging
 from collections.abc import Callable, Collection
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -450,9 +451,7 @@ class ToolExecutor:
         request = chat_read_request.get()
         if request is not None and not await request.active():
             return self._reject(call_id, "chat_session_invalid", _SESSION_INVALID_TEXT)
-        capacity = 4 if source in _CONCURRENT_READ_SOURCES else 1
-        async with ledger.read_locks.setdefault(source, asyncio.Semaphore(capacity)):
-            return await self._run_read(_agent_state, call_id, snapshot, arguments, source=source)
+        return await self._run_read(_agent_state, call_id, snapshot, arguments, source=source)
 
     async def _run_read(
         self, state: AgentState, call_id: str, snapshot: CallSnapshot,
@@ -467,42 +466,51 @@ class ToolExecutor:
             snapshot.capability_fingerprints[self._name],
             sha256(canonical_json(arguments).encode("utf-8")).hexdigest(),
         )
-        if any(
-            item.execution.status == "completed"
-            and item.capability_id == self._binding.capability_id
-            and _CallKey(item.exposed_fingerprint, item.args_digest) == call
-            for item in ledger.executions
-        ):
-            # Strictly the same arguments already completed in this turn:
-            # a stop signal for the model; no task, no budget, no failure.
-            self._log("duplicate", "duplicate_success_call", 0.0)
-            return _chunk(_DUPLICATE_TEXT, error_code="duplicate_success_call")
-        if not reserve_tool_execution(
-            state, self._limits,
-            compound_read=(
-                ledger.compound_read and ledger.batch_read_source(self._name) is not None
-            ),
-        ):
-            return self._reject(call_id, "tool_execution_budget_exceeded", _HALTED_TEXT)
-        if not self._session_matches():
-            return self._reject(call_id, "internal_error", _SESSION_INVALID_TEXT)
-        if source is not None and request is not None:
-            branch_id = ledger.branch_id(call_id)
-            await request.emit("reading", branch_id=branch_id, source=source, status="running")
-            # Read branches own their query tasks. The turn task stays available
-            # for an ordinary confirmation proposal after the reads.
-            chunk = await self._own(state, call_id, snapshot, arguments, call)
-            item = next(
-                (item for item in reversed(ledger.executions) if item.call_id == call_id), None
-            )
-            status = item.execution.status if item is not None else "failed"
-            await request.emit("settled", branch_id=branch_id, source=source, status=status)
-            return chunk
-        # Claimed synchronously, with no await since the check.
-        if not ledger.turn_task_claimed:
-            ledger.turn_task_claimed = True
-            return await self._attach(state, call_id, snapshot, arguments, call)
-        return await self._own(state, call_id, snapshot, arguments, call)
+        call_lock = ledger.call_locks.setdefault(
+            (call.fingerprint, call.args_digest), asyncio.Lock(),
+        )
+        capacity = 4 if source in _CONCURRENT_READ_SOURCES else 1
+        source_slot = (
+            ledger.read_locks.setdefault(source, asyncio.Semaphore(capacity))
+            if source is not None else nullcontext()
+        )
+        async with call_lock, source_slot:
+            if any(
+                item.execution.status == "completed"
+                and item.capability_id == self._binding.capability_id
+                and _CallKey(item.exposed_fingerprint, item.args_digest) == call
+                for item in ledger.executions
+            ):
+                # Strictly the same arguments already completed in this turn:
+                # a stop signal for the model; no task, no budget, no failure.
+                self._log("duplicate", "duplicate_success_call", 0.0)
+                return _chunk(_DUPLICATE_TEXT, error_code="duplicate_success_call")
+            if not reserve_tool_execution(
+                state, self._limits,
+                compound_read=(
+                    ledger.compound_read and ledger.batch_read_source(self._name) is not None
+                ),
+            ):
+                return self._reject(call_id, "tool_execution_budget_exceeded", _HALTED_TEXT)
+            if not self._session_matches():
+                return self._reject(call_id, "internal_error", _SESSION_INVALID_TEXT)
+            if source is not None and request is not None:
+                branch_id = ledger.branch_id(call_id)
+                await request.emit("reading", branch_id=branch_id, source=source, status="running")
+                # Read branches own their query tasks. The turn task stays available
+                # for an ordinary confirmation proposal after the reads.
+                chunk = await self._own(state, call_id, snapshot, arguments, call)
+                item = next(
+                    (item for item in reversed(ledger.executions) if item.call_id == call_id), None
+                )
+                status = item.execution.status if item is not None else "failed"
+                await request.emit("settled", branch_id=branch_id, source=source, status=status)
+                return chunk
+            # Claimed synchronously, with no await since the check.
+            if not ledger.turn_task_claimed:
+                ledger.turn_task_claimed = True
+                return await self._attach(state, call_id, snapshot, arguments, call)
+            return await self._own(state, call_id, snapshot, arguments, call)
 
     def _card_arguments(self, supplied: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
         definition = LOCAL_READS.get(self._binding.capability_id)
@@ -1029,10 +1037,16 @@ class ToolExecutor:
             capability_id == "desk.list_memos" and current_request is not None
             and current_request.selected_memo is not None
         ):
+            source_data = (model_data or {}).get("data")
             model_data = {
                 key: value for key, value in (model_data or {}).items()
                 if key in {"coverage", "observed_at", "read_at", "stale", "total", "total_count"}
             }
+            if (
+                capability_id == "menjin.search_access" and isinstance(source_data, dict)
+                and source_data.get("partial") is True
+            ):
+                model_data["partial"] = True
             model_message = (
                 "来源已返回仅供本人临时浏览的结果，详情见来源分支。"
                 if execution.status == "completed" else "临时来源查询未完成，详情见来源分支。"

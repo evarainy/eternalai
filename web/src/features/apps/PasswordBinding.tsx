@@ -68,16 +68,10 @@ function PasswordForm({ generation, name, target }: { generation: number; name: 
     let text: string;
     if (target === 'u8') {
       text = `${verb}没有成功：${systemEntryErrorMessage(error)}`;
-    } else if (target === 'zhzx' && error instanceof ApiError) {
-      if (error.status >= 400 && error.status < 500) {
-        text = `${verb}没有成功：${name}没有通过这次验证，请核对账号和密码。`;
-      } else if (error.status === 504) {
-        text = `${verb}没有成功：${name}响应超时，请稍后重试。`;
-      } else if (error.status === 502) {
-        text = `${verb}没有成功：${name}服务暂时不可用，请稍后重试。`;
-      } else {
-        text = `${verb}没有成功：凭证服务暂时不可用，请稍后再试。`;
-      }
+    } else if (target === 'zhzx' && error instanceof ApiError && error.status === 504) {
+      text = `${verb}没有成功：${name}响应超时，请稍后重试。`;
+    } else if (target === 'zhzx' && error instanceof ApiError && error.status === 502) {
+      text = `${verb}没有成功：${name}服务暂时不可用，请稍后重试。`;
     } else if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
       text = `${verb}没有成功：${name}没有通过这次验证，请核对账号和密码。`;
     } else {

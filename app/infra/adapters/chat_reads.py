@@ -18,6 +18,7 @@ from app.chat_sources import (
     gate_name_key,
 )
 from app.infra.adapters.menjin.desk_menjin import parse_access_timestamp
+from app.infra.llm.agentscope_chat import turn_seconds_remaining
 from app.ports.adapter import AdapterResult
 from app.ports.auth import Principal
 from app.ports.desk import (
@@ -716,9 +717,21 @@ class DeskChatReadAdapter:
                         page=page, page_size=page_size,
                     )
 
-            results = await asyncio.gather(
-                *(read_person(name) for name in names), return_exceptions=True,
-            )
+            remaining = turn_seconds_remaining()
+            # Leave time to project and settle results before the source deadline.
+            budget = max(0.0, remaining - 5.0) if remaining is not None else None
+            tasks = [asyncio.create_task(read_person(name)) for name in names]
+            try:
+                _, pending = await asyncio.wait(tasks, timeout=budget)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                settled = await asyncio.gather(*tasks, return_exceptions=True)
+            results = [
+                TimeoutError() if task in pending and task.cancelled() else result
+                for task, result in zip(tasks, settled, strict=True)
+            ]
             return self._menjin_batch(names, results, gate_name, scope, page, page_size)
         requested_name = names[0] if names else arguments.get("name", "").strip()
         if not requested_name:
@@ -749,7 +762,7 @@ class DeskChatReadAdapter:
                 status, view = self._menjin_access_view(
                     access, name, gate_name, page, "人员进出记录", scope,
                 )
-                coverage = view.coverage if view is not None else None
+                coverage = view.coverage
             elif isinstance(access, Exception):
                 status = "timeout" if isinstance(access, TimeoutError) else "upstream_error"
                 view, coverage = None, None
@@ -788,7 +801,8 @@ class DeskChatReadAdapter:
         batch_scope = {**scope, "query_names": names, "batch": True}
         return ("ok" if successes else statuses[0]), SourceReadView(
             summary=f"门禁批量查询成功 {successes}/{len(names)} 人，返回 {len(items)} 条记录",
-            data={"batch": True, "query_names": names, "items": items,
+            data={"batch": True, "partial": 0 < successes < len(names),
+                  "query_names": names, "items": items,
                   "person_summaries": summaries},
             scope=batch_scope, observed_at=max(observed, default=None),
             coverage=_coverage(
@@ -801,11 +815,14 @@ class DeskChatReadAdapter:
     def _menjin_access_view(
         access: MenjinAccessSearchResult, requested_name: str, gate_name: str | None,
         page: int, title: str, scope: dict[str, Any],
-    ) -> tuple[str, SourceReadView | None]:
+    ) -> tuple[str, SourceReadView]:
         if access.status != "ok":
-            return access.status, None
+            _, _, summary = _SOURCE_ERRORS.get(access.status, _SOURCE_ERRORS["upstream_error"])
+            return access.status, SourceReadView(summary=summary, scope=scope)
         if access.page != page:
-            return "protocol_error", SourceReadView(summary="来源返回的进出记录页码不一致。")
+            return "protocol_error", SourceReadView(
+                summary="来源返回的进出记录页码不一致。", scope=scope,
+            )
         if any(
             item.name.strip().casefold() != requested_name.casefold()
             or gate_name is not None and not any(
@@ -815,7 +832,7 @@ class DeskChatReadAdapter:
             for item in access.items
         ):
             return "protocol_error", SourceReadView(
-                summary="来源记录的人员名称或进出门岗与所问范围不符。",
+                summary="来源记录的人员名称或进出门岗与所问范围不符。", scope=scope,
             )
         items = [
             item.model_dump(

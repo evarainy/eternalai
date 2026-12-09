@@ -243,6 +243,17 @@ function ZhzxPortalLink({ url }: { url: string | null | undefined }) {
   );
 }
 
+function resolveZhzxDateState(
+  selectedDate: string | undefined,
+  data: { date: string; is_today: boolean } | undefined,
+) {
+  const localToday = shanghaiTodayIso();
+  const todayIso = data?.is_today && data.date >= localToday ? data.date : localToday;
+  const activeDate = selectedDate ?? data?.date ?? todayIso;
+  const isToday = selectedDate === undefined || (data !== undefined ? data.is_today : activeDate === todayIso);
+  return { todayIso, activeDate, isToday };
+}
+
 /** 卡片 1：监管态势（在册/实际在押双主数 + 较前日增减 + 在押占比 + 指挥长/值班长/警力 + 主班领导 + 门禁联动）。 */
 export function ZhzxSituationCard({ onAsk, onZhzxDrilldown, size }: CardProps) {
   const unconfirmed = useIdentityUnconfirmed();
@@ -250,9 +261,7 @@ export function ZhzxSituationCard({ onAsk, onZhzxDrilldown, size }: CardProps) {
   const query = useDeskZhzxSituation(selectedDate);
   const data = query.data;
 
-  const todayIso = data?.is_today ? data.date : shanghaiTodayIso();
-  const activeDate = selectedDate ?? data?.date ?? todayIso;
-  const isToday = selectedDate === undefined || (data !== undefined ? data.is_today : activeDate === todayIso);
+  const { todayIso, activeDate, isToday } = resolveZhzxDateState(selectedDate, data);
 
   const sub = !unconfirmed && data?.status === 'ok'
     ? (data.is_today
@@ -559,9 +568,7 @@ export function ZhzxCustodyCard({ onAsk, onZhzxDrilldown, size }: CardProps) {
   const query = useDeskZhzxSituation(selectedDate);
   const data = query.data;
 
-  const todayIso = data?.is_today ? data.date : shanghaiTodayIso();
-  const activeDate = selectedDate ?? data?.date ?? todayIso;
-  const isToday = selectedDate === undefined || (data !== undefined ? data.is_today : activeDate === todayIso);
+  const { todayIso, activeDate, isToday } = resolveZhzxDateState(selectedDate, data);
 
   const sub = !unconfirmed && data?.status === 'ok'
     ? `${data.is_today ? '今日' : `历史 · ${shortDate(data.date)}`} · ${data.units.length} 单位`

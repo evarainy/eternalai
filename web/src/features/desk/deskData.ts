@@ -14,12 +14,13 @@ import {
   getDeskZhzxSituation,
   listDeskMemos,
 } from '../../api/desk';
-import type { MenjinPeriod } from '../../api/desk';
+import type { MenjinPeriod, ZhzxSituationResult } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { useAuthStore } from '../../stores/authStore';
 import {
   isDeskSummaryOlderThan,
   nextDeskWorkSummaryBoundaryMs,
+  nextShanghaiMidnightMs,
   parseAssignedWorkSummary,
   parseCompletedWorkSummary,
   parseSentWorkSummary,
@@ -270,12 +271,53 @@ export function useDeskMenjinInPrison(gateId?: string, enabled = true) {
   );
 }
 
-/** 指挥中心监管态势与押犯汇总（按日期区分缓存，按登录代次隔离）。 */
+function zhzxTodayRolloverRemainingMs(
+  data: ZhzxSituationResult | undefined,
+  dataUpdatedAt: number,
+): number | null {
+  if (data === undefined || dataUpdatedAt <= 0 || data.status !== 'ok' || !data.is_today) {
+    return null;
+  }
+  const boundaryMs = nextShanghaiMidnightMs(data.date);
+  if (!Number.isFinite(boundaryMs)) return null;
+  const syncedAtMs = data.synced_at === null ? Number.NaN : parseShanghaiTimestampMs(data.synced_at);
+  if (Number.isFinite(syncedAtMs)) {
+    const serverDelayMs = boundaryMs - syncedAtMs + BOUNDARY_GRACE_MS;
+    if (serverDelayMs <= 0) return null;
+    return serverDelayMs - (Date.now() - dataUpdatedAt);
+  }
+  return boundaryMs - Date.now() + BOUNDARY_GRACE_MS;
+}
+
+/** 指挥中心监管态势与押犯汇总（今日查询支持上海零点自动跨日刷新与切回聚焦刷新；历史日期不重复刷）。 */
 export function useDeskZhzxSituation(date?: string, enabled = true) {
+  const isTodayQuery = !date;
   return useDeskQuery(
     ['zhzx', 'situation', date ?? ''] as const,
     ({ signal }) => getDeskZhzxSituation(date || undefined, signal),
-    { enabled, retry: false, refetchOnWindowFocus: false },
+    {
+      enabled,
+      retry: false,
+      refetchInterval: isTodayQuery
+        ? (query) => {
+            if (query.state.status === 'error') return false;
+            const remaining = zhzxTodayRolloverRemainingMs(
+              query.state.data,
+              query.state.dataUpdatedAt,
+            );
+            return remaining !== null && remaining > 0 ? remaining : false;
+          }
+        : undefined,
+      refetchOnWindowFocus: isTodayQuery
+        ? (query) => {
+            const remaining = zhzxTodayRolloverRemainingMs(
+              query.state.data,
+              query.state.dataUpdatedAt,
+            );
+            return remaining !== null && remaining <= 0 ? 'always' : true;
+          }
+        : false,
+    },
   );
 }
 

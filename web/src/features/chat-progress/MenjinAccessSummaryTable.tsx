@@ -47,7 +47,6 @@ interface PersonSummary {
   readonly name: string;
   readonly status: string;
   readonly returnedCount: number;
-  readonly total: number | null;
   readonly hasMore: boolean;
   readonly errorCode: string | null;
 }
@@ -106,12 +105,16 @@ function errorLabel(status: string, errorCode: string | null): string {
   return errorCode || status;
 }
 
+function neutralizeFormulaPrefix(value: string): string {
+  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+}
+
 function sanitizeTsvCell(value: string): string {
-  return value.replace(/[\t\r\n]+/g, ' ');
+  return neutralizeFormulaPrefix(value).replace(/[\t\r\n]+/g, ' ');
 }
 
 function sanitizeCsvCell(value: string): string {
-  const neutralized = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  const neutralized = neutralizeFormulaPrefix(value);
   if (/[",\r\n]/.test(neutralized)) {
     return `"${neutralized.replace(/"/g, '""')}"`;
   }
@@ -151,10 +154,6 @@ function extractSummaryData(branches: readonly SourceBranchView[]): {
       name: entry.name,
       status: mergedOk ? 'ok' : entry.status,
       returnedCount: existing.returnedCount + entry.returnedCount,
-      total:
-        existing.total !== null && entry.total !== null
-          ? existing.total + entry.total
-          : (entry.total ?? existing.total),
       hasMore: existing.hasMore || entry.hasMore,
       errorCode: mergedOk ? null : (entry.errorCode ?? existing.errorCode),
     });
@@ -174,15 +173,10 @@ function extractSummaryData(branches: readonly SourceBranchView[]): {
           typeof rawSummary.returned_count === 'number' && Number.isFinite(rawSummary.returned_count)
             ? rawSummary.returned_count
             : 0;
-        const total =
-          typeof rawSummary.total === 'number' && Number.isFinite(rawSummary.total)
-            ? rawSummary.total
-            : null;
         upsertPerson({
           name,
           status,
           returnedCount,
-          total,
           hasMore: rawSummary.has_more === true,
           errorCode: cleanText(rawSummary.error_code),
         });
@@ -215,7 +209,6 @@ function extractSummaryData(branches: readonly SourceBranchView[]): {
           name: personName,
           status: branchOk ? 'ok' : branch.status,
           returnedCount: branchOk ? matchedCount : 0,
-          total: branchOk && effectiveNames.length === 1 ? (branch.coverage?.total ?? matchedCount) : null,
           hasMore: branchOk && branch.coverage?.hasMore === true,
           errorCode: branchOk ? null : branch.errorCode,
         });
@@ -349,7 +342,7 @@ export function MenjinAccessSummaryTable({
     >
       <header className={styles.head}>
         <span className={styles.sourceTag}>智能门禁</span>
-        <h4 className={styles.title}>跨人进出汇总表</h4>
+        <h4 className={styles.title}>{people.length > 1 ? '跨人进出汇总表' : '人员进出汇总表'}</h4>
         <span className={styles.tempBadge}>仅当前展示（不落历史/重登副本）</span>
       </header>
 

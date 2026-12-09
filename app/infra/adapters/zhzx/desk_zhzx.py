@@ -135,18 +135,22 @@ def _district_rows(rows: list[_Json]) -> list[_Json]:
     return _unit_rows(districts) + [row for row in districts if not _text(row.get("unit"))]
 
 
-def _daily_totals(day: str, rows: list[_Json]) -> ZhzxCustodyDayItem:
+def _daily_totals(
+    day: str, rows: list[_Json], *, unit_filtered: bool = False,
+) -> ZhzxCustodyDayItem:
     prisons = _prison_rows(rows)
+    units = _unit_rows(rows)
     # For a day with visible prison summaries, count those summaries once.
-    totals = prisons or _district_rows(rows)
+    totals = units if unit_filtered else prisons or _district_rows(rows)
+    leader_rows = units if unit_filtered else prisons
     return ZhzxCustodyDayItem(
         date=day,
         registered=_sum_counts(totals, "在册"),
         in_custody=_sum_counts(totals, "实际在押"),
         duty_leader=next(
-            (leader for row in prisons if (leader := _text(row.get("duty_leader")))), None,
+            (leader for row in leader_rows if (leader := _text(row.get("duty_leader")))), None,
         ),
-        unit_count=len(_unit_rows(rows)),
+        unit_count=len(units),
     )
 
 
@@ -262,21 +266,32 @@ class DeskZhzxReader:
         key = _binding_key(binding)
         owner = (binding.tenant_id, binding.ai_user_id)
         async with self._locks.setdefault(owner, asyncio.Lock()):
-            self._tokens[owner] = (key, token)
+            await self._replace_token(owner, key, token)
+
+    async def _replace_token(self, owner: _Owner, key: _BindingKey, token: ZhzxToken) -> None:
+        previous = self._tokens.get(owner)
+        if previous is not None:
+            old_token = previous[1]
+            if (
+                old_token.expires_at > datetime.now(UTC)
+                and old_token.value.get_secret_value() != token.value.get_secret_value()
+            ):
+                await self.revoke_token(old_token)
+        self._tokens[owner] = (key, token)
 
     async def clear_bound_session(self, principal: Principal) -> None:
         owner = (principal.org_ctx.tenant_id, principal.ai_user_id)
         async with self._locks.setdefault(owner, asyncio.Lock()):
-            cached = self._tokens.pop(owner, None)
-        if cached is not None:
-            await self.revoke_token(cached[1])
+            previous = self._tokens.pop(owner, None)
+            if previous is not None and previous[1].expires_at > datetime.now(UTC):
+                await self.revoke_token(previous[1])
 
     async def revoke_token(self, token: ZhzxToken) -> None:
         try:
             await self._request("logout", method="POST", token=token)
-        except _ReadError:
+        except _ReadError as error:
             # The local binding/cache changes independently of upstream availability.
-            pass
+            _LOG.warning("op=logout status=%s http_status=%s", error.status, error.http_status)
 
     async def _scope(self, principal: Principal) -> _BindingKey:
         try:
@@ -326,7 +341,7 @@ class DeskZhzxReader:
             except _ReadError:
                 await self.revoke_token(token)
                 raise
-            self._tokens[owner] = (key, token)
+            await self._replace_token(owner, key, token)
             return token
 
     async def _request(
@@ -413,8 +428,7 @@ class DeskZhzxReader:
         )
 
     async def _daily_rows(
-        self, principal: Principal, key: _BindingKey, params: _Params, *,
-        max_pages: int | None = None,
+        self, principal: Principal, key: _BindingKey, params: _Params,
     ) -> list[_Json]:
         result: list[_Json] = []
         page = 1
@@ -426,7 +440,7 @@ class DeskZhzxReader:
             result.extend(current.items)
             if not current.has_more:
                 return result
-            if not current.items or (max_pages is not None and page >= max_pages):
+            if not current.items:
                 raise _ReadError("protocol_error")
             page_size = current.page_size
             page += 1
@@ -469,7 +483,6 @@ class DeskZhzxReader:
             daily, roster = await asyncio.gather(
                 self._daily_rows(
                     principal, key, {"date_from": previous.isoformat(), "date_to": day},
-                    max_pages=3,
                 ),
                 self._roster(principal, key, year=target.year, month=target.month, day=day),
                 return_exceptions=True,
@@ -537,7 +550,15 @@ class DeskZhzxReader:
         }
         try:
             key = await self._scope(principal)
-            grouped = _group_days(await self._daily_rows(principal, key, params))
+            rows = await self._daily_rows(principal, key, params)
+            if unit is not None:
+                rows = [
+                    row for row in rows
+                    if row.get("row_level") != "prison"
+                    and (row_unit := _text(row.get("unit"))) is not None
+                    and row_unit.strip() == unit.strip()
+                ]
+            grouped = _group_days(rows)
             await self._check_scope(principal, key)
             dates = [
                 (date_from + timedelta(days=offset)).isoformat()
@@ -545,7 +566,10 @@ class DeskZhzxReader:
             ]
             return ZhzxCustodyTrendResult(
                 status="ok", date_from=start, date_to=end, unit=unit,
-                days=[_daily_totals(day, grouped.get(day, [])) for day in dates],
+                days=[
+                    _daily_totals(day, grouped.get(day, []), unit_filtered=unit is not None)
+                    for day in dates
+                ],
                 synced_at=datetime.now(UTC).isoformat(),
                 message=_partial_count_message(grouped.values()),
             )

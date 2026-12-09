@@ -1508,6 +1508,13 @@ function renderBranchData(
   }
   if (Array.isArray(data.items)) {
     const items = data.items.filter(isRecord);
+    const dailyTotals = Array.isArray(data.daily_totals)
+      ? data.daily_totals.filter(isRecord)
+      : [];
+    const dailyNotice =
+      (typeof data.message === 'string' && data.message.trim()) ||
+      (typeof data.notice === 'string' && data.notice.trim()) ||
+      null;
     const services = items.length === 0 && Array.isArray(data.services)
       ? data.services.filter(isRecord)
       : [];
@@ -1526,6 +1533,36 @@ function renderBranchData(
               </div>
             ))}
           </dl>
+        ) : null}
+        {dailyTotals.length > 0 ? (
+          <>
+            <span className={styles.subMeta}>按日汇总</span>
+            <div className={styles.tableWrap}>
+              <table className={`${styles.table} wb-num`}>
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th>在册</th>
+                    <th>实际在押</th>
+                    <th>单位数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dailyTotals.map((day, idx) => (
+                    <tr key={typeof day.date === 'string' ? day.date : idx}>
+                      <td>{typeof day.date === 'string' && day.date.trim() ? day.date : '—'}</td>
+                      <td>{typeof day.registered === 'number' ? fmtNumber(day.registered) : '—'}</td>
+                      <td>{typeof day.in_custody === 'number' ? fmtNumber(day.in_custody) : '—'}</td>
+                      <td>{typeof day.unit_count === 'number' ? fmtNumber(day.unit_count) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : null}
+        {dailyNotice !== null && (dailyTotals.length > 0 || branch.source === 'zhzx') ? (
+          <p className={styles.errorHint}>{dailyNotice}</p>
         ) : null}
         {services.length > 0 ? renderItemList(services) : renderItemList(items)}
       </div>
@@ -1800,12 +1837,7 @@ export function MultiSourceResultCard({
   const menjinAccessBranches = readOnly
     ? []
     : result.branches.filter((branch) => branch.capabilityId === 'menjin.search_access');
-  const showMenjinSummary =
-    !readOnly &&
-    (menjinAccessBranches.length >= 2 ||
-      menjinAccessBranches.some(
-        (branch) => branch.data?.batch === true || Array.isArray(branch.data?.person_summaries),
-      ));
+  const showMenjinSummary = !readOnly && menjinAccessBranches.length > 0;
   const nonMenjinBranches = showMenjinSummary
     ? result.branches.filter((branch) => branch.capabilityId !== 'menjin.search_access')
     : result.branches;

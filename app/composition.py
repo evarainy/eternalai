@@ -1593,8 +1593,8 @@ def build_production_components(
             if source == "u8" and u8_session_store is not None:
                 scope = await u8_session_store.current_scope(tenant, user)
                 return f"{scope.binding_id}:{scope.binding_revision}" if scope is not None else None
-            if source == "oa":
-                binding = await credential_store.snapshot(user, "oa", tenant_id=tenant)
+            if source == "oa" or source == "zhzx":
+                binding = await credential_store.snapshot(user, source, tenant_id=tenant)
                 return (
                     f"{binding.binding_id}:{binding.binding_revision}"
                     if not binding.absent
