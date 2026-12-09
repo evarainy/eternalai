@@ -9,14 +9,6 @@ export {
 } from '../generated/mcp/mcp';
 
 export function safeMcpLink(value: string | null | undefined): string | undefined {
-  return checkedMcpLink(value);
-}
-
-export function safeMcpAuthorizationLink(value: string | null | undefined): string | undefined {
-  return checkedMcpLink(value);
-}
-
-function checkedMcpLink(value: string | null | undefined): string | undefined {
   if (!value || [...value].some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)) return undefined;
   try {
     const url = new URL(value);
@@ -25,3 +17,5 @@ function checkedMcpLink(value: string | null | undefined): string | undefined {
     return url.href;
   } catch { return undefined; }
 }
+
+export const safeMcpAuthorizationLink = safeMcpLink;

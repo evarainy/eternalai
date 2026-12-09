@@ -3,6 +3,7 @@ import type { FormEvent, KeyboardEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ApiError } from '../api/mutator';
+import { clearLogoutNotice, useLogoutNotice } from '../app/logout';
 import { peekReauthPath, reauthLoginNotice } from '../app/reauthRestore';
 import { withAuthCookieLock } from '../app/sessionKeepalive';
 import { notifyIdentityRecheck, notifyIdentitySwitch, seedConfirmedIdentity } from '../app/identity';
@@ -69,6 +70,7 @@ export default function LoginPage() {
   const [errorMessage, setErrorMessage] = useState<string>();
   const [capsLock, setCapsLock] = useState(false);
   const [sessionNotice] = useState(reauthLoginNotice);
+  const logoutNotice = useLogoutNotice();
   const markAuthenticated = useAuthStore((state) => state.markAuthenticated);
   const queryClient = useQueryClient();
   const location = useLocation();
@@ -112,6 +114,7 @@ export default function LoginPage() {
         // Seed the confirmed account before recheck can mistake it for a switch.
         seedConfirmedIdentity(queryClient, identity);
         beginIMLogin();
+        clearLogoutNotice();
         notifyIdentityRecheck();
         navigate(returnPath, { replace: true });
       });
@@ -148,7 +151,21 @@ export default function LoginPage() {
         <form autoComplete="off" className={styles.card} noValidate onSubmit={handleSubmit}>
           <h1 className={styles.title}>登录</h1>
 
-          {sessionNotice !== null && !errorMessage ? (
+          {logoutNotice !== null && !errorMessage ? (
+            <div className={styles.notice} data-tone="warn" role="alert">
+              <Icon name="alert" size={16} />
+              <span className={styles.noticeText}>{logoutNotice}</span>
+              <button
+                aria-label="关闭提示"
+                className={styles.noticeClose}
+                onClick={clearLogoutNotice}
+                type="button"
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+          {sessionNotice !== null && logoutNotice === null && !errorMessage ? (
             <p className={styles.notice} data-tone="warn" role="status">
               <Icon name="alert" size={16} />
               {sessionNotice}

@@ -231,7 +231,7 @@ def verify_local_offline_assets(root: Path, manifest: LocalOfflineManifest) -> N
 
 def select_local_offline_manifest(
     *, active: LocalOfflineManifest, rollback: LocalOfflineManifest | None,
-    requested_digest: str,
+    requested_digest: str, require_certificate: bool = True,
 ) -> LocalOfflineManifest:
     """Select only an explicitly requested, approved local inventory revision."""
     if (type(requested_digest) is not str
@@ -248,5 +248,5 @@ def select_local_offline_manifest(
     selected = LocalOfflineManifest.model_validate(
         selected.model_dump(mode="python", exclude_unset=True),
     )
-    selected.require_registered_site_lock()
+    selected.require_registered_site_lock(require_certificate=require_certificate)
     return selected

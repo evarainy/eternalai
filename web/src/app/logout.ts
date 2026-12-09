@@ -1,12 +1,38 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { logoutApiV1AuthLogoutPost } from '../generated/auth/auth';
 import { configurationApiV1ImContextConfigurationGet } from '../generated/im-context/im-context';
 import { useAuthStore } from '../stores/authStore';
 import { notifyIdentityRecheck, notifyIdentitySwitch } from './identity';
 import { discardReauthSnapshot } from './reauthRestore';
 import { withAuthCookieLock } from './sessionKeepalive';
-import { beginIMLogout, completeIMLogout, logoutIM } from '../features/messages/hostBridge';
+import { beginIMLogout, blockIMBridge, completeIMLogout, logoutIM } from '../features/messages/hostBridge';
 import { customInstance, ApiError } from '../api/mutator';
+
+export const IM_LOGOUT_UNCONFIRMED_NOTICE = '工作台已退出，IM 退出未确认';
+
+let logoutNotice: string | null = null;
+const logoutNoticeListeners = new Set<() => void>();
+
+function setLogoutNotice(next: string | null): void {
+  if (logoutNotice === next) return;
+  logoutNotice = next;
+  for (const listener of logoutNoticeListeners) listener();
+}
+
+export function clearLogoutNotice(): void {
+  setLogoutNotice(null);
+}
+
+export function useLogoutNotice(): string | null {
+  return useSyncExternalStore(
+    (listener) => {
+      logoutNoticeListeners.add(listener);
+      return () => { logoutNoticeListeners.delete(listener); };
+    },
+    () => logoutNotice,
+    () => null,
+  );
+}
 
 export function useLogout() {
   const generation = useAuthStore((state) => state.generation);
@@ -23,6 +49,7 @@ export function useLogout() {
   const logout = async () => {
     if (busy.current) return;
     busy.current = true;
+    clearLogoutNotice();
     let expectedGeneration = beginIMLogout();
     const isCurrent = () => live.current &&
       useAuthStore.getState().generation === expectedGeneration;
@@ -34,8 +61,18 @@ export function useLogout() {
         const config = await configurationApiV1ImContextConfigurationGet();
         if (!isCurrent()) return;
         const withIM = config !== null;
+        let imLogoutUnconfirmed = false;
         if (withIM) {
-          await logoutIM(config);
+          try {
+            await logoutIM(config);
+          } catch (error) {
+            if (error instanceof Error && error.message === 'im_mixed_content_blocked') {
+              imLogoutUnconfirmed = true;
+              blockIMBridge();
+            } else {
+              throw error;
+            }
+          }
           if (!isCurrent()) return;
         }
         const result: unknown = await logoutApiV1AuthLogoutPost();
@@ -59,11 +96,15 @@ export function useLogout() {
           if (afterCheck.generation !== expected || afterCheck.status !== 'unauthenticated') return;
           expectedGeneration = expected;
         }
-        setOperation(null);
+        if (live.current) setOperation(null);
         // A deliberate logout never leaves a restore copy behind in this tab.
         discardReauthSnapshot('logged_out');
         useAuthStore.getState().markUnauthenticated(expectedGeneration);
-        completeIMLogout();
+        if (imLogoutUnconfirmed) {
+          setLogoutNotice(IM_LOGOUT_UNCONFIRMED_NOTICE);
+        } else {
+          completeIMLogout();
+        }
         notifyIdentityRecheck();
       });
     } catch {

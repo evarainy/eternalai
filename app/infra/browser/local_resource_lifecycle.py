@@ -1017,10 +1017,16 @@ class LocalBrowserResources:
             "browser-local-instance.v1",
             _json(resource_identity(claim)) + secrets.token_bytes(32),
         ).hex()
-        # No secrets/debug/preload settings are inherited by the browser helper.
+        # Locked offline deployments stay hermetic; non-offline local runs may pass
+        # bundled shared libraries via LD_LIBRARY_PATH.
+        env_names = (
+            ("PATH", "HOME", "TMPDIR")
+            if deployment.offline_manifest is not None
+            else ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH")
+        )
         environment = {
             name: os.environ[name]
-            for name in ("PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH")
+            for name in env_names
             if name in os.environ
         }
         environment["PLAYWRIGHT_BROWSERS_PATH"] = str(deployment.browsers_path)

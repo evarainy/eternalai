@@ -223,6 +223,22 @@
   margin-top: 0.2em;
 }
 
+.noticeText {
+  flex: 1;
+}
+
+.noticeClose {
+  flex: none;
+  padding: 0 0.25rem;
+  color: inherit;
+  font: inherit;
+  line-height: 1.2;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 4px;
+}
+
 .notice[data-tone='warn'] {
   color: var(--warn);
   background: var(--warn-soft);
