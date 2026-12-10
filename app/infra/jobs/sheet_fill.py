@@ -338,8 +338,9 @@ class SheetFillHandler:
         work: list[tuple[SheetFillPlanMapping, _Row, list[int]]] = []
         for mapping, rows in zip(plan.mappings, extracted, strict=True):
             append = mapping.source == "dataset" and mapping.mode == "append"
+            dataset_lookup = mapping.source == "dataset" and mapping.mode == "lookup"
             for row in rows:
-                if not append and not row.key_too_long and not row.key.strip():
+                if not append and not (dataset_lookup and row.key_too_long) and not row.key.strip():
                     continue
                 skipped_nonempty += row.blank.count(False)
                 targets = [index for index, blank in enumerate(row.blank) if blank]
@@ -416,14 +417,15 @@ class SheetFillHandler:
                     values[index] = (text, category)
             for index in targets:
                 text, category = values[index]
-                expanded_bytes += len(text.encode("utf-8"))
-                if expanded_bytes > MAX_EXPANDED_WRITE_BYTES:
-                    raise BackgroundJobError("sheet_fill_dataset_too_large")
-                writes.append({
+                entry = {
                     "sheet": mapping.sheet, "row": row.row,
                     "column": mapping.fills[index].column, "text": text,
                     "mark": category is not None,
-                })
+                }
+                expanded_bytes += len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
+                if expanded_bytes > MAX_EXPANDED_WRITE_BYTES:
+                    raise BackgroundJobError("sheet_fill_dataset_too_large")
+                writes.append(entry)
                 categories.append(category)
         if questions:
             _log("doc_qa", job_id, rows=questions, started=started)

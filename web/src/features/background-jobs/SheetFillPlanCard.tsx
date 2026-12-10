@@ -105,7 +105,7 @@ export function SheetFillPlanCard({
     rememberPendingSheetFill(recoveryScope, item);
     setPhase('submitting');
     const generation = useAuthStore.getState().generation;
-    const outcome = await submitSheetFill(item);
+    const outcome = await submitSheetFill(item, { wasUnconfirmed });
     // The login changed while the request was in flight: this card belongs to the earlier
     // account and must not touch the current account's recovery records or transcript.
     if (useAuthStore.getState().generation !== generation) return;
@@ -119,7 +119,7 @@ export function SheetFillPlanCard({
       forgetPendingSheetFill(recoveryScope, responseId);
       setRefusal(
         (wasUnconfirmed || outcome.afterUnknown) && outcome.code === 'sheet_fill_dataset_expired'
-          ? '本次数据快照已过期；若刚才已提交成功，请在后台任务列表中查看，否则请重新查询后再填表。'
+          ? '本次数据快照已过期；若刚才实际已提交成功，系统会在后台继续处理，否则请重新查询后再填表。'
           : sheetFillRefusalText(outcome.code),
       );
       setPhase('refused');

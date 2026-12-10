@@ -67,7 +67,6 @@ MAX_FILLS = 20
 DATASET_MAX_ROWS = 2000
 DATASET_MAX_BYTES = 2 * 1024 * 1024
 MAX_PLAN_JSON_BYTES = 4096
-MAX_LEGACY_PLAN_JSON_BYTES = 8192
 _PROPOSED_DATASET_TTL_SECONDS = 1800
 _ADMITTED_DATASET_TTL_SECONDS = 86400
 _DATASET_KEY_PREFIX = "sheet-fill-dataset:v1:"
@@ -279,9 +278,9 @@ def _canonical_json(value: object) -> bytes:
     )
 
 
-def _plan_json(plan: SheetFillPlan, *, max_bytes: int = MAX_PLAN_JSON_BYTES) -> bytes:
+def _plan_json(plan: SheetFillPlan) -> bytes:
     encoded = _canonical_json(plan.model_dump(mode="json"))
-    if len(encoded) > max_bytes:
+    if len(encoded) > MAX_PLAN_JSON_BYTES:
         raise SheetFillRejected("sheet_fill_plan_too_large", _PLAN_TOO_LARGE_MESSAGE)
     return encoded
 
@@ -402,22 +401,23 @@ def _dataset_paths(payload: dict[str, Any]) -> Iterator[tuple[str, list[dict[str
     for name, value in payload.items():
         if name == "actions":
             continue
-        if isinstance(value, list):
-            if _record_list(value):
-                yield name, value
-            elif not value:
-                yield name, []
+        if _record_list(value):
+            yield name, value
+        elif isinstance(value, list) and not value:
+            yield name, []
         elif isinstance(value, dict):
             members = {key: item for key, item in value.items() if key != "actions"}
-            if members and all(_is_cell_value(item) for item in members.values()):
+            for key, item in members.items():
+                if _record_list(item):
+                    yield f"{name}.{key}", item
+                elif isinstance(item, list) and not item:
+                    yield f"{name}.{key}", []
+            if (
+                members
+                and any(not (isinstance(item, list) and not item) for item in members.values())
+                and all(_is_cell_value(item) for item in members.values())
+            ):
                 yield name, [members]
-            else:
-                for key, item in members.items():
-                    if isinstance(item, list):
-                        if _record_list(item):
-                            yield f"{name}.{key}", item
-                        elif not item:
-                            yield f"{name}.{key}", []
         elif not name.endswith("_kind") and _is_cell_value(value):
             root[name] = value
     if root:
@@ -917,8 +917,6 @@ class SheetFillAdmission:
             raise
         _require_coverage(proposal, inspection)
         digest = plan_digest(plan) if refs else ""
-        if not refs:
-            _plan_json(plan, max_bytes=MAX_LEGACY_PLAN_JSON_BYTES)
         refused = await self._source_refusal(
             principal, plan, session_probe=self._oa_session_probe,
             session_keeper=self._oa_session_keeper,

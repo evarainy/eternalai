@@ -87,7 +87,11 @@ export type SheetFillSubmitOutcome =
  * Same key, plan and session on every attempt: the server deduplicates. One automatic
  * retry settles an unknown commit; network or server failures leave it unconfirmed.
  */
-export async function submitSheetFill(item: PendingSheetFill): Promise<SheetFillSubmitOutcome> {
+export async function submitSheetFill(
+  item: PendingSheetFill,
+  options?: { readonly wasUnconfirmed?: boolean },
+): Promise<SheetFillSubmitOutcome> {
+  const wasUnconfirmed = options?.wasUnconfirmed ?? false;
   const generation = useAuthStore.getState().generation;
   for (const attempt of [1, 2]) {
     try {
@@ -108,7 +112,7 @@ export async function submitSheetFill(item: PendingSheetFill): Promise<SheetFill
       if (error.code === 'identity_changed' || error.status === 401) {
         return { kind: 'refused', code: error.code };
       }
-      if (attempt === 1 && error.code === 'sheet_fill_dataset_unavailable') {
+      if (!wasUnconfirmed && attempt === 1 && error.code === 'sheet_fill_dataset_unavailable') {
         return { kind: 'refused', code: error.code };
       }
       if (attempt === 2 && error.code === 'sheet_fill_dataset_expired') {
