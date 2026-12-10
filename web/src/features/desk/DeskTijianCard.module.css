@@ -1,0 +1,1143 @@
+/* 职工体检首页卡片与下钻抽屉样式（对齐 workbench-v9.html 定稿，遵守墨·纸·印令牌与 Chrome 101 约束） */
+
+.mseg {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--paper-2);
+  border-radius: 8px;
+}
+
+.msegBtn {
+  height: 1.42rem;
+  padding: 0 0.42rem;
+  color: var(--text-3);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.msegBtn:hover {
+  color: var(--text);
+}
+
+.msegBtnOn {
+  color: #13795b;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(16 26 46 / 12%);
+}
+
+/* ── 顶部活动选择条 ── */
+.evBar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.4rem;
+}
+
+.evSelect {
+  min-width: 0;
+  flex: 1;
+  height: 1.66rem;
+  padding: 0 0.44rem;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.evSelect:focus {
+  background: var(--paper);
+  border-color: #13795b;
+}
+
+.evTitleText {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.phaseBadge {
+  flex: none;
+  padding: 0.12rem 0.4rem;
+  font-size: 0.68rem;
+  font-weight: 700;
+  white-space: nowrap;
+  border-radius: 5px;
+}
+
+.phaseOpen {
+  color: #0f654b;
+  background: var(--ok-soft);
+}
+
+.phaseNotStarted {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.phaseMuted {
+  color: var(--text-3);
+  background: var(--paper-3);
+}
+
+.evWindow {
+  flex: none;
+  color: var(--text-3);
+  font-size: 0.71rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ── Hero KPI 与总进度条 ── */
+.hero2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  margin-bottom: 0.38rem;
+}
+
+.hbox {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0.44rem 0.58rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: var(--paper-2);
+  border: 0;
+  border-radius: 10px;
+  transition: background-color 0.15s;
+}
+
+.hbox:hover {
+  background: var(--paper-3);
+}
+
+.hboxFocus {
+  background: #ebf6f2;
+}
+
+.hboxFocus:hover {
+  background: #dff0ea;
+}
+
+.hboxWarn {
+  background: var(--warn-soft);
+}
+
+.hboxWarn:hover {
+  background: #fae8c8;
+}
+
+.hboxStatic {
+  cursor: default;
+}
+
+.hboxStatic:hover {
+  background: var(--paper-2);
+}
+
+.hboxFocusStatic {
+  cursor: default;
+  background: #ebf6f2;
+}
+
+.hboxFocusStatic:hover {
+  background: #ebf6f2;
+}
+
+.hlbl {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.28rem;
+  color: var(--text-2);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.hdelta {
+  color: var(--text-3);
+  font-size: 0.69rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hdeltaUp {
+  color: #0f654b;
+}
+
+.hdeltaWarn {
+  color: var(--warn);
+}
+
+.hval {
+  display: flex;
+  align-items: baseline;
+  gap: 0.2rem;
+  margin-top: 0.08rem;
+  line-height: 1.1;
+}
+
+.hval b {
+  color: var(--text);
+  font-size: 1.48rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.hboxFocus .hval b,
+.hboxFocusStatic .hval b {
+  color: #13795b;
+}
+
+.hboxWarn .hval b {
+  color: var(--warn);
+}
+
+.hval span {
+  color: var(--text-3);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.hboxSub {
+  display: block;
+  margin-top: 0.1rem;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ratio {
+  display: flex;
+  align-items: center;
+  gap: 0.46rem;
+  margin-bottom: 0.4rem;
+  color: var(--text-3);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ratioTrack {
+  flex: 1;
+  height: 5px;
+  overflow: hidden;
+  background: var(--paper-3);
+  border-radius: 3px;
+}
+
+.ratioFillOk {
+  display: block;
+  height: 100%;
+  background: #13795b;
+  border-radius: 3px;
+  transition: width 0.25s var(--ease);
+}
+
+.ratioFillWarn {
+  display: block;
+  height: 100%;
+  background: var(--warn-mark);
+  border-radius: 3px;
+  transition: width 0.25s var(--ease);
+}
+
+.ratioFillFull {
+  display: block;
+  height: 100%;
+  background: var(--seal);
+  border-radius: 3px;
+  transition: width 0.25s var(--ease);
+}
+
+.secHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  margin-bottom: 0.26rem;
+  color: var(--text-3);
+  font-size: 0.73rem;
+  font-weight: 700;
+}
+
+/* ── 机构列表 ── */
+.instList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.instRow {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  width: calc(100% + 0.6rem);
+  margin: 0 -0.3rem;
+  padding: 0.26rem 0.34rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  transition: background-color 0.14s;
+}
+
+.instRow:hover {
+  background: var(--paper-2);
+}
+
+.instTop {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.36rem;
+}
+
+.instName {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.instNums {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.34rem;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.instCount {
+  color: var(--text-3);
+}
+
+.instCount b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.remPill {
+  padding: 0.06rem 0.34rem;
+  font-size: 0.68rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  border-radius: 4px;
+}
+
+.remOk {
+  color: #0f654b;
+  background: #e6f4ef;
+}
+
+.remWarn {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.remFull {
+  color: var(--seal);
+  background: var(--seal-soft);
+}
+
+.instTrack {
+  height: 5px;
+  overflow: hidden;
+  background: var(--paper-2);
+  border-radius: 3px;
+}
+
+.instRow:hover .instTrack {
+  background: var(--paper-3);
+}
+
+.instFillOk {
+  height: 100%;
+  background: #13795b;
+  border-radius: 3px;
+  transition: width 0.25s var(--ease);
+}
+
+.instFillWarn {
+  height: 100%;
+  background: var(--warn-mark);
+  border-radius: 3px;
+  transition: width 0.25s var(--ease);
+}
+
+.instFillFull {
+  height: 100%;
+  background: var(--seal);
+  border-radius: 3px;
+  transition: width 0.25s var(--ease);
+}
+
+/* ── 部门与人口构成 ── */
+.demoBox {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 0.28rem;
+  margin-bottom: 0.44rem;
+  padding: 0.42rem 0.56rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: var(--paper-2);
+  border: 0;
+  border-radius: 10px;
+  transition: background-color 0.14s;
+}
+
+.demoBox:hover {
+  background: var(--paper-3);
+}
+
+.demoBoxStatic {
+  cursor: default;
+}
+
+.demoBoxStatic:hover {
+  background: var(--paper-2);
+}
+
+.demoTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 0.45rem;
+  font-size: 0.73rem;
+}
+
+.demoGenderText {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.maleDot {
+  color: #0f654b;
+  font-weight: 700;
+}
+
+.femaleDot {
+  color: #3662d9;
+  font-weight: 700;
+}
+
+.ageTopChip {
+  color: var(--primary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.genderBar {
+  display: flex;
+  height: 6px;
+  gap: 2px;
+  overflow: hidden;
+  background: var(--paper-3);
+  border-radius: 3px;
+}
+
+.genderMale {
+  height: 100%;
+  background: #13795b;
+}
+
+.genderFemale {
+  height: 100%;
+  background: #4f7df3;
+}
+
+.deptZeroHint {
+  color: var(--warn);
+  font-weight: 700;
+}
+
+.deptList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.deptRow {
+  display: grid;
+  width: calc(100% + 0.6rem);
+  grid-template-columns: minmax(4.2rem, 36%) minmax(0, 1fr) 3.2rem;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0 -0.3rem;
+  padding: 0.24rem 0.34rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  transition: background-color 0.14s;
+}
+
+.deptRow:hover {
+  background: var(--paper-2);
+}
+
+.deptName {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 0.79rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.deptBarWrap {
+  display: block;
+  height: 8px;
+  overflow: hidden;
+  background: var(--paper-2);
+  border-radius: 4px;
+}
+
+.deptRow:hover .deptBarWrap {
+  background: var(--paper-3);
+}
+
+.deptBarFill {
+  display: block;
+  height: 100%;
+  min-width: 3px;
+  background: #13795b;
+  border-radius: 4px;
+  transition: width 0.25s var(--ease);
+}
+
+.deptBarZero {
+  display: flex;
+  height: 1.15rem;
+  align-items: center;
+  padding: 0 0.34rem;
+  color: var(--warn);
+  font-size: 0.66rem;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px dashed rgb(154 91 6 / 38%);
+  border-radius: 4px;
+}
+
+.deptNum {
+  color: var(--text-3);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.deptNum b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.deptNumZero {
+  color: var(--warn);
+  font-weight: 700;
+}
+
+/* ── 查人标签页 ── */
+.searchForm {
+  display: flex;
+  align-items: center;
+  gap: 0.34rem;
+  margin-bottom: 0.36rem;
+}
+
+.searchInputWrap {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+}
+
+.searchInput {
+  width: 100%;
+  height: 1.9rem;
+  padding: 0 1.6rem 0 0.56rem;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.78rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+
+.searchInput:focus {
+  background: var(--paper);
+  border-color: #13795b;
+}
+
+.clearBtn {
+  position: absolute;
+  right: 0.24rem;
+  display: inline-flex;
+  width: 1.25rem;
+  height: 1.25rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  color: var(--text-3);
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 999px;
+}
+
+.clearBtn:hover {
+  color: var(--text);
+  background: var(--paper-3);
+}
+
+.searchMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  margin-bottom: 0.34rem;
+  color: var(--text-3);
+  font-size: 0.72rem;
+}
+
+.matchBadge {
+  padding: 0.08rem 0.38rem;
+  color: #0f654b;
+  font-size: 0.68rem;
+  font-weight: 700;
+  background: #e6f4ef;
+  border-radius: 6px;
+}
+
+.personList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.personRow {
+  display: flex;
+  width: calc(100% + 0.5rem);
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  margin: 0 -0.25rem;
+  padding: 0.36rem 0.34rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 8px;
+  transition: background-color 0.14s;
+}
+
+.personRow:last-child {
+  border-bottom: 0;
+}
+
+.personRow:hover {
+  background: var(--paper-2);
+}
+
+.personMain {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.08rem;
+}
+
+.personTop {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--text-2);
+}
+
+.personTop b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.personSub {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.72rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.personTag {
+  flex: none;
+  max-width: 44%;
+  overflow: hidden;
+  padding: 0.08rem 0.36rem;
+  color: var(--text-2);
+  font-size: 0.7rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--paper-2);
+  border-radius: 6px;
+}
+
+.footRow {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.moreWrap {
+  margin-top: 0.35rem;
+}
+
+.emptyHint {
+  margin: 0.35rem 0;
+  color: var(--text-3);
+  font-size: 0.78rem;
+}
+
+/* ── 下钻抽屉共用样式 ── */
+.drawerHeadMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.7rem;
+  color: var(--text-3);
+  font-size: 0.78rem;
+}
+
+.evCard {
+  margin-bottom: 0.75rem;
+  padding: 0.62rem 0.76rem;
+  color: var(--text-2);
+  font-size: 0.8rem;
+  background: var(--paper-2);
+  border-radius: 10px;
+}
+
+.evCardTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.42rem;
+}
+
+.evCardTop b {
+  color: var(--text);
+  font-size: 0.9rem;
+}
+
+.evCardDesc {
+  margin: 0.24rem 0 0;
+  color: var(--text-3);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.drawerKpi4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 0.78rem;
+}
+
+.drawerKpi3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 0.78rem;
+}
+
+.drawerSectionTitle {
+  margin: 0.78rem 0 0.36rem;
+  color: var(--text-3);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.drawerSectionTitleFirst {
+  margin-top: 0;
+}
+
+.infoBox {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  margin-bottom: 0.72rem;
+  padding: 0.56rem 0.72rem;
+  font-size: 0.8rem;
+  background: #ebf6f2;
+  border: 1px solid rgb(19 121 91 / 20%);
+  border-radius: 10px;
+}
+
+.infoBoxRow {
+  color: var(--text-2);
+}
+
+.infoBoxRow b {
+  color: var(--text);
+}
+
+.zeroDeptNote {
+  margin-bottom: 0.65rem;
+  padding: 0.48rem 0.68rem;
+  color: var(--warn);
+  font-size: 0.78rem;
+  background: var(--warn-soft);
+  border-radius: 9px;
+}
+
+.zeroDeptNote b {
+  font-weight: 700;
+}
+
+/* 每日柱状图 */
+.dailyBars {
+  display: flex;
+  height: 104px;
+  align-items: flex-end;
+  gap: 5px;
+  padding: 0.45rem 0.35rem 0;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.dcol {
+  display: flex;
+  min-width: 26px;
+  flex: 1;
+  height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+}
+
+.dnum {
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dcolToday .dnum {
+  color: #0f654b;
+  font-weight: 700;
+}
+
+.dbarTrack {
+  display: flex;
+  width: 100%;
+  height: 68px;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.dbar {
+  width: 14px;
+  min-height: 2px;
+  background: rgb(19 121 91 / 42%);
+  border-radius: 3px 3px 0 0;
+}
+
+.dcolToday .dbar {
+  background: #13795b;
+}
+
+.dbarZero {
+  background: var(--paper-3);
+}
+
+.dx {
+  display: flex;
+  gap: 5px;
+  margin-top: 0.24rem;
+  margin-bottom: 0.75rem;
+  overflow-x: auto;
+}
+
+.dx span {
+  min-width: 26px;
+  flex: 1;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.dxToday {
+  color: var(--text);
+  font-weight: 700;
+}
+
+/* 年龄段分布 */
+.ageList {
+  display: flex;
+  flex-direction: column;
+  gap: 0.34rem;
+  margin-bottom: 0.75rem;
+}
+
+.ageRow {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+}
+
+.ageLabel {
+  flex: 0 0 5.4rem;
+  color: var(--text-2);
+}
+
+.ageTrack {
+  flex: 1;
+  height: 7px;
+  overflow: hidden;
+  background: var(--paper-2);
+  border-radius: 999px;
+}
+
+.ageFill {
+  height: 100%;
+  background: #13795b;
+  border-radius: 999px;
+}
+
+.ageNum {
+  flex: none;
+  min-width: 4.8rem;
+  color: var(--text);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* 抽屉表格 */
+.drawerTableWrap {
+  overflow-x: auto;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.drawerTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.drawerTable th,
+.drawerTable td {
+  padding: 0.44rem 0.55rem;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+
+.drawerTable th:not(:first-child),
+.drawerTable td:not(:first-child) {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.drawerTable th {
+  color: var(--text-3);
+  font-size: 0.74rem;
+  font-weight: 700;
+  white-space: nowrap;
+  background: var(--paper-2);
+}
+
+.drawerTable tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.drawerTable tbody tr:hover {
+  background: var(--paper-2);
+}
+
+.tableSub {
+  margin-top: 0.12rem;
+  color: var(--text-3);
+  font-size: 0.72rem;
+  font-weight: 400;
+}
+
+.linkBtn {
+  padding: 0;
+  color: #13795b;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+
+.linkBtn:hover {
+  text-decoration: underline;
+}
+
+.filterBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.65rem;
+}
+
+.filterSelect {
+  height: 1.95rem;
+  padding: 0 0.45rem;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.78rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+
+.filterInput {
+  min-width: 140px;
+  flex: 1;
+  height: 1.95rem;
+  padding: 0 0.55rem;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.78rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+  color: var(--text-3);
+  font-size: 0.78rem;
+}
+
+.pagerBtns {
+  display: inline-flex;
+  gap: 0.35rem;
+}
+
+/* 个人详情清单 */
+.kvList {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem;
+  margin: 0;
+}
+
+.kvItem {
+  padding: 0.52rem 0.65rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+
+.kvItem dt {
+  margin-bottom: 0.16rem;
+  color: var(--text-3);
+  font-size: 0.72rem;
+}
+
+.kvItem dd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  margin: 0;
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.kvStack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+
+.kvSub {
+  color: var(--text-3);
+  font-size: 0.72rem;
+  font-weight: 400;
+}
+
+.drawerBottomBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  margin-top: 0.9rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
+.drawerSpacer {
+  flex: 1;
+}

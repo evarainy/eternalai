@@ -6,6 +6,7 @@ import { useIdentityUnconfirmed } from '../../app/identity';
 import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
 import { subscribeZhzxBindingChanged } from '../../shared/systems/passwordAccounts';
 import { Icon } from '../../shared/ui/Icon';
+import { useAuthStore } from '../../stores/authStore';
 import {
   useDeskWorkSummary,
   useDeskZhywSummary,
@@ -19,7 +20,13 @@ import {
 } from './deskWorkSummary';
 import type { DeskDueDisplayRow } from './deskWorkSummary';
 import { CardState, DeskCard, QueryBody } from './deskCardPrimitives';
-import type { Ask, CardProps, ZhzxDrilldownTarget, ZhywDrilldownTarget } from './deskCardPrimitives';
+import type {
+  Ask,
+  CardProps,
+  TijianDrilldownTarget,
+  ZhzxDrilldownTarget,
+  ZhywDrilldownTarget,
+} from './deskCardPrimitives';
 import { AppsCard, NoticesCard, OaCard, OaReadCard } from './DeskStage1Cards';
 import {
   ZhywCustodyCard,
@@ -33,6 +40,7 @@ import { U8ExecCard, U8TableCard } from './DeskStage3Cards';
 import { MemoCard } from './DeskMemoCard';
 import { MenjinInPrisonCard, MenjinSearchCard, MenjinStatsCard } from './DeskMenjinCards';
 import { ZhzxCustodyCard, ZhzxDrilldownDrawer, ZhzxSituationCard } from './DeskZhzxCards';
+import { TijianCard, TijianDrilldownDrawer } from './DeskTijianCard';
 import {
   CARD_IDS,
   CARD_SIZES,
@@ -74,6 +82,7 @@ const CARD_TITLES: Record<CardId, string> = {
   mj_search: '人员进出门查询',
   zhzx_situation: '监管态势',
   zhzx_custody: '押犯情况',
+  tj_exam: '职工体检',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -100,6 +109,7 @@ const CARD_NOTES: Record<CardId, string> = {
   mj_search: '按姓名、时间范围与门岗检索进出门核验记录，支持重名区分且不留本地历史',
   zhzx_situation: '突出展示当天在册与实际在押人数、指挥长、值班长、警力及各单位主班领导，支持切换过往日期与门禁联动',
   zhzx_custody: '以叠层对比条展示各单位实际在押与在册人数及差额，支持排序与点击单位查看近 7 日走势',
+  tj_exam: '展示职工体检活动进度、各体检机构剩余名额、部门分布与人员报名快查，支持统计总览与名单下钻',
 };
 
 const DEFAULT_SIZES: Record<CardId, CardSize> = {
@@ -125,6 +135,7 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   mj_search: 'M',
   zhzx_situation: 'M',
   zhzx_custody: 'M',
+  tj_exam: 'M',
 };
 
 type CardCategory = '办公' | '业务系统' | '监管业务' | '财务' | '门禁安防' | '指挥调度';
@@ -162,6 +173,7 @@ const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?:
   mj_search: { category: '门禁安防', source: '智能门禁 · 进出门核验', mono: ['门', '#2f4b70'] },
   zhzx_situation: { category: '指挥调度', source: '指挥中心 · 监管态势与值班', mono: ['指', '#7d2e46'] },
   zhzx_custody: { category: '指挥调度', source: '指挥中心 · 押犯情况对比', mono: ['指', '#7d2e46'] },
+  tj_exam: { category: '业务系统', source: '体检系统 · 职工体检报名', mono: ['体', '#13795b'] },
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -448,6 +460,7 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   mj_search: MenjinSearchCard,
   zhzx_situation: ZhzxSituationCard,
   zhzx_custody: ZhzxCustodyCard,
+  tj_exam: TijianCard,
 };
 
 interface Stat {
@@ -733,7 +746,13 @@ export const Desk = memo(function Desk({
   const [libraryState, setLibraryState] = useState<{ open: boolean; column: number }>({ open: false, column: 0 });
   const [drilldown, setDrilldown] = useState<ZhywDrilldownTarget | null>(null);
   const [zhzxDrilldown, setZhzxDrilldown] = useState<ZhzxDrilldownTarget | null>(null);
+  const [tijianDrilldown, setTijianDrilldown] = useState<TijianDrilldownTarget | null>(null);
+  const authGeneration = useAuthStore((state) => state.generation);
   const placed = useMemo(() => new Set(columns.flat().map((slot) => slot.id)), [columns]);
+
+  useEffect(() => {
+    setTijianDrilldown(null);
+  }, [authGeneration]);
 
   useEffect(() => subscribeZhzxBindingChanged(() => {
     setZhzxDrilldown(null);
@@ -807,6 +826,7 @@ export const Desk = memo(function Desk({
                       oldNotifications={oldNotifications}
                       onAsk={onAsk}
                       onDrilldown={setDrilldown}
+                      onTijianDrilldown={setTijianDrilldown}
                       onZhzxDrilldown={setZhzxDrilldown}
                       size={slot.size}
                     />
@@ -872,6 +892,12 @@ export const Desk = memo(function Desk({
         onChangeTarget={setZhzxDrilldown}
         onClose={() => setZhzxDrilldown(null)}
         target={zhzxDrilldown}
+      />
+      <TijianDrilldownDrawer
+        onAsk={onAsk}
+        onChangeTarget={setTijianDrilldown}
+        onClose={() => setTijianDrilldown(null)}
+        target={tijianDrilldown}
       />
     </div>
   );

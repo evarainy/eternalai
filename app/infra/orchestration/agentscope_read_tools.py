@@ -118,7 +118,7 @@ if TYPE_CHECKING:
     from app.user_skills.service import UserSkillService
 
 MAX_TOOL_RESULT_BYTES = 8192
-_CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw"})
+_CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw", "tijian"})
 _READ_FAILED_TEXT = "读取失败。"
 _CLOSE_TIMEOUT_SECONDS = 5.0
 _PENDING_CLOSES: set[asyncio.Future[None]] = set()
@@ -521,6 +521,7 @@ class ToolExecutor:
         values = (
             ("metric_key", card.get("metric")), ("page", card.get("page")),
             ("date", card.get("date") if not {"date_from", "date_to"} & arguments.keys() else None),
+            ("event_id", card.get("event_id")),
             ("range" if "range" in properties else "period", card.get("period")),
         )
         for name, value in values:
@@ -1102,6 +1103,9 @@ class ToolExecutor:
                 next_input = {**arguments, "after_version": cursor}
             elif coverage.page is not None and 0 < coverage.page < 1000 and "page" in properties:
                 next_input = {**arguments, "page": coverage.page + 1}
+                if capability.capability_id == "tijian.list_registrations" and view.data:
+                    # The first page may have let the upstream select the event.
+                    next_input["event_id"] = view.data["event"]["id"]
         if next_input is not None:
             if budget_overrun is not None and view.data and "fiscal_year" in view.data:
                 next_input["fiscal_year"] = view.data["fiscal_year"]

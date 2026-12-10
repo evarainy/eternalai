@@ -40,6 +40,7 @@ export const CARD_IDS = [
   'mj_search',
   'zhzx_situation',
   'zhzx_custody',
+  'tj_exam',
 ] as const;
 
 export type CardId = (typeof CARD_IDS)[number];

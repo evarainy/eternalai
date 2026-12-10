@@ -25,6 +25,9 @@ const ZHZX_DATE_CARDS = new Set<DeskChatContextCardId>([
   'zhzx_situation',
   'zhzx_custody',
 ]);
+const TJ_EVENT_CARDS = new Set<DeskChatContextCardId>([
+  'tj_exam',
+]);
 const PAGE_CARDS = new Set<DeskChatContextCardId>([
   'oa_read',
   'zhyw_custody',
@@ -64,6 +67,7 @@ const PERSISTABLE_NORMAL_DESK_CARDS = new Set<DeskChatContextCardId>([
   'mj_in',
   'zhzx_situation',
   'zhzx_custody',
+  'tj_exam',
 ]);
 const GATE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MEMO_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -115,6 +119,7 @@ export const DESK_CARD_LABELS: Record<DeskChatContextCardId, string> = {
   mj_search: '人员进出门查询',
   zhzx_situation: '监管态势',
   zhzx_custody: '押犯情况',
+  tj_exam: '职工体检',
 };
 
 export const ZHYW_METRIC_LABELS: Record<ZhywMetricKey, string> = {
@@ -171,6 +176,7 @@ export interface DeskContextInput {
   readonly period?: 'today' | '7d' | 'month' | null;
   readonly page?: number | null;
   readonly date?: string | null;
+  readonly event_id?: number | null;
 }
 
 /**
@@ -220,6 +226,14 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
   ) {
     result.date = input.date;
   }
+  if (
+    typeof input.event_id === 'number' &&
+    Number.isInteger(input.event_id) &&
+    input.event_id >= 1 &&
+    TJ_EVENT_CARDS.has(input.card_id)
+  ) {
+    result.event_id = input.event_id;
+  }
   return result;
 }
 
@@ -262,6 +276,9 @@ export function describeDeskContext(context: DeskChatContext): string {
   }
   if (context.date != null) {
     parts.push(context.date);
+  }
+  if (context.event_id != null) {
+    parts.push(`活动 #${context.event_id}`);
   }
   return parts.join(' · ');
 }

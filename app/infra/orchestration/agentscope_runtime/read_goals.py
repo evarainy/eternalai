@@ -40,7 +40,7 @@ _DOCUMENT_INTERPRETATION = re.compile(
 _DOCUMENT_FOLLOWUP = re.compile(
     r"《[^》]+》|(?P<link>并(?!非|不|未|无)|后再|后(?=请|帮我)|再(?=查|看|列|问)|再|"
     r"以及|还有|同时(?=查|看|列)|然后|接着|另外|顺便|"
-    r"(?:和|与|、)(?=查|看|列|问|(?:我的|本人的?)?(?i:OA|U8|Zulip|E-Mobile)|综合业务|门禁|指挥中心|监管态势))"
+    r"(?:和|与|、)(?=查|看|列|问|(?:我的|本人的?)?(?i:OA|U8|Zulip|E-Mobile)|综合业务|门禁|指挥中心|监管态势|体检))"
 )
 
 _ZHYW_PERSON_LIST = re.compile(

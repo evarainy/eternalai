@@ -189,6 +189,7 @@ DeskCardId = Literal[
     "mj_search",
     "zhzx_situation",
     "zhzx_custody",
+    "tj_exam",
 ]
 DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "todo": ("work.list_assigned", "oa.list_pending_workflows"),
@@ -213,6 +214,12 @@ DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "mj_search": ("menjin.search_access", "menjin.list_gates"),
     "zhzx_situation": ("zhzx.get_situation",),
     "zhzx_custody": ("zhzx.list_daily_reports", "zhzx.get_situation"),
+    "tj_exam": (
+        "tijian.get_stats",
+        "tijian.get_event",
+        "tijian.list_events",
+        "tijian.list_registrations",
+    ),
 }
 _CARD_ZHYW_METRICS: dict[DeskCardId, frozenset[str]] = {
     "zhyw_custody": frozenset({
@@ -242,11 +249,14 @@ class DeskChatContext(BaseModel):
     page: int | None = Field(default=None, ge=1, le=1000, strict=True)
 
     date: str | None = Field(default=None, pattern=ZHZX_DATE_PATTERN)
+    event_id: int | None = Field(default=None, ge=1, strict=True)
 
     @model_validator(mode="after")
     def validate_card_controls(self) -> Self:
         if self.date is not None and self.card_id not in {"zhzx_situation", "zhzx_custody"}:
             raise ValueError("date is not a control on this card")
+        if self.event_id is not None and self.card_id != "tj_exam":
+            raise ValueError("event_id is only available on the tj_exam card")
         if self.memo_id is not None and self.card_id != "memo":
             raise ValueError("memo_id is only available on the memo card")
         if self.metric is not None and self.metric not in _CARD_ZHYW_METRICS.get(self.card_id, ()):
@@ -617,7 +627,9 @@ def _read(
             status="active",
             short_description=description,
             target_system=target,
-            execution_identity="system_scope" if target == "menjin" else "user_delegated",
+            execution_identity=(
+                "system_scope" if target == "menjin" or source == "tijian" else "user_delegated"
+            ),
             binding_required=target in {"oa", "zhyw", "u8", "zhzx"} or source == "emobile",
         ),
         source,
@@ -849,6 +861,7 @@ _ZHZX_YEAR = {"type": "integer", "minimum": 1, "maximum": 9999}
 _ZHZX_PAGE = {
     "page": _PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 200},
 }
+_TIJIAN_ID = {"type": "integer", "minimum": 1}
 
 LOCAL_READS = {
     item.spec.capability_id: item
@@ -1071,6 +1084,47 @@ LOCAL_READS = {
             source="emobile",
             target=None,
             properties={"cursor": _IM_CURSOR},
+        ),
+        _read(
+            "tijian.list_events",
+            "职工体检活动列表",
+            "按状态查看全部体检活动及各活动总名额、已报和剩余名额。",
+            source="tijian",
+            target=None,
+            properties={"status": {"type": "string", "enum": ["draft", "published", "closed"]}},
+        ),
+        _read(
+            "tijian.get_event",
+            "职工体检活动与机构名额",
+            "当前已发布或指定体检活动详情、起止时间及各机构地址、备注和剩余名额。",
+            source="tijian",
+            target=None,
+            properties={"event_id": _TIJIAN_ID},
+        ),
+        _read(
+            "tijian.get_stats",
+            "职工体检汇总统计",
+            "体检活动总名额、已报名、剩余、今日新增及机构、部门、性别、年龄、每日和交叉统计。",
+            source="tijian",
+            target=None,
+            properties={"event_id": _TIJIAN_ID},
+        ),
+        _read(
+            "tijian.list_registrations",
+            "职工体检报名名单查询",
+            "按姓名、手机号、身份证、部门、机构或性别分页查体检报名名单。",
+            source="tijian",
+            target=None,
+            properties={
+                "event_id": _TIJIAN_ID,
+                "institution_id": _TIJIAN_ID,
+                "institution_name": _TEXT,
+                "department_name": _TEXT,
+                "gender": {"type": "string", "enum": ["男", "女"]},
+                "keyword": _TEXT,
+                "page": _PAGE,
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
         ),
         *PLATFORM_READS,
         *INTEGRATION_READS,

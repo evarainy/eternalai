@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal, Self
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import (
@@ -53,6 +53,15 @@ from app.ports.desk_menjin import (
     MenjinPeriod,
     MenjinSearchRange,
     MenjinStatsResult,
+)
+from app.ports.desk_tijian import (
+    DeskTijianReaderPort,
+    TijianEventDetailResult,
+    TijianEventsResult,
+    TijianEventStatus,
+    TijianGender,
+    TijianRegistrationsResult,
+    TijianStatsResult,
 )
 from app.ports.desk_zhzx import (
     ZHZX_DATE_PATTERN,
@@ -167,6 +176,25 @@ class MenjinAccessSearchRequest(BaseModel):
     page_size: int = Field(20, ge=1, le=50)
 
 
+class TijianRegistrationsSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    event_id: int | None = Field(default=None, ge=1)
+    institution_id: int | None = Field(default=None, ge=1)
+    institution_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120),
+    ] | None = None
+    department_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120),
+    ] | None = None
+    gender: TijianGender | None = None
+    keyword: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64),
+    ] | None = Field(default=None, repr=False)
+    page: int = Field(1, ge=1)
+    page_size: int = Field(50, ge=1, le=200)
+
+
 class _ZhywSearchRoute(APIRoute):
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         original = super().get_route_handler()
@@ -197,6 +225,7 @@ def make_router(
     desk_work: Callable[[Principal, str, datetime, str | None], Awaitable[SourceReadView]]
     | None = None,
     desk_zhzx: DeskZhzxReaderPort | None = None,
+    desk_tijian: DeskTijianReaderPort | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -346,6 +375,41 @@ def make_router(
             return MenjinInPrisonResult(status="not_configured", gate_id=gate_id)
         return await desk_menjin.get_in_prison(principal, gate_id=gate_id)
 
+    @router.get("/tijian/events")
+    async def tijian_events(
+        principal: Principal = Depends(require_principal),
+        status: TijianEventStatus | None = Query(default=None),
+    ) -> TijianEventsResult:
+        if desk_tijian is None:
+            return TijianEventsResult(status="not_configured")
+        return await desk_tijian.list_events(principal, status=status)
+
+    @router.get("/tijian/events/current")
+    async def tijian_current_event(
+        principal: Principal = Depends(require_principal),
+    ) -> TijianEventDetailResult:
+        if desk_tijian is None:
+            return TijianEventDetailResult(status="not_configured")
+        return await desk_tijian.get_current_event(principal)
+
+    @router.get("/tijian/events/{event_id}")
+    async def tijian_event_detail(
+        event_id: int = Path(ge=1),
+        principal: Principal = Depends(require_principal),
+    ) -> TijianEventDetailResult:
+        if desk_tijian is None:
+            return TijianEventDetailResult(status="not_configured")
+        return await desk_tijian.get_event(principal, event_id)
+
+    @router.get("/tijian/stats")
+    async def tijian_stats(
+        principal: Principal = Depends(require_principal),
+        event_id: int | None = Query(default=None, ge=1),
+    ) -> TijianStatsResult:
+        if desk_tijian is None:
+            return TijianStatsResult(status="not_configured")
+        return await desk_tijian.get_stats(principal, event_id=event_id)
+
     search_router = APIRouter(route_class=_ZhywSearchRoute)
 
     @search_router.post("/zhyw/inmates/search")
@@ -372,6 +436,27 @@ def make_router(
         return await desk_menjin.search_access(
             principal, name=payload.name, search_range=payload.range, gate_id=payload.gate_id,
             page=payload.page, page_size=payload.page_size,
+        )
+
+    @search_router.post("/tijian/registrations/search")
+    async def tijian_registrations_search(
+        payload: TijianRegistrationsSearchRequest,
+        principal: Principal = Depends(require_principal),
+    ) -> TijianRegistrationsResult:
+        if desk_tijian is None:
+            return TijianRegistrationsResult(
+                status="not_configured", page=payload.page, page_size=payload.page_size,
+            )
+        return await desk_tijian.list_registrations(
+            principal,
+            event_id=payload.event_id,
+            institution_id=payload.institution_id,
+            institution_name=payload.institution_name,
+            department_name=payload.department_name,
+            gender=payload.gender,
+            keyword=payload.keyword,
+            page=payload.page,
+            page_size=payload.page_size,
         )
 
     router.include_router(search_router)
