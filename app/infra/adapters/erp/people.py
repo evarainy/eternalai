@@ -59,7 +59,7 @@ class PeopleQueries:
             self.dept, day, prior,
         )
         leaders: list[ErpLeaderItem | None] = []
-        for column, role in (("jianquzhang", "值班领导"), ("zblingdao", "劳动副职")):
+        for column, role in (("zblingdao", "值班领导"), ("jianquzhang", "分管劳务")):
             roster_row = next((row for row in roster if row[column]), None)
             if roster_row is None:
                 leaders.append(None)
@@ -122,8 +122,8 @@ class PeopleQueries:
         page_size: int,
         as_of: date,
     ) -> tuple[list[ErpStageTargetItem], int]:
-        conditions = ["yydeleted = 0"]
-        params: list[Any] = []
+        conditions = ["yyxiangmu = %s", "yydeleted = 0"]
+        params: list[Any] = [self.dept]
         for clause, value in (
             ("DATE(yycjtime) >= %s", date_from),
             ("DATE(yycjtime) <= %s", date_to),
@@ -150,10 +150,11 @@ class PeopleQueries:
                     """
                     SELECT DISTINCT t.yylsn AS target_id FROM a_cuoshi m
                     JOIN aguatu t ON m.alsn = CAST(t.yylsn AS CHAR)
-                    WHERE m.fgs = %s AND m.scdeleted = 0 AND t.yydeleted = 0
+                    WHERE m.fgs = %s AND m.scdeleted = 0
+                        AND t.yyxiangmu = %s AND t.yydeleted = 0
                         AND m.cuoshi LIKE %s ESCAPE '!'
                     """,
-                    self.dept, term,
+                    self.dept, self.dept, term,
                 )
             }
         rows = self.sql.rows(

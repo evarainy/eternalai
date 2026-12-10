@@ -60,7 +60,7 @@ def ratio(value: float | None, base: float | None) -> float | None:
 
 
 def change(value: float | None, base: float | None) -> float | None:
-    return rounded(ratio(value - base, base), 4) if value is not None and base else None
+    return round((value - base) / base, 4) if value is not None and base else None
 
 
 def average(values: Sequence[float]) -> float | None:
@@ -182,7 +182,7 @@ class ProductionQueries:
         latest_stock = self.sql.one(
             "SELECT ydtime AS latest, DATE(cpyxyf) AS month_key FROM stockin4 "
             "WHERE crdanwei = %s AND rktype = '生产入库' AND cpdeleted = 0 AND ydtime < %s "
-            "ORDER BY sclckLSN DESC LIMIT 1",
+            "ORDER BY ydtime DESC, sclckLSN DESC LIMIT 1",
             self.dept, day,
         )
         if effective_month is None and latest_stock is not None and latest_stock["month_key"]:
@@ -305,6 +305,28 @@ class ProductionQueries:
     def get_period(self, p: Period) -> ErpPeriodData:
         return self.period_data(p, self.stock_days(p))
 
+    def _worked_weight(
+        self, rows: list[Row], span: Span | None, month: WorkMonth | None,
+    ) -> float | None:
+        if span is None or month is None:
+            return None
+        worked_days = sorted({
+            row["day"] for row in rows
+            if span.includes(row["day"])
+            and row["month_key"] == month.key
+            and row["production"]
+        })
+        if not worked_days:
+            return None
+        placeholders = ", ".join("%s" for _ in worked_days)
+        row = self.sql.one(
+            f"SELECT SUM(shangbang) AS weight FROM yxrqshuju "
+            f"WHERE yxdeleted = 0 AND tyyxyf = %s AND DATE(yxtime) IN ({placeholders})",
+            month.key, *worked_days,
+        )
+        weight = number(row["weight"]) if row is not None else None
+        return weight if weight and weight > 0 else float(len(worked_days))
+
     def _attendance(self, span: Span, *, month: WorkMonth | None = None) -> list[Row]:
         month_filter = " AND rsyxyf = %s" if month is not None else ""
         args = (self.dept, span.start, span.end) + ((month.key,) if month is not None else ())
@@ -367,7 +389,8 @@ class ProductionQueries:
         month_heads = self._dept_average(attendance, month_span)
         prev_month_heads = self._dept_average(attendance, prev_month_span)
         month_per_capita = ratio(mtd.amount, month_heads)
-        est_daily = ratio(month_per_capita, mtd.worked)
+        worked_weight = self._worked_weight(rows, month_span, month)
+        est_daily = ratio(month_per_capita, worked_weight)
         est_month = est_daily * month.planned if est_daily is not None and month else None
         prior_per_capita = ratio(prev_month.amount, prev_month_heads)
         week_per_capita = ratio(ratio(week.amount, week_heads), week.worked)
@@ -558,16 +581,17 @@ class ProductionQueries:
             f"""
             SELECT shengchxian AS line_name, {AMOUNT} AS amount
             FROM stockin4
-            WHERE crdanwei = %s AND ydtime BETWEEN %s AND %s AND {VALID_STOCK} AND guozhang = 1
+            WHERE crdanwei = %s AND cpyxyf = %s AND ydtime BETWEEN %s AND %s
+              AND {VALID_STOCK} AND guozhang = 1
             """ + (" AND shengchxian = %s" if line is not None else "") + " GROUP BY shengchxian",
-            *([self.dept, span.start, span.end] + ([line] if line is not None else [])),
+            *([self.dept, month.key, span.start, span.end] + ([line] if line is not None else [])),
         )
         posted_by_line = {
             row["line_name"]: float(row["amount"] or 0)
             for row in posted_rows
             if row["line_name"]
         }
-        stock = self._product_rows(span, None, line, "all_valid")
+        stock = self._product_rows(span, month.key, line, "all_valid")
         groups: dict[str, list[Row]] = {}
         for row in stock:
             if row["line_name"]:
@@ -597,13 +621,24 @@ class ProductionQueries:
         dept_targets, _ = self._targets(month)
         dept_worked_row = self.sql.one(
             f"""
-            SELECT COUNT(DISTINCT ydtime) AS worked
-            FROM stockin4 WHERE crdanwei = %s AND cpyxyf = %s AND ydtime BETWEEN %s AND %s
-            AND {VALID_STOCK} AND rktype = '生产入库'
+            SELECT SUM(c.shangbang) AS worked_weight, COUNT(DISTINCT s.ydtime) AS worked_days
+            FROM (
+                SELECT DISTINCT ydtime
+                FROM stockin4
+                WHERE crdanwei = %s AND cpyxyf = %s AND ydtime BETWEEN %s AND %s
+                  AND {VALID_STOCK} AND rktype = '生产入库'
+            ) s
+            LEFT JOIN yxrqshuju c
+              ON c.yxdeleted = 0 AND c.tyyxyf = %s AND DATE(c.yxtime) = s.ydtime
             """,
-            self.dept, month.key, span.start, span.end,
+            self.dept, month.key, span.start, span.end, month.key,
         )
-        dept_worked = int(dept_worked_row["worked"] or 0) if dept_worked_row is not None else 0
+        dept_worked = (
+            number(dept_worked_row["worked_weight"])
+            or number(dept_worked_row["worked_days"])
+            if dept_worked_row is not None
+            else None
+        )
         result: list[ErpLineProgressItem] = []
         for name in sorted(groups.keys() | headcounts.keys() | posted_by_line.keys()):
             heads = average(headcounts.get(name, []))

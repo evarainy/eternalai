@@ -76,20 +76,14 @@ class DeskErpReader:
     def _select_database(self, connection: Any, sql: Sql) -> None:
         with self._discovery_lock:
             if self._database is None:
-                candidates = [
-                    name for row in sql.rows("SHOW DATABASES")
-                    if (name := row["Database"]) not in _SYSTEM_DATABASES
-                ]
-                if not candidates:
-                    raise ErpDatabaseNotFound
-                placeholders = ", ".join("%s" for _ in candidates)
                 rows = sql.rows(
-                    f"""
+                    """
                     SELECT TABLE_SCHEMA FROM information_schema.TABLES
-                    WHERE TABLE_SCHEMA IN ({placeholders}) AND TABLE_NAME = 'stockin4'
-                        AND TABLE_TYPE = 'BASE TABLE'
-                    """,
-                    *candidates,
+                    WHERE TABLE_NAME = 'stockin4' AND TABLE_TYPE = 'BASE TABLE'
+                        AND TABLE_SCHEMA NOT IN (
+                            'information_schema', 'mysql', 'performance_schema', 'sys'
+                        )
+                    """
                 )
                 if len(rows) != 1:
                     raise ErpDatabaseNotFound
@@ -395,11 +389,10 @@ class DeskErpReader:
             stock = production.stock_days(period)
             lines = production.line_progress(period, None)
             people.line_avatars(lines)
-            span = (
-                Span(period.month.span.start, period.day) if period.month is not None
-                else Span(period.day, period.day)
+            daily_span = Span(
+                date.fromordinal(max(1, period.day.toordinal() - 6)), period.day,
             )
-            daily, _ = production.daily_progress(span, today, False, "strive", False)
+            daily, _ = production.daily_progress(daily_span, today, False, "strive", False)
             stages, _ = people.stages(
                 keyword=None, date_from=None, date_to=None, target_id=None,
                 measure_days=7, page=1, page_size=10, as_of=period.day,

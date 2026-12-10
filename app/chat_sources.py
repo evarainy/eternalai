@@ -880,7 +880,7 @@ _ERP_SCOPE = {"scope": {
 }}
 _ERP_READS = (
     _platform_read(
-        "erp.get_period", "ERP 生产统计期间", "查询有效月、计划与实际出工天数和周二统计周。",
+        "erp.get_period", "ERP 生产统计期间", "查询有效月、计划与实际出工天数和周一至周日统计周。",
         {**_ERP_DEPT, "as_of_date": _ERP_DATE},
     ),
     _platform_read(
@@ -938,16 +938,16 @@ _ERP_READS = (
         },
     ),
     _platform_read(
-        "erp.get_duty", "ERP 值班与劳动副职",
-        "查指定日期的值班领导和劳动副职，默认允许回退至前一日。",
+        "erp.get_duty", "ERP 值班与分管劳务",
+        "查指定日期的值班领导和分管劳务副职，默认允许回退至前一日。",
         {
             **_ERP_DEPT, "date": _ERP_DATE,
             "mode": {"type": "string", "enum": ["today", "yesterday_fallback"]},
         },
     ),
     _platform_read(
-        "erp.get_staff_counts", "ERP 人员分布",
-        "查最新一期在押、出工、住院、严管、值守、辅岗和新犯人数。",
+        "erp.get_staff_counts", "ERP 员工分布",
+        "查最新一期在册、开工、住院、外出、值班、辅岗和新员工人数。",
         _ERP_DEPT,
     ),
 )

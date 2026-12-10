@@ -267,9 +267,9 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   latest_day_per_capita: '最近出工日人均',
   latest_day_headcount: '最近出工人数',
   month_per_capita: '月累计人均',
-  month_to_latest_output: '月已过账产值',
+  month_to_latest_output: '截至最近出工月产值（全有效）',
   realtime_month_output: '实时月产值',
-  prev_month_output: '上月产值',
+  prev_month_output: '上月全月（已过账）',
   month_min_task_total: '月确保任务',
   month_strive_task_total: '月争取任务',
   month_progress_rate: '月任务进度',
@@ -297,17 +297,24 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   problem_desc: '存在问题',
   improvement_plan: '改进对策',
   active_customer_initials: '近7天活跃客户',
-  working: '出工',
+  working: '开工',
   hospitalized: '住院',
-  outside: '在外',
+  outside: '外出',
   on_duty: '值班',
-  auxiliary: '辅助',
-  new_staff: '新进',
+  auxiliary: '辅岗',
+  new_staff: '新员工',
   snapshot_date: '快照日期',
   role: '职务',
   source_date: '排班日期',
   labor_deputy: '分管劳务',
   daily_notice: '生产提示',
+  current_date: '统计日期',
+  dashboard_title: '大屏标题',
+  month_planned_workdays: '月计划出工天数',
+  month_worked_days: '月实际出工天数',
+  week_worked_days: '本周出工天数',
+  prev_week_worked_days: '上周出工天数',
+  diff_amount: '差额产值',
 };
 
 const ERP_STATUS_LABELS: Record<string, string> = {
@@ -1555,37 +1562,37 @@ function renderBrowserRunData(
   );
 }
 
-function renderErpData(data: Record<string, unknown>): ReactNode {
-  const tp = isRecord(data.task_progress) ? data.task_progress : null;
-  const lines = Array.isArray(data.lines) ? data.lines.filter(isRecord) : null;
-  const daily = Array.isArray(data.daily_progress) ? data.daily_progress.filter(isRecord) : null;
-  const stageTargets = Array.isArray(data.stage_targets) ? data.stage_targets.filter(isRecord) : null;
-  const staff = isRecord(data.staff_counts) ? data.staff_counts : null;
-  const activeCustomers = typeof data.active_customer_initials === 'string' && data.active_customer_initials.trim()
-    ? data.active_customer_initials.trim()
-    : null;
+function formatSignedRatioPercent(value: number): string {
+  const pct = Math.round(value * 1000) / 10;
+  return `${pct > 0 ? '+' : ''}${fmtNumber(pct, 1)}%`;
+}
 
-  if (
-    tp === null &&
-    lines === null &&
-    daily === null &&
-    stageTargets === null &&
-    staff === null &&
-    activeCustomers === null
-  ) {
-    return null;
-  }
+function renderErpData(
+  branch: SourceBranchView,
+  data: Record<string, unknown>,
+): ReactNode {
+  const capabilityId = branch.capabilityId;
 
-  const kpis: Array<{ label: string; value: string }> = [];
-  if (tp !== null) {
+  if (capabilityId === 'erp.get_task_progress' && isRecord(data.data)) {
+    const tp = data.data;
+    const kpis: Array<{ label: string; value: string }> = [];
     if (typeof tp.est_month_per_capita === 'number') {
       kpis.push({ label: '本月预估人均', value: `${fmtNumber(tp.est_month_per_capita, 1)} 元` });
+    }
+    if (typeof tp.est_month_mom_rate === 'number') {
+      kpis.push({ label: '预估人均较上月', value: formatSignedRatioPercent(tp.est_month_mom_rate) });
     }
     if (typeof tp.week_daily_per_capita === 'number') {
       kpis.push({ label: '本周日人均', value: `${fmtNumber(tp.week_daily_per_capita, 1)} 元` });
     }
+    if (typeof tp.week_daily_wow_rate === 'number') {
+      kpis.push({ label: '周日人均较上周', value: formatSignedRatioPercent(tp.week_daily_wow_rate) });
+    }
     if (typeof tp.latest_day_output === 'number') {
       kpis.push({ label: '最近出工日产值', value: `${fmtNumber(tp.latest_day_output)} 元` });
+    }
+    if (typeof tp.month_to_latest_output === 'number') {
+      kpis.push({ label: '截至最近出工月产值（全有效）', value: `${fmtNumber(tp.month_to_latest_output)} 元` });
     }
     if (typeof tp.month_progress_rate === 'number') {
       kpis.push({ label: '月任务进度', value: `${fmtNumber(tp.month_progress_rate * 100, 1)}%` });
@@ -1593,34 +1600,12 @@ function renderErpData(data: Record<string, unknown>): ReactNode {
     if (typeof tp.weekly_progress_rate === 'number') {
       kpis.push({ label: '周任务进度', value: `${fmtNumber(tp.weekly_progress_rate * 100, 1)}%` });
     }
-    if (typeof tp.est_month_mom_rate === 'number') {
-      const pct = Math.round(tp.est_month_mom_rate * 1000) / 10;
-      kpis.push({ label: '预估人均较上月', value: `${pct > 0 ? '+' : ''}${fmtNumber(pct, 1)}%` });
+    if (typeof tp.prev_month_output === 'number') {
+      kpis.push({ label: '上月全月（已过账）', value: `${fmtNumber(tp.prev_month_output)} 元` });
     }
-    if (typeof tp.week_daily_wow_rate === 'number') {
-      const pct = Math.round(tp.week_daily_wow_rate * 1000) / 10;
-      kpis.push({ label: '周日人均较上周', value: `${pct > 0 ? '+' : ''}${fmtNumber(pct, 1)}%` });
-    }
-  }
-  if (staff !== null) {
-    for (const [key, label] of [
-      ['registered', '在册'],
-      ['working', '出工'],
-      ['hospitalized', '住院'],
-      ['outside', '在外'],
-      ['on_duty', '值班'],
-      ['auxiliary', '辅助'],
-      ['new_staff', '新进'],
-    ] as const) {
-      if (typeof staff[key] === 'number') {
-        kpis.push({ label, value: `${fmtNumber(staff[key])} 人` });
-      }
-    }
-  }
-
-  return (
-    <div className={styles.dataStack}>
-      {kpis.length > 0 ? (
+    if (kpis.length === 0) return null;
+    return (
+      <div className={styles.dataStack}>
         <dl className={styles.kpiGrid}>
           {kpis.map((item) => (
             <div className={styles.kpiBox} key={item.label}>
@@ -1629,81 +1614,153 @@ function renderErpData(data: Record<string, unknown>): ReactNode {
             </div>
           ))}
         </dl>
-      ) : null}
+        {typeof tp.daily_notice === 'string' && tp.daily_notice.trim() ? (
+          <p className={styles.subMeta}>{tp.daily_notice.trim()}</p>
+        ) : null}
+      </div>
+    );
+  }
 
-      {lines !== null && lines.length > 0 ? (
-        <div className={styles.tableWrap}>
-          <table className={`${styles.table} wb-num`}>
-            <thead>
-              <tr>
-                <th>产线</th>
-                <th>人数</th>
-                <th>月累计产值</th>
-                <th>预估月人均</th>
-                <th>达标档次</th>
-                <th>责任人</th>
-              </tr>
-            </thead>
-            <tbody>
-              {lines.map((line, idx) => (
+  if (capabilityId === 'erp.list_line_progress' && Array.isArray(data.items)) {
+    const items = data.items.filter(isRecord);
+    if (items.length === 0) {
+      return <p className={styles.emptyNote}>当前查询条件暂无产线进度记录。</p>;
+    }
+    return (
+      <div className={styles.tableWrap}>
+        <table className={`${styles.table} wb-num`}>
+          <thead>
+            <tr>
+              <th>产线</th>
+              <th>人数</th>
+              <th>月累计产值</th>
+              <th>预估月人均</th>
+              <th>达标档次</th>
+              <th>责任人</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((line, idx) => {
+              const tierLabel = typeof line.achieved_tier === 'string'
+                ? (ERP_TIER_LABELS[line.achieved_tier] ?? line.achieved_tier)
+                : line.est_month_per_capita === null || line.est_month_per_capita === undefined
+                  ? '待判定'
+                  : line.target_source === 'none'
+                    ? '无目标'
+                    : '未达标';
+              return (
                 <tr key={typeof line.line_name === 'string' ? line.line_name : idx}>
                   <td>{typeof line.line_name === 'string' ? line.line_name : '—'}</td>
                   <td>{typeof line.avg_headcount === 'number' ? fmtNumber(line.avg_headcount, 1) : '—'}</td>
                   <td>{typeof line.mtd_output === 'number' ? fmtNumber(line.mtd_output) : '—'}</td>
                   <td>{typeof line.est_month_per_capita === 'number' ? fmtNumber(line.est_month_per_capita, 1) : '—'}</td>
-                  <td>
-                    {typeof line.achieved_tier === 'string'
-                      ? (ERP_TIER_LABELS[line.achieved_tier] ?? line.achieved_tier)
-                      : '未达标'}
-                  </td>
+                  <td>{tierLabel}</td>
                   <td>{typeof line.owner_name === 'string' && line.owner_name ? line.owner_name : '—'}</td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
 
-      {daily !== null && daily.length > 0 ? (
-        <div className={styles.tableWrap}>
-          <table className={`${styles.table} wb-num`}>
-            <thead>
-              <tr>
-                <th>日期</th>
-                <th>当日产值</th>
-                <th>争取目标</th>
-                <th>争取率</th>
-                <th>状态</th>
-                <th>责任人</th>
-              </tr>
-            </thead>
-            <tbody>
-              {daily.map((row, idx) => (
-                <tr key={typeof row.work_date === 'string' ? row.work_date : idx}>
-                  <td>{typeof row.date_label === 'string' && row.date_label ? row.date_label : String(row.work_date ?? '—')}</td>
+  if (capabilityId === 'erp.list_daily_progress' && Array.isArray(data.items)) {
+    const items = data.items.filter(isRecord);
+    if (items.length === 0) {
+      return <p className={styles.emptyNote}>当前查询条件暂无逐日进度记录。</p>;
+    }
+    const currentDate = typeof data.current_date === 'string'
+      ? data.current_date
+      : typeof branch.scope.business_date === 'string'
+        ? branch.scope.business_date
+        : null;
+    return (
+      <div className={styles.tableWrap}>
+        <table className={`${styles.table} wb-num`}>
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th>当日产值</th>
+              <th>争取目标</th>
+              <th>争取率</th>
+              <th>状态</th>
+              <th>责任人</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((row, idx) => {
+              const rawStatus = typeof row.status === 'string' ? row.status : '';
+              const workDate = typeof row.work_date === 'string' ? row.work_date : '';
+              const statusLabel = rawStatus === 'in_progress' && currentDate !== null && workDate > currentDate
+                ? '未来计划日'
+                : (ERP_STATUS_LABELS[rawStatus] ?? (rawStatus || '—'));
+              return (
+                <tr key={workDate || idx}>
+                  <td>{typeof row.date_label === 'string' && row.date_label ? row.date_label : (workDate || '—')}</td>
                   <td>{typeof row.actual_output === 'number' ? fmtNumber(row.actual_output) : '—'}</td>
                   <td>{typeof row.daily_strive_target === 'number' ? fmtNumber(row.daily_strive_target) : '—'}</td>
                   <td>{typeof row.strive_rate === 'number' ? `${fmtNumber(row.strive_rate * 100, 1)}%` : '—'}</td>
-                  <td>
-                    {typeof row.status === 'string'
-                      ? (ERP_STATUS_LABELS[row.status] ?? row.status)
-                      : '—'}
-                  </td>
+                  <td>{statusLabel}</td>
                   <td>{typeof row.owners === 'string' && row.owners ? row.owners : '—'}</td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
 
-      {activeCustomers !== null ? (
-        <div className={styles.subMeta}>近 7 天活跃客户（脱敏首字）：{activeCustomers}</div>
-      ) : null}
+  if (capabilityId === 'erp.search_stage_targets' && Array.isArray(data.items)) {
+    const items = data.items.filter(isRecord);
+    const activeCustomers = typeof data.active_customer_initials === 'string' && data.active_customer_initials.trim()
+      ? data.active_customer_initials.trim()
+      : null;
+    return (
+      <div className={styles.dataStack}>
+        {activeCustomers !== null ? (
+          <div className={styles.subMeta}>近 7 天活跃客户（脱敏首字）：{activeCustomers}</div>
+        ) : null}
+        {renderItemList(items)}
+      </div>
+    );
+  }
 
-      {stageTargets !== null && stageTargets.length > 0 ? renderItemList(stageTargets) : null}
-    </div>
-  );
+  if (capabilityId === 'erp.get_duty') {
+    const duty = isRecord(data.duty_leader) ? data.duty_leader : null;
+    const deputy = isRecord(data.labor_deputy) ? data.labor_deputy : null;
+    const kpis: Array<{ label: string; value: string }> = [];
+    if (duty !== null && typeof duty.name === 'string') {
+      const dateSuffix = typeof duty.source_date === 'string' && duty.source_date ? `（${duty.source_date}）` : '';
+      kpis.push({
+        label: typeof duty.role === 'string' && duty.role ? duty.role : '值班领导',
+        value: `${duty.name}${dateSuffix}`,
+      });
+    }
+    if (deputy !== null && typeof deputy.name === 'string') {
+      const dateSuffix = typeof deputy.source_date === 'string' && deputy.source_date ? `（${deputy.source_date}）` : '';
+      kpis.push({
+        label: typeof deputy.role === 'string' && deputy.role ? deputy.role : '分管劳务',
+        value: `${deputy.name}${dateSuffix}`,
+      });
+    }
+    if (kpis.length === 0) {
+      return <p className={styles.emptyNote}>当前暂无值班领导与分管劳务记录。</p>;
+    }
+    return (
+      <dl className={styles.kpiGrid}>
+        {kpis.map((item) => (
+          <div className={styles.kpiBox} key={item.label}>
+            <dt>{item.label}</dt>
+            <dd className="wb-num">{item.value}</dd>
+          </div>
+        ))}
+      </dl>
+    );
+  }
+
+  return null;
 }
 
 function renderBranchData(
@@ -1743,7 +1800,7 @@ function renderBranchData(
     return renderBrowserRunData(data, readOnly, sessionId);
   }
   if (branch.source === 'erp') {
-    const erpView = renderErpData(data);
+    const erpView = renderErpData(branch, data);
     if (erpView !== null) return erpView;
   }
 

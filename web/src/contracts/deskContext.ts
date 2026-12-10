@@ -78,8 +78,8 @@ const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 function isValidErpDept(value: string): boolean {
   if (value.length < 1 || value.length > 32) return false;
   for (const ch of value) {
-    const code = ch.codePointAt(0);
-    if (code !== undefined && (code <= 0x1f || code === 0x7f)) return false;
+    const code = ch.charCodeAt(0);
+    if (code <= 0x1f || code === 0x7f) return false;
   }
   return true;
 }

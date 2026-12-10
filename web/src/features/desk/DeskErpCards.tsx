@@ -49,6 +49,16 @@ const DAILY_STATUS_META: Record<
   rest_day: { label: '休息日', className: erpStyles.badgeRest, barColor: 'var(--line-3)' },
 };
 
+function resolveDailyStatusMeta(
+  item: ErpDailyProgressItem,
+  currentDate: string | null | undefined,
+): { label: string; className: string | undefined; barColor: string } {
+  if (item.status === 'in_progress' && currentDate && item.work_date > currentDate) {
+    return { label: '未来计划日', className: erpStyles.badgeMuted, barColor: 'var(--line-3)' };
+  }
+  return DAILY_STATUS_META[item.status] ?? DAILY_STATUS_META.undetermined;
+}
+
 const TIER_META: Record<ErpTargetTier, { label: string; className: string | undefined }> = {
   stretch: { label: '超争', className: erpStyles.badgeStretch },
   strive: { label: '争取', className: erpStyles.badgeStrive },
@@ -99,9 +109,7 @@ function fmtPerCapita(value: number | null | undefined): string {
 
 function fmtHeadcount(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  return Number.isInteger(value)
-    ? value.toLocaleString('zh-CN')
-    : value.toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+  return value.toLocaleString('zh-CN', { maximumFractionDigits: 1 });
 }
 
 /** 后端所有 ERP 比率字段统一为 0–1 小数比例（如 0.5082 表示 50.8%），换算为百分数展示。 */
@@ -351,6 +359,9 @@ function renderTierBadge(line: ErpLineProgressItem): ReactNode {
     const meta = TIER_META[line.achieved_tier];
     return <span className={`${erpStyles.badge} ${meta.className}`}>{meta.label}</span>;
   }
+  if (line.est_month_per_capita === null) {
+    return <span className={`${erpStyles.badge} ${erpStyles.badgeMuted}`}>待判定</span>;
+  }
   if (line.target_source === 'none') {
     return <span className={`${erpStyles.badge} ${erpStyles.badgeMuted}`}>无目标</span>;
   }
@@ -468,7 +479,13 @@ function ErpLineList({
   );
 }
 
-function ErpDailyList({ items }: { items: readonly ErpDailyProgressItem[] }) {
+function ErpDailyList({
+  items,
+  currentDate,
+}: {
+  items: readonly ErpDailyProgressItem[];
+  currentDate?: string | null;
+}) {
   if (items.length === 0) {
     return <p className={erpStyles.emptyHint}>近 7 日暂无生产日报记录。</p>;
   }
@@ -476,7 +493,7 @@ function ErpDailyList({ items }: { items: readonly ErpDailyProgressItem[] }) {
   return (
     <div className={erpStyles.dailyList}>
       {items.map((item) => {
-        const meta = DAILY_STATUS_META[item.status] ?? DAILY_STATUS_META.undetermined;
+        const meta = resolveDailyStatusMeta(item, currentDate);
         const isHalfDay = item.planned_weight > 0 && item.planned_weight < 1;
         const ratePct = ratioToPercent(item.strive_rate);
         const barWidth = ratePct !== null ? Math.max(0, Math.min(100, ratePct)) : 0;
@@ -559,12 +576,12 @@ function ErpStaffSection({
   }
   const cells: ReadonlyArray<{ label: string; value: number | null }> = [
     { label: '在册', value: staff.registered },
-    { label: '出工', value: staff.working },
+    { label: '开工', value: staff.working },
     { label: '住院', value: staff.hospitalized },
-    { label: '在外', value: staff.outside },
+    { label: '外出', value: staff.outside },
     { label: '值班', value: staff.on_duty },
-    { label: '辅助', value: staff.auxiliary },
-    { label: '新进', value: staff.new_staff },
+    { label: '辅岗', value: staff.auxiliary },
+    { label: '新员工', value: staff.new_staff },
   ];
 
   return (
@@ -606,7 +623,9 @@ function ErpStageTargetsSection({
       <div className={erpStyles.sectionBlock}>
         <div className={erpStyles.sectionTitle}>
           <span>挂牌阶段目标与改进措施</span>
-          <span className="wb-num">{stageTargets.length} 项</span>
+          <span className="wb-num">
+            {stageTargets.length >= 10 ? '最近 10 项' : `${stageTargets.length} 项`}
+          </span>
         </div>
         {stageTargets.length === 0 ? (
           <p className={erpStyles.emptyHint}>当前暂无挂牌作战目标记录。</p>
@@ -1012,7 +1031,7 @@ export function ErpLinesCard({
                 {tab === 'lines' ? (
                   <ErpLineList lines={result.lines} />
                 ) : tab === 'daily' ? (
-                  <ErpDailyList items={result.daily_progress} />
+                  <ErpDailyList currentDate={result.period?.current_date} items={result.daily_progress} />
                 ) : (
                   <ErpStageTargetsSection
                     activeCustomers={result.active_customer_initials}
@@ -1165,7 +1184,7 @@ function ModalBodyContent({ result }: { result: ErpDashboardResult }) {
                 <div className={`${erpStyles.modalRingMetrics} wb-num`}>
                   <h4>月任务进度</h4>
                   <div className={erpStyles.modalRingStat}>
-                    <span>已过账产值</span>
+                    <span>截至最近出工月产值（全有效）</span>
                     <b title={fmtAmountCompact(tp?.month_to_latest_output).full}>
                       {fmtAmountInline(tp?.month_to_latest_output)}
                     </b>
@@ -1183,7 +1202,7 @@ function ModalBodyContent({ result }: { result: ErpDashboardResult }) {
                     </b>
                   </div>
                   <div className={erpStyles.modalRingStat}>
-                    <span>上月同期参考</span>
+                    <span>上月全月（已过账）</span>
                     <b>{fmtAmountInline(tp?.prev_month_output)}</b>
                   </div>
                 </div>
@@ -1271,7 +1290,7 @@ function ModalBodyContent({ result }: { result: ErpDashboardResult }) {
               </thead>
               <tbody>
                 {result.daily_progress.map((row) => {
-                  const meta = DAILY_STATUS_META[row.status] ?? DAILY_STATUS_META.undetermined;
+                  const meta = resolveDailyStatusMeta(row, period?.current_date);
                   const isHalfDay = row.planned_weight > 0 && row.planned_weight < 1;
                   const ratePct = ratioToPercent(row.strive_rate);
                   const barWidth = ratePct !== null ? Math.max(0, Math.min(100, ratePct)) : 0;
