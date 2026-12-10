@@ -459,6 +459,8 @@ class ToolExecutor:
     ) -> ToolChunk:
         ledger = self._ledger
         request = chat_read_request.get()
+        if request is not None and source == "tijian":
+            request.used_tijian = True
         if request is not None and request.card_context is not None:
             if self._binding.capability_id in request.card_capabilities:
                 arguments = self._card_arguments(arguments, request.card_context.model_dump())
@@ -1092,6 +1094,7 @@ class ToolExecutor:
         assert store is not None
         coverage = view.coverage
         properties = capability.input_schema["properties"]
+        page_maximum = properties.get("page", {}).get("maximum")
         next_input = None
         if not view.stale and coverage is not None and coverage.has_more:
             if (
@@ -1101,7 +1104,10 @@ class ToolExecutor:
                 next_input = {**arguments, "cursor": cursor}
             elif type(cursor) is int and "after_version" in properties:
                 next_input = {**arguments, "after_version": cursor}
-            elif coverage.page is not None and 0 < coverage.page < 1000 and "page" in properties:
+            elif (
+                "page" in properties and coverage.page is not None and coverage.page > 0
+                and (type(page_maximum) is not int or coverage.page < page_maximum)
+            ):
                 next_input = {**arguments, "page": coverage.page + 1}
                 if capability.capability_id == "tijian.list_registrations" and view.data:
                     # The first page may have let the upstream select the event.

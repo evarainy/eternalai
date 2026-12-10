@@ -378,6 +378,11 @@
   background: var(--seal-soft);
 }
 
+.remMuted {
+  color: var(--text-3);
+  background: var(--paper-3);
+}
+
 .instTrack {
   height: 5px;
   overflow: hidden;

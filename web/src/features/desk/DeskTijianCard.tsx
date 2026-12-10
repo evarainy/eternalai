@@ -126,7 +126,7 @@ function phaseClassName(tone: ResolvedPhaseTone): string {
 function detectKeywordMode(keyword: string): string | null {
   const t = keyword.trim();
   if (!t) return null;
-  if (/^\d{17}[\dXx]$/.test(t)) return '身份证精确匹配';
+  if (/^\d{17}[\dXx]$/.test(t)) return '身份证格式';
   if (/^\d{11}$/.test(t)) return '手机号精确匹配';
   return '姓名模糊匹配';
 }
@@ -140,10 +140,34 @@ function buildSubTitle(event: TijianEventSummary | null, nowMs: number | null): 
   return resolveEventPhase(event).label;
 }
 
-function quotaLevel(quota: number, remaining: number): 'full' | 'warn' | 'ok' {
-  if (quota > 0 && remaining <= 0) return 'full';
-  if (quota > 0 && remaining / quota <= 0.15) return 'warn';
+type QuotaLevel = 'unassigned' | 'full' | 'warn' | 'ok';
+
+function quotaLevel(quota: number, remaining: number): QuotaLevel {
+  if (quota <= 0) return 'unassigned';
+  if (remaining <= 0) return 'full';
+  if (remaining / quota <= 0.15) return 'warn';
   return 'ok';
+}
+
+function renderQuotaPill(quota: number, remaining: number): ReactNode {
+  const level = quotaLevel(quota, remaining);
+  if (level === 'unassigned') {
+    return <span className={`${tjStyles.remPill} ${tjStyles.remMuted}`}>未分配名额</span>;
+  }
+  if (level === 'full') {
+    return <span className={`${tjStyles.remPill} ${tjStyles.remFull}`}>已满</span>;
+  }
+  return (
+    <span
+      className={
+        level === 'warn'
+          ? `${tjStyles.remPill} ${tjStyles.remWarn}`
+          : `${tjStyles.remPill} ${tjStyles.remOk}`
+      }
+    >
+      余 {fmtNum(remaining)}
+    </span>
+  );
 }
 
 function tijianErrorState(
@@ -204,7 +228,6 @@ function TijianPortalLink({ url }: { url: string | null | undefined }) {
 }
 
 export function TijianCard({ onAsk, onTijianDrilldown, size }: CardProps) {
-  const unconfirmed = useIdentityUnconfirmed();
   const authGen = useAuthStore((s) => s.generation);
   const [tab, setTab] = useState<TjTab>('inst');
   const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
@@ -236,22 +259,19 @@ export function TijianCard({ onAsk, onTijianDrilldown, size }: CardProps) {
     abortSearch();
   }, []);
 
-  const eventsQuery = useDeskTijianEvents(!unconfirmed);
+  const eventsQuery = useDeskTijianEvents();
   const eventsList = useMemo(
     () => (eventsQuery.data?.status === 'ok' ? eventsQuery.data.items : []),
     [eventsQuery.data],
   );
 
   // 未手动选活动时，传 null 让服务端自动取当前已发布或最新活动
-  const statsQuery = useDeskTijianStats(selectedEventId, !unconfirmed);
+  const statsQuery = useDeskTijianStats(selectedEventId);
   const resolvedEvent = statsQuery.data?.status === 'ok' ? statsQuery.data.event : null;
   const activeEventId = selectedEventId ?? resolvedEvent?.id ?? null;
 
   // 拉取活动详情以拿到机构的 address / note 供悬浮提示使用
-  const detailQuery = useDeskTijianEventDetail(
-    activeEventId,
-    !unconfirmed && resolvedEvent !== null,
-  );
+  const detailQuery = useDeskTijianEventDetail(activeEventId, resolvedEvent !== null);
   const instMetaById = useMemo(() => {
     const map = new Map<number, TijianInstitutionItem>();
     if (detailQuery.data?.status === 'ok') {
@@ -448,11 +468,18 @@ export function TijianCard({ onAsk, onTijianDrilldown, size }: CardProps) {
             : 0;
           const totalLevel = quotaLevel(totals.quota, totals.remaining);
           const fullInstCount = data.institutions.filter((i) => i.quota > 0 && i.remaining <= 0).length;
+          const unassignedInstCount = data.institutions.filter((i) => i.quota <= 0).length;
+          const allHaveRemaining = data.institutions.length > 0
+            && data.institutions.every((i) => i.quota > 0 && i.remaining > 0);
           const instSummary = data.institutions.length === 0
             ? '暂未配置机构'
-            : fullInstCount > 0
-              ? `${data.institutions.length} 家机构 · ${fullInstCount} 家已满`
-              : `${data.institutions.length} 家机构 · 均有余量`;
+            : allHaveRemaining
+              ? `${data.institutions.length} 家机构 · 均有余量`
+              : [
+                  `${data.institutions.length} 家机构`,
+                  fullInstCount > 0 ? `${fullInstCount} 家已满` : null,
+                  unassignedInstCount > 0 ? `${unassignedInstCount} 家未分配名额` : null,
+                ].filter(Boolean).join(' · ');
 
           const sortedDepts = [...data.departments].sort((a, b) => {
             if (b.count !== a.count) return b.count - a.count;
@@ -549,7 +576,7 @@ export function TijianCard({ onAsk, onTijianDrilldown, size }: CardProps) {
 
                     <button
                       className={
-                        isOpen && totalLevel !== 'ok'
+                        isOpen && (totalLevel === 'warn' || totalLevel === 'full')
                           ? `${tjStyles.hbox} ${tjStyles.hboxWarn}`
                           : tjStyles.hbox
                       }
@@ -640,17 +667,7 @@ export function TijianCard({ onAsk, onTijianDrilldown, size }: CardProps) {
                               <div className={tjStyles.instTop}>
                                 <span className={tjStyles.instName}>{inst.name}</span>
                                 <span className={tjStyles.instNums}>
-                                  <span
-                                    className={
-                                      level === 'full'
-                                        ? `${tjStyles.remPill} ${tjStyles.remFull}`
-                                        : level === 'warn'
-                                          ? `${tjStyles.remPill} ${tjStyles.remWarn}`
-                                          : `${tjStyles.remPill} ${tjStyles.remOk}`
-                                    }
-                                  >
-                                    {level === 'full' ? '已满' : `余 ${fmtNum(inst.remaining)}`}
-                                  </span>
+                                  {renderQuotaPill(inst.quota, inst.remaining)}
                                   <span className={tjStyles.instCount}>
                                     <b>{fmtNum(inst.count)}</b>/{fmtNum(inst.quota)}
                                   </span>
@@ -826,7 +843,7 @@ export function TijianCard({ onAsk, onTijianDrilldown, size }: CardProps) {
                     <p className={tjStyles.emptyHint}>{searchError}</p>
                   ) : searchResult === null ? (
                     <p className={tjStyles.emptyHint}>
-                      支持按姓名模糊查、11 位手机号精确查、18 位身份证精确查；也可点击左下角查看完整名单。
+                      支持按姓名、11 位手机号或 18 位身份证查询；也可点击左下角查看完整名单。
                     </p>
                   ) : searchResult.items.length === 0 ? (
                     <p className={tjStyles.emptyHint}>
@@ -1066,7 +1083,6 @@ function TijianStatsDrawerBody({
           <tbody>
             {statsData.institutions.map((inst) => {
               const meta = instDetailById.get(inst.id);
-              const level = quotaLevel(inst.quota, inst.remaining);
               return (
                 <tr key={inst.id}>
                   <td>
@@ -1091,19 +1107,7 @@ function TijianStatsDrawerBody({
                   </td>
                   <td><b>{fmtNum(inst.count)}</b></td>
                   <td>{fmtNum(inst.quota)}</td>
-                  <td>
-                    <span
-                      className={
-                        level === 'full'
-                          ? `${tjStyles.remPill} ${tjStyles.remFull}`
-                          : level === 'warn'
-                            ? `${tjStyles.remPill} ${tjStyles.remWarn}`
-                            : `${tjStyles.remPill} ${tjStyles.remOk}`
-                      }
-                    >
-                      {level === 'full' ? '已满' : `余 ${fmtNum(inst.remaining)}`}
-                    </span>
-                  </td>
+                  <td>{renderQuotaPill(inst.quota, inst.remaining)}</td>
                 </tr>
               );
             })}
@@ -1231,6 +1235,9 @@ function TijianInstitutionDrawerBody({
   ev,
   statsData,
   instDetail,
+  metaLoading,
+  metaError,
+  onRetryMeta,
   portalUrl,
   onChangeTarget,
   onAskAndClose,
@@ -1240,6 +1247,9 @@ function TijianInstitutionDrawerBody({
   ev: TijianEventSummary | null;
   statsData: TijianStatsResult | null;
   instDetail: TijianInstitutionItem | undefined;
+  metaLoading: boolean;
+  metaError: string | null;
+  onRetryMeta: () => void;
   portalUrl: string | null;
   onChangeTarget: (next: TijianDrilldownTarget) => void;
   onAskAndClose: (question: string) => void;
@@ -1291,11 +1301,16 @@ function TijianInstitutionDrawerBody({
   }, [authGen, target.eventId, target.institutionId, page, retryTick]);
 
   const fallback = statsData?.institutions.find((i) => i.id === target.institutionId);
-  const count = instDetail?.count ?? fallback?.count ?? 0;
-  const quota = instDetail?.quota ?? fallback?.quota ?? 0;
-  const remaining = instDetail?.remaining ?? fallback?.remaining ?? 0;
-  const level = quotaLevel(quota, remaining);
-  const pct = quota > 0 ? Math.min(100, Math.round((count / quota) * 1000) / 10) : 0;
+  const count: number | null = instDetail?.count ?? fallback?.count ?? null;
+  const quota: number | null = instDetail?.quota ?? fallback?.quota ?? null;
+  const remaining: number | null = instDetail?.remaining ?? fallback?.remaining ?? null;
+  const hasCounts = count !== null || quota !== null || remaining !== null;
+  const level: QuotaLevel | null = quota !== null && remaining !== null
+    ? quotaLevel(quota, remaining)
+    : null;
+  const pct = count !== null && quota !== null && quota > 0
+    ? Math.min(100, Math.round((count / quota) * 1000) / 10)
+    : null;
 
   const deptRows = useMemo(() => {
     if (statsData === null) return [];
@@ -1344,46 +1359,70 @@ function TijianInstitutionDrawerBody({
         </div>
       ) : null}
 
-      <div className={tjStyles.drawerKpi3}>
-        <div className={`${tjStyles.hbox} ${tjStyles.hboxFocusStatic}`}>
-          <div className={tjStyles.hlbl}><span>已报名</span></div>
-          <div className={tjStyles.hval}>
-            <b className="wb-num">{fmtNum(count)}</b>
-            <span>人</span>
+      {!hasCounts && metaLoading ? (
+        <CardSkeleton />
+      ) : !hasCounts && metaError !== null ? (
+        <CardState
+          action={(
+            <button className="wb-btn wb-btn-sm" onClick={onRetryMeta} type="button">
+              重试
+            </button>
+          )}
+          icon="alert"
+          text={metaError}
+        />
+      ) : (
+        <>
+          <div className={tjStyles.drawerKpi3}>
+            <div className={`${tjStyles.hbox} ${tjStyles.hboxFocusStatic}`}>
+              <div className={tjStyles.hlbl}><span>已报名</span></div>
+              <div className={tjStyles.hval}>
+                <b className="wb-num">{fmtNum(count)}</b>
+                {count !== null ? <span>人</span> : null}
+              </div>
+            </div>
+            <div className={`${tjStyles.hbox} ${tjStyles.hboxStatic}`}>
+              <div className={tjStyles.hlbl}><span>总名额</span></div>
+              <div className={tjStyles.hval}>
+                <b className="wb-num">{fmtNum(quota)}</b>
+                {quota !== null ? <span>人</span> : null}
+              </div>
+            </div>
+            <div className={`${tjStyles.hbox} ${tjStyles.hboxStatic}`}>
+              <div className={tjStyles.hlbl}><span>剩余</span></div>
+              <div className={tjStyles.hval}>
+                <b className="wb-num">
+                  {level === 'unassigned'
+                    ? '未分配名额'
+                    : level === 'full'
+                      ? '已满'
+                      : fmtNum(remaining)}
+                </b>
+                {level === 'ok' || level === 'warn' ? <span>名额</span> : null}
+              </div>
+            </div>
           </div>
-        </div>
-        <div className={`${tjStyles.hbox} ${tjStyles.hboxStatic}`}>
-          <div className={tjStyles.hlbl}><span>总名额</span></div>
-          <div className={tjStyles.hval}>
-            <b className="wb-num">{fmtNum(quota)}</b>
-            <span>人</span>
-          </div>
-        </div>
-        <div className={`${tjStyles.hbox} ${tjStyles.hboxStatic}`}>
-          <div className={tjStyles.hlbl}><span>剩余</span></div>
-          <div className={tjStyles.hval}>
-            <b className="wb-num">{level === 'full' ? '已满' : fmtNum(remaining)}</b>
-            {level !== 'full' ? <span>名额</span> : null}
-          </div>
-        </div>
-      </div>
 
-      <div className={tjStyles.ratio}>
-        <span>机构占用率</span>
-        <span className={tjStyles.ratioTrack}>
-          <i
-            className={
-              level === 'full'
-                ? tjStyles.ratioFillFull
-                : level === 'warn'
-                  ? tjStyles.ratioFillWarn
-                  : tjStyles.ratioFillOk
-            }
-            style={{ width: `${pct}%` }}
-          />
-        </span>
-        <span className="wb-num">{pct.toFixed(1)}%</span>
-      </div>
+          {pct !== null && level !== null ? (
+            <div className={tjStyles.ratio}>
+              <span>机构占用率</span>
+              <span className={tjStyles.ratioTrack}>
+                <i
+                  className={
+                    level === 'full'
+                      ? tjStyles.ratioFillFull
+                      : level === 'warn'
+                        ? tjStyles.ratioFillWarn
+                        : tjStyles.ratioFillOk
+                  }
+                  style={{ width: `${pct}%` }}
+                />
+              </span>
+              <span className="wb-num">{pct.toFixed(1)}%</span>
+            </div>
+          ) : null}
+        </>
+      )}
 
       {deptRows.length > 0 ? (
         <>
@@ -1788,11 +1827,21 @@ function TijianRegistrationsDrawerBody({
       <div className={tjStyles.drawerBottomBar}>
         <button
           className="wb-btn wb-btn-primary wb-btn-sm"
-          onClick={() => onAskAndClose(
-            filterDept
-              ? `统计一下「${filterDept}」的体检报名人员及机构分布。`
-              : '查一下本次职工体检的整体报名进度和各部门情况。',
-          )}
+          onClick={() => {
+            const selectedInstName = typeof filterInstId === 'number'
+              ? (statsData?.institutions.find((i) => i.id === filterInstId)?.name
+                ?? (target.institutionId === filterInstId ? target.institutionName : undefined))
+              : undefined;
+            const scopeParts: string[] = [];
+            if (selectedInstName) scopeParts.push(`「${selectedInstName}」`);
+            if (filterDept) scopeParts.push(`「${filterDept}」`);
+            if (filterGender) scopeParts.push(`${filterGender}性`);
+            onAskAndClose(
+              scopeParts.length > 0
+                ? `统计一下${scopeParts.join('、')}在本次职工体检中的报名人员及分布情况。`
+                : '查一下本次职工体检的整体报名进度和各部门情况。',
+            );
+          }}
           type="button"
         >
           <Icon name="sparkle" size={14} />
@@ -2029,17 +2078,40 @@ export function TijianDrilldownDrawer({
           statsMessage={statsQuery.data?.message ?? null}
         />
       ) : target.kind === 'institution' ? (
-        <TijianInstitutionDrawerBody
-          ev={ev}
-          instDetail={instDetailById.get(target.institutionId)}
-          key={`inst-${target.eventId ?? 'cur'}-${target.institutionId}`}
-          onAskAndClose={askAndClose}
-          onChangeTarget={onChangeTarget}
-          onClose={onClose}
-          portalUrl={portalUrl}
-          statsData={statsData}
-          target={target}
-        />
+        (() => {
+          const instDetail = instDetailById.get(target.institutionId);
+          const hasInstMeta = instDetail !== undefined
+            || statsData?.institutions.some((i) => i.id === target.institutionId) === true;
+          const metaLoading = !hasInstMeta && (statsQuery.isPending || detailQuery.isPending);
+          const metaError = !hasInstMeta && !metaLoading
+            ? (detailQuery.isError || statsQuery.isError
+                ? '暂时无法读取机构名额信息'
+                : detailQuery.data !== undefined && detailQuery.data.status !== 'ok'
+                  ? (detailQuery.data.message || '暂时无法读取机构名额信息')
+                  : statsQuery.data !== undefined && statsQuery.data.status !== 'ok'
+                    ? (statsQuery.data.message || '暂时无法读取机构名额信息')
+                    : null)
+            : null;
+          return (
+            <TijianInstitutionDrawerBody
+              ev={ev}
+              instDetail={instDetail}
+              key={`inst-${target.eventId ?? 'cur'}-${target.institutionId}`}
+              metaError={metaError}
+              metaLoading={metaLoading}
+              onAskAndClose={askAndClose}
+              onChangeTarget={onChangeTarget}
+              onClose={onClose}
+              onRetryMeta={() => {
+                void statsQuery.refetch();
+                void detailQuery.refetch();
+              }}
+              portalUrl={portalUrl}
+              statsData={statsData}
+              target={target}
+            />
+          );
+        })()
       ) : (
         <TijianRegistrationsDrawerBody
           ev={ev}

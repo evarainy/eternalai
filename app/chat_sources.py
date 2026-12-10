@@ -22,6 +22,7 @@ from app.ports.auth import (
 from app.ports.capability_registry import CapabilitySpec, CapabilityTargetSystem
 from app.ports.desk import ZhywMetricKey
 from app.ports.desk_memos import DeskMemoItem
+from app.ports.desk_tijian import mask_phone
 from app.ports.desk_zhzx import ZHZX_DATE_PATTERN
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
 from app.ports.response_projection_contract import canonical_schema_digest
@@ -45,6 +46,9 @@ _IM_CONTENT_REQUEST = re.compile(
     r"(?:群|频道|私聊|Zulip|E[- ]?Mobile).{0,36}(?:消息|会话历史|聊天记录)",
     re.IGNORECASE,
 )
+_TIJIAN_LOOKUP = re.compile(r"(?<!\d)(?:\d{17}[\dXx]|1[3-9]\d{9})(?!\d)")
+
+
 def asks_private_messages(message: str) -> bool:
     return _IM_CONTENT_REQUEST.search(message) is not None
 
@@ -299,6 +303,7 @@ class ChatReadRequest:
     snapshots: dict[str, asyncio.Task[Any]] = field(default_factory=dict, repr=False)
     temporary: bool = False
     discovering: bool = False
+    used_tijian: bool = False
     invalidated: bool = False
     selected_memo: DeskMemoItem | None = field(default=None, repr=False)
     receipt_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
@@ -518,19 +523,43 @@ def source_display_data(value: Any) -> Any:
     return value
 
 
+def _redact_tijian_lookups(value: Any, redactions: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        return _TIJIAN_LOOKUP.sub(lambda match: redactions.get(match[0].upper(), match[0]), value)
+    if isinstance(value, dict):
+        return {key: _redact_tijian_lookups(item, redactions) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_tijian_lookups(item, redactions) for item in value]
+    return value
+
+
 def history_projection(
     message: str,
     result: ResponseEnvelope,
     *,
     temporary: bool,
+    tijian_context: bool = False,
 ) -> tuple[str, ResponseEnvelope]:
+    projected = (
+        MultiSourceResult.model_validate(result.data)
+        if result.data and result.data.get("kind") == "multi_source_result" else None
+    )
+    redactions: dict[str, str] = {}
+    if (
+        tijian_context or "体检" in message
+        or (
+            projected is not None
+            and any(branch.source == "tijian" for branch in projected.branches)
+        )
+    ):
+        redactions = {
+            number.upper(): mask_phone(number) if len(number) == 11
+            else f"{number[:6]}********{number[-4:]}"
+            for number in _TIJIAN_LOOKUP.findall(message)
+        }
+    data = None
     summary = "本轮含仅临时展示的来源，受限内容未保存。"
-    if not result.data or result.data.get("kind") != "multi_source_result":
-        if not temporary:
-            return message, result
-        data = None
-    else:
-        projected = MultiSourceResult.model_validate(result.data)
+    if projected is not None:
         temporary = (
             temporary or projected.retention == "temporary" or projected.clarification is not None
         )
@@ -549,29 +578,35 @@ def history_projection(
             for branch in projected.branches
             if not temporary or branch.retention == "normal"
         ]
-        if not temporary:
-            return message, result.model_copy(update={
-                "data": projected.model_copy(update={"branches": branches}).model_dump(mode="json"),
-            })
-        if branches:
-            summary = "\n".join([summary, *(source_branch_text(branch) for branch in branches)])
-        data = projected.model_copy(
-            update={
-                "branches": branches,
+        updates: dict[str, Any] = {"branches": branches}
+        if temporary:
+            if branches:
+                summary = "\n".join([summary, *(source_branch_text(branch) for branch in branches)])
+            updates.update({
                 "completion": "partial" if branches else "none",
                 "confirmation_data": None,
                 "clarification": None,
-            }
-        ).model_dump(mode="json")
-    return "受限来源查询", result.model_copy(
-        update={
+            })
+        data = projected.model_copy(update=updates).model_dump(mode="json")
+    if temporary:
+        message = "受限来源查询"
+        result = result.model_copy(update={
             "message": summary,
             "fallback_text": summary,
             "data": data,
             "trace_summary": None,
             "ui": UIComponent(component_type="none"),
-        }
-    )
+        })
+    elif projected is not None:
+        result = result.model_copy(update={"data": data})
+    if redactions:
+        # The saved reply and source fields can echo the lookup term.
+        message = _redact_tijian_lookups(message, redactions)
+        result = result.model_copy(update={
+            "message": _redact_tijian_lookups(result.message, redactions),
+            "data": _redact_tijian_lookups(result.data, redactions),
+        })
+    return message, result
 
 
 @dataclass(frozen=True, slots=True)
@@ -1122,8 +1157,8 @@ LOCAL_READS = {
                 "department_name": _TEXT,
                 "gender": {"type": "string", "enum": ["男", "女"]},
                 "keyword": _TEXT,
-                "page": _PAGE,
-                "page_size": {"type": "integer", "minimum": 1, "maximum": 200},
+                "page": {"type": "integer", "minimum": 1},
+                "page_size": {"type": "integer", "minimum": 1},
             },
         ),
         *PLATFORM_READS,

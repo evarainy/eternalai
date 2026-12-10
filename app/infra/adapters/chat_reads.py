@@ -982,7 +982,7 @@ class DeskChatReadAdapter:
             insts = [item.model_dump() for item in detail.institutions]
             quota_total = sum(item.quota for item in detail.institutions)
             reg_total = sum(item.count for item in detail.institutions)
-            rem_total = sum(item.remaining for item in detail.institutions)
+            rem_total = max(quota_total - reg_total, 0)
             return "ok", SourceReadView(
                 summary=(
                     f"{detail.event.title}（{ev_dict['phase_label']}）："

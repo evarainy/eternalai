@@ -182,17 +182,17 @@ class TijianRegistrationsSearchRequest(BaseModel):
     event_id: int | None = Field(default=None, ge=1)
     institution_id: int | None = Field(default=None, ge=1)
     institution_name: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120),
+        str, StringConstraints(strip_whitespace=True, min_length=1),
     ] | None = None
     department_name: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120),
+        str, StringConstraints(strip_whitespace=True, min_length=1),
     ] | None = None
     gender: TijianGender | None = None
     keyword: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64),
+        str, StringConstraints(strip_whitespace=True, min_length=1),
     ] | None = Field(default=None, repr=False)
     page: int = Field(1, ge=1)
-    page_size: int = Field(50, ge=1, le=200)
+    page_size: int = Field(50, ge=1)
 
 
 class _ZhywSearchRoute(APIRoute):

@@ -878,6 +878,8 @@ function renderTijianData(data: Record<string, unknown>): ReactNode {
     const departments = Array.isArray(data.departments) ? data.departments.filter(isRecord) : [];
     const gender = isRecord(data.gender) ? data.gender : null;
     const ageGroups = Array.isArray(data.age_groups) ? data.age_groups.filter(isRecord) : [];
+    const daily = Array.isArray(data.daily) ? data.daily.filter(isRecord) : [];
+    const breakdown = Array.isArray(data.breakdown) ? data.breakdown.filter(isRecord) : [];
     return (
       <div className={styles.dataStack}>
         {evHeader}
@@ -989,6 +991,56 @@ function renderTijianData(data: Record<string, unknown>): ReactNode {
               </li>
             ))}
           </ul>
+        ) : null}
+        {daily.length > 0 ? (
+          <>
+            <span className={styles.subMeta}>每日报名（共 {daily.length} 天）</span>
+            <div className={styles.tableWrap}>
+              <table className={`${styles.table} wb-num`}>
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th>报名人数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {daily.map((day, idx) => (
+                    <tr key={String(day.date ?? idx)}>
+                      <td>{typeof day.date === 'string' && day.date.trim() ? day.date : '—'}</td>
+                      <td>{typeof day.count === 'number' ? `${fmtNumber(day.count)} 人` : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : null}
+        {breakdown.length > 0 ? (
+          <>
+            <span className={styles.subMeta}>机构 × 部门 × 性别明细（共 {breakdown.length} 项）</span>
+            <div className={styles.tableWrap}>
+              <table className={`${styles.table} wb-num`}>
+                <thead>
+                  <tr>
+                    <th>体检机构</th>
+                    <th>部门</th>
+                    <th>性别</th>
+                    <th>人数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {breakdown.map((row, idx) => (
+                    <tr key={`${String(row.institution_id ?? idx)}-${String(row.department_name ?? '')}-${String(row.gender ?? '')}-${idx}`}>
+                      <td>{typeof row.institution_name === 'string' ? row.institution_name : '—'}</td>
+                      <td>{typeof row.department_name === 'string' ? row.department_name : '—'}</td>
+                      <td>{typeof row.gender === 'string' ? row.gender : '—'}</td>
+                      <td>{typeof row.count === 'number' ? fmtNumber(row.count) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         ) : null}
       </div>
     );

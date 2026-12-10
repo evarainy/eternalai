@@ -25,9 +25,6 @@ const ZHZX_DATE_CARDS = new Set<DeskChatContextCardId>([
   'zhzx_situation',
   'zhzx_custody',
 ]);
-const TJ_EVENT_CARDS = new Set<DeskChatContextCardId>([
-  'tj_exam',
-]);
 const PAGE_CARDS = new Set<DeskChatContextCardId>([
   'oa_read',
   'zhyw_custody',
@@ -230,7 +227,7 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
     typeof input.event_id === 'number' &&
     Number.isInteger(input.event_id) &&
     input.event_id >= 1 &&
-    TJ_EVENT_CARDS.has(input.card_id)
+    input.card_id === 'tj_exam'
   ) {
     result.event_id = input.event_id;
   }
