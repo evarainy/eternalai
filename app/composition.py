@@ -1646,6 +1646,8 @@ def build_production_components(
                 return "owner-scoped"
             if source == "menjin" and settings.menjin is not None:
                 return f"pilot:{tenant}"
+            if source == "erp" and settings.erp is not None:
+                return f"erp:{tenant}"
             if source == "tijian" and settings.tijian is not None:
                 return f"tijian:{tenant}"
         except (CredentialStoreError, SystemEntryError, InvalidTag, ValueError):
