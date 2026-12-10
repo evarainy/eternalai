@@ -7,10 +7,8 @@ When personal agents are enabled it also loads the tool-free published-material 
 the production composition, ordinary chat, OA or browser stacks. When an OA read mode is
 configured it registers the OA pending-workflow report kind over a minimal read-only OA
 Gateway and one shared keeper for verified-expiry recovery of eligible active bindings.
-With file
-artifacts it registers the sheet fill kind (OA pending and/or fixed-document Q&A sources,
-whichever are configured; the workbook is parsed only in an isolated child). The loop is
-psycopg + Selector.
+With file artifacts it registers sheet filling from query snapshots and configured legacy
+sources. The workbook is parsed only in an isolated child. The loop is psycopg + Selector.
 """
 
 from __future__ import annotations
@@ -73,6 +71,7 @@ async def run_worker(settings: WorkerSettings) -> None:
     engine = make_async_engine(database_url)
     sessions = make_async_session_factory(engine)
     delivery_client = None
+    sheet_fill_dataset_store = None
     try:
         file_artifacts = build_file_artifact_service(settings.file_artifacts, sessions)
         delivery_service, delivery_client = build_im_delivery(
@@ -128,11 +127,18 @@ async def run_worker(settings: WorkerSettings) -> None:
             kinds[export.name] = export
         if file_artifacts is not None:
             from app.infra.jobs.sheet_fill import build_worker_sheet_fill_kind
+            from app.infra.system_entry.tickets import make_entry_redis
+            from app.sheet_fill import RedisSheetFillDatasetStore
 
+            assert settings.file_artifacts is not None
+            sheet_fill_dataset_store = RedisSheetFillDatasetStore(
+                make_entry_redis(settings.redis_url), settings.file_artifacts.mac_key,
+            )
             sheet_fill = build_worker_sheet_fill_kind(
                 file_artifacts, sessions,
                 oa_report=settings.oa_report, document_qa=settings.document_qa,
                 oa_session_keeper=oa_session_keeper,
+                dataset_store=sheet_fill_dataset_store,
             )
             kinds[sheet_fill.name] = sheet_fill
         runner = BackgroundJobRunner(
@@ -173,7 +179,11 @@ async def run_worker(settings: WorkerSettings) -> None:
             if delivery_client is not None:
                 await delivery_client.aclose()
         finally:
-            await engine.dispose()
+            try:
+                if sheet_fill_dataset_store is not None:
+                    await sheet_fill_dataset_store.aclose()
+            finally:
+                await engine.dispose()
         _LOGGER.info("background_worker_stopped")
 
 

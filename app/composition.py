@@ -254,7 +254,7 @@ from app.ports.user_profile import UserProfilePort
 from app.ports.workflow_store import McpRecoveryPolicyPort
 from app.runtime.document_qa import DocumentQAService
 from app.runtime.runtime import RuntimeImpl
-from app.sheet_fill import SheetFillAdmission, sheet_fill_kind
+from app.sheet_fill import RedisSheetFillDatasetStore, SheetFillAdmission, sheet_fill_kind
 from app.system_entry.service import SystemEntryService
 from app.user_skills.runner import UserSkillRunner
 from app.user_skills.service import UserSkillService
@@ -1328,6 +1328,12 @@ def build_production_components(
     file_artifacts = build_file_artifact_service(settings.file_artifacts, session_factory)
     # Sheet filling needs the uploaded chat input; the proposal tool and a direct POST
     # share one admission.
+    sheet_fill_dataset_store = (
+        RedisSheetFillDatasetStore(
+            make_entry_redis(settings.redis_url), settings.file_artifacts.mac_key,
+        )
+        if settings.file_artifacts is not None else None
+    )
     sheet_fill = (
         SheetFillAdmission(
             files=file_artifacts,
@@ -1345,6 +1351,7 @@ def build_production_components(
                 if settings.oa_read_adapter_mode == "live" else None
             ),
             oa_session_keeper=oa_session_keeper,
+            dataset_store=sheet_fill_dataset_store,
         )
         if file_artifacts is not None else None
     )
@@ -1665,8 +1672,12 @@ def build_production_components(
                 if oa_tickets is not None:
                     await oa_tickets.aclose()
             finally:
-                if chat_progress is not None:
-                    await chat_progress.aclose()
+                try:
+                    if chat_progress is not None:
+                        await chat_progress.aclose()
+                finally:
+                    if sheet_fill_dataset_store is not None:
+                        await sheet_fill_dataset_store.aclose()
         finally:
             try:
                 if zhyw_redis is not None:

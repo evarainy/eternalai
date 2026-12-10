@@ -40,6 +40,34 @@ interface SheetFillPlanCardProps {
 }
 
 function MappingLine({ mapping }: { mapping: SheetFillMapping }) {
+  if (mapping.source === 'dataset') {
+    const fills = mapping.fills
+      .map((fill) => `「${fill.header}」列（${fill.column}）填 ${fill.field}`)
+      .join('，');
+    const countNote = mapping.dataset_truncated
+      ? `本次已取 ${mapping.dataset_rows} 条，来源仍有更多数据`
+      : `本次已取 ${mapping.dataset_rows} 条`;
+    if (mapping.mode === 'append') {
+      const rowCount = mapping.last_row - mapping.first_row + 1;
+      return (
+        <li>
+          <Text>
+            工作表「{mapping.sheet}」第 {mapping.first_row}–{mapping.last_row} 行（按行填入 {rowCount} 行）：
+            来源「{mapping.source_label}」（{countNote}）；{fills}。
+          </Text>
+        </li>
+      );
+    }
+    return (
+      <li>
+        <Text>
+          工作表「{mapping.sheet}」第 {mapping.first_row}–{mapping.last_row} 行：
+          按「{mapping.key_header}」列（{mapping.key_column}）匹配「{mapping.source_label}」（{countNote}）的 {mapping.key_field}；
+          {fills}。
+        </Text>
+      </li>
+    );
+  }
   const labels = SOURCE_LABELS[mapping.source];
   const fills = mapping.fills
     .map((fill) => `「${fill.header}」列（${fill.column}）填${FIELD_LABELS[fill.field]}`)
@@ -63,17 +91,21 @@ export function SheetFillPlanCard({
   // Generated once per card; a retry always reuses it so the server deduplicates.
   const [idempotencyKey] = useState(() => stored?.idempotencyKey ?? randomUuid());
   const [localPhase, setPhase] = useState<Phase>(stored === null ? 'idle' : 'unconfirmed');
+  const [dismissed, setDismissed] = useState(false);
   const phase: Phase = cancelled ? 'cancelled' : localPhase;
   const [refusal, setRefusal] = useState('');
   const submitSession = stored?.sessionId ?? sessionId;
 
+  if (dismissed) return null;
+
   const confirm = async () => {
     if (submitSession === null) return;
+    const wasUnconfirmed = phase === 'unconfirmed';
     const item = { responseId, sessionId: submitSession, idempotencyKey, plan };
     rememberPendingSheetFill(recoveryScope, item);
     setPhase('submitting');
     const generation = useAuthStore.getState().generation;
-    const outcome = await submitSheetFill(item);
+    const outcome = await submitSheetFill(item, { wasUnconfirmed });
     // The login changed while the request was in flight: this card belongs to the earlier
     // account and must not touch the current account's recovery records or transcript.
     if (useAuthStore.getState().generation !== generation) return;
@@ -85,7 +117,11 @@ export function SheetFillPlanCard({
     }
     if (outcome.kind === 'refused') {
       forgetPendingSheetFill(recoveryScope, responseId);
-      setRefusal(sheetFillRefusalText(outcome.code));
+      setRefusal(
+        (wasUnconfirmed || outcome.afterUnknown) && outcome.code === 'sheet_fill_dataset_expired'
+          ? '本次数据快照已过期；若刚才实际已提交成功，系统会在后台继续处理，否则请重新查询后再填表。'
+          : sheetFillRefusalText(outcome.code),
+      );
       setPhase('refused');
       return;
     }
@@ -93,6 +129,7 @@ export function SheetFillPlanCard({
   };
 
   const hasDocument = plan.mappings.some((mapping) => mapping.source === 'document');
+  const hasLookup = plan.mappings.some((mapping) => mapping.source !== 'dataset' || mapping.mode === 'lookup');
 
   return (
     <Card aria-label="填表确认" size="small">
@@ -102,7 +139,9 @@ export function SheetFillPlanCard({
           {phase === 'cancelled' ? <Tag>已取消</Tag> : null}
           {phase === 'unconfirmed' ? <Tag color="orange">提交结果未确认</Tag> : null}
         </Space>
-        {phase === 'refused' && onDismiss ? <Button onClick={onDismiss}>移除</Button> : null}
+        {phase === 'refused' ? (
+          <Button onClick={onDismiss ?? (() => setDismissed(true))}>移除</Button>
+        ) : null}
       </Flex>
       <p><Text>文件：{plan.filename}</Text></p>
       <ul>
@@ -113,7 +152,9 @@ export function SheetFillPlanCard({
       ) : null}
       <p>
         <Text type="secondary">
-          只填写空白格，已有内容不会覆盖；查不到时写入标注并标浅黄色。
+          只填写空白格，已有内容不会覆盖；
+          {hasLookup ? '按键匹配时，匹配列为空的行会跳过；' : ''}
+          查不到或字段为空时写入标注并标浅黄色。
           {hasDocument ? '文档问答只填写文档原文。' : ''}
           结果另存为新文件，原表不变。
         </Text>
