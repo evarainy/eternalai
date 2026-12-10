@@ -7,7 +7,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal, Protocol, Self, get_args
 from uuid import UUID, uuid4
 
@@ -35,6 +35,7 @@ U8_BUDGET_VIEW_FIELDS = {
 }
 BudgetOverrunScope = Literal["visible_account_set", "page"]
 
+MAX_SAFE_INTEGER = 9_007_199_254_740_991
 SourceRetention = Literal["normal", "temporary"]
 
 
@@ -47,6 +48,12 @@ _IM_CONTENT_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _TIJIAN_LOOKUP = re.compile(r"(?<!\d)(?:\d{17}[\dXx]|1[3-9]\d{9})(?!\d)")
+_HISTORY_NUMBER = re.compile(
+    r"(?P<business_label>(?:批次号|单号|编号|流水号|订单号|工单号)\s*(?:[:：]\s*)?)?"
+    rf"(?P<number>{_TIJIAN_LOOKUP.pattern})"
+)
+_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+_ID_CHECK_DIGITS = "10X98765432"
 
 
 def asks_private_messages(message: str) -> bool:
@@ -523,13 +530,48 @@ def source_display_data(value: Any) -> Any:
     return value
 
 
-def _redact_tijian_lookups(value: Any, redactions: dict[str, str]) -> Any:
+def _mask_personal_number(number: str) -> str:
+    if len(number) == 11:
+        return mask_phone(number)
+    year = int(number[6:10])
+    if not 1900 <= year <= 2099:
+        return number
+    try:
+        date(year, int(number[10:12]), int(number[12:14]))
+    except ValueError:
+        return number
+    checksum = sum(
+        int(digit) * weight for digit, weight in zip(number[:17], _ID_WEIGHTS, strict=True)
+    )
+    if number[-1].upper() != _ID_CHECK_DIGITS[checksum % 11]:
+        return number
+    return f"{number[:6]}********{number[-4:]}"
+
+
+def _redact_history_number(match: re.Match[str]) -> str:
+    if match["business_label"] is not None:
+        return match[0]
+    return _mask_personal_number(match["number"])
+
+
+def _redact_history_value(value: Any, legacy_redactions: dict[str, str] | None = None) -> Any:
     if isinstance(value, str):
-        return _TIJIAN_LOOKUP.sub(lambda match: redactions.get(match[0].upper(), match[0]), value)
+        if legacy_redactions is not None:
+            return _TIJIAN_LOOKUP.sub(
+                lambda match: legacy_redactions.get(match[0].upper(), match[0]), value,
+            )
+        return _HISTORY_NUMBER.sub(_redact_history_number, value)
     if isinstance(value, dict):
-        return {key: _redact_tijian_lookups(item, redactions) for key, item in value.items()}
+        return {key: _redact_history_value(item, legacy_redactions) for key, item in value.items()}
     if isinstance(value, list):
-        return [_redact_tijian_lookups(item, redactions) for item in value]
+        return [_redact_history_value(item, legacy_redactions) for item in value]
+    if legacy_redactions is None and type(value) is int and (
+        13_000_000_000 <= value <= 19_999_999_999 or 10**17 <= value < 10**18
+    ):
+        number = str(value)
+        redacted = _mask_personal_number(number)
+        if redacted != number:
+            return redacted
     return value
 
 
@@ -544,19 +586,6 @@ def history_projection(
         MultiSourceResult.model_validate(result.data)
         if result.data and result.data.get("kind") == "multi_source_result" else None
     )
-    redactions: dict[str, str] = {}
-    if (
-        tijian_context or "体检" in message
-        or (
-            projected is not None
-            and any(branch.source == "tijian" for branch in projected.branches)
-        )
-    ):
-        redactions = {
-            number.upper(): mask_phone(number) if len(number) == 11
-            else f"{number[:6]}********{number[-4:]}"
-            for number in _TIJIAN_LOOKUP.findall(message)
-        }
     data = None
     summary = "本轮含仅临时展示的来源，受限内容未保存。"
     if projected is not None:
@@ -589,24 +618,32 @@ def history_projection(
             })
         data = projected.model_copy(update=updates).model_dump(mode="json")
     if temporary:
-        message = "受限来源查询"
-        result = result.model_copy(update={
-            "message": summary,
+        # Preserve the lookup masking applied to retained branches of temporary turns.
+        redactions: dict[str, str] = {}
+        if (
+            tijian_context or "体检" in message
+            or (
+                projected is not None
+                and any(branch.source == "tijian" for branch in projected.branches)
+            )
+        ):
+            redactions = {
+                number.upper(): mask_phone(number) if len(number) == 11
+                else f"{number[:6]}********{number[-4:]}"
+                for number in _TIJIAN_LOOKUP.findall(message)
+            }
+        return "受限来源查询", result.model_copy(update={
+            "message": _redact_history_value(summary, redactions) if redactions else summary,
             "fallback_text": summary,
-            "data": data,
+            "data": _redact_history_value(data, redactions) if redactions else data,
             "trace_summary": None,
             "ui": UIComponent(component_type="none"),
         })
-    elif projected is not None:
-        result = result.model_copy(update={"data": data})
-    if redactions:
-        # The saved reply and source fields can echo the lookup term.
-        message = _redact_tijian_lookups(message, redactions)
-        result = result.model_copy(update={
-            "message": _redact_tijian_lookups(result.message, redactions),
-            "data": _redact_tijian_lookups(result.data, redactions),
-        })
-    return message, result
+    return _HISTORY_NUMBER.sub(_redact_history_number, message), result.model_copy(update={
+        "message": _redact_history_value(result.message),
+        "fallback_text": _redact_history_value(result.fallback_text),
+        "data": _redact_history_value(data if projected is not None else result.data),
+    })
 
 
 @dataclass(frozen=True, slots=True)
@@ -897,6 +934,7 @@ _ZHZX_PAGE = {
     "page": _PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 200},
 }
 _TIJIAN_ID = {"type": "integer", "minimum": 1}
+_TIJIAN_PAGE = {"type": "integer", "minimum": 1, "maximum": MAX_SAFE_INTEGER}
 
 LOCAL_READS = {
     item.spec.capability_id: item
@@ -1157,8 +1195,8 @@ LOCAL_READS = {
                 "department_name": _TEXT,
                 "gender": {"type": "string", "enum": ["男", "女"]},
                 "keyword": _TEXT,
-                "page": {"type": "integer", "minimum": 1},
-                "page_size": {"type": "integer", "minimum": 1},
+                "page": _TIJIAN_PAGE,
+                "page_size": _TIJIAN_PAGE,
             },
         ),
         *PLATFORM_READS,

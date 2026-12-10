@@ -1095,6 +1095,7 @@ class ToolExecutor:
         coverage = view.coverage
         properties = capability.input_schema["properties"]
         page_maximum = properties.get("page", {}).get("maximum")
+        page_max = page_maximum if type(page_maximum) is int else 1000
         next_input = None
         if not view.stale and coverage is not None and coverage.has_more:
             if (
@@ -1105,8 +1106,8 @@ class ToolExecutor:
             elif type(cursor) is int and "after_version" in properties:
                 next_input = {**arguments, "after_version": cursor}
             elif (
-                "page" in properties and coverage.page is not None and coverage.page > 0
-                and (type(page_maximum) is not int or coverage.page < page_maximum)
+                "page" in properties and coverage.page is not None
+                and 0 < coverage.page < page_max
             ):
                 next_input = {**arguments, "page": coverage.page + 1}
                 if capability.capability_id == "tijian.list_registrations" and view.data:

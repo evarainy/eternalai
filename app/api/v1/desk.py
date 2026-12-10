@@ -22,7 +22,7 @@ from pydantic import (
 
 from app.api.v1.auth import PrincipalDependency
 from app.api.v1.system_entry import system_entry_failure
-from app.chat_sources import SourceReadView
+from app.chat_sources import MAX_SAFE_INTEGER, SourceReadView
 from app.ports.auth import Principal
 from app.ports.desk import (
     DeskOAReaderPort,
@@ -179,8 +179,8 @@ class MenjinAccessSearchRequest(BaseModel):
 class TijianRegistrationsSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    event_id: int | None = Field(default=None, ge=1)
-    institution_id: int | None = Field(default=None, ge=1)
+    event_id: int | None = Field(default=None, ge=1, le=MAX_SAFE_INTEGER, strict=True)
+    institution_id: int | None = Field(default=None, ge=1, le=MAX_SAFE_INTEGER, strict=True)
     institution_name: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1),
     ] | None = None
@@ -191,8 +191,8 @@ class TijianRegistrationsSearchRequest(BaseModel):
     keyword: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1),
     ] | None = Field(default=None, repr=False)
-    page: int = Field(1, ge=1)
-    page_size: int = Field(50, ge=1)
+    page: int = Field(1, ge=1, le=MAX_SAFE_INTEGER, strict=True)
+    page_size: int = Field(50, ge=1, le=MAX_SAFE_INTEGER, strict=True)
 
 
 class _ZhywSearchRoute(APIRoute):

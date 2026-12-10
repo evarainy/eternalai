@@ -469,11 +469,9 @@ export function TijianCard({ onAsk, onTijianDrilldown, size }: CardProps) {
           const totalLevel = quotaLevel(totals.quota, totals.remaining);
           const fullInstCount = data.institutions.filter((i) => i.quota > 0 && i.remaining <= 0).length;
           const unassignedInstCount = data.institutions.filter((i) => i.quota <= 0).length;
-          const allHaveRemaining = data.institutions.length > 0
-            && data.institutions.every((i) => i.quota > 0 && i.remaining > 0);
           const instSummary = data.institutions.length === 0
             ? '暂未配置机构'
-            : allHaveRemaining
+            : fullInstCount === 0 && unassignedInstCount === 0
               ? `${data.institutions.length} 家机构 · 均有余量`
               : [
                   `${data.institutions.length} 家机构`,
@@ -1304,7 +1302,6 @@ function TijianInstitutionDrawerBody({
   const count: number | null = instDetail?.count ?? fallback?.count ?? null;
   const quota: number | null = instDetail?.quota ?? fallback?.quota ?? null;
   const remaining: number | null = instDetail?.remaining ?? fallback?.remaining ?? null;
-  const hasCounts = count !== null || quota !== null || remaining !== null;
   const level: QuotaLevel | null = quota !== null && remaining !== null
     ? quotaLevel(quota, remaining)
     : null;
@@ -1359,9 +1356,9 @@ function TijianInstitutionDrawerBody({
         </div>
       ) : null}
 
-      {!hasCounts && metaLoading ? (
+      {metaLoading ? (
         <CardSkeleton />
-      ) : !hasCounts && metaError !== null ? (
+      ) : metaError !== null ? (
         <CardState
           action={(
             <button className="wb-btn wb-btn-sm" onClick={onRetryMeta} type="button">
