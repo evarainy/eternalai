@@ -72,6 +72,7 @@ LOCAL_GROUP_BY_SOURCE = {
     "files": "files_query", "history": "history_query",
     "knowledge": "knowledge_query", "platform": "platform_entry",
     "zulip": "zulip_query", "mcp_status": "mcp_status_query",
+    "erp": "erp_query",
     "tijian": "tijian_query",
 }
 # Workflow capabilities only; a write tool never joins a read group.
@@ -106,6 +107,10 @@ _GROUP_PURPOSES: dict[str, str] = {
     "u8_query": "本账套预算执行率、月度走势、预算指标排行及表合计。",
     "zhyw_query": "综合业务的在押、在册、寄押、释放预警、本人待办和人员查询。",
     "menjin_query": "智能门禁门岗、期间进出人次、当前在内人数和车辆、人员进出记录。",
+    "erp_query": (
+        "查询 ERP 生产管理数据：有效月与统计周、分公司月/周任务完成与人均产值、自定义区间产值对比、"
+        "逐日达标进度（含零入库日）、产线挂图与产品占比、挂牌整改对策搜索、值班领导及员工分布。"
+    ),
     "zhzx_query": (
         "指挥中心监管态势（今日/历史逐日在册与实际在押、指挥长、值班长、值班与备勤警力、各单位主班领导）、"
         "数据日报、月度值班表、值班日志、督察、隐患与协调处置报表。"
@@ -142,6 +147,12 @@ WRITE_GROUP_INSTRUCTIONS = (
 # Usage rules by capability ID or suffix, attached to the group holding that
 # capability and shown only while the group is active.
 GROUP_INSTRUCTIONS: dict[str, str] = {
+    "erp.list_daily_progress": (
+        "查未达标日期时设 only_unmet，按问题选择 target_tier；零入库日计入，无法判定的天数单列。"
+    ),
+    "erp.search_stage_targets": (
+        "关键词覆盖历史反馈；measure_days 只控制返回的近期整改列表。"
+    ),
     "menjin.search_access": (
         "同一门岗范围、时段的 2–50 人进出记录，一次调用 menjin__search_access，"
         "全部姓名传 names；未指定门岗时省略门岗参数，无需先调 menjin__list_gates。"

@@ -19,26 +19,27 @@
 .completionBadge {
   display: inline-flex;
   align-items: center;
-  padding: 0.14rem 0.5rem;
+  padding: 0.16rem 0.56rem;
   font-size: 0.78rem;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   border-radius: 999px;
   background: var(--primary-soft);
   color: var(--primary);
 }
 
 .completionBadge[data-completion='complete'] {
-  background: rgb(15 123 123 / 11%);
+  background: rgba(15, 123, 123, 0.11);
   color: #0f7b7b;
 }
 
 .completionBadge[data-completion='partial'] {
-  background: rgb(176 106 18 / 12%);
+  background: rgba(176, 106, 18, 0.12);
   color: var(--warn);
 }
 
 .completionBadge[data-completion='none'] {
-  background: rgb(188 53 45 / 11%);
+  background: rgba(188, 53, 45, 0.11);
   color: var(--seal);
 }
 
@@ -56,38 +57,38 @@
 .branch {
   display: flex;
   flex-direction: column;
-  gap: 0.45rem;
-  padding: 0.75rem 0.85rem;
+  gap: 0.5rem;
+  padding: 0.82rem 0.92rem;
   background: var(--paper-2, #f8f9fc);
   border-radius: 12px;
-  box-shadow: inset 0 0 0 1px var(--line);
+  box-shadow: inset 0 0 0 1px rgba(16, 26, 46, 0.09);
 }
 
 .branch[data-status='stale'],
 .branch[data-status='blocked'] {
-  box-shadow: inset 0 0 0 1px rgb(176 106 18 / 32%);
+  box-shadow: inset 0 0 0 1px rgba(176, 106, 18, 0.32);
 }
 
 .branch[data-status='failed'],
 .branch[data-status='timeout'] {
-  box-shadow: inset 0 0 0 1px rgb(188 53 45 / 32%);
+  box-shadow: inset 0 0 0 1px rgba(188, 53, 45, 0.32);
 }
 
 .branchHead {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.48rem;
 }
 
 .sourceTag {
-  padding: 0.12rem 0.45rem;
+  padding: 0.14rem 0.48rem;
   font-size: 0.75rem;
   font-weight: 700;
   color: var(--text);
   background: var(--paper);
   border-radius: 6px;
-  box-shadow: inset 0 0 0 1px var(--line-2);
+  box-shadow: inset 0 0 0 1px rgba(16, 26, 46, 0.13);
 }
 
 .branchTitle {
@@ -119,10 +120,10 @@
 }
 
 .tempTag {
-  padding: 0.08rem 0.4rem;
+  padding: 0.08rem 0.42rem;
   font-size: 0.72rem;
   color: var(--warn);
-  background: rgb(176 106 18 / 10%);
+  background: rgba(176, 106, 18, 0.1);
   border-radius: 999px;
 }
 
@@ -131,6 +132,7 @@
   flex-wrap: wrap;
   gap: 0.3rem 0.7rem;
   font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
   color: var(--text-3);
 }
 
@@ -159,6 +161,7 @@
   flex-wrap: wrap;
   gap: 0.55rem;
   font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
   color: var(--text-3);
 }
 
@@ -173,7 +176,7 @@
   display: flex;
   flex-direction: column;
   gap: 0.15rem;
-  padding: 0.45rem 0.6rem;
+  padding: 0.48rem 0.65rem;
   background: var(--paper);
   border-radius: 8px;
   box-shadow: inset 0 0 0 1px var(--line);
@@ -186,8 +189,9 @@
 
 .kpiBox dd {
   margin: 0;
-  font-size: 0.96rem;
+  font-size: 0.98rem;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   color: var(--text);
 }
 
@@ -202,13 +206,22 @@
   width: 100%;
   border-collapse: collapse;
   font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .table th,
 .table td {
-  padding: 0.4rem 0.55rem;
+  padding: 0.44rem 0.6rem;
   text-align: left;
   border-bottom: 1px solid var(--line);
+}
+
+.table tbody tr {
+  transition: background-color 0.12s;
+}
+
+.table tbody tr:hover {
+  background: rgba(16, 26, 46, 0.024);
 }
 
 .table th {
@@ -261,14 +274,14 @@
 }
 
 .tagWarn {
-  box-shadow: inset 0 0 0 1px rgb(188 53 45 / 35%);
+  box-shadow: inset 0 0 0 1px rgba(188, 53, 45, 0.35);
 }
 
 .rowList,
 .itemList {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
+  gap: 0.38rem;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -278,11 +291,17 @@
 .itemCard {
   display: flex;
   flex-direction: column;
-  gap: 0.18rem;
-  padding: 0.45rem 0.6rem;
+  gap: 0.2rem;
+  padding: 0.48rem 0.65rem;
   background: var(--paper);
   border-radius: 8px;
   box-shadow: inset 0 0 0 1px var(--line);
+  transition: box-shadow 0.14s, background-color 0.14s;
+}
+
+.itemRow:hover,
+.itemCard:hover {
+  box-shadow: inset 0 0 0 1px rgba(16, 26, 46, 0.16);
 }
 
 .itemRow {
@@ -301,6 +320,7 @@
 
 .itemMeta {
   font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
   color: var(--text-3);
   white-space: nowrap;
 }
@@ -328,8 +348,9 @@
 
 .coverage {
   font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
   color: var(--text-3);
-  padding-top: 0.15rem;
+  padding-top: 0.2rem;
   border-top: 1px dashed var(--line);
 }
 

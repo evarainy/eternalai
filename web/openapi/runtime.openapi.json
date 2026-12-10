@@ -359,6 +359,8 @@
               "mj_search",
               "zhzx_situation",
               "zhzx_custody",
+              "erp_production",
+              "erp_lines",
               "tj_exam"
             ],
             "title": "Card Id",
@@ -375,6 +377,19 @@
               }
             ],
             "title": "Date"
+          },
+          "dept": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dept"
           },
           "event_id": {
             "anyOf": [

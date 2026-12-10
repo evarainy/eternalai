@@ -105,11 +105,14 @@
 /* ── 对话纸：摊在首页上的一层 ── */
 .layer {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 3;
   display: flex;
   justify-content: center;
   padding: 70px 28px 0;
-  inset: 0;
 }
 
 .layer[hidden] {
@@ -123,13 +126,16 @@
 /* 纸外的首页退到一层薄雾后面：看得见还在，点一下就回去。不用模糊，只是一层半透明的桌面色。 */
 .veil {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   padding: 0;
   cursor: pointer;
   background: var(--desk);
   border: 0;
   opacity: 0.82;
   animation: veil-in 0.22s ease-out both;
-  inset: 0;
 }
 
 .sheet {
@@ -141,7 +147,7 @@
   overflow: hidden;
   background: var(--paper);
   border-radius: var(--r-sheet) var(--r-sheet) 0 0;
-  box-shadow: 0 0 0 1px var(--line), 0 -18px 50px -26px rgb(10 16 29 / 38%);
+  box-shadow: 0 0 0 1px var(--line), 0 -18px 50px -26px rgba(10, 16, 29, 0.38);
   animation: sheet-in 0.3s var(--ease) both;
 }
 
@@ -243,6 +249,18 @@
 
 .messageRow {
   display: flex;
+  animation: msg-in 0.18s var(--ease) both;
+}
+
+@keyframes msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+:global(html[data-fx='lite']) .messageRow {
+  animation: none;
 }
 
 .userRow {
@@ -280,10 +298,55 @@
   grid-column: 2;
 }
 
-/* 回复下面的动作按钮（例如「发给同事核实」）按文字宽度排在左边，不拉成一整条。 */
-.message > :global(.ant-btn) {
-  margin-top: 0.55rem;
-  justify-self: start;
+/* 回复底部统一操作栏：位于回答正文与多源详情卡片之下，水平轻胶囊按钮排布。 */
+.messageActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 0.65rem;
+  padding-top: 0.52rem;
+  border-top: 1px solid rgba(16, 26, 46, 0.06);
+}
+
+.actionBtn {
+  display: inline-flex;
+  height: 28px;
+  align-items: center;
+  gap: 0.34rem;
+  padding: 0 10px;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  background: var(--paper);
+  border: 1px solid rgba(16, 26, 46, 0.12);
+  border-radius: 999px;
+  transition: color 0.14s, background-color 0.14s, border-color 0.14s, transform 0.12s;
+}
+
+.actionBtn:hover:not(:disabled) {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: rgba(36, 80, 200, 0.3);
+}
+
+.actionBtn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.actionBtn:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
+.actionBtn[data-copied='true'] {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: rgba(26, 127, 69, 0.3);
 }
 
 /* 用户的一条：右对齐的气泡，附件排在气泡上面。 */
@@ -302,10 +365,12 @@
 
 .userMessage .messageText {
   margin: 0;
-  padding: 0.6rem 1rem;
+  padding: 0.62rem 1.02rem;
   color: #13233f;
-  background: #dfe8ff;
+  background: linear-gradient(180deg, #e7efff 0%, #dce6ff 100%);
+  border: 1px solid rgba(36, 80, 200, 0.14);
   border-radius: 18px 18px 5px 18px;
+  box-shadow: 0 2px 8px -4px rgba(16, 26, 46, 0.14);
 }
 
 .messageMeta {
@@ -411,22 +476,19 @@
 }
 
 .pendingDot {
-  width: 0.85em;
-  height: 0.85em;
-  border: 2px solid var(--primary-soft);
+  width: 15px;
+  height: 15px;
+  border: 2px solid rgba(36, 80, 200, 0.18);
   border-top-color: var(--primary);
+  border-right-color: rgba(36, 80, 200, 0.52);
   border-radius: 50%;
-  animation: spin 0.8s linear infinite;
+  animation: spin 0.78s linear infinite;
 }
 
 @keyframes spin {
   to {
     transform: rotate(360deg);
   }
-}
-
-:global(html[data-fx='lite']) .pendingDot {
-  animation: none;
 }
 
 .failureNotice {
@@ -478,7 +540,42 @@
 
 /* 对话纸上的输入框：白纸上不需要那么重的投影。 */
 .page[data-mode='chat'] .composer {
-  box-shadow: 0 0 0 4px rgb(139 92 246 / 7%), 0 12px 30px -18px rgb(10 16 29 / 30%);
+  box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.07), 0 12px 30px -18px rgba(10, 16, 29, 0.3);
+}
+
+/* 长对话向上翻阅历史后浮现的「回到底部」胶囊按钮。 */
+.scrollBottomBtn {
+  display: inline-flex;
+  height: 2rem;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0 0.82rem 0 0.68rem;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--paper);
+  border: 1px solid rgba(16, 26, 46, 0.14);
+  border-radius: 999px;
+  box-shadow: 0 6px 18px -8px rgba(10, 16, 29, 0.28);
+  transition: color 0.14s, background-color 0.14s, border-color 0.14s, transform 0.12s;
+  animation: msg-in 0.16s var(--ease) both;
+}
+
+.scrollBottomBtn:hover {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: rgba(36, 80, 200, 0.32);
+}
+
+.scrollBottomBtn:active {
+  transform: scale(0.97);
+}
+
+:global(html[data-fx='lite']) .scrollBottomBtn {
+  animation: none;
+  box-shadow: 0 1px 4px rgba(10, 16, 29, 0.12);
 }
 
 /* 收起对话后留在输入框上方的一枚：对话还在，点一下摊开。 */
@@ -496,12 +593,12 @@
   background: var(--paper);
   border: 0;
   border-radius: 999px;
-  box-shadow: 0 0 0 1px var(--line-2), 0 10px 22px -14px rgb(10 16 29 / 40%);
+  box-shadow: 0 0 0 1px var(--line-2), 0 10px 22px -14px rgba(10, 16, 29, 0.4);
   transition: transform 0.12s;
 }
 
 .resume:hover {
-  box-shadow: 0 0 0 1px rgb(36 80 200 / 45%), 0 10px 22px -14px rgb(10 16 29 / 40%);
+  box-shadow: 0 0 0 1px rgba(36, 80, 200, 0.45), 0 10px 22px -14px rgba(10, 16, 29, 0.4);
 }
 
 .resume:active {
@@ -572,8 +669,8 @@
   padding: 6px 7px 6px 8px;
   cursor: text;
   border-radius: 27px;
-  box-shadow: 0 0 0 4px rgb(139 92 246 / 7%), 0 20px 44px -20px rgb(10 16 29 / 34%),
-    0 3px 10px -3px rgb(10 16 29 / 10%);
+  box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.07), 0 20px 44px -20px rgba(10, 16, 29, 0.34),
+    0 3px 10px -3px rgba(10, 16, 29, 0.1);
 }
 
 .composer[hidden] {
@@ -581,8 +678,8 @@
 }
 
 .composer:focus-within {
-  box-shadow: 0 0 0 4px rgb(139 92 246 / 14%), 0 20px 44px -20px rgb(10 16 29 / 34%),
-    0 3px 10px -3px rgb(10 16 29 / 10%);
+  box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.14), 0 20px 44px -20px rgba(10, 16, 29, 0.34),
+    0 3px 10px -3px rgba(10, 16, 29, 0.1);
 }
 
 .composer:is([data-open='true'], :focus-within) {
@@ -691,12 +788,14 @@
   height: 2.5rem;
 }
 
-.send[data-loading='true'] > svg {
-  animation: spin 0.8s linear infinite;
+.sendSpinner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
-:global(html[data-fx='lite']) .send[data-loading='true'] > svg {
-  animation: none;
+.send[data-loading='true'] .sendSpinner {
+  animation: spin 0.78s linear infinite;
 }
 
 .attachments {
@@ -709,31 +808,40 @@
 .deskContextChip {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.38rem;
   max-width: 100%;
-  margin: 0 0 6px 4px;
-  padding: 0.2rem 0.55rem 0.2rem 0.65rem;
+  margin: 0 0 7px 4px;
+  padding: 0.22rem 0.34rem 0.22rem 0.62rem;
   font-size: 0.8rem;
+  font-weight: 500;
+  line-height: 1.35;
   color: var(--primary);
   background: var(--primary-soft);
+  border: 1px solid rgba(36, 80, 200, 0.22);
   border-radius: 999px;
 }
 
 .deskContextClear {
   display: inline-grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
+  flex: none;
   padding: 0;
   color: inherit;
-  background: none;
+  background: transparent;
   border: 0;
   border-radius: 50%;
   cursor: pointer;
+  transition: background-color 0.14s, transform 0.12s;
 }
 
 .deskContextClear:hover {
-  background: rgb(36 80 200 / 12%);
+  background: rgba(36, 80, 200, 0.15);
+}
+
+.deskContextClear:active {
+  transform: scale(0.92);
 }
 
 .composer:is([data-open='true'], :focus-within) .attachments {
@@ -745,33 +853,39 @@
   display: flex;
   flex-wrap: nowrap;
   justify-content: center;
-  gap: 6px;
+  gap: 7px;
   white-space: nowrap;
 }
 
 .chips button {
-  height: 2rem;
-  padding: 0 0.8rem;
+  height: 2.05rem;
+  padding: 0 0.86rem;
   color: var(--text-2);
   font: inherit;
   font-size: 0.867rem;
   font-weight: 500;
   cursor: pointer;
   background: #fff;
-  border: 0;
+  border: 1px solid rgba(16, 26, 46, 0.12);
   border-radius: 999px;
-  box-shadow: 0 0 0 1px var(--line-2), 0 4px 10px -6px rgb(10 16 29 / 25%);
-  transition: transform 0.12s, color 0.15s, background-color 0.15s;
+  box-shadow: 0 2px 8px -4px rgba(10, 16, 29, 0.2);
+  transition: transform 0.14s, color 0.15s, background-color 0.15s, border-color 0.15s, box-shadow 0.15s;
 }
 
 .chips button:hover {
   color: var(--primary);
   background: var(--primary-soft);
-  box-shadow: 0 0 0 1px rgb(36 80 200 / 40%);
+  border-color: rgba(36, 80, 200, 0.34);
+  box-shadow: 0 4px 12px -6px rgba(36, 80, 200, 0.35);
+  transform: translateY(-1px);
 }
 
 .chips button:active {
   transform: scale(0.97);
+}
+
+:global(html[data-fx='lite']) .chips button:hover {
+  transform: none;
 }
 
 @media (max-width: 1100px) {

@@ -606,6 +606,61 @@ function AssistantDetails({
   );
 }
 
+/** 轻量复制按钮：点击复制助手回复纯文本，1.8s 内展示「已复制」状态。 */
+function CopyAnswerButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+
+  const handleCopy = () => {
+    const markCopied = () => {
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        timerRef.current = null;
+      }, 1800);
+    };
+    const fallbackCopy = () => {
+      try {
+        const el = document.createElement('textarea');
+        el.value = text;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.left = '-9999px';
+        document.body.appendChild(el);
+        el.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(el);
+        if (ok) markCopied();
+      } catch {
+        // 忽略受限剪贴板环境错误
+      }
+    };
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      void navigator.clipboard.writeText(text).then(markCopied, fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  };
+
+  return (
+    <button
+      aria-label={copied ? '已复制' : '复制回复'}
+      className={styles.actionBtn}
+      data-copied={copied ? 'true' : 'false'}
+      onClick={handleCopy}
+      type="button"
+    >
+      <Icon name={copied ? 'check' : 'copy'} size={13} strokeWidth={copied ? 2.2 : 1.9} />
+      <span>{copied ? '已复制' : '复制'}</span>
+    </button>
+  );
+}
+
 /** A reply restored from saved history: outcome, card summary and records, nothing to operate. */
 function HistoryDetails({ entry }: { entry: ProjectedResponse }) {
   return (
@@ -788,6 +843,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const setCollection = useAIDockStore((state) => state.setCollection);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const browserGeneration = useRef(0);
   const restoredScope = useRef<string | null>(null);
   const ownerKey = browserOwner === null ? null
@@ -1393,6 +1449,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     setPendingDeskContext(null);
     mention.reset();
     setMentionNotice('');
+    setShowScrollBottom(false);
   };
 
   const startFreshSession = () => {
@@ -1461,6 +1518,28 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const composerOpen = draft.trim() !== '' || pendingDeskContext !== null || attachmentsOpen || historyOpen;
   const topic = transcript.find((entry) => entry.role === 'user')?.text ?? null;
   const askedCount = transcript.filter((entry) => entry.role === 'user').length;
+
+  useEffect(() => {
+    if (!sheetShown || transcript.length === 0) setShowScrollBottom(false);
+  }, [sheetShown, transcript.length]);
+
+  const scrollToBottom = () => {
+    const container = transcriptRef.current;
+    if (container === null) return;
+    stickToBottom.current = true;
+    setShowScrollBottom(false);
+    const reduced = document.documentElement.dataset.fx === 'lite'
+      || (typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: reduced ? 'auto' : 'smooth',
+      });
+    } else {
+      container.scrollTop = container.scrollHeight;
+    }
+  };
 
   // Esc 收起对话层。焦点在别的浮层（设置、搜索）里时不管，那些浮层自己处理 Esc。
   useEffect(() => {
@@ -1601,7 +1680,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               ref={transcriptRef}
               onScroll={(event) => {
                 const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
-                stickToBottom.current = scrollHeight - scrollTop - clientHeight < 80;
+                const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
+                stickToBottom.current = distanceFromBottom < 80;
+                setShowScrollBottom(distanceFromBottom > 140);
               }}
             >
             <section
@@ -1684,49 +1765,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             }}
                           />
                         ) : null}
-                        {entry.role === 'assistant' && entry.presentationKind === 'completed'
-                          && entry.readOnly === undefined
-                          && !isTemporaryChatReply(entry)
-                          && entry.multiSource?.completion !== 'none'
-                          && entry.userSkill === undefined && entry.reportJobId === undefined
-                          && entry.sheetFillPlan === undefined && index === transcript.length - 1
-                          && entry.text.trim() ? (
-                          <Button size="small" type="link"
-                            onClick={() => askFromDesk('把刚才的查询保存为功能')}>
-                            保存为功能
-                          </Button>
-                        ) : null}
-                        {(() => {
-                          const showDelivery = entry.role === 'assistant' && entry.presentationKind === 'completed'
-                            && entry.readOnly === undefined
-                            && !isTemporaryChatReply(entry)
-                            && entry.multiSource?.completion !== 'none'
-                            && entry.reportJobId === undefined && entry.sheetFillPlan === undefined
-                            && entry.userSkill === undefined && Boolean(entry.text.trim());
-                          const dispatchText = entry.role === 'assistant' ? chatReplyDispatchText(entry) : null;
-                          if (!showDelivery && dispatchText === null) return null;
-                          return (
-                            <Space size={8} wrap>
-                              {showDelivery ? (
-                                <DeliveryComposerButton key={`${authGeneration}/${currentSessionId}/${index}`}
-                                  text={entry.text} attachments={deliveryAttachments} />
-                              ) : null}
-                              {dispatchText !== null ? (
-                                <Button
-                                  disabled={draftSession === null}
-                                  onClick={() => {
-                                    const messageDraftId = randomUuid();
-                                    if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text: dispatchText })) return;
-                                    console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'chat_reply' });
-                                    navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
-                                  }}
-                                >
-                                  转为交办
-                                </Button>
-                              ) : null}
-                            </Space>
-                          );
-                        })()}
                         {entry.role === 'assistant' ? entry.readOnly ? (
                           <HistoryDetails entry={entry} />
                         ) : (
@@ -1769,6 +1807,69 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             terminalNotice={confirmationNotice(entry.responseId)}
                           />
                         ) : null}
+                        {(() => {
+                          if (entry.role !== 'assistant') return null;
+                          const hasText = Boolean(entry.text.trim());
+                          const canSaveSkill = entry.presentationKind === 'completed'
+                            && entry.readOnly === undefined
+                            && !isTemporaryChatReply(entry)
+                            && entry.multiSource?.completion !== 'none'
+                            && entry.userSkill === undefined
+                            && entry.reportJobId === undefined
+                            && entry.sheetFillPlan === undefined
+                            && index === transcript.length - 1
+                            && hasText;
+                          const canDeliver = entry.presentationKind === 'completed'
+                            && entry.readOnly === undefined
+                            && !isTemporaryChatReply(entry)
+                            && entry.multiSource?.completion !== 'none'
+                            && entry.reportJobId === undefined
+                            && entry.sheetFillPlan === undefined
+                            && entry.userSkill === undefined
+                            && hasText;
+                          const dispatchText = chatReplyDispatchText(entry);
+                          if (!hasText && dispatchText === null) return null;
+                          return (
+                            <div aria-label="回复操作" className={styles.messageActions} role="toolbar">
+                              {hasText ? <CopyAnswerButton text={entry.text} /> : null}
+                              {canSaveSkill ? (
+                                <button
+                                  className={styles.actionBtn}
+                                  onClick={() => askFromDesk('把刚才的查询保存为功能')}
+                                  type="button"
+                                >
+                                  <Icon name="star" size={13} strokeWidth={1.9} />
+                                  <span>保存为功能</span>
+                                </button>
+                              ) : null}
+                              {canDeliver ? (
+                                <DeliveryComposerButton
+                                  attachments={deliveryAttachments}
+                                  className={styles.actionBtn}
+                                  compact
+                                  key={`${authGeneration}/${currentSessionId}/${index}`}
+                                  text={entry.text}
+                                />
+                              ) : null}
+                              {dispatchText !== null ? (
+                                <button
+                                  className={styles.actionBtn}
+                                  disabled={draftSession === null}
+                                  onClick={() => {
+                                    const messageDraftId = randomUuid();
+                                    if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text: dispatchText })) return;
+                                    console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'chat_reply' });
+                                    navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
+                                  }}
+                                  type="button"
+                                >
+                                  <Icon name="todo" size={13} strokeWidth={1.9} />
+                                  <span>转为交办</span>
+                                </button>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
                       </article>
                     </li>
                   ))}
@@ -1864,6 +1965,17 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           {viewOnly ? <Alert type="info" showIcon title={VIEW_ONLY_NOTICE} /> : null}
         </div>
         {customizing ? <HomeCustomizeBar /> : null}
+        {sheetShown && showScrollBottom && !customizing && !historyOpen ? (
+          <button
+            aria-label="回到底部"
+            className={styles.scrollBottomBtn}
+            onClick={scrollToBottom}
+            type="button"
+          >
+            <Icon name="chevron" size={15} strokeWidth={2.2} />
+            <span>回到底部</span>
+          </button>
+        ) : null}
         {inConversation && !chatSheetOpen && !customizing ? (
           <button className={styles.resume} onClick={() => setChatSheetOpen(true)} type="button">
             <span aria-hidden="true" className={styles.resumeDot} data-busy={requestPending ? 'true' : 'false'} />
@@ -2034,7 +2146,13 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               title="发送"
               type="submit"
             >
-              <Icon name={turnBusy ? 'retry' : 'up'} size={18} strokeWidth={2} />
+              <span
+                aria-hidden="true"
+                className={styles.sendSpinner}
+                data-spinner={turnBusy ? 'true' : undefined}
+              >
+                <Icon name={turnBusy ? 'retry' : 'up'} size={18} strokeWidth={2} />
+              </span>
             </button>
           </div>
         </form>

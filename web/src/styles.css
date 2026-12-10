@@ -241,8 +241,12 @@ html[data-fx='lite'] * {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *:not([data-spinner='true']) {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+
+  [data-spinner='true'] {
+    animation-duration: 1.4s !important;
   }
 }

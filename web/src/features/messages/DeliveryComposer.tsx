@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Modal, Select } from 'antd';
 import { ApiError } from '../../api/mutator';
 import { randomUuid } from '../../shared/lib/randomUuid';
+import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import { DeliveryPanel } from './DeliveryPanel';
 import {
@@ -135,16 +136,41 @@ export function DeliveryComposer({ text, attachments = [], lockedAttachment }: C
   </div>;
 }
 
-export function DeliveryComposerButton({ text, attachments, disabled = false }: ComposerProps & { disabled?: boolean }) {
+export function DeliveryComposerButton({
+  text,
+  attachments,
+  disabled = false,
+  compact = false,
+  className,
+}: ComposerProps & {
+  disabled?: boolean;
+  compact?: boolean;
+  className?: string;
+}) {
   const generation = useAuthStore((state) => state.generation);
   const status = useAuthStore((state) => state.status);
   const [open, setOpen] = useState(false);
   const [openedGeneration, setOpenedGeneration] = useState(generation);
   const visible = open && status === 'authenticated' && openedGeneration === generation;
+  const isDisabled = disabled || status !== 'authenticated';
+  const openModal = () => {
+    setOpenedGeneration(generation);
+    setOpen(true);
+  };
   return <>
-    <Button disabled={disabled || status !== 'authenticated'} onClick={() => {
-      setOpenedGeneration(generation); setOpen(true);
-    }}>发给同事核实</Button>
+    {compact ? (
+      <button
+        className={className}
+        disabled={isDisabled}
+        onClick={openModal}
+        type="button"
+      >
+        <Icon name="send" size={13} strokeWidth={1.9} />
+        <span>发给同事核实</span>
+      </button>
+    ) : (
+      <Button className={className} disabled={isDisabled} onClick={openModal}>发给同事核实</Button>
+    )}
     <Modal title="发给同事核实" open={visible} footer={null} width={760} destroyOnHidden
       onCancel={() => setOpen(false)}>
       {visible ? <DeliveryComposer key={generation} text={text} attachments={attachments} /> : null}
