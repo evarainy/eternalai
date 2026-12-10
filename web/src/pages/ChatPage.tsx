@@ -117,7 +117,11 @@ import {
   VIEW_ONLY_NOTICE,
 } from '../stores/aiDockStore';
 import { useAuthStore } from '../stores/authStore';
-import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../stores/messageDispatchHandoff';
+import {
+  chatReplyDispatchText,
+  NEW_DISPATCH_HREF,
+  pendingDispatchMessage,
+} from '../stores/messageDispatchHandoff';
 import { useDraftSession } from '../stores/sessionDraftStore';
 import {
   currentIdentityPending, requestIdentityRecheck, useIdentityPending, useIdentityQuery,
@@ -1692,30 +1696,37 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             保存为功能
                           </Button>
                         ) : null}
-                        {entry.role === 'assistant' && entry.presentationKind === 'completed'
-                          && entry.readOnly === undefined
-                          && !isTemporaryChatReply(entry)
-                          && entry.multiSource?.completion !== 'none'
-                          && entry.reportJobId === undefined && entry.sheetFillPlan === undefined
-                          && entry.userSkill === undefined && entry.text.trim() ? (
-                          <Space size={8} wrap>
-                            <DeliveryComposerButton key={`${authGeneration}/${currentSessionId}/${index}`}
-                              text={entry.text} attachments={deliveryAttachments} />
-                            {entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry) ? (
-                              <Button
-                                disabled={draftSession === null}
-                                onClick={() => {
-                                  const messageDraftId = randomUuid();
-                                  if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text: entry.text })) return;
-                                  console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'chat_reply' });
-                                  navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
-                                }}
-                              >
-                                转为交办
-                              </Button>
-                            ) : null}
-                          </Space>
-                        ) : null}
+                        {(() => {
+                          const showDelivery = entry.role === 'assistant' && entry.presentationKind === 'completed'
+                            && entry.readOnly === undefined
+                            && !isTemporaryChatReply(entry)
+                            && entry.multiSource?.completion !== 'none'
+                            && entry.reportJobId === undefined && entry.sheetFillPlan === undefined
+                            && entry.userSkill === undefined && Boolean(entry.text.trim());
+                          const dispatchText = entry.role === 'assistant' ? chatReplyDispatchText(entry) : null;
+                          if (!showDelivery && dispatchText === null) return null;
+                          return (
+                            <Space size={8} wrap>
+                              {showDelivery ? (
+                                <DeliveryComposerButton key={`${authGeneration}/${currentSessionId}/${index}`}
+                                  text={entry.text} attachments={deliveryAttachments} />
+                              ) : null}
+                              {dispatchText !== null ? (
+                                <Button
+                                  disabled={draftSession === null}
+                                  onClick={() => {
+                                    const messageDraftId = randomUuid();
+                                    if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text: dispatchText })) return;
+                                    console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'chat_reply' });
+                                    navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
+                                  }}
+                                >
+                                  转为交办
+                                </Button>
+                              ) : null}
+                            </Space>
+                          );
+                        })()}
                         {entry.role === 'assistant' ? entry.readOnly ? (
                           <HistoryDetails entry={entry} />
                         ) : (

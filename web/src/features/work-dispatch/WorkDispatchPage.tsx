@@ -26,8 +26,8 @@ import { Icon } from '../../shared/ui/Icon';
 type Selected = { option: DispatchOption; confirmed: boolean };
 type Submission = { body: DispatchRequest; key: string; uncertain: boolean };
 type ArtifactImportState =
-  | { status: 'importing'; artifactId: string; key: string; attempt: number }
-  | { status: 'failed'; artifactId: string; key: string; attempt: number; error: string; retryable: boolean };
+  | { status: 'importing'; artifactId: string; key: string }
+  | { status: 'failed'; artifactId: string; key: string; error: string; retryable: boolean };
 
 function artifactImportFailure(error: unknown): { text: string; retryable: boolean } {
   if (error instanceof ApiError) {
@@ -41,7 +41,7 @@ function artifactImportFailure(error: unknown): { text: string; retryable: boole
       case 'work_object_attachment_invalid':
         return { text: '附件导入失败：文件名、类型或实际格式不符合要求。', retryable: false };
       case 'idempotency_key_reused':
-        return { text: '附件导入标识冲突，请刷新后重新发起或手动添加附件。', retryable: false };
+        return { text: '附件导入标识冲突，请手动添加附件，或返回导出卡片重新转为交办。', retryable: false };
       case 'file_artifact_unavailable':
         return { text: '文件服务暂未启用，请稍后重试或手动添加附件。', retryable: true };
       default:
@@ -173,16 +173,17 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     if (initialRequest || series || !messageDraftId) return null;
     const incoming = pendingDispatchMessage.read(token);
     return incoming && incoming.id === messageDraftId && incoming.artifactId
-      ? { status: 'importing', artifactId: incoming.artifactId, key: incoming.id, attempt: 0 }
+      ? { status: 'importing', artifactId: incoming.artifactId, key: incoming.id }
       : null;
   });
+  const [draftRevision, setDraftRevision] = useState(0);
   const draftMessageIdRef = useRef(draft.messageDraftId);
   draftMessageIdRef.current = draft.messageDraftId;
   const artifactImportOp = useRef(0);
+  const submissionRevision = useRef(0);
   const importingArtifact = artifactImport?.status === 'importing';
   const importArtifactId = artifactImport?.status === 'importing' ? artifactImport.artifactId : null;
   const importKey = artifactImport?.status === 'importing' ? artifactImport.key : null;
-  const importAttempt = artifactImport?.status === 'importing' ? artifactImport.attempt : -1;
   const [selected, setSelected] = useState<Selected[]>(() => initialRequest?.targets.map((target) => ({
     option: target.kind === 'user' ? { ...target, display_name: target.directory_user_id,
       department_display_name: target.department_id } : { ...target, department_display_name: target.department_id },
@@ -190,6 +191,8 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   })) ?? []);
   const [leadKey, setLeadKey] = useState(initialRequest?.lead_target ? optionKey(initialRequest.lead_target) : '');
   const [attachments, setAttachments] = useState<AttachmentView[]>(initialAttachments);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
   const [scope, setScope] = useState<OptionScope>({ kind: 'user' });
   const [query, setQuery] = useState('');
   const [page, setPage] = useState<DispatchOptionsResponse | null>(null);
@@ -225,12 +228,16 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const requestSequence = useRef(0);
   const snapshotVersion = useRef<number | null>(null);
   useEffect(() => {
-    // 仅在表单已挂载后消费；若已挂载的表单收到新的交接编号，一次性切换草稿并清空旧对象与附件。
+    // 仅在表单已挂载后消费；若已挂载的表单收到新的交接编号，一次性切换草稿并清空旧对象、发布与附件状态。
     if (!messageDraftId) return;
     const incoming = pendingDispatchMessage.read(token);
     if (!incoming || incoming.id !== messageDraftId) return;
     if (!initialRequest && !series && draftMessageIdRef.current !== incoming.id) {
       const next = draftFromMessage(incoming.id, incoming.text);
+      submissionRevision.current += 1;
+      sending.current = false;
+      frozen.current = null;
+      artifactImportOp.current += 1;
       setDraft(next);
       setInitialDraft(next);
       setChosenInstant('');
@@ -238,53 +245,64 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       setLegacyConfirmed(false);
       setSelected([]);
       setAttachments([]);
+      setDraftRevision((value) => value + 1);
       setLeadKey('');
       setPhase('editing');
       setNotice(null);
       setNoticeError(false);
-      frozen.current = null;
-      artifactImportOp.current += 1;
       setArtifactImport(incoming.artifactId
-        ? { status: 'importing', artifactId: incoming.artifactId, key: incoming.id, attempt: 0 }
+        ? { status: 'importing', artifactId: incoming.artifactId, key: incoming.id }
         : null);
     }
     pendingDispatchMessage.clear(token);
   }, [initialRequest, messageDraftId, series, token]);
   useEffect(() => {
     if (importArtifactId === null || importKey === null) return;
-    let cancelled = false;
     const op = ++artifactImportOp.current;
     const controller = new AbortController();
     void importArtifactAttachment(importArtifactId, importKey, controller.signal).then(
       (imported) => {
-        if (cancelled || !isCurrentDraftSession(token) || op !== artifactImportOp.current) return;
+        if (!isCurrentDraftSession(token) || op !== artifactImportOp.current) return;
+        const existing = attachmentsRef.current;
+        if (existing.some((item) => item.attachment_id === imported.attachment_id)) {
+          setArtifactImport(null);
+          return;
+        }
+        if (existing.length >= 10) {
+          setArtifactImport({
+            status: 'failed',
+            artifactId: importArtifactId,
+            key: importKey,
+            error: '附件已达 10 个上限，请先移除部分附件后再重试导入。',
+            retryable: true,
+          });
+          return;
+        }
         setAttachments((items) =>
-          items.some((item) => item.attachment_id === imported.attachment_id)
+          items.some((item) => item.attachment_id === imported.attachment_id) || items.length >= 10
             ? items
             : [...items, imported],
         );
         setArtifactImport(null);
       },
       (error: unknown) => {
-        if (cancelled || !isCurrentDraftSession(token) || op !== artifactImportOp.current) return;
+        if (!isCurrentDraftSession(token) || op !== artifactImportOp.current) return;
         logDispatchFailure('attachment_import', error);
         const failure = artifactImportFailure(error);
         setArtifactImport({
           status: 'failed',
           artifactId: importArtifactId,
           key: importKey,
-          attempt: importAttempt,
           error: failure.text,
           retryable: failure.retryable,
         });
       },
     );
     return () => {
-      cancelled = true;
       artifactImportOp.current += 1;
       controller.abort();
     };
-  }, [importArtifactId, importAttempt, importKey, token]);
+  }, [importArtifactId, importKey, token]);
   const choices = useMemo(() => timeChoices(draft.dueAt, zone), [draft.dueAt, zone]);
   const instant = draft.dueAt ? chosenInstant || (choices.length === 1 ? choices[0]!.instant : null) : null;
   const timeValid = series || !draft.dueAt || (timeConfirmed && choices.some((choice) => choice.instant === instant));
@@ -293,8 +311,10 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const current = () => alive.current && isCurrentDraftSession(token);
   const invalidateSelection = () => setSelected((items) => items.map((item) => ({ ...item, confirmed: false })));
   const clearPrivate = () => {
+    submissionRevision.current += 1; sending.current = false;
     artifactImportOp.current += 1; setArtifactImport(null);
-    setSelected([]); setAttachments([]); setPage(null); setLeadKey(''); frozen.current = null;
+    setSelected([]); setAttachments([]); setDraftRevision((value) => value + 1);
+    setPage(null); setLeadKey(''); frozen.current = null;
     onAccessLost?.();
   };
   const load = async (nextScope: OptionScope, cursor?: string, search = query) => {
@@ -339,14 +359,16 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   };
   const send = async (submission: Submission) => {
     if (!current() || sending.current) return;
+    const rev = submissionRevision.current;
+    const sameDraft = () => current() && rev === submissionRevision.current;
     sending.current = true; setPhase('pending'); setNotice(null);
     try {
       const result = await onSubmit(submission.body, submission.key, draft.messageDraftId);
-      if (!current()) return;
+      if (!sameDraft()) return;
       frozen.current = null; setPhase('success'); setNoticeError(false); setNotice(result);
       console.info('[work-dispatch]', { stage: 'request_confirmed', operation: series ? 'series_save' : 'dispatch' });
     } catch (error) {
-      if (!current()) return;
+      if (!sameDraft()) return;
       logDispatchFailure(series ? 'series_save' : 'dispatch', error);
       const failure = dispatchFailure('POST', error);
       setNoticeError(true);
@@ -362,7 +384,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
         submission.uncertain = true; frozen.current = submission; setPhase('uncertain');
         setNotice(`${failure.text} 请重试原请求或先核对结果。`);
       }
-    } finally { sending.current = false; }
+    } finally { if (rev === submissionRevision.current) sending.current = false; }
   };
   const publish = () => {
     if (importingArtifact) return;
@@ -395,10 +417,12 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const reset = () => {
     const saved = otherSavedDraft(token, draft.messageDraftId);
     const next = draftInZone(saved ?? { ...EMPTY_DRAFT }, zone);
+    submissionRevision.current += 1; sending.current = false; frozen.current = null;
     artifactImportOp.current += 1; setArtifactImport(null);
     setDraft(next); setInitialDraft(next); setChosenInstant(next.dueInstant ?? '');
     setTimeConfirmed(!next.dueAt || !!next.dueInstant); setLegacyConfirmed(false);
-    setSelected([]); setAttachments([]); setLeadKey(''); setPhase('editing');
+    setSelected([]); setAttachments([]); setDraftRevision((value) => value + 1);
+    setLeadKey(''); setPhase('editing');
     setNotice(saved ? '已打开先前暂存的交办草稿，请重新选择对象和附件。' : null);
     if (messageDraftId) navigate(NEW_DISPATCH_HREF, { replace: true });
   };
@@ -524,10 +548,13 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
                   {' '}
                   <button
                     className="wb-btn wb-btn-quiet wb-btn-sm"
-                    disabled={locked}
-                    onClick={() => setArtifactImport((prev) => prev?.status === 'failed'
-                      ? { status: 'importing', artifactId: prev.artifactId, key: prev.key, attempt: prev.attempt + 1 }
-                      : prev)}
+                    disabled={locked || attachments.length >= 10}
+                    onClick={() => {
+                      setDraftRevision((value) => value + 1);
+                      setArtifactImport((prev) => prev?.status === 'failed'
+                        ? { status: 'importing', artifactId: prev.artifactId, key: prev.key }
+                        : prev);
+                    }}
                     type="button"
                   >
                     重试导入附件
@@ -536,7 +563,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
               ) : null}
             </p>
           ) : null}
-          <AttachmentsPanel onAccessLost={clearPrivate} onChange={setAttachments} purpose="task_material" readOnly={locked || importingArtifact} value={attachments} visibility="shared" />
+          <AttachmentsPanel key={draftRevision} onAccessLost={clearPrivate} onChange={setAttachments} purpose="task_material" readOnly={locked || importingArtifact} value={attachments} visibility="shared" />
         </div>
       </div>
 
