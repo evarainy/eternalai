@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import type { ChatProgressStage } from '../../api/chatProgress';
+import { Icon } from '../../shared/ui/Icon';
 import {
   chatProgressHeadline,
   type ChatProgressState,
@@ -55,51 +57,85 @@ export function ChatProgressPanel({
     progress.active &&
     progress.accepted &&
     !progress.cancelLocked;
+  const terminal = progress.stage === 'finished' || progress.stage === 'cancelled';
+
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    setElapsedSec(0);
+  }, [progress.requestId]);
+
+  useEffect(() => {
+    if (terminal) return undefined;
+    const id = window.setInterval(() => {
+      setElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [terminal, progress.requestId]);
 
   return (
     <div
       className={compact ? `${styles.panel} ${styles.compact}` : styles.panel}
       role="status"
     >
-      <div className={styles.head}>
-        <span aria-hidden="true" className={styles.dot} />
-        <span className={styles.stageText}>{headline}</span>
-        {showCancel ? (
-          <button
-            className="wb-btn wb-btn-sm"
-            disabled={progress.cancelling}
-            onClick={onCancel}
-            type="button"
-          >
-            {progress.cancelling ? '正在取消…' : '取消'}
-          </button>
+      {compact ? null : (
+        <span aria-hidden="true" className={styles.aiBadge} data-running={terminal ? 'false' : 'true'}>
+          <Icon name="sparkle" size={15} strokeWidth={2} />
+        </span>
+      )}
+      <div className={styles.content}>
+        <div className={styles.head}>
+          <span aria-hidden="true" className={styles.dot} data-spinner="true" />
+          <span className={styles.stageText}>{headline}</span>
+          {elapsedSec >= 1 ? (
+            <span aria-label={`已用 ${elapsedSec} 秒`} className={styles.elapsed}>
+              {elapsedSec}s
+            </span>
+          ) : null}
+          {showCancel ? (
+            <button
+              className={`wb-btn wb-btn-sm ${styles.cancelBtn}`}
+              disabled={progress.cancelling}
+              onClick={onCancel}
+              type="button"
+            >
+              {progress.cancelling ? '正在取消…' : '取消'}
+            </button>
+          ) : null}
+        </div>
+        {progress.branches.length > 0 ? (
+          <ul aria-label="来源读取进度" className={styles.branches}>
+            {progress.branches.map((branch) => {
+              const tone =
+                branch.stage === 'reading' || branch.status === 'running'
+                  ? 'running'
+                  : branch.status === 'completed' || branch.status === 'success'
+                    ? 'done'
+                    : 'warn';
+              return (
+                <li className={styles.branchItem} data-tone={tone} key={branch.id}>
+                  {tone === 'running' ? (
+                    <span aria-hidden="true" className={styles.branchPulse} data-spinner="true" />
+                  ) : tone === 'done' ? (
+                    <Icon className={styles.branchIcon} name="check" size={12} strokeWidth={2.4} />
+                  ) : (
+                    <Icon className={styles.branchIcon} name="alert" size={12} strokeWidth={2} />
+                  )}
+                  <span className={styles.branchSource}>
+                    {SOURCE_LABELS[branch.source] ?? branch.source}
+                  </span>
+                  <span className={styles.branchStatus}>
+                    {branchStatusLabel(branch.stage, branch.status)}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
+        {progress.cancelNotice !== null ? (
+          <p className={styles.notice}>{progress.cancelNotice}</p>
         ) : null}
       </div>
-      {progress.branches.length > 0 ? (
-        <ul aria-label="来源读取进度" className={styles.branches}>
-          {progress.branches.map((branch) => {
-            const tone =
-              branch.stage === 'reading' || branch.status === 'running'
-                ? 'running'
-                : branch.status === 'completed' || branch.status === 'success'
-                  ? 'done'
-                  : 'warn';
-            return (
-              <li className={styles.branchItem} data-tone={tone} key={branch.id}>
-                <span className={styles.branchSource}>
-                  {SOURCE_LABELS[branch.source] ?? branch.source}
-                </span>
-                <span className={styles.branchStatus}>
-                  {branchStatusLabel(branch.stage, branch.status)}
-                </span>
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-      {progress.cancelNotice !== null ? (
-        <p className={styles.notice}>{progress.cancelNotice}</p>
-      ) : null}
     </div>
   );
 }

@@ -2189,7 +2189,7 @@ export function ErpDashboardModal({
   onClose: () => void;
   open: boolean;
 }) {
-  const deptsQuery = useDeskErpDepts();
+  const deptsQuery = useDeskErpDepts(open);
   const effectiveDept = erpDept ?? deptsQuery.data?.default_dept ?? undefined;
   const dashboardQuery = useDeskErpDashboard(effectiveDept, undefined, open);
   const dashboard = dashboardQuery.data;
