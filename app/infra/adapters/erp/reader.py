@@ -27,6 +27,7 @@ from app.infra.adapters.erp.production import (
     page_items,
     stamp,
 )
+from app.infra.adapters.http_log_filter import filter_transport_logs, private_transport_logs
 from app.ports.auth import Principal
 from app.ports.desk_erp import (
     DeskErpStatus,
@@ -50,7 +51,6 @@ from app.ports.desk_erp import (
 
 _LOG = logging.getLogger("uvicorn.error.desk_erp")
 _CST = ZoneInfo("Asia/Shanghai")
-_SYSTEM_DATABASES = frozenset({"information_schema", "performance_schema", "mysql", "sys"})
 _IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp"})
 Result = TypeVar("Result", bound=BaseModel)
 
@@ -61,6 +61,7 @@ class ErpDatabaseNotFound(RuntimeError):
 
 class DeskErpReader:
     def __init__(self, *, settings: ErpSettings) -> None:
+        filter_transport_logs()
         self._settings = settings
         self._database = settings.database
         self._discovery_lock = Lock()
@@ -181,7 +182,8 @@ class DeskErpReader:
 
     async def get_avatar(self, principal: Principal, *, filename: str) -> tuple[bytes, str]:
         try:
-            response = await self._images.get(filename)
+            with private_transport_logs():
+                response = await self._images.get(filename)
             response.raise_for_status()
             content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if content_type in _IMAGE_TYPES:
@@ -315,7 +317,8 @@ class DeskErpReader:
             )
             return ErpDailyProgressResult(
                 status="ok", dept=selected, date_from=span.start.isoformat(),
-                date_to=span.end.isoformat(), undetermined_days=undetermined,
+                date_to=span.end.isoformat(), business_date=today.isoformat(),
+                undetermined_days=undetermined,
                 items=page_items(items, page, page_size), total=len(items), page=page,
                 page_size=page_size, has_more=page * page_size < len(items), synced_at=synced,
             )
@@ -389,6 +392,9 @@ class DeskErpReader:
             stock = production.stock_days(period)
             lines = production.line_progress(period, None)
             people.line_avatars(lines)
+            for line in lines:
+                for item in line.products:
+                    item.customer_short = item.customer_short.strip()[:1]
             daily_span = Span(
                 date.fromordinal(max(1, period.day.toordinal() - 6)), period.day,
             )

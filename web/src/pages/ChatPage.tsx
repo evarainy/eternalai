@@ -1820,7 +1820,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             && entry.sheetFillPlan === undefined
                             && entry.userSkill === undefined
                             && hasText;
-                          if (!hasText && !canSaveSkill && !canDeliver) return null;
+                          if (!hasText) return null;
                           return (
                             <div aria-label="回复操作" className={styles.messageActions} role="toolbar">
                               {hasText ? <CopyAnswerButton text={entry.text} /> : null}

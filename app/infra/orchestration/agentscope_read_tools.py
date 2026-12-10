@@ -1113,6 +1113,11 @@ class ToolExecutor:
                 if capability.capability_id == "tijian.list_registrations" and view.data:
                     # The first page may have let the upstream select the event.
                     next_input["event_id"] = view.data["event"]["id"]
+                if (
+                    capability.capability_id.startswith("erp.")
+                    and isinstance(view.scope.get("dept"), str) and view.scope["dept"]
+                ):
+                    next_input["dept"] = view.scope["dept"]
         if next_input is not None:
             if budget_overrun is not None and view.data and "fiscal_year" in view.data:
                 next_input["fiscal_year"] = view.data["fiscal_year"]

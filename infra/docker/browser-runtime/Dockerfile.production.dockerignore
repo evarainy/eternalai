@@ -42,6 +42,8 @@ app/infra/adapters/menjin/*
 app/infra/adapters/oa/*
 !app/infra/adapters/tijian/
 app/infra/adapters/tijian/*
+!app/infra/adapters/erp/
+app/infra/adapters/erp/*
 !app/infra/adapters/zhyw/
 app/infra/adapters/zhyw/*
 !app/infra/adapters/zhzx/
@@ -228,6 +230,10 @@ services/decision/*
 !app/infra/adapters/oa/provider.py
 !app/infra/adapters/tijian/__init__.py
 !app/infra/adapters/tijian/desk_tijian.py
+!app/infra/adapters/erp/__init__.py
+!app/infra/adapters/erp/reader.py
+!app/infra/adapters/erp/production.py
+!app/infra/adapters/erp/people.py
 !app/infra/adapters/zhyw/__init__.py
 !app/infra/adapters/zhyw/desk_zhyw.py
 !app/infra/adapters/zhzx/__init__.py
@@ -499,6 +505,7 @@ services/decision/*
 !app/ports/desk_memos.py
 !app/ports/desk_menjin.py
 !app/ports/desk_tijian.py
+!app/ports/desk_erp.py
 !app/ports/desk_zhzx.py
 !app/infra/persistence/desk_memos.py
 

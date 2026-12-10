@@ -271,6 +271,14 @@ class ProductionQueries:
     def period_data(self, p: Period, rows: list[Row]) -> ErpPeriodData:
         month = p.month
         previous = p.prev_month
+        elapsed_planned = None
+        if month is not None and p.latest is not None:
+            row = self.sql.one(
+                "SELECT SUM(shangbang) AS planned FROM yxrqshuju "
+                "WHERE yxdeleted = 0 AND tyyxyf = %s AND DATE(yxtime) <= %s",
+                month.key, p.latest,
+            )
+            elapsed_planned = rounded(number(row["planned"])) if row is not None else None
         latest_span = (
             Span(p.week, p.latest) if p.week is not None and p.latest is not None else None
         )
@@ -288,6 +296,7 @@ class ProductionQueries:
             month_start_date=stamp(month.span.start) if month else None,
             month_end_date=stamp(month.span.end) if month else None,
             month_planned_workdays=rounded(month.planned) if month else None,
+            month_elapsed_planned_workdays=elapsed_planned,
             month_worked_days=self._output(
                 rows, Span(month.span.start, p.latest), month=month
             ).worked if month is not None and p.latest is not None else 0,

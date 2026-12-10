@@ -984,6 +984,7 @@ export interface ErpPeriodData {
   month_start_date: string | null;
   month_end_date: string | null;
   month_planned_workdays: number | null;
+  month_elapsed_planned_workdays?: number | null;
   month_worked_days: number;
   prev_month_start_date: string | null;
   prev_month_end_date: string | null;

@@ -272,8 +272,11 @@ def erp_chat_handlers(reader: DeskErpReaderPort | None) -> dict[str, AdditionalR
             if result.status != "ok":
                 raise SourceReadUnavailable(result.status)
             values = result.model_dump(
-                mode="json", exclude={"status", "dept", "synced_at", "message"},
+                mode="json", exclude={"status", "dept", "synced_at", "message", "business_date"},
             )
+            scope = {"kind": "system_scope", "dept": result.dept}
+            if isinstance(result, ErpDailyProgressResult) and result.business_date:
+                scope["business_date"] = result.business_date
             coverage = None
             summary = f"{result.dept} ERP 查询完成"
             if isinstance(result, (
@@ -286,7 +289,7 @@ def erp_chat_handlers(reader: DeskErpReaderPort | None) -> dict[str, AdditionalR
                 )
                 summary = _page_summary(f"{result.dept} ERP 查询", coverage)
             return SourceReadView(
-                summary=summary, data=values, scope={"kind": "system_scope", "dept": result.dept},
+                summary=summary, data=values, scope=scope,
                 observed_at=result.synced_at, coverage=coverage,
             )
 

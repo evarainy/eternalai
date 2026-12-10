@@ -710,8 +710,10 @@ export function ErpProductionCard({
 
           const mom = fmtDelta(tp.est_month_mom_rate);
           const wow = fmtDelta(tp.week_daily_wow_rate);
-          const monthPace = period.month_planned_workdays !== null && period.month_planned_workdays > 0
-            ? Math.max(0, Math.min(1, period.month_worked_days / period.month_planned_workdays))
+          const elapsedPlanned = period.month_elapsed_planned_workdays ?? null;
+          const monthPace = elapsedPlanned !== null
+            && period.month_planned_workdays !== null && period.month_planned_workdays > 0
+            ? Math.max(0, Math.min(1, elapsedPlanned / period.month_planned_workdays))
             : null;
           const tier = tierIndexOf(tp.est_month_per_capita, tp.target_ensure, tp.target_strive, tp.target_stretch);
           const tierColors = getDeptTierColors(tier);
@@ -823,7 +825,7 @@ export function ErpProductionCard({
                 <div className={styles.tr}>
                   <span>{shortDate(tp.latest_work_date)} 日产值</span>
                   <b className={styles.numFont}>{fmtWan(tp.latest_day_output)}<i>万</i></b>
-                  <em>全有效口径</em>
+                  <em>已过账</em>
                 </div>
                 <div className={styles.tr}>
                   <span>最近出工日人均</span>
@@ -1514,8 +1516,10 @@ function CockpitBody({
     [dailyAsc, selectedDay, period?.latest_work_date],
   );
 
-  const monthPace = period && period.month_planned_workdays !== null && period.month_planned_workdays > 0
-    ? Math.max(0, Math.min(1, period.month_worked_days / period.month_planned_workdays))
+  const elapsedPlanned = period?.month_elapsed_planned_workdays ?? null;
+  const monthPace = elapsedPlanned !== null && period !== null
+    && period.month_planned_workdays !== null && period.month_planned_workdays > 0
+    ? Math.max(0, Math.min(1, elapsedPlanned / period.month_planned_workdays))
     : null;
   const redYellow = period?.red_yellow_ratio ?? 0.85;
 
@@ -1702,7 +1706,7 @@ function CockpitBody({
               </b>
               <em className={styles.ktBadge}>当日人均 {fmtNum(tp?.latest_day_per_capita)} 元</em>
               <small className={styles.ktSub}>
-                出工 {fmtCompactNum(tp?.latest_day_headcount)} 人 · 有效入库口径
+                出工 {fmtCompactNum(tp?.latest_day_headcount)} 人 · 已过账口径
               </small>
             </div>
           </div>
@@ -2208,6 +2212,20 @@ export function ErpDashboardModal({
   const [autoRotate, setAutoRotate] = useState(false);
   const [now, setNow] = useState(() => new Date());
   const daysRef = useRef<HTMLElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+
+  // 打开时聚焦关闭按钮（兜底对话框容器），关闭卸载时恢复焦点至原触发元素
+  useEffect(() => {
+    if (!open) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    (closeBtnRef.current ?? dialogRef.current)?.focus();
+    return () => {
+      if (opener !== null && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, [open]);
 
   // 打开或切换目标时同步初始定位
   useEffect(() => {
@@ -2247,13 +2265,40 @@ export function ErpDashboardModal({
     return () => window.clearInterval(id);
   }, [open, autoRotate, sortedLines]);
 
-  // 键盘 Esc 关闭、← / → 切换产线
+  // 键盘 Esc 关闭、Tab 焦点陷阱、← / → 切换产线
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         onClose();
+        return;
+      }
+      if (event.key === 'Tab') {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const focusables = Array.from(
+          dialog.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), select:not([disabled]), input:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
         return;
       }
       if ((event.key === 'ArrowRight' || event.key === 'ArrowLeft') && sortedLines.length > 1) {
@@ -2298,7 +2343,9 @@ export function ErpDashboardModal({
       aria-label="生产挂图作战大屏"
       aria-modal="true"
       className={styles.scr}
+      ref={dialogRef}
       role="dialog"
+      tabIndex={-1}
     >
       <header className={styles.sh}>
         <span aria-hidden="true" className={styles.shMark}>产</span>
@@ -2367,6 +2414,7 @@ export function ErpDashboardModal({
           aria-label="关闭生产挂图作战大屏"
           className={styles.shClose}
           onClick={onClose}
+          ref={closeBtnRef}
           title="关闭（Esc）"
           type="button"
         >

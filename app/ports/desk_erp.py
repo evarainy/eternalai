@@ -41,6 +41,7 @@ class ErpPeriodData(BaseModel):
     month_start_date: str | None = None
     month_end_date: str | None = None
     month_planned_workdays: float | None = None
+    month_elapsed_planned_workdays: float | None = None
     month_worked_days: int = 0
     prev_month_start_date: str | None = None
     prev_month_end_date: str | None = None
@@ -205,6 +206,7 @@ class ErpDailyProgressResult(BaseModel):
     dept: str
     date_from: str
     date_to: str
+    business_date: str | None = None
     items: list[ErpDailyProgressItem] = Field(default_factory=list)
     undetermined_days: int = 0
     total: int = 0
