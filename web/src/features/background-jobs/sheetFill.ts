@@ -7,8 +7,8 @@ import type {
 import {
   parseSheetFillPlan,
   type SheetFillField,
+  type SheetFillLegacySource,
   type SheetFillPlan,
-  type SheetFillSource,
 } from '../../contracts/sheetFillPlan';
 import { isReportJobId } from './reportJob';
 import { clearRecovery, loadRecovery, updateRecovery } from './recoveryStorage';
@@ -18,7 +18,7 @@ const STORAGE_KEY = 'eternalai.sheet-fill-submissions.v1';
 const MAX_STORED = 5;
 const UNKNOWN_OUTCOME = 'background_job_accept_outcome_unknown';
 
-export const SOURCE_LABELS: Record<SheetFillSource, { source: string; key: string }> = {
+export const SOURCE_LABELS: Record<SheetFillLegacySource, { source: string; key: string }> = {
   oa_pending: { source: '本人 OA 待办', key: '待办标题' },
   document: { source: '固定文档问答', key: '问题' },
 };
@@ -127,7 +127,15 @@ export function sheetFillRefusalText(code: string): string {
     case 'sheet_fill_fidelity_unsupported':
       return '表格含图表、图片等对象，首版暂不支持，请另存为仅含数据的表格后重试';
     case 'sheet_fill_too_many_rows':
-      return '填写的数据行超过上限（OA 待办每表 2000 行，文档问答合计 30 个问题）。';
+      return '填写的数据行超过上限（OA 待办与业务数据每表最多 2000 行，文档问答合计 30 个问题）。';
+    case 'sheet_fill_dataset_expired':
+      return '本次查询到的业务数据已过期，请重新查询后再填表。';
+    case 'sheet_fill_dataset_unavailable':
+      return '填表数据暂存服务暂不可用，请稍后重试。';
+    case 'sheet_fill_dataset_too_large':
+      return '本次查询到的业务数据体积超过上限，请缩小查询范围后再填表。';
+    case 'sheet_fill_plan_too_large':
+      return '填表方案映射内容过多，请减少本次映射的列数或工作表数后重试。';
     case 'oa_unbound':
       return '需要先在软件中心授权 OA，再重新填表。';
     case 'oa_unavailable':
@@ -216,6 +224,10 @@ export function sheetFillFailureText(code: string | null): string {
       return '文档问答暂未在后台启用，请联系管理员。';
     case 'sheet_fill_document_forbidden':
       return '当前账号不能使用固定文档问答填表。';
+    case 'sheet_fill_dataset_expired':
+      return '本次查询到的业务数据已过期，请重新查询后再填表。';
+    case 'sheet_fill_dataset_unavailable':
+      return '填表数据暂存服务暂不可用，请稍后重新填表。';
     case 'oa_session_expired':
       return 'OA 登录已过期。' + REAUTHORIZE;
     case 'oa_unbound':

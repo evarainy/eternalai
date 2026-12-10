@@ -61,10 +61,12 @@ from app.background_jobs import (
     oa_pending_report_key,
 )
 from app.chat_sources import (
+    LOCAL_READS,
     ChatReadCancelled,
     SourceAction,
     SourceBranch,
     chat_read_request,
+    source_display_data,
     source_retention,
 )
 from app.infra.llm.agentscope_chat import (
@@ -110,6 +112,7 @@ from app.sheet_fill import (
     SheetFillAdmission,
     SheetFillProposal,
     SheetFillRejected,
+    extract_turn_datasets,
 )
 from app.version_binding import prompt_version_binding
 
@@ -279,10 +282,15 @@ async def build_turn_toolkit(
         and client_request_id is not None
         and attachments
     ):
+        capability_names = {
+            tool.capability_id: tool.description.split("：", 1)[0]
+            for tool in catalog.tools if tool.kind == "read"
+        }
         controls.append(
             ProposeSheetFill(
                 ledger, scope, deps.sheet_fill,
                 frozenset(attachment.artifact_id for attachment in attachments),
+                capability_names=capability_names,
             )
         )
     if user_skill_turn is not None and user_skill_turn.takeover is not None:
@@ -717,12 +725,16 @@ class ProposeSheetFill(_ControlTool):
         "可用来源：oa_pending（本人 OA 待办，key_column 为待办标题所在列；可填 status 状态、"
         "received_at 接收时间、created_at 创建时间、workflow_type_id 流程类型编号、"
         "todo_id 待办编号）；"
-        "document（固定文档问答，key_column 为问题所在列；可填 quote 文档原文）。"
-        "表格有多个工作表时，逐个处理每个行数大于 1 的工作表：表头里有待办标题类列的用 oa_pending，"
-        "有问题、提问类列的用 document，都放进 mappings；只有两类列都没有、没有可填写的列，"
-        "或用户明确说不填的工作表才列入 skipped_sheets；"
+        "document（固定文档问答，key_column 为问题所在列；可填 quote 文档原文）；"
+        "dataset（本轮可导出的只读查询结果，先调用相关查询工具，再单独调用本工具）。"
+        "dataset 用 mode=append 将数据按行填入只有表头的空白样表，省略 key_column 和 key_field；"
+        "用 mode=lookup 按已有索引列回填，指定 key_column 和结果中的 key_field。"
+        "填写字段用实际结果字段名。结果有多个数据集或多次查询时，用 capability_id、dataset_path、"
+        "call_index 指定来源。"
+        "逐个处理行数大于 1 的工作表，缺少可用来源、没有可填列"
+        "或用户明确说不填的列入 skipped_sheets。"
         "每个工作表最多一个映射，fills 的列必须是表头非空的空白待填列。"
-        "first_row/last_row 可省略（默认第 2 行到最后一行）。"
+        "first_row 默认第 2 行，last_row 默认工作表末行，append 则按数据集行数填入。"
         "系统校验通过后会给用户一张确认卡，用户确认后才在后台填写，只填空白格；"
         "不需要先查询 OA 待办或文档，取数由系统在确认后完成；"
         "不要和其他工具同时调用；校验未通过会返回原因，可修正后重试。"
@@ -735,11 +747,14 @@ class ProposeSheetFill(_ControlTool):
         scope: ReadToolScope,
         admission: SheetFillAdmission,
         attachment_ids: frozenset[UUID],
+        *,
+        capability_names: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(ledger)
         self._scope = scope
         self._admission = admission
         self._attachment_ids = attachment_ids
+        self._capability_names = capability_names or {}
         self._attempts = 0
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
@@ -762,9 +777,34 @@ class ProposeSheetFill(_ControlTool):
         if proposal.attachment_id not in self._attachment_ids:
             return self._rejected("sheet_fill_proposal_invalid", _ATTACHMENT_TEXT)
         try:
-            plan = await self._admission.propose(
-                session.principal, self._scope.session_id, proposal
-            )
+            if any(mapping.source == "dataset" for mapping in proposal.mappings):
+                request = chat_read_request.get()
+                temporary = request is not None and request.temporary
+                selected_memo = request is not None and request.selected_memo is not None
+                eligible: list[tuple[int, str, str, dict[str, Any], bool]] = []
+                if not temporary:
+                    for item in ledger.executions:
+                        capability = item.capability_id
+                        if (
+                            item.execution.status != "completed" or item.projected is None
+                            or capability not in self._capability_names
+                            or source_retention(capability) == "temporary"
+                            or (selected_memo and capability == "desk.list_memos")
+                        ):
+                            continue
+                        eligible.append((
+                            len(eligible) + 1, capability, self._capability_names[capability],
+                            source_display_data(item.projected), capability in LOCAL_READS,
+                        ))
+                plan = await self._admission.propose(
+                    session.principal, self._scope.session_id, proposal,
+                    datasets=extract_turn_datasets(eligible), blocked_temporary=temporary,
+                    dataset_calls={index: capability for index, capability, *_ in eligible},
+                )
+            else:
+                plan = await self._admission.propose(
+                    session.principal, self._scope.session_id, proposal,
+                )
         except SheetFillRejected as rejected:
             return self._rejected(rejected.code, rejected.message)
         _REPORT_LOGGER.info(

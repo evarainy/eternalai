@@ -40,6 +40,34 @@ interface SheetFillPlanCardProps {
 }
 
 function MappingLine({ mapping }: { mapping: SheetFillMapping }) {
+  if (mapping.source === 'dataset') {
+    const fills = mapping.fills
+      .map((fill) => `「${fill.header}」列（${fill.column}）填 ${fill.field}`)
+      .join('，');
+    const countNote = mapping.dataset_truncated
+      ? `本次已取 ${mapping.dataset_rows} 条，来源仍有更多数据`
+      : `本次已取 ${mapping.dataset_rows} 条`;
+    if (mapping.mode === 'append') {
+      const rowCount = mapping.last_row - mapping.first_row + 1;
+      return (
+        <li>
+          <Text>
+            工作表「{mapping.sheet}」第 {mapping.first_row}–{mapping.last_row} 行（按行填入 {rowCount} 行）：
+            来源「{mapping.source_label}」（{countNote}）；{fills}。
+          </Text>
+        </li>
+      );
+    }
+    return (
+      <li>
+        <Text>
+          工作表「{mapping.sheet}」第 {mapping.first_row}–{mapping.last_row} 行：
+          按「{mapping.key_header}」列（{mapping.key_column}）匹配「{mapping.source_label}」（{countNote}）的 {mapping.key_field}；
+          {fills}。
+        </Text>
+      </li>
+    );
+  }
   const labels = SOURCE_LABELS[mapping.source];
   const fills = mapping.fills
     .map((fill) => `「${fill.header}」列（${fill.column}）填${FIELD_LABELS[fill.field]}`)
@@ -69,6 +97,7 @@ export function SheetFillPlanCard({
 
   const confirm = async () => {
     if (submitSession === null) return;
+    const wasUnconfirmed = phase === 'unconfirmed';
     const item = { responseId, sessionId: submitSession, idempotencyKey, plan };
     rememberPendingSheetFill(recoveryScope, item);
     setPhase('submitting');
@@ -85,7 +114,11 @@ export function SheetFillPlanCard({
     }
     if (outcome.kind === 'refused') {
       forgetPendingSheetFill(recoveryScope, responseId);
-      setRefusal(sheetFillRefusalText(outcome.code));
+      setRefusal(
+        wasUnconfirmed && outcome.code === 'sheet_fill_dataset_expired'
+          ? '本次数据快照已过期；若刚才已提交成功，请在后台任务列表中查看，否则请重新查询后再填表。'
+          : sheetFillRefusalText(outcome.code),
+      );
       setPhase('refused');
       return;
     }
@@ -113,7 +146,7 @@ export function SheetFillPlanCard({
       ) : null}
       <p>
         <Text type="secondary">
-          只填写空白格，已有内容不会覆盖；查不到时写入标注并标浅黄色。
+          只填写空白格，已有内容不会覆盖；查不到或字段为空时写入标注并标浅黄色。
           {hasDocument ? '文档问答只填写文档原文。' : ''}
           结果另存为新文件，原表不变。
         </Text>

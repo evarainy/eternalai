@@ -8,7 +8,7 @@ Nothing touches the disk and nothing is printed besides the protocol; stderr is 
 by the parent.
 
 * ``extract``: checks the bytes against the plan digest and returns, per mapping and row,
-  the lookup key text (cut to 2048 characters) and whether each target cell is blank.
+  the lookup key text (empty for append) and whether each target cell is blank.
 * ``fill``: checks the digest again, writes each text into a still blank target cell as a
   string (``data_type='s'``, so "=..." never becomes a formula), shades marks, saves to
   memory, reopens the result read-only and verifies every written cell (value and string
@@ -136,13 +136,14 @@ def _mappings(command: dict[str, Any], workbook: Any) -> list[dict[str, Any]]:
         first, last = int(item["first_row"]), int(item["last_row"])
         if not 2 <= first <= last:
             raise Refused("invalid")
+        key_column = item.get("key_column")
         mappings.append(
             {
                 "sheet": sheet,
                 "name": sheet_name,
                 "first": first,
                 "last": last,
-                "key": _column_index(item["key_column"]),
+                "key": _column_index(key_column) if key_column is not None else None,
                 "columns": [_column_index(column) for column in item["columns"]],
             }
         )
@@ -156,7 +157,7 @@ def extract(command: dict[str, Any], content: bytes) -> dict[str, Any]:
         sheet = mapping["sheet"]
         rows: list[dict[str, Any]] = []
         for row in range(mapping["first"], mapping["last"] + 1):
-            key_cell = _peek(sheet, row, mapping["key"])
+            key_cell = _peek(sheet, row, mapping["key"]) if mapping["key"] is not None else None
             key = "" if key_cell is None or _is_merged(key_cell) else _text(key_cell.value)
             rows.append(
                 {
