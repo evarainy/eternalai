@@ -187,6 +187,7 @@ def _police(rows: list[_Json], field: str, *, prison: bool) -> str | None:
         return None
     if prison or len(rows) == 1:
         return "、".join(values)
+    missing = len(rows) - len(values)
     total = 0
     unmatched = 0
     for value in values:
@@ -195,10 +196,13 @@ def _police(rows: list[_Json], field: str, *, prison: bool) -> str | None:
             total += int(match[1])
         else:
             unmatched += 1
-    if unmatched == 0:
-        return f"{total} 人"
     if unmatched < len(values):
-        return f"{total} 人（另有 {unmatched} 单位非数字填报）"
+        notes: list[str] = []
+        if unmatched:
+            notes.append(f"{unmatched} 单位非数字填报")
+        if missing:
+            notes.append(f"{missing} 单位未填报")
+        return f"{total} 人（另有 {'、'.join(notes)}）" if notes else f"{total} 人"
     return "、".join(values)
 
 
