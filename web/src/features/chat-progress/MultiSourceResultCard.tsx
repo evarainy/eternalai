@@ -27,12 +27,14 @@ import { parseShanghaiTimestampMs } from '../../shared/lib/shanghaiTime';
 import { deskU8BudgetQueryKey } from '../../shared/systems/passwordAccounts';
 import { U8EntryCaptcha } from '../../shared/systems/U8Captcha';
 import { useAuthStore } from '../../stores/authStore';
+import { MenjinAccessSummaryTable } from './MenjinAccessSummaryTable';
 import styles from './MultiSourceResultCard.module.css';
 
 const SOURCE_LABELS: Record<string, string> = {
   oa: 'OA',
   zhyw: '综合业务',
   menjin: '智能门禁',
+  zhzx: '指挥中心',
   u8: 'U8 财务',
   desk: '案头',
   work: '工作事项',
@@ -203,6 +205,39 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   available_commands: '可用动作',
   capabilities: '可用能力',
   timezone: '时区',
+  date: '日期',
+  is_today: '是否今日',
+  registered_total: '在册人数',
+  in_custody_total: '实际在押人数',
+  prev_registered_total: '前日在册',
+  prev_in_custody_total: '前日在押',
+  commander: '指挥长',
+  duty_leader: '值班长',
+  duty_police: '值班警力',
+  reserve_police: '备勤警力',
+  roster_leaders: '值班领导',
+  roster_officers: '值班干警',
+  unit_leader_names: '各单位主班领导',
+  data_level: '统计层级',
+  prison: '所属单位',
+  unit: '单位',
+  row_level: '数据层级',
+  registered: '在册',
+  in_custody: '实际在押',
+  unit_count: '单位数',
+  period: '时段',
+  year: '年份',
+  month: '月份',
+  approval_status: '审批状态',
+  is_closed: '是否闭环',
+  responsible_unit: '责任单位',
+  leaders: '值班领导',
+  officers: '值班干警',
+  problem: '问题描述',
+  measure: '整改措施',
+  deadline: '整改期限',
+  report_type: '报表类型',
+  message: '说明',
 };
 
 const SAFE_RESOURCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
@@ -1396,6 +1431,9 @@ function renderBranchData(
 ): ReactNode {
   const data = branch.data;
   if (data === null) return null;
+  if (readOnly && (branch.retention === 'temporary' || branch.capabilityId === 'menjin.search_access')) {
+    return null;
+  }
   const unit =
     typeof branch.scope.unit === 'string' && branch.scope.unit.trim()
       ? branch.scope.unit.trim()
@@ -1470,6 +1508,13 @@ function renderBranchData(
   }
   if (Array.isArray(data.items)) {
     const items = data.items.filter(isRecord);
+    const dailyTotals = Array.isArray(data.daily_totals)
+      ? data.daily_totals.filter(isRecord)
+      : [];
+    const dailyNotice =
+      typeof data.message === 'string' && data.message.trim()
+        ? data.message.trim()
+        : null;
     const services = items.length === 0 && Array.isArray(data.services)
       ? data.services.filter(isRecord)
       : [];
@@ -1488,6 +1533,36 @@ function renderBranchData(
               </div>
             ))}
           </dl>
+        ) : null}
+        {dailyTotals.length > 0 ? (
+          <>
+            <span className={styles.subMeta}>按日汇总</span>
+            <div className={styles.tableWrap}>
+              <table className={`${styles.table} wb-num`}>
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th>在册</th>
+                    <th>实际在押</th>
+                    <th>单位数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dailyTotals.map((day, idx) => (
+                    <tr key={typeof day.date === 'string' ? day.date : idx}>
+                      <td>{typeof day.date === 'string' && day.date.trim() ? day.date : '—'}</td>
+                      <td>{typeof day.registered === 'number' ? fmtNumber(day.registered) : '—'}</td>
+                      <td>{typeof day.in_custody === 'number' ? fmtNumber(day.in_custody) : '—'}</td>
+                      <td>{typeof day.unit_count === 'number' ? fmtNumber(day.unit_count) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : null}
+        {dailyNotice !== null && (dailyTotals.length > 0 || branch.source === 'zhzx') ? (
+          <p className={styles.errorHint}>{dailyNotice}</p>
         ) : null}
         {services.length > 0 ? renderItemList(services) : renderItemList(items)}
       </div>
@@ -1691,7 +1766,7 @@ export function MultiSourceResultCard({
         </Link>
       );
     }
-    if (action.kind === 'bind_zhyw') {
+    if (action.kind === 'bind_zhyw' || action.kind === 'bind_zhzx') {
       return (
         <Link className="wb-btn wb-btn-sm" key={key} to="/apps">
           {action.label}
@@ -1759,6 +1834,90 @@ export function MultiSourceResultCard({
     return null;
   };
 
+  const menjinAccessBranches = readOnly
+    ? []
+    : result.branches.filter((branch) => branch.capabilityId === 'menjin.search_access');
+  const showMenjinSummary = !readOnly && menjinAccessBranches.length > 0;
+  const nonMenjinBranches = showMenjinSummary
+    ? result.branches.filter((branch) => branch.capabilityId !== 'menjin.search_access')
+    : result.branches;
+
+  const renderBranchSection = (branch: SourceBranchView): ReactNode => {
+    const scopeParts = formatScopeParts(branch.scope);
+    const observedText = fmtTimestamp(branch.observedAt);
+    const readText = fmtTimestamp(branch.readAt);
+    const errorDetail =
+      branch.status !== 'completed' && branch.errorCode !== null
+        ? ERROR_CODE_LABELS[branch.errorCode] ?? null
+        : null;
+    const renderedActions = readOnly
+      ? []
+      : branch.actions
+          .map((action, idx) => renderAction(branch, action, idx))
+          .filter((node): node is Exclude<ReactNode, null | undefined | boolean> => Boolean(node));
+    const notice = branchNotices[branch.id];
+
+    return (
+      <section
+        aria-label={`${SOURCE_LABELS[branch.source] ?? branch.source}：${branch.target}`}
+        className={styles.branch}
+        data-status={branch.status}
+        key={branch.id}
+      >
+        <header className={styles.branchHead}>
+          <span className={styles.sourceTag}>
+            {SOURCE_LABELS[branch.source] ?? branch.source}
+          </span>
+          <h4 className={styles.branchTitle}>{branch.target}</h4>
+          <span className={styles.statusTag} data-status={branch.status}>
+            {BRANCH_STATUS_LABELS[branch.status]}
+          </span>
+          {branch.retention === 'temporary' ? (
+            <span className={styles.tempTag}>仅当前展示</span>
+          ) : null}
+        </header>
+
+        {scopeParts.length > 0 || observedText !== null || readText !== null ? (
+          <div className={styles.metaLine}>
+            {scopeParts.map((part) => (
+              <span key={part}>{part}</span>
+            ))}
+            {observedText !== null ? (
+              <span className="wb-num">
+                {branch.status === 'stale' ? `快照时点：${observedText}` : `数据时点：${observedText}`}
+              </span>
+            ) : null}
+            {readText !== null ? (
+              <span className="wb-num">读取时间：{readText}</span>
+            ) : null}
+          </div>
+        ) : null}
+
+        <p className={styles.summary}>{branch.summary}</p>
+
+        {clarification?.branchId === branch.id ? (
+          <p className={styles.summary}>{clarification.question}</p>
+        ) : null}
+
+        {errorDetail !== null && !branch.summary.includes(errorDetail) ? (
+          <p className={styles.errorHint}>{errorDetail}</p>
+        ) : null}
+
+        {renderBranchData(branch, readOnly, sessionId)}
+
+        {branch.coverage !== null ? renderCoverage(branch.coverage) : null}
+
+        {renderedActions.length > 0 ? (
+          <div className={styles.actions}>{renderedActions}</div>
+        ) : null}
+
+        {notice !== undefined ? (
+          <p className={styles.branchNotice} role="status">{notice}</p>
+        ) : null}
+      </section>
+    );
+  };
+
   return (
     <div
       className={compact ? `${styles.container} ${styles.compact}` : styles.container}
@@ -1781,81 +1940,23 @@ export function MultiSourceResultCard({
           : null
       ) : (
         <div className={styles.branchList}>
-          {result.branches.map((branch) => {
-            const scopeParts = formatScopeParts(branch.scope);
-            const observedText = fmtTimestamp(branch.observedAt);
-            const readText = fmtTimestamp(branch.readAt);
-            const errorDetail =
-              branch.status !== 'completed' && branch.errorCode !== null
-                ? ERROR_CODE_LABELS[branch.errorCode] ?? null
-                : null;
-            const renderedActions = readOnly
-              ? []
-              : branch.actions
-                  .map((action, idx) => renderAction(branch, action, idx))
-                  .filter((node): node is Exclude<ReactNode, null | undefined | boolean> => Boolean(node));
-            const notice = branchNotices[branch.id];
-
-            return (
-              <section
-                aria-label={`${SOURCE_LABELS[branch.source] ?? branch.source}：${branch.target}`}
-                className={styles.branch}
-                data-status={branch.status}
-                key={branch.id}
-              >
-                <header className={styles.branchHead}>
-                  <span className={styles.sourceTag}>
-                    {SOURCE_LABELS[branch.source] ?? branch.source}
-                  </span>
-                  <h4 className={styles.branchTitle}>{branch.target}</h4>
-                  <span className={styles.statusTag} data-status={branch.status}>
-                    {BRANCH_STATUS_LABELS[branch.status]}
-                  </span>
-                  {branch.retention === 'temporary' ? (
-                    <span className={styles.tempTag}>仅当前展示</span>
-                  ) : null}
-                </header>
-
-                {scopeParts.length > 0 || observedText !== null || readText !== null ? (
-                  <div className={styles.metaLine}>
-                    {scopeParts.map((part) => (
-                      <span key={part}>{part}</span>
-                    ))}
-                    {observedText !== null ? (
-                      <span className="wb-num">
-                        {branch.status === 'stale' ? `快照时点：${observedText}` : `数据时点：${observedText}`}
-                      </span>
-                    ) : null}
-                    {readText !== null ? (
-                      <span className="wb-num">读取时间：{readText}</span>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                <p className={styles.summary}>{branch.summary}</p>
-
-                {clarification?.branchId === branch.id ? (
-                  <p className={styles.summary}>{clarification.question}</p>
-                ) : null}
-
-                {errorDetail !== null && !branch.summary.includes(errorDetail) ? (
-                  <p className={styles.errorHint}>{errorDetail}</p>
-                ) : null}
-
-                {renderBranchData(branch, readOnly, sessionId)}
-
-                {branch.coverage !== null ? renderCoverage(branch.coverage) : null}
-
-                {renderedActions.length > 0 ? (
-                  <div className={styles.actions}>{renderedActions}</div>
-                ) : null}
-
-                {notice !== undefined ? (
-                  <p className={styles.branchNotice} role="status">{notice}</p>
-                ) : null}
-              </section>
-            );
-          })}
+          {nonMenjinBranches.map(renderBranchSection)}
+          {showMenjinSummary ? (
+            <>
+              <MenjinAccessSummaryTable
+                branches={menjinAccessBranches}
+                readOnly={readOnly}
+              />
+              <details className={styles.rawBranches}>
+                <summary className={styles.rawBranchesSummary}>
+                  查看各人原始分支与翻页（{menjinAccessBranches.length}）
+                </summary>
+                <div className={styles.branchList}>
+                  {menjinAccessBranches.map(renderBranchSection)}
+                </div>
+              </details>
+            </>
+          ) : null}
         </div>
       )}
 

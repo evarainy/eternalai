@@ -38,6 +38,8 @@ FIRST_TURN_READ_TOOLS = (
     "u8__get_budget",
     "oa__list_pending_documents",
     "menjin__list_gates",
+    "zhzx__get_situation",
+    "zhzx__list_daily_reports",
 )
 
 
@@ -283,7 +285,8 @@ class TurnLedger:
     blocked_read_branches: list[SourceBranch] = field(default_factory=list)
     read_call_order: dict[str, str] = field(default_factory=dict)
     read_branch_count: int = 0
-    read_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    read_locks: dict[str, asyncio.Semaphore] = field(default_factory=dict)
+    call_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
     compound_read: bool = False
     parallel_reads: bool = False
 

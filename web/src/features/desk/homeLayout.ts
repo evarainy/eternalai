@@ -38,6 +38,8 @@ export const CARD_IDS = [
   'mj_stats',
   'mj_in',
   'mj_search',
+  'zhzx_situation',
+  'zhzx_custody',
 ] as const;
 
 export type CardId = (typeof CARD_IDS)[number];
@@ -56,7 +58,7 @@ export const DEFAULT_COLUMNS: HomeColumns = [
   [{ id: 'oa', size: 'M' }, { id: 'memo', size: 'M' }],
 ];
 
-export type HomePresetId = 'leader' | 'ward' | 'general' | 'menjin';
+export type HomePresetId = 'leader' | 'ward' | 'general' | 'menjin' | 'zhzx';
 
 export interface HomePreset {
   id: HomePresetId;
@@ -100,6 +102,15 @@ export const HOME_PRESETS: readonly HomePreset[] = [
       [{ id: 'mj_stats', size: 'M' }, { id: 'todo', size: 'M' }],
       [{ id: 'mj_in', size: 'M' }, { id: 'memo', size: 'M' }],
       [{ id: 'mj_search', size: 'M' }, { id: 'oa', size: 'M' }],
+    ],
+  },
+  {
+    id: 'zhzx',
+    label: '指挥态势',
+    columns: [
+      [{ id: 'zhzx_situation', size: 'M' }, { id: 'todo', size: 'M' }],
+      [{ id: 'zhzx_custody', size: 'M' }, { id: 'mj_stats', size: 'M' }],
+      [{ id: 'mj_in', size: 'M' }, { id: 'memo', size: 'M' }],
     ],
   },
 ];

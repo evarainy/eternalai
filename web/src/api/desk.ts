@@ -379,6 +379,66 @@ export interface MenjinAccessSearchResult {
   message: string | null;
 }
 
+export type DeskZhzxStatus =
+  | 'ok'
+  | 'unbound'
+  | 'expired'
+  | 'permission_denied'
+  | 'timeout'
+  | 'upstream_error'
+  | 'protocol_error'
+  | 'not_configured';
+
+export interface ZhzxUnitItem {
+  unit: string;
+  duty_leader: string | null;
+  leader_names: string[];
+  registered: number | null;
+  in_custody: number | null;
+  duty_police: string | null;
+  reserve_police: string | null;
+  row_level: string | null;
+}
+
+export interface ZhzxSituationResult {
+  status: DeskZhzxStatus;
+  date: string;
+  is_today: boolean;
+  registered_total: number | null;
+  in_custody_total: number | null;
+  prev_registered_total: number | null;
+  prev_in_custody_total: number | null;
+  commander: string | null;
+  duty_leader: string | null;
+  duty_police: string | null;
+  reserve_police: string | null;
+  roster_leaders: string[];
+  roster_officers: string[];
+  units: ZhzxUnitItem[];
+  data_level: 'prison' | 'district' | 'none';
+  portal_url: string | null;
+  synced_at: string | null;
+  message: string | null;
+}
+
+export interface ZhzxCustodyDayItem {
+  date: string;
+  registered: number | null;
+  in_custody: number | null;
+  duty_leader: string | null;
+  unit_count: number;
+}
+
+export interface ZhzxCustodyTrendResult {
+  status: DeskZhzxStatus;
+  date_from: string;
+  date_to: string;
+  unit: string | null;
+  days: ZhzxCustodyDayItem[];
+  synced_at: string | null;
+  message: string | null;
+}
+
 export function getDeskOaPendingDocuments(
   page = 1,
   signal?: AbortSignal,
@@ -574,6 +634,38 @@ export function searchDeskMenjinAccess(
     url: '/api/v1/desk/menjin/access-search',
     method: 'POST',
     data: payload,
+    signal,
+  });
+}
+
+/** 指挥中心监管态势与值班明细（可选 YYYY-MM-DD 日期，默认上海时区今日）。 */
+export function getDeskZhzxSituation(
+  date?: string,
+  signal?: AbortSignal,
+): Promise<ZhzxSituationResult> {
+  return customInstance({
+    url: '/api/v1/desk/zhzx/situation',
+    method: 'GET',
+    params: date ? { date } : undefined,
+    signal,
+  });
+}
+
+/** 指挥中心押犯情况区间趋势（最多 31 天，可选按单位筛选）。 */
+export function getDeskZhzxCustodyTrend(
+  dateFrom: string,
+  dateTo: string,
+  unit?: string,
+  signal?: AbortSignal,
+): Promise<ZhzxCustodyTrendResult> {
+  return customInstance({
+    url: '/api/v1/desk/zhzx/custody-trend',
+    method: 'GET',
+    params: {
+      date_from: dateFrom,
+      date_to: dateTo,
+      ...(unit ? { unit } : {}),
+    },
     signal,
   });
 }

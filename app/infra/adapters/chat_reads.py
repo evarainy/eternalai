@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from time import monotonic
 from typing import Any, cast
 
@@ -17,6 +17,8 @@ from app.chat_sources import (
     SourceReadView,
     gate_name_key,
 )
+from app.infra.adapters.menjin.desk_menjin import parse_access_timestamp
+from app.infra.llm.agentscope_chat import turn_seconds_remaining
 from app.ports.adapter import AdapterResult
 from app.ports.auth import Principal
 from app.ports.desk import (
@@ -27,7 +29,13 @@ from app.ports.desk import (
     ZhywMetricKey,
 )
 from app.ports.desk_memos import DeskMemoItem, DeskMemoStoreError, DeskMemoStorePort
-from app.ports.desk_menjin import DeskMenjinReaderPort, MenjinPeriod, MenjinSearchRange
+from app.ports.desk_menjin import (
+    DeskMenjinReaderPort,
+    MenjinAccessSearchResult,
+    MenjinPeriod,
+    MenjinSearchRange,
+)
+from app.ports.desk_zhzx import DeskZhzxReaderPort, ZhzxPageResult, clean_person_name
 from app.ports.error_codes import ErrorCode
 from app.ports.work_object_dispatch import WorkDispatchError
 
@@ -37,6 +45,7 @@ _BIND_ACTIONS = {
     "oa": SourceAction(kind="bind_oa", label="核对 OA 绑定"),
     "zhyw": SourceAction(kind="bind_zhyw", label="核对综合业务绑定"),
     "u8": SourceAction(kind="bind_u8", label="核对财务绑定"),
+    "zhzx": SourceAction(kind="bind_zhzx", label="核对指挥中心绑定"),
     "emobile": SourceAction(kind="connect_emobile", label="打开旧版消息连接"),
 }
 _VERIFY_U8 = SourceAction(kind="u8_verify", label="验证财务会话")
@@ -291,10 +300,12 @@ class DeskChatReadAdapter:
         work: ReadWork,
         applications: ReadPersonal,
         additional: dict[str, AdditionalRead] | None = None,
+        zhzx: DeskZhzxReaderPort | None = None,
     ) -> None:
         self._oa = oa
         self._zhyw = zhyw
         self._menjin = menjin
+        self._zhzx = zhzx
         self._u8 = u8
         self._memos = memos
         self._work = work
@@ -356,6 +367,8 @@ class DeskChatReadAdapter:
             return await self._oa_documents(principal, arguments)
         if source == "zhyw":
             return await self._zhyw_read(principal, operation, arguments)
+        if source == "zhzx":
+            return await self._zhzx_read(principal, operation, arguments)
         if source == "menjin":
             return await self._menjin_read(principal, operation, arguments)
         if source == "u8":
@@ -501,6 +514,77 @@ class DeskChatReadAdapter:
         )
         return "ok", _page_view(title, items, coverage, observed_at=people.synced_at, scope=scope)
 
+    async def _zhzx_read(
+        self, principal: Principal, operation: str, arguments: dict[str, Any],
+    ) -> tuple[str, SourceReadView | None]:
+        reader = self._zhzx
+        if reader is None:
+            return "not_configured", None
+        try:
+            dates = {
+                key: date.fromisoformat(arguments[key]) for key in ("date", "date_from", "date_to")
+                if key in arguments
+            }
+            start, end = dates.get("date_from"), dates.get("date_to")
+            if start and end and start > end:
+                raise ValueError
+            target = dates.get("date")
+            if operation == "get_duty_roster" and target is not None and (
+                arguments.get("year", target.year) != target.year
+                or arguments.get("month", target.month) != target.month
+            ):
+                raise ValueError
+        except ValueError:
+            return "needs_binding_scope", SourceReadView(summary="请核对指挥中心查询日期。")
+        scope = {**_SELF, **arguments}
+        if operation == "get_situation":
+            situation = await reader.get_situation(principal, target_date=target)
+            if situation.status != "ok":
+                return situation.status, None
+            data = situation.model_dump(exclude={"status", "synced_at", "portal_url"})
+            data["unit_leader_names"] = list(dict.fromkeys(
+                name for unit in situation.units for name in unit.leader_names
+            ))
+            return "ok", SourceReadView(
+                summary=f"{situation.date} 指挥中心监管态势",
+                scope={**scope, "date": situation.date}, data=data, observed_at=situation.synced_at,
+            )
+        if operation == "get_duty_roster":
+            roster = await reader.get_duty_roster(principal, **arguments)
+            if roster.status != "ok":
+                return roster.status, None
+            return "ok", SourceReadView(
+                summary=f"指挥中心 {roster.year} 年 {roster.month} 月值班表，共 {roster.total} 份",
+                scope={**scope, "year": roster.year, "month": roster.month},
+                data={"items": roster.items}, observed_at=roster.synced_at,
+                coverage=SourceCoverage(total=roster.total, returned_count=len(roster.items)),
+            )
+        readers: dict[str, tuple[Callable[..., Awaitable[ZhzxPageResult]], str]] = {
+            "list_daily_reports": (reader.list_daily_reports, "指挥中心数据日报"),
+            "list_duty_logs": (reader.list_duty_logs, "指挥中心值班日志"),
+            "list_supervision": (reader.list_supervision, "指挥中心督察督导"),
+            "list_hazards": (reader.list_hazards, "指挥中心问题隐患"),
+            "list_reports": (reader.list_reports, "指挥中心协调处置报表"),
+        }
+        entry = readers.get(operation)
+        if entry is None:
+            return "not_configured", None
+        read_page, title = entry
+        page = await read_page(principal, **arguments)
+        if page.status != "ok":
+            return page.status, None
+        coverage = _coverage(
+            page.page, page.page_size, page.total, len(page.items), has_more=page.has_more,
+        )
+        view = _page_view(title, page.items, coverage, observed_at=page.synced_at, scope=scope)
+        if operation == "list_daily_reports":
+            view.data = {
+                "items": page.items,
+                "daily_totals": [day.model_dump() for day in page.daily_totals],
+                "message": page.message,
+            }
+        return "ok", view
+
     async def _menjin_read(
         self,
         principal: Principal,
@@ -509,10 +593,43 @@ class DeskChatReadAdapter:
     ) -> tuple[str, SourceReadView | None]:
         if self._menjin is None:
             return "not_configured", None
+        names: list[str] = []
+        single_query_name: str | None = None
+        if operation == "search_access":
+            if "names" in arguments:
+                requested = [*arguments["names"]]
+                if "name" in arguments:
+                    requested.append(arguments["name"])
+                unique: dict[str, str] = {}
+                for name in requested:
+                    if cleaned := clean_person_name(name):
+                        unique.setdefault(cleaned.casefold(), cleaned)
+                names = list(unique.values())
+                if len(names) > 50:
+                    return "needs_binding_scope", SourceReadView(summary="一次最多查 50 人。")
+                if not names:
+                    return "needs_binding_scope", SourceReadView(summary="请指定要查询的人员姓名。")
+                if len(names) == 1:
+                    single_query_name = names[0]
+            elif isinstance(arguments.get("name"), str) and arguments["name"].strip():
+                single_query_name = arguments["name"].strip()
         gate_id, gate_name = arguments.get("gate_id"), arguments.get("gate_name")
         all_gates = arguments.get("all_gates") is True
         gates = await self._menjin.list_gates(principal)
         if gates.status != "ok":
+            if operation == "search_access" and (single_query_name is not None or len(names) > 1):
+                early_scope: dict[str, Any] = {"kind": "approved_pilot"}
+                if single_query_name is not None:
+                    early_scope["query_name"] = single_query_name
+                else:
+                    early_scope["query_names"] = names
+                    early_scope["batch"] = True
+                if isinstance(arguments.get("range"), str):
+                    early_scope["range"] = arguments["range"]
+                return gates.status, SourceReadView(
+                    summary=_SOURCE_ERRORS.get(gates.status, _SOURCE_ERRORS["upstream_error"])[2],
+                    scope=early_scope,
+                )
             return gates.status, None
         if operation == "list_gates":
             return "ok", SourceReadView(
@@ -606,21 +723,125 @@ class DeskChatReadAdapter:
         search_range = cast(MenjinSearchRange | None, arguments.get("range"))
         if search_range is None:
             return "needs_binding_scope", SourceReadView(summary="请指定今日、近七天或本月。")
-        requested_name = arguments["name"].strip()
+        page, page_size = arguments.get("page", 1), arguments.get("page_size", 20)
+        scope["range"] = search_range
+        reader = self._menjin
+        if len(names) > 1:
+            concurrency = asyncio.Semaphore(8)
+
+            async def read_person(name: str) -> MenjinAccessSearchResult:
+                async with concurrency:
+                    return await reader.search_access(
+                        principal, name=name, gate_id=gate_id, search_range=search_range,
+                        page=page, page_size=page_size,
+                    )
+
+            remaining = turn_seconds_remaining()
+            # Leave time to project and settle results before the source deadline.
+            budget = max(0.0, remaining - 5.0) if remaining is not None else None
+            tasks = [asyncio.create_task(read_person(name)) for name in names]
+            try:
+                _, pending = await asyncio.wait(tasks, timeout=budget)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                settled = await asyncio.gather(*tasks, return_exceptions=True)
+            results = [
+                TimeoutError() if task in pending and task.cancelled() else result
+                for task, result in zip(tasks, settled, strict=True)
+            ]
+            return self._menjin_batch(names, results, gate_name, scope, page, page_size)
+        requested_name = names[0] if names else arguments.get("name", "").strip()
         if not requested_name:
             return "needs_binding_scope", SourceReadView(summary="请指定要查询的人员姓名。")
-        access = await self._menjin.search_access(
-            principal,
-            name=requested_name,
-            gate_id=gate_id,
-            search_range=search_range,
-            page=arguments.get("page", 1),
-            page_size=arguments.get("page_size", 20),
+        access = await reader.search_access(
+            principal, name=requested_name, gate_id=gate_id, search_range=search_range,
+            page=page, page_size=page_size,
         )
+        period_name = {"today": "今日", "7d": "近七天", "month": "本月"}[search_range]
+        return self._menjin_access_view(
+            access, requested_name, gate_name, page, f"{gate_scope}{period_name}人员进出记录",
+            {**scope, "query_name": requested_name},
+        )
+
+    def _menjin_batch(
+        self, names: list[str], results: list[MenjinAccessSearchResult | BaseException],
+        gate_name: str | None, scope: dict[str, Any], page: int, page_size: int,
+    ) -> tuple[str, SourceReadView]:
+        items: list[dict[str, Any]] = []
+        summaries: list[dict[str, Any]] = []
+        observed: list[str] = []
+        total = 0
+        successes = 0
+        has_more = False
+        statuses: list[str] = []
+        for name, access in zip(names, results, strict=True):
+            if isinstance(access, MenjinAccessSearchResult):
+                status, view = self._menjin_access_view(
+                    access, name, gate_name, page, "人员进出记录", scope,
+                )
+                coverage = view.coverage
+            elif isinstance(access, Exception):
+                status = "timeout" if isinstance(access, TimeoutError) else "upstream_error"
+                view, coverage = None, None
+            else:
+                raise access
+            statuses.append(status)
+            count = 0
+            if coverage is not None and view is not None and view.data is not None:
+                successes += 1
+                items.extend(view.data["items"])
+                count = len(view.data["items"])
+                total += coverage.total or 0
+                has_more = has_more or bool(coverage.has_more)
+                if view.observed_at is not None:
+                    observed.append(view.observed_at)
+            summaries.append({
+                "name": name,
+                "status": status,
+                "returned_count": count,
+                "total": coverage.total if coverage else None,
+                "page": coverage.page if coverage else page,
+                "page_size": coverage.page_size if coverage else page_size,
+                "total_pages": access.total_pages
+                if coverage and isinstance(access, MenjinAccessSearchResult) else None,
+                "has_more": bool(coverage and coverage.has_more),
+                "error_code": None if status == "ok" else _SOURCE_ERRORS[status][0],
+            })
+        first_possible_time = datetime.min.replace(tzinfo=UTC)
+        items.sort(
+            key=lambda item: max(
+                parse_access_timestamp(item[field] or "") or first_possible_time
+                for field in ("in_time", "out_time")
+            ),
+            reverse=True,
+        )
+        batch_scope = {**scope, "query_names": names, "batch": True}
+        return ("ok" if successes else statuses[0]), SourceReadView(
+            summary=f"门禁批量查询成功 {successes}/{len(names)} 人，返回 {len(items)} 条记录",
+            data={"batch": True, "partial": 0 < successes < len(names),
+                  "query_names": names, "items": items,
+                  "person_summaries": summaries},
+            scope=batch_scope, observed_at=max(observed, default=None),
+            coverage=_coverage(
+                page, page_size, total, len(items), has_more=has_more,
+                basis="source_total_pages",
+            ),
+        )
+
+    @staticmethod
+    def _menjin_access_view(
+        access: MenjinAccessSearchResult, requested_name: str, gate_name: str | None,
+        page: int, title: str, scope: dict[str, Any],
+    ) -> tuple[str, SourceReadView]:
         if access.status != "ok":
-            return access.status, None
-        if access.page != arguments.get("page", 1):
-            return "protocol_error", SourceReadView(summary="来源返回的进出记录页码不一致。")
+            _, _, summary = _SOURCE_ERRORS.get(access.status, _SOURCE_ERRORS["upstream_error"])
+            return access.status, SourceReadView(summary=summary, scope=scope)
+        if access.page != page:
+            return "protocol_error", SourceReadView(
+                summary="来源返回的进出记录页码不一致。", scope=scope,
+            )
         if any(
             item.name.strip().casefold() != requested_name.casefold()
             or gate_name is not None and not any(
@@ -630,7 +851,7 @@ class DeskChatReadAdapter:
             for item in access.items
         ):
             return "protocol_error", SourceReadView(
-                summary="来源记录的人员名称或进出门岗与所问范围不符。",
+                summary="来源记录的人员名称或进出门岗与所问范围不符。", scope=scope,
             )
         items = [
             item.model_dump(
@@ -659,13 +880,12 @@ class DeskChatReadAdapter:
             raw_count=access.raw_count,
             distinct_count=len(items),
         )
-        period_name = {"today": "今日", "7d": "近七天", "month": "本月"}[search_range]
         return "ok", _page_view(
-            f"{gate_scope}{period_name}人员进出记录",
+            title,
             items,
             coverage,
             observed_at=access.synced_at,
-            scope={**scope, "range": search_range},
+            scope=scope,
         )
 
     async def _memo_view(

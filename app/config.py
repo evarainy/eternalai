@@ -587,6 +587,8 @@ class ProductionSettings:
     im_delivery: IMDeliverySettings | None = field(default=None, repr=False)
     personal_agents: PersonalAgentSettings | None = field(default=None, repr=False)
     oa_bridge_public_base: str | None = None
+    zhzx_base_url: str = "http://34.74.11.41:40110"
+    zhzx_timeout_seconds: float = 15.0
     u8_base_url: str = "http://34.64.8.70:8188"
     u8_rsa_public_key_path: Path | None = None
     zhyw_base_url: str | None = None
@@ -713,6 +715,10 @@ class ProductionSettings:
                 _http_base_url(source, "OA_BRIDGE_PUBLIC_BASE")
                 if source.get("OA_BRIDGE_PUBLIC_BASE") else None
             ),
+            zhzx_base_url=_http_base_url(
+                source, "ZHZX_BASE_URL", default="http://34.74.11.41:40110",
+            ),
+            zhzx_timeout_seconds=_positive_float(source, "ZHZX_TIMEOUT_SECONDS", 15.0),
             u8_base_url=_http_base_url(
                 source, "U8_BASE_URL", default="http://34.64.8.70:8188",
             ),

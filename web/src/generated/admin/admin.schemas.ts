@@ -271,6 +271,7 @@ export const CapabilityTargetSystem = {
   business_platform: 'business_platform',
   zhyw: 'zhyw',
   menjin: 'menjin',
+  zhzx: 'zhzx',
 } as const;
 
 export type CapabilityExecutionIdentity = typeof CapabilityExecutionIdentity[keyof typeof CapabilityExecutionIdentity];

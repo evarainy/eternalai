@@ -10,7 +10,6 @@ import re
 import ssl
 import time
 from collections.abc import Callable, Iterable
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -19,6 +18,7 @@ import httpcore
 import httpx
 
 from app.config import MenjinSettings
+from app.infra.adapters.http_log_filter import filter_transport_logs, private_transport_logs
 from app.ports.auth import Principal
 from app.ports.desk_menjin import (
     DeskMenjinStatus,
@@ -40,7 +40,6 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger("uvicorn.error.desk_menjin")
 _CHINA_TZ = timezone(timedelta(hours=8))
 _TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
-_IN_MENJIN_TRANSPORT = ContextVar("in_desk_menjin_transport", default=False)
 _VEHICLE_CODES = {"I", "O"}
 _ITEM_CODES = {"A", "T"}
 _SUBTOTAL_CODES = {"PW", "IO"}
@@ -55,20 +54,6 @@ type _ReadResult = (
     MenjinGatesResult | MenjinStatsResult | MenjinInPrisonResult | MenjinAccessSearchResult
 )
 type _CacheKey = tuple[str | None, ...]
-
-
-class _TransportLogFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        return not _IN_MENJIN_TRANSPORT.get()
-
-
-def _filter_transport_logs() -> None:
-    # The HTTP libraries may log URLs and raw headers, including at DEBUG.
-    names = {"httpx", "httpcore.connection", "httpcore.http11"}
-    for name in names:
-        logger = logging.getLogger(name)
-        if not any(isinstance(item, _TransportLogFilter) for item in logger.filters):
-            logger.addFilter(_TransportLogFilter())
 
 
 class _PinnedTlsStream(httpcore.AsyncNetworkStream):
@@ -119,7 +104,7 @@ class _PinnedTlsTransport(httpx.AsyncHTTPTransport):
     def __init__(self, ssl_context: ssl.SSLContext, expected_sha256: str) -> None:
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context, network_backend=_PinnedTlsBackend(expected_sha256),
-            max_connections=10, max_keepalive_connections=5,
+            max_connections=20, max_keepalive_connections=10,
         )
 
 
@@ -139,6 +124,7 @@ def _make_client(settings: MenjinSettings) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         base_url=settings.base_url, verify=ssl_context or True, transport=transport,
         trust_env=False, follow_redirects=False, timeout=settings.timeout_seconds,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
     )
 
 
@@ -341,7 +327,7 @@ def _parse_in_prison(value: object, synced_at: str, gate_id: str | None) -> Menj
     )
 
 
-def _parse_timestamp(raw: str) -> datetime | None:
+def parse_access_timestamp(raw: str) -> datetime | None:
     text = raw.strip()
     if not _TIMESTAMP_RE.match(text):
         return None
@@ -361,13 +347,13 @@ def _duration_minutes(
 ) -> int | None:
     if in_time is None:
         return None
-    start = _parse_timestamp(in_time)
+    start = parse_access_timestamp(in_time)
     if start is None:
         return None
     if staying:
         end: datetime | None = now
     elif out_time is not None:
-        end = _parse_timestamp(out_time)
+        end = parse_access_timestamp(out_time)
     else:
         return None
     if end is None:
@@ -526,7 +512,7 @@ class DeskMenjinReader:
         self._token_lock = asyncio.Lock()
         self._token: tuple[str, float] | None = None
         self._cache: dict[_CacheKey, tuple[float, _ReadResult]] = {}
-        _filter_transport_logs()
+        filter_transport_logs()
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -648,13 +634,11 @@ class DeskMenjinReader:
 
     async def _post(self, path: str, body: _Json, *, token: str | None = None) -> _Json:
         headers = {"token": token, "Content-Type": "application/json"} if token else None
-        context_token = _IN_MENJIN_TRANSPORT.set(True)
         try:
-            response = await self._client.post(path, json=body, headers=headers)
+            with private_transport_logs():
+                response = await self._client.post(path, json=body, headers=headers)
         except UnicodeError:
             raise _ReadError("protocol_error") from None
-        finally:
-            _IN_MENJIN_TRANSPORT.reset(context_token)
         http_status = response.status_code
         if token and http_status == 401:
             raise _TokenRejected(http_status)

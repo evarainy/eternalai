@@ -18,7 +18,7 @@ from app.ports.auth import (
     Principal,
 )
 
-CredentialTargetSystem: TypeAlias = Literal["oa", "u8", "hikvision_ivms"]
+CredentialTargetSystem: TypeAlias = Literal["oa", "u8", "hikvision_ivms", "zhzx"]
 CredentialPollStatus: TypeAlias = Literal[
     "unbound",
     "active",

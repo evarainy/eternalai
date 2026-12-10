@@ -54,6 +54,7 @@ _SOURCE_LABELS = {
     "oa": "OA",
     "zhyw": "综合业务",
     "menjin": "智能门禁",
+    "zhzx": "指挥中心",
     "u8": "U8",
     "desk": "案头",
     "work": "工作事项",
@@ -351,7 +352,14 @@ def source_projection(
         SourceClarification(question=sanitize_response_data(clarify.question))
         if clarify is not None else None
     )
-    complete = question is None and all(branch.status == "completed" for branch in branches)
+    complete = question is None and all(
+        branch.status == "completed"
+        and not (
+            branch.capability_id == "menjin.search_access"
+            and branch.data is not None and branch.data.get("partial") is True
+        )
+        for branch in branches
+    )
     usable = any(branch.status in {"completed", "stale"} for branch in branches)
     retained: SourceRetention = (
         "temporary"

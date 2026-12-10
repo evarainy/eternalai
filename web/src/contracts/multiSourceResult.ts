@@ -16,6 +16,7 @@ export type SourceActionKind =
   | 'bind_oa'
   | 'bind_zhyw'
   | 'bind_u8'
+  | 'bind_zhzx'
   | 'connect_emobile'
   | 'clarify_scope'
   | 'next_page'
@@ -93,6 +94,7 @@ const ACTION_KINDS = new Set<SourceActionKind>([
   'bind_oa',
   'bind_zhyw',
   'bind_u8',
+  'bind_zhzx',
   'connect_emobile',
   'clarify_scope',
   'next_page',

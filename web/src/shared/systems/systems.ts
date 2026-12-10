@@ -16,7 +16,7 @@ export type SystemEntryTarget = 'oa' | 'u8' | 'zhyw';
  * 每个系统说清三件事：长什么样（单字、名称、颜色）、账号怎么绑（`account`）、从哪里打开（`systemHref`）。
  * 接入一个新系统：在这里把它的 `account` 从 `none` 换成真实的绑定方式，再给 `systemHref` 加一条地址。
  */
-export type PasswordTarget = 'oa' | 'u8';
+export type PasswordTarget = 'oa' | 'u8' | 'zhzx';
 
 export type SystemAccount =
   /** 账号加密码，交给凭证绑定接口保存。 */
@@ -27,7 +27,7 @@ export type SystemAccount =
   | { kind: 'none' };
 
 export interface BusinessSystem {
-  key: 'oa' | 'finance' | 'integrated' | 'data' | 'enforcement';
+  key: 'oa' | 'finance' | 'integrated' | 'command' | 'data' | 'enforcement';
   mark: string;
   name: string;
   color: string;
@@ -38,6 +38,7 @@ export const SYSTEMS: readonly BusinessSystem[] = [
   { key: 'oa', mark: '文', name: 'OA 办公系统', color: '#2450c8', account: { kind: 'password', target: 'oa' } },
   { key: 'finance', mark: '财', name: '财务软件', color: '#b06a12', account: { kind: 'password', target: 'u8' } },
   { key: 'integrated', mark: '综', name: '综合业务平台', color: '#0f7b7b', account: { kind: 'service' } },
+  { key: 'command', mark: '指', name: '指挥中心', color: '#7d2e46', account: { kind: 'password', target: 'zhzx' } },
   { key: 'data', mark: '数', name: '数据中台', color: '#3b3fae', account: { kind: 'none' } },
   { key: 'enforcement', mark: '法', name: '执法办案平台', color: '#8a4b2a', account: { kind: 'none' } },
 ];
@@ -73,6 +74,7 @@ export function resolveSystemEntry(
   const target: SystemEntryTarget | null = system.key === 'integrated'
     ? 'zhyw'
     : system.account.kind === 'password'
+      && (system.account.target === 'oa' || system.account.target === 'u8')
       ? system.account.target
       : null;
   const sso = target === 'zhyw'

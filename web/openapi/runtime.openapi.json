@@ -207,7 +207,8 @@
                   "hikvision_ivms",
                   "business_platform",
                   "zhyw",
-                  "menjin"
+                  "menjin",
+                  "zhzx"
                 ],
                 "type": "string"
               },
@@ -260,7 +261,8 @@
                   "hikvision_ivms",
                   "business_platform",
                   "zhyw",
-                  "menjin"
+                  "menjin",
+                  "zhzx"
                 ],
                 "type": "string"
               },
@@ -354,10 +356,24 @@
               "memo",
               "mj_stats",
               "mj_in",
-              "mj_search"
+              "mj_search",
+              "zhzx_situation",
+              "zhzx_custody"
             ],
             "title": "Card Id",
             "type": "string"
+          },
+          "date": {
+            "anyOf": [
+              {
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Date"
           },
           "gate_id": {
             "anyOf": [
@@ -817,7 +833,8 @@
                   "hikvision_ivms",
                   "business_platform",
                   "zhyw",
-                  "menjin"
+                  "menjin",
+                  "zhzx"
                 ],
                 "type": "string"
               },

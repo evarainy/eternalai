@@ -22,7 +22,7 @@ const FORBIDDEN_INTERNAL_TERMS = [
 /**
  * 本轮软件中心按系统显示真实账号状态；进入系统的地址仍只有 OA，其他四个进入按钮保持禁用。
  */
-const OTHER_SYSTEMS = ['财务软件', '综合业务平台', '数据中台', '执法办案平台'];
+const OTHER_SYSTEMS = ['财务软件', '综合业务平台', '指挥中心', '数据中台', '执法办案平台'];
 
 /** 状态文案闭集（2026-09-02 第二轮意见）。「未开通」当前没有任何真实来源，任何一屏都不该出现。 */
 const FABRICATED_STATUS_LABELS = ['未开通'];
@@ -192,7 +192,7 @@ describe('AppsPage backend gaps', () => {
     await renderPage([{ name: '合成管理条目', status, version }]);
     expect(oaTile()).toBeInTheDocument();
     expect(document.body.textContent).not.toMatch(/已发布|已装上|v1\.2|v0\.3|future-status|future-version|合成管理条目/);
-    expect(apiMocks.getBinding.mock.calls).toEqual([['oa'], ['u8']]);
+    expect(apiMocks.getBinding.mock.calls).toEqual([['oa'], ['u8'], ['zhzx']]);
     expect(apiMocks.mcpServices).toHaveBeenCalledExactlyOnceWith();
     expect(apiMocks.mcpConnections).toHaveBeenCalledExactlyOnceWith();
     expect(fetch).not.toHaveBeenCalled();
@@ -208,7 +208,7 @@ describe('AppsPage backend gaps', () => {
     const tiles = systemTiles();
     expect(tiles).toHaveLength(1 + OTHER_SYSTEMS.length);
     expect(tiles.filter((tile) => !(tile as HTMLButtonElement).disabled)).toEqual([oaTile()]);
-    const statuses = ['未绑定', '未绑定', '管理员还没有配置', '待接入', '待接入'];
+    const statuses = ['未绑定', '未绑定', '管理员还没有配置', '未绑定', '待接入', '待接入'];
     tiles.forEach((tile, index) => {
       expect(within(tile).getByText(statuses[index]!, { exact: true })).toBeInTheDocument();
       expect(tile.querySelectorAll('[data-state]')).toHaveLength(1);

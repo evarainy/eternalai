@@ -4,6 +4,7 @@ import { Modal } from 'antd';
 import { Link } from 'react-router-dom';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
+import { subscribeZhzxBindingChanged } from '../../shared/systems/passwordAccounts';
 import { Icon } from '../../shared/ui/Icon';
 import {
   useDeskWorkSummary,
@@ -18,7 +19,7 @@ import {
 } from './deskWorkSummary';
 import type { DeskDueDisplayRow } from './deskWorkSummary';
 import { CardState, DeskCard, QueryBody } from './deskCardPrimitives';
-import type { Ask, CardProps, ZhywDrilldownTarget } from './deskCardPrimitives';
+import type { Ask, CardProps, ZhzxDrilldownTarget, ZhywDrilldownTarget } from './deskCardPrimitives';
 import { AppsCard, NoticesCard, OaCard, OaReadCard } from './DeskStage1Cards';
 import {
   ZhywCustodyCard,
@@ -31,6 +32,7 @@ import {
 import { U8ExecCard, U8TableCard } from './DeskStage3Cards';
 import { MemoCard } from './DeskMemoCard';
 import { MenjinInPrisonCard, MenjinSearchCard, MenjinStatsCard } from './DeskMenjinCards';
+import { ZhzxCustodyCard, ZhzxDrilldownDrawer, ZhzxSituationCard } from './DeskZhzxCards';
 import {
   CARD_IDS,
   CARD_SIZES,
@@ -70,6 +72,8 @@ const CARD_TITLES: Record<CardId, string> = {
   mj_stats: '进出分类统计',
   mj_in: '在监人员与车辆',
   mj_search: '人员进出门查询',
+  zhzx_situation: '监管态势',
+  zhzx_custody: '押犯情况',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -94,6 +98,8 @@ const CARD_NOTES: Record<CardId, string> = {
   mj_stats: '切换今日/本月与门岗，按人员和车辆分类对比进出门人次及当前在监规模',
   mj_in: '实时展示监内人员与车辆总数、人员分类构成占比及滞留预警状态',
   mj_search: '按姓名、时间范围与门岗检索进出门核验记录，支持重名区分且不留本地历史',
+  zhzx_situation: '突出展示当天在册与实际在押人数、指挥长、值班长、警力及各单位主班领导，支持切换过往日期与门禁联动',
+  zhzx_custody: '以叠层对比条展示各单位实际在押与在册人数及差额，支持排序与点击单位查看近 7 日走势',
 };
 
 const DEFAULT_SIZES: Record<CardId, CardSize> = {
@@ -117,9 +123,11 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   mj_stats: 'M',
   mj_in: 'M',
   mj_search: 'M',
+  zhzx_situation: 'M',
+  zhzx_custody: 'M',
 };
 
-type CardCategory = '办公' | '业务系统' | '监管业务' | '财务' | '门禁安防';
+type CardCategory = '办公' | '业务系统' | '监管业务' | '财务' | '门禁安防' | '指挥调度';
 
 const CARD_LIBRARY_CATEGORIES: readonly ('全部' | CardCategory)[] = [
   '全部',
@@ -128,6 +136,7 @@ const CARD_LIBRARY_CATEGORIES: readonly ('全部' | CardCategory)[] = [
   '监管业务',
   '财务',
   '门禁安防',
+  '指挥调度',
 ];
 
 const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?: readonly [string, string] }> = {
@@ -151,6 +160,8 @@ const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?:
   mj_stats: { category: '门禁安防', source: '智能门禁 · 进出分类统计', mono: ['门', '#2f4b70'] },
   mj_in: { category: '门禁安防', source: '智能门禁 · 实时在监统计', mono: ['门', '#2f4b70'] },
   mj_search: { category: '门禁安防', source: '智能门禁 · 进出门核验', mono: ['门', '#2f4b70'] },
+  zhzx_situation: { category: '指挥调度', source: '指挥中心 · 监管态势与值班', mono: ['指', '#7d2e46'] },
+  zhzx_custody: { category: '指挥调度', source: '指挥中心 · 押犯情况对比', mono: ['指', '#7d2e46'] },
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -435,6 +446,8 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   mj_stats: MenjinStatsCard,
   mj_in: MenjinInPrisonCard,
   mj_search: MenjinSearchCard,
+  zhzx_situation: ZhzxSituationCard,
+  zhzx_custody: ZhzxCustodyCard,
 };
 
 interface Stat {
@@ -719,7 +732,12 @@ export const Desk = memo(function Desk({
   const [drop, setDrop] = useState<{ column: number; index: number } | null>(null);
   const [libraryState, setLibraryState] = useState<{ open: boolean; column: number }>({ open: false, column: 0 });
   const [drilldown, setDrilldown] = useState<ZhywDrilldownTarget | null>(null);
+  const [zhzxDrilldown, setZhzxDrilldown] = useState<ZhzxDrilldownTarget | null>(null);
   const placed = useMemo(() => new Set(columns.flat().map((slot) => slot.id)), [columns]);
+
+  useEffect(() => subscribeZhzxBindingChanged(() => {
+    setZhzxDrilldown(null);
+  }), []);
 
   // 退出自定义时把拖放和卡片库的临时状态清掉。
   useEffect(() => {
@@ -789,6 +807,7 @@ export const Desk = memo(function Desk({
                       oldNotifications={oldNotifications}
                       onAsk={onAsk}
                       onDrilldown={setDrilldown}
+                      onZhzxDrilldown={setZhzxDrilldown}
                       size={slot.size}
                     />
                     {customizing ? (
@@ -847,6 +866,12 @@ export const Desk = memo(function Desk({
         onAsk={onAsk}
         onClose={() => setDrilldown(null)}
         target={drilldown}
+      />
+      <ZhzxDrilldownDrawer
+        onAsk={onAsk}
+        onChangeTarget={setZhzxDrilldown}
+        onClose={() => setZhzxDrilldown(null)}
+        target={zhzxDrilldown}
       />
     </div>
   );

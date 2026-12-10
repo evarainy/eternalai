@@ -57,6 +57,7 @@ EXPECTED_TARGET_SYSTEM_VALUES = (
     "business_platform",
     "zhyw",
     "menjin",
+    "zhzx",
 )
 
 EXPECTED_EXECUTION_IDENTITY_VALUES = (

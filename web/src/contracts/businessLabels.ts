@@ -20,6 +20,7 @@ export const targetSystemLabels: Record<Exclude<UIComponentTargetSystem, null>, 
   business_platform: '业务平台',
   zhyw: '综合业务',
   menjin: '智能门禁',
+  zhzx: '指挥中心',
 };
 
 export function fieldLabel(fieldName: string): string {

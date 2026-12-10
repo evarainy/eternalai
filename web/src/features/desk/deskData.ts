@@ -10,14 +10,17 @@ import {
   getDeskWorkSummary,
   getDeskZhywSummary,
   getDeskZhywTodos,
+  getDeskZhzxCustodyTrend,
+  getDeskZhzxSituation,
   listDeskMemos,
 } from '../../api/desk';
-import type { MenjinPeriod } from '../../api/desk';
+import type { MenjinPeriod, ZhzxSituationResult } from '../../api/desk';
 import { useIdentityUnconfirmed } from '../../app/identity';
 import { useAuthStore } from '../../stores/authStore';
 import {
   isDeskSummaryOlderThan,
   nextDeskWorkSummaryBoundaryMs,
+  nextShanghaiMidnightMs,
   parseAssignedWorkSummary,
   parseCompletedWorkSummary,
   parseSentWorkSummary,
@@ -265,5 +268,75 @@ export function useDeskMenjinInPrison(gateId?: string, enabled = true) {
     ['menjin-in-prison', gateId ?? ''] as const,
     ({ signal }) => getDeskMenjinInPrison(gateId || undefined, signal),
     { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+function zhzxTodayRolloverRemainingMs(
+  data: ZhzxSituationResult | undefined,
+  dataUpdatedAt: number,
+): number | null {
+  if (data === undefined || dataUpdatedAt <= 0 || data.status !== 'ok' || !data.is_today) {
+    return null;
+  }
+  const boundaryMs = nextShanghaiMidnightMs(data.date);
+  if (!Number.isFinite(boundaryMs)) return null;
+  const syncedAtMs = data.synced_at === null ? Number.NaN : parseShanghaiTimestampMs(data.synced_at);
+  if (Number.isFinite(syncedAtMs)) {
+    const serverDelayMs = boundaryMs - syncedAtMs + BOUNDARY_GRACE_MS;
+    return serverDelayMs - (Date.now() - dataUpdatedAt);
+  }
+  return boundaryMs - Date.now() + BOUNDARY_GRACE_MS;
+}
+
+/** 指挥中心监管态势与押犯汇总（今日查询支持上海零点自动跨日刷新与切回聚焦刷新；历史日期不重复刷）。 */
+export function useDeskZhzxSituation(date?: string, enabled = true) {
+  const isTodayQuery = !date;
+  return useDeskQuery(
+    ['zhzx', 'situation', date ?? ''] as const,
+    ({ signal }) => getDeskZhzxSituation(date || undefined, signal),
+    {
+      enabled,
+      retry: false,
+      refetchInterval: isTodayQuery
+        ? (query) => {
+            if (query.state.status === 'error') return false;
+            const remaining = zhzxTodayRolloverRemainingMs(
+              query.state.data,
+              query.state.dataUpdatedAt,
+            );
+            if (remaining === null) return false;
+            if (remaining > 0) return remaining;
+            // 请求跨零点完成时触发一次重取；若服务端时钟持续落后则降频至 60s 防热循环。
+            return remaining <= -60_000 ? 60_000 : BOUNDARY_GRACE_MS;
+          }
+        : undefined,
+      refetchOnWindowFocus: isTodayQuery
+        ? (query) => {
+            const remaining = zhzxTodayRolloverRemainingMs(
+              query.state.data,
+              query.state.dataUpdatedAt,
+            );
+            return remaining !== null && remaining <= 0 ? 'always' : true;
+          }
+        : false,
+    },
+  );
+}
+
+/** 指挥中心押犯情况区间趋势（按起止日期与单位区分缓存，按登录代次隔离）。 */
+export function useDeskZhzxCustodyTrend(
+  dateFrom: string,
+  dateTo: string,
+  unit?: string,
+  enabled = true,
+) {
+  return useDeskQuery(
+    ['zhzx', 'custody-trend', dateFrom, dateTo, unit ?? ''] as const,
+    ({ signal }) => getDeskZhzxCustodyTrend(dateFrom, dateTo, unit || undefined, signal),
+    {
+      enabled: enabled && Boolean(dateFrom) && Boolean(dateTo),
+      retry: false,
+      refetchOnWindowFocus: false,
+    },
   );
 }

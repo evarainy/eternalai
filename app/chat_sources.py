@@ -22,6 +22,7 @@ from app.ports.auth import (
 from app.ports.capability_registry import CapabilitySpec, CapabilityTargetSystem
 from app.ports.desk import ZhywMetricKey
 from app.ports.desk_memos import DeskMemoItem
+from app.ports.desk_zhzx import ZHZX_DATE_PATTERN
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
 from app.ports.response_projection_contract import canonical_schema_digest
 
@@ -186,6 +187,8 @@ DeskCardId = Literal[
     "mj_stats",
     "mj_in",
     "mj_search",
+    "zhzx_situation",
+    "zhzx_custody",
 ]
 DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "todo": ("work.list_assigned", "oa.list_pending_workflows"),
@@ -208,6 +211,8 @@ DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "mj_stats": ("menjin.get_stats", "menjin.list_gates"),
     "mj_in": ("menjin.get_in_prison", "menjin.list_gates"),
     "mj_search": ("menjin.search_access", "menjin.list_gates"),
+    "zhzx_situation": ("zhzx.get_situation",),
+    "zhzx_custody": ("zhzx.list_daily_reports", "zhzx.get_situation"),
 }
 _CARD_ZHYW_METRICS: dict[DeskCardId, frozenset[str]] = {
     "zhyw_custody": frozenset({
@@ -236,8 +241,12 @@ class DeskChatContext(BaseModel):
     period: Literal["today", "7d", "month"] | None = None
     page: int | None = Field(default=None, ge=1, le=1000, strict=True)
 
+    date: str | None = Field(default=None, pattern=ZHZX_DATE_PATTERN)
+
     @model_validator(mode="after")
     def validate_card_controls(self) -> Self:
+        if self.date is not None and self.card_id not in {"zhzx_situation", "zhzx_custody"}:
+            raise ValueError("date is not a control on this card")
         if self.memo_id is not None and self.card_id != "memo":
             raise ValueError("memo_id is only available on the memo card")
         if self.metric is not None and self.metric not in _CARD_ZHYW_METRICS.get(self.card_id, ()):
@@ -402,6 +411,7 @@ class SourceAction(BaseModel):
         "bind_oa",
         "bind_zhyw",
         "bind_u8",
+        "bind_zhzx",
         "connect_emobile",
         "clarify_scope",
         "next_page",
@@ -608,7 +618,7 @@ def _read(
             short_description=description,
             target_system=target,
             execution_identity="system_scope" if target == "menjin" else "user_delegated",
-            binding_required=target in {"oa", "zhyw", "u8"} or source == "emobile",
+            binding_required=target in {"oa", "zhyw", "u8", "zhzx"} or source == "emobile",
         ),
         source,
         retention,
@@ -833,6 +843,13 @@ INTEGRATION_READS = (
     ),
 )
 
+_ZHZX_DATE = {"type": "string", "pattern": ZHZX_DATE_PATTERN}
+_ZHZX_DATE_RANGE = {"date_from": _ZHZX_DATE, "date_to": _ZHZX_DATE}
+_ZHZX_YEAR = {"type": "integer", "minimum": 1, "maximum": 9999}
+_ZHZX_PAGE = {
+    "page": _PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 200},
+}
+
 LOCAL_READS = {
     item.spec.capability_id: item
     for item in (
@@ -910,17 +927,81 @@ LOCAL_READS = {
         _read(
             "menjin.search_access",
             "智能门禁人员进出记录",
-            "按姓名和门岗查今日、近七天或本月进出记录。",
+            "单人用 name，多人用 names（最多 50 人），查今日、近七天或本月进出记录。",
             source="menjin",
             target="menjin",
             properties={
                 **_GATE_ARGUMENTS,
                 **_PAGE_ARGUMENTS,
                 "name": _NAME_ARGUMENT,
+                "names": {"type": "array", "items": _NAME_ARGUMENT, "minItems": 1, "maxItems": 50},
                 "range": {"type": "string", "enum": ["today", "7d", "month"]},
             },
-            required=("name",),
             retention="temporary",
+        ),
+        _read(
+            "zhzx.get_situation",
+            "指挥中心监管态势",
+            "指定日期或今天的在册在押、指挥长、值班长、警力和各单位主班领导姓名。",
+            source="zhzx", target="zhzx",
+            properties={"date": _ZHZX_DATE},
+        ),
+        _read(
+            "zhzx.list_daily_reports",
+            "指挥中心数据日报",
+            "按日期、单位和层级查日报，日期区间返回按日去重的在册与实际在押人数。",
+            source="zhzx", target="zhzx",
+            properties={
+                **_ZHZX_PAGE, **_ZHZX_DATE_RANGE, "date": _ZHZX_DATE,
+                "unit": _TEXT, "period": _TEXT,
+                "row_level": {"type": "string", "enum": ["district", "prison"]},
+            },
+        ),
+        _read(
+            "zhzx.get_duty_roster",
+            "指挥中心月度值班表",
+            "查某月或某日的指挥长、带班领导和值班人员。",
+            source="zhzx", target="zhzx",
+            properties={
+                "year": _ZHZX_YEAR, "month": {"type": "integer", "minimum": 1, "maximum": 12},
+                "prison": _TEXT, "date": _ZHZX_DATE,
+            },
+        ),
+        _read(
+            "zhzx.list_duty_logs",
+            "指挥中心值班日志",
+            "按值班开始日期查账号可见的监区值班日志。",
+            source="zhzx", target="zhzx",
+            properties={**_ZHZX_PAGE, **_ZHZX_DATE_RANGE},
+        ),
+        _read(
+            "zhzx.list_supervision",
+            "指挥中心督察督导",
+            "按日期、整改状态、审批状态和单位查督察督导记录。",
+            source="zhzx", target="zhzx",
+            properties={
+                **_ZHZX_PAGE, **_ZHZX_DATE_RANGE, "status": _TEXT, "unit": _TEXT,
+                "approval_status": {
+                    "type": "string", "enum": ["auto", "approved", "pending", "rejected"],
+                },
+            },
+        ),
+        _read(
+            "zhzx.list_hazards",
+            "指挥中心问题隐患",
+            "按年份、销号状态和责任单位查隐患清单。",
+            source="zhzx", target="zhzx",
+            properties={
+                **_ZHZX_PAGE, "year": _ZHZX_YEAR, "responsible_unit": _TEXT,
+                "is_closed": {"type": "string", "enum": ["是", "否"]},
+            },
+        ),
+        _read(
+            "zhzx.list_reports",
+            "指挥中心协调处置报表",
+            "按日期和处置状态查协调报表。",
+            source="zhzx", target="zhzx",
+            properties={**_ZHZX_PAGE, **_ZHZX_DATE_RANGE, "status": _TEXT},
         ),
         _read(
             "u8.get_budget",
