@@ -25,6 +25,10 @@ const ZHZX_DATE_CARDS = new Set<DeskChatContextCardId>([
   'zhzx_situation',
   'zhzx_custody',
 ]);
+const ERP_DEPT_CARDS = new Set<DeskChatContextCardId>([
+  'erp_production',
+  'erp_lines',
+]);
 const PAGE_CARDS = new Set<DeskChatContextCardId>([
   'oa_read',
   'zhyw_custody',
@@ -64,10 +68,21 @@ const PERSISTABLE_NORMAL_DESK_CARDS = new Set<DeskChatContextCardId>([
   'mj_in',
   'zhzx_situation',
   'zhzx_custody',
+  'erp_production',
+  'erp_lines',
 ]);
 const GATE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MEMO_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidErpDept(value: string): boolean {
+  if (value.length < 1 || value.length > 32) return false;
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    if (code !== undefined && (code <= 0x1f || code === 0x7f)) return false;
+  }
+  return true;
+}
 
 function isValidIsoDate(value: string): boolean {
   if (!ISO_DATE_PATTERN.test(value)) return false;
@@ -115,6 +130,8 @@ export const DESK_CARD_LABELS: Record<DeskChatContextCardId, string> = {
   mj_search: '人员进出门查询',
   zhzx_situation: '监管态势',
   zhzx_custody: '押犯情况',
+  erp_production: '生产产值与任务进度',
+  erp_lines: '产线挂图与近7日日报',
 };
 
 export const ZHYW_METRIC_LABELS: Record<ZhywMetricKey, string> = {
@@ -171,6 +188,7 @@ export interface DeskContextInput {
   readonly period?: 'today' | '7d' | 'month' | null;
   readonly page?: number | null;
   readonly date?: string | null;
+  readonly dept?: string | null;
 }
 
 /**
@@ -220,6 +238,15 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
   ) {
     result.date = input.date;
   }
+  if (
+    typeof input.dept === 'string' &&
+    ERP_DEPT_CARDS.has(input.card_id)
+  ) {
+    const trimmed = input.dept.trim();
+    if (isValidErpDept(trimmed)) {
+      result.dept = trimmed;
+    }
+  }
   return result;
 }
 
@@ -262,6 +289,9 @@ export function describeDeskContext(context: DeskChatContext): string {
   }
   if (context.date != null) {
     parts.push(context.date);
+  }
+  if (context.dept != null) {
+    parts.push(context.dept);
   }
   return parts.join(' · ');
 }

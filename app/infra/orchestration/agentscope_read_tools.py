@@ -118,7 +118,7 @@ if TYPE_CHECKING:
     from app.user_skills.service import UserSkillService
 
 MAX_TOOL_RESULT_BYTES = 8192
-_CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw"})
+_CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw", "erp"})
 _READ_FAILED_TEXT = "读取失败。"
 _CLOSE_TIMEOUT_SECONDS = 5.0
 _PENDING_CLOSES: set[asyncio.Future[None]] = set()

@@ -18,12 +18,13 @@ from app.chat_sources import SourceAction, SourceCoverage, SourceReadView, chat_
 from app.conversation_paging import decode_history_cursor, encode_history_cursor
 from app.file_artifacts import FileArtifactService
 from app.im_deliveries import IMDeliveryService
-from app.infra.adapters.chat_reads import AdditionalRead, SourceReadUnavailable
+from app.infra.adapters.chat_reads import AdditionalRead, SourceReadUnavailable, erp_chat_handlers
 from app.knowledge import BasicKnowledge
 from app.ports.auth import Principal
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.browser_chat import BrowserChatError, BrowserRunAccessPort
 from app.ports.conversation_history import ConversationHistoryError, ConversationHistoryPort
+from app.ports.desk_erp import DeskErpReaderPort
 from app.ports.desk_memos import DeskMemoItem, DeskMemoStorePort
 from app.ports.file_artifacts import ChatAttachmentError, FileArtifactError
 from app.ports.im_deliveries import IMDeliveryError
@@ -136,6 +137,7 @@ class PlatformChatReads:
         [Principal, UUID | None, str | None, str | None], Awaitable[SourceReadView],
     ]
     browser: BrowserRunAccessPort | None = None
+    desk_erp: DeskErpReaderPort | None = None
 
     def handlers(self) -> dict[str, AdditionalRead]:
         reads: dict[str, AdditionalRead] = {
@@ -164,6 +166,7 @@ class PlatformChatReads:
             "knowledge.assistant_material": self.assistant_material,
             "platform.action_entry": self.action_entry,
         }
+        reads.update(erp_chat_handlers(self.desk_erp))
         return {key: self._bounded_read(handler) for key, handler in reads.items()}
 
     @staticmethod

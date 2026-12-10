@@ -1,0 +1,1147 @@
+/* ERP 生产经营工作台双卡与生产挂图作战大屏 Modal 样式（对齐「墨、纸、印」工作台体系，无 backdrop-filter，遵守 Chrome 101 CSS 约束） */
+
+/* ── 顶部分公司选择器 ── */
+.deptWrap {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.deptSelect {
+  height: 1.56rem;
+  max-width: 8.6rem;
+  padding: 0 0.45rem;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+  background: var(--paper-2);
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  transition: border-color 0.14s, background-color 0.14s;
+}
+
+.deptSelect:hover {
+  background: var(--paper);
+  border-color: var(--line-3);
+}
+
+.deptSelectDark {
+  height: 2rem;
+  max-width: 11.5rem;
+  padding: 0 0.65rem;
+  color: #fff;
+  font-size: 0.84rem;
+  font-weight: 700;
+  background: rgb(255 255 255 / 12%);
+  border: 1px solid rgb(255 255 255 / 26%);
+  border-radius: 8px;
+}
+
+.deptSelectDark:hover {
+  background: rgb(255 255 255 / 20%);
+  border-color: rgb(255 255 255 / 42%);
+}
+
+.deptSelectDark option {
+  color: var(--text);
+  background: #fff;
+}
+
+/* ── 通用徽章与提示 ── */
+.noticeBar {
+  margin-bottom: 0.48rem;
+  padding: 0.34rem 0.56rem;
+  color: var(--warn);
+  font-size: 0.74rem;
+  line-height: 1.45;
+  background: var(--warn-soft);
+  border-radius: 8px;
+}
+
+.footRow {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.footMeta {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emptyHint {
+  margin: 0.35rem 0;
+  color: var(--text-3);
+  font-size: 0.78rem;
+}
+
+/* ── 头像与首字降级徽章 ── */
+.avatarImg,
+.avatarFallback {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.avatarFallback {
+  color: #16594c;
+  font-weight: 800;
+  background: #dff2ec;
+  box-shadow: inset 0 0 0 1px rgb(29 111 95 / 22%);
+}
+
+.avatarSm {
+  width: 1.4rem;
+  height: 1.4rem;
+  font-size: 0.7rem;
+}
+
+.avatarMd {
+  width: 1.8rem;
+  height: 1.8rem;
+  font-size: 0.78rem;
+}
+
+.avatarLg {
+  width: 2.75rem;
+  height: 2.75rem;
+  font-size: 1.05rem;
+}
+
+/* ── 卡片 1：生产产值与任务进度 ── */
+.kpi3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 0.5rem;
+}
+
+.kpiBox {
+  min-width: 0;
+  padding: 0.44rem 0.52rem;
+  background: var(--paper-2);
+  border-radius: 10px;
+}
+
+.kpiBoxAccent {
+  background: #eef7f4;
+}
+
+.kpiLabel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  color: var(--text-2);
+  font-size: 0.71rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.kpiLabel span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpiVal {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  margin-top: 0.14rem;
+}
+
+.kpiVal b {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 1.16rem;
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kpiBoxAccent .kpiVal b {
+  color: #16594c;
+}
+
+.kpiVal small {
+  flex: none;
+  color: var(--text-3);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.kpiSub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 0.16rem;
+  color: var(--text-3);
+  font-size: 0.69rem;
+  white-space: nowrap;
+}
+
+.kpiSubText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deltaUp {
+  flex: none;
+  color: var(--ok);
+  font-weight: 700;
+}
+
+.deltaDown {
+  flex: none;
+  color: var(--seal);
+  font-weight: 700;
+}
+
+.deltaFlat {
+  flex: none;
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+/* 双环形进度区 */
+.ringsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 0.5rem;
+}
+
+.ringCard {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.44rem 0.54rem;
+  background: var(--paper-2);
+  border-radius: 10px;
+}
+
+.ringSvgWrap {
+  position: relative;
+  width: 58px;
+  height: 58px;
+  flex: none;
+}
+
+.ringSvgWrapLg {
+  width: 96px;
+  height: 96px;
+}
+
+.ringSvgWrap svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ringCenter {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.ringCenter b {
+  color: var(--text);
+  font-size: 0.76rem;
+  font-weight: 800;
+  line-height: 1.05;
+}
+
+.ringSvgWrapLg .ringCenter b {
+  font-size: 1.1rem;
+}
+
+.ringCenter span {
+  color: var(--text-3);
+  font-size: 0.6rem;
+  line-height: 1.1;
+}
+
+.ringSvgWrapLg .ringCenter span {
+  margin-top: 2px;
+  font-size: 0.7rem;
+}
+
+.ringInfo {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ringTitle {
+  color: var(--text);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.ringLine {
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 0.71rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ringLine b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.ringMuted {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 0.68rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 卡片 1 底部领导栏 */
+.leaderRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.leaderChip {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.34rem 0.5rem;
+  background: var(--paper-2);
+  border-radius: 9px;
+}
+
+.leaderText {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.leaderRole {
+  color: var(--text-3);
+  font-size: 0.68rem;
+}
+
+.leaderName {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 卡片 2：产线挂图与近 7 日日报 ── */
+.tabBar {
+  display: flex;
+  gap: 3px;
+  margin-bottom: 0.5rem;
+  padding: 2px;
+  background: var(--paper-2);
+  border-radius: 9px;
+}
+
+.tabBtn {
+  flex: 1;
+  height: 1.65rem;
+  padding: 0 0.45rem;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 7px;
+  transition: background-color 0.14s, color 0.14s;
+}
+
+.tabBtn:hover {
+  color: var(--text);
+}
+
+.tabBtn[aria-selected='true'] {
+  color: #16594c;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(16 26 46 / 12%), 0 0 0 1px var(--line);
+}
+
+/* 产线列表 */
+.lineList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lineItem {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  overflow: hidden;
+}
+
+.lineHeadBtn {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0.44rem 0.55rem;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  transition: background-color 0.14s;
+}
+
+.lineHeadBtn:hover {
+  background: var(--paper-2);
+}
+
+.lineTop {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lineTitleWrap {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+
+.lineName {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lineCount {
+  flex: none;
+  color: var(--text-3);
+  font-size: 0.72rem;
+}
+
+.lineRightWrap {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+}
+
+.lineOwner {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
+  font-size: 0.72rem;
+}
+
+.lineStats {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  color: var(--text-2);
+  font-size: 0.73rem;
+}
+
+.lineStats b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.lineProducts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0.44rem 0.55rem 0.5rem;
+  background: var(--paper-2);
+  border-top: 1px solid var(--line);
+}
+
+.prodRow {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.prodMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.72rem;
+}
+
+.prodName {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prodVal {
+  flex: none;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.prodTrack {
+  height: 5px;
+  overflow: hidden;
+  background: var(--paper-3);
+  border-radius: 3px;
+}
+
+.prodTrack i {
+  display: block;
+  height: 100%;
+  background: #1d6f5f;
+  border-radius: 3px;
+}
+
+/* 达标 / 日报状态徽标 */
+.badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 1.24rem;
+  padding: 0 0.4rem;
+  font-size: 0.68rem;
+  font-weight: 700;
+  white-space: nowrap;
+  border-radius: 999px;
+}
+
+.badgeStretch {
+  color: #0e5a49;
+  background: #d7f3ea;
+}
+
+.badgeStrive {
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.badgeEnsure {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.badgeBelow {
+  color: var(--seal);
+  background: var(--seal-soft);
+}
+
+.badgeZero {
+  color: #fff;
+  background: var(--seal);
+}
+
+.badgeProgress {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.badgeRest,
+.badgeMuted {
+  color: var(--text-3);
+  background: var(--paper-3);
+}
+
+.halfDayBadge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 1.14rem;
+  padding: 0 0.34rem;
+  color: var(--warn);
+  font-size: 0.65rem;
+  font-weight: 700;
+  white-space: nowrap;
+  background: var(--warn-soft);
+  border-radius: 4px;
+}
+
+/* 近 7 日日报列表 */
+.dailyList {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dailyRow {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0.4rem 0.52rem;
+  background: var(--paper-2);
+  border-radius: 9px;
+}
+
+.dailyRowZero {
+  background: #fdf2f0;
+  box-shadow: inset 0 0 0 1px rgb(201 58 38 / 22%);
+}
+
+.dailyTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dailyDateWrap {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+
+.dailyDate {
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.dailyBarRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dailyTrack {
+  flex: 1;
+  height: 6px;
+  overflow: hidden;
+  background: var(--paper-3);
+  border-radius: 3px;
+}
+
+.dailyTrack i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+}
+
+.dailyNumbers {
+  flex: none;
+  color: var(--text-2);
+  font-size: 0.72rem;
+}
+
+.dailyNumbers b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.dailyBottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-3);
+  font-size: 0.7rem;
+}
+
+.dailyOwner {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 挂牌目标、客户首字与员工分布 */
+.sectionBlock {
+  margin-bottom: 0.55rem;
+}
+
+.sectionBlock:last-child {
+  margin-bottom: 0;
+}
+
+.sectionTitle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 0.3rem;
+  color: var(--text-3);
+  font-size: 0.73rem;
+  font-weight: 700;
+}
+
+.customerBanner {
+  padding: 0.38rem 0.54rem;
+  color: #16594c;
+  font-size: 0.77rem;
+  font-weight: 600;
+  line-height: 1.45;
+  background: #eef7f4;
+  border-radius: 8px;
+}
+
+.stageCard {
+  padding: 0.44rem 0.54rem;
+  margin-bottom: 6px;
+  background: var(--paper-2);
+  border-radius: 9px;
+}
+
+.stageCard:last-child {
+  margin-bottom: 0;
+}
+
+.stageField {
+  margin: 0 0 3px;
+  color: var(--text-2);
+  font-size: 0.74rem;
+  line-height: 1.45;
+}
+
+.stageField:last-child {
+  margin-bottom: 0;
+}
+
+.stageField b {
+  color: var(--text);
+}
+
+.measureList {
+  margin: 4px 0 0;
+  padding: 4px 0 0;
+  list-style: none;
+  border-top: 1px dashed var(--line-2);
+}
+
+.measureList li {
+  color: var(--text-2);
+  font-size: 0.71rem;
+  line-height: 1.42;
+}
+
+.measureTime {
+  margin-right: 5px;
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+.staffGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.staffGridWide {
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+
+.staffCell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0.34rem 0.25rem;
+  background: var(--paper-2);
+  border-radius: 8px;
+}
+
+.staffCell b {
+  color: var(--text);
+  font-size: 0.92rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
+.staffCell span {
+  color: var(--text-3);
+  font-size: 0.67rem;
+  white-space: nowrap;
+}
+
+/* ── 全量生产挂图作战大屏 Modal ── */
+.modalShell {
+  display: flex;
+  flex-direction: column;
+  background: var(--desk);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.modalHero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem 1rem;
+  padding: 1rem 3.2rem 1rem 1.35rem;
+  color: #fff;
+  background: linear-gradient(125deg, #102033 0%, #15413a 58%, #1d6f5f 100%);
+}
+
+.modalHeroTitle {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.modalHeroTitle h2 {
+  margin: 0;
+  color: #fff;
+  font-size: 1.2rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.modalHeroMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.9rem;
+  color: rgb(255 255 255 / 78%);
+  font-size: 0.78rem;
+}
+
+.modalHeroActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.modalAskBtn {
+  display: inline-flex;
+  height: 2rem;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0 0.8rem;
+  color: #102033;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  background: #fff;
+  border: 0;
+  border-radius: 8px;
+  transition: background-color 0.14s;
+}
+
+.modalAskBtn:hover {
+  background: #eaf4f1;
+}
+
+.modalContent {
+  max-height: 76vh;
+  padding: 1rem 1.25rem 1.25rem;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+/* 顶部行：左领导双头像 + 右 3 大 KPI */
+.modalTopRow {
+  display: grid;
+  grid-template-columns: 18.5rem minmax(0, 1fr);
+  gap: 0.85rem;
+}
+
+.modalLeaders {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+.modalLeaderCard {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.38rem;
+  padding: 0.75rem 0.6rem;
+  text-align: center;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.modalLeaderCard b {
+  color: var(--text);
+  font-size: 0.94rem;
+  font-weight: 800;
+}
+
+.modalLeaderRole {
+  color: #1d6f5f;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.modalLeaderDate {
+  color: var(--text-3);
+  font-size: 0.68rem;
+}
+
+.modalKpi3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.modalKpiCard {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 0.82rem 0.95rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.modalKpiCardAccent {
+  background: linear-gradient(180deg, #ffffff 0%, #f1f9f6 100%);
+  border-color: rgb(29 111 95 / 24%);
+}
+
+.modalKpiHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.modalKpiBig {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin: 0.25rem 0;
+}
+
+.modalKpiBig b {
+  color: var(--text);
+  font-size: 1.72rem;
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+}
+
+.modalKpiCardAccent .modalKpiBig b {
+  color: #16594c;
+}
+
+.modalKpiBig span {
+  color: var(--text-3);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.modalKpiFoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  color: var(--text-3);
+  font-size: 0.74rem;
+}
+
+/* 中部双列：左（月周双环 + 挂牌目标 + 客户 + 员工） 右（产线挂图与产品占比） */
+.modalMidGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 0.85rem;
+  align-items: start;
+}
+
+.modalColStack {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.modalPanel {
+  min-width: 0;
+  padding: 0.85rem 1rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.modalPanelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 0.65rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.modalPanelHead h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 800;
+}
+
+.modalPanelHead span {
+  color: var(--text-3);
+  font-size: 0.74rem;
+}
+
+.modalRings2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.modalRingBox {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  padding: 0.68rem 0.75rem;
+  background: var(--paper-2);
+  border-radius: 10px;
+}
+
+.modalRingMetrics {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.modalRingMetrics h4 {
+  margin: 0 0 2px;
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 800;
+}
+
+.modalRingStat {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 0.75rem;
+}
+
+.modalRingStat b {
+  color: var(--text);
+  font-weight: 700;
+}
+
+/* 底部 7 日明细表 */
+.tableWrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.dailyTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.79rem;
+}
+
+.dailyTable th,
+.dailyTable td {
+  padding: 0.48rem 0.58rem;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+
+.dailyTable th {
+  color: var(--text-3);
+  font-size: 0.73rem;
+  font-weight: 700;
+  white-space: nowrap;
+  background: var(--paper-2);
+}
+
+.dailyTable tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.dailyTableZeroRow td {
+  background: #fdf2f0;
+}
+
+.rateCell {
+  display: flex;
+  min-width: 7.5rem;
+  align-items: center;
+  gap: 6px;
+}
+
+.rateCell b {
+  width: 3.1rem;
+  text-align: right;
+  font-weight: 700;
+}
+
+@media (max-width: 960px) {
+  .modalTopRow,
+  .modalMidGrid,
+  .modalKpi3,
+  .modalRings2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .staffGridWide {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}

@@ -97,6 +97,7 @@ from app.ports.browser_gateway import BrowserGatewayRegistration
 from app.ports.browser_screen import BrowserScreenPort
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
+from app.ports.desk_erp import DeskErpReaderPort
 from app.ports.desk_memos import DeskMemoStorePort
 from app.ports.desk_menjin import DeskMenjinReaderPort
 from app.ports.desk_zhzx import DeskZhzxReaderPort
@@ -135,6 +136,7 @@ def create_app(
     desk_memos: DeskMemoStorePort | None = None,
     desk_menjin: DeskMenjinReaderPort | None = None,
     desk_zhzx: DeskZhzxReaderPort | None = None,
+    desk_erp: DeskErpReaderPort | None = None,
     system_entry_service: SystemEntryService | None = None,
     close_system_entry: Callable[[], Awaitable[None]] | None = None,
     user_profile: UserProfilePort | None = None,
@@ -316,6 +318,7 @@ def create_app(
             desk_memos=desk_memos,
             desk_menjin=desk_menjin,
             desk_zhzx=desk_zhzx,
+            desk_erp=desk_erp,
             desk_work=partial(query_desk_work, work_object_service)
             if work_object_service
             else None,
@@ -672,6 +675,7 @@ def create_production_app(
         chat_continuations=components.chat_continuations,
         desk_menjin=components.desk_menjin,
         desk_zhzx=components.desk_zhzx,
+        desk_erp=components.desk_erp,
         close_system_entry=components.close_system_entry,
         user_profile=components.user_profile,
         user_preferences=components.user_preferences,

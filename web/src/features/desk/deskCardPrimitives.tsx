@@ -37,6 +37,9 @@ export interface CardProps {
   oldNotifications?: OldNotificationsSnapshot;
   onDrilldown?: (target: ZhywDrilldownTarget) => void;
   onZhzxDrilldown?: (target: ZhzxDrilldownTarget) => void;
+  erpDept?: string;
+  onChangeErpDept?: (nextDept: string | undefined) => void;
+  onOpenErpModal?: () => void;
 }
 
 /** 取数的三种非正常状态都画在卡片里，卡片位置和大小不变。 */

@@ -40,6 +40,8 @@ export const CARD_IDS = [
   'mj_search',
   'zhzx_situation',
   'zhzx_custody',
+  'erp_production',
+  'erp_lines',
 ] as const;
 
 export type CardId = (typeof CARD_IDS)[number];
@@ -58,7 +60,7 @@ export const DEFAULT_COLUMNS: HomeColumns = [
   [{ id: 'oa', size: 'M' }, { id: 'memo', size: 'M' }],
 ];
 
-export type HomePresetId = 'leader' | 'ward' | 'general' | 'menjin' | 'zhzx';
+export type HomePresetId = 'leader' | 'ward' | 'general' | 'menjin' | 'zhzx' | 'erp';
 
 export interface HomePreset {
   id: HomePresetId;
@@ -111,6 +113,15 @@ export const HOME_PRESETS: readonly HomePreset[] = [
       [{ id: 'zhzx_situation', size: 'M' }, { id: 'todo', size: 'M' }],
       [{ id: 'zhzx_custody', size: 'M' }, { id: 'mj_stats', size: 'M' }],
       [{ id: 'mj_in', size: 'M' }, { id: 'memo', size: 'M' }],
+    ],
+  },
+  {
+    id: 'erp',
+    label: '生产经营',
+    columns: [
+      [{ id: 'erp_production', size: 'M' }, { id: 'todo', size: 'M' }],
+      [{ id: 'erp_lines', size: 'M' }, { id: 'u8_exec', size: 'M' }],
+      [{ id: 'oa', size: 'M' }, { id: 'memo', size: 'M' }],
     ],
   },
 ];

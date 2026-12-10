@@ -1,6 +1,8 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UseQueryOptions, UseQueryResult } from '@tanstack/react-query';
 import {
+  getDeskErpDashboard,
+  getDeskErpDepts,
   getDeskMenjinGates,
   getDeskMenjinInPrison,
   getDeskMenjinStats,
@@ -338,5 +340,23 @@ export function useDeskZhzxCustodyTrend(
       retry: false,
       refetchOnWindowFocus: false,
     },
+  );
+}
+
+/** ERP 生产经营分公司列表（两张 ERP 卡片与挂图大屏共享缓存，按登录代次隔离）。 */
+export function useDeskErpDepts(enabled = true) {
+  return useDeskQuery(
+    'erp-depts',
+    ({ signal }) => getDeskErpDepts(signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** ERP 生产经营挂图看板数据（两张 ERP 卡片与大屏共享按分公司与日期隔离的缓存）。 */
+export function useDeskErpDashboard(dept?: string, date?: string, enabled = true) {
+  return useDeskQuery(
+    ['erp-dashboard', dept ?? '', date ?? ''] as const,
+    ({ signal }) => getDeskErpDashboard(dept || undefined, date || undefined, signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
   );
 }

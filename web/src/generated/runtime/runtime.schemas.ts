@@ -158,9 +158,13 @@ export const DeskChatContextCardId = {
   mj_search: 'mj_search',
   zhzx_situation: 'zhzx_situation',
   zhzx_custody: 'zhzx_custody',
+  erp_production: 'erp_production',
+  erp_lines: 'erp_lines',
 } as const;
 
 export type DeskChatContextDate = string | null;
+
+export type DeskChatContextDept = string | null;
 
 export type DeskChatContextGateId = string | null;
 
@@ -175,6 +179,7 @@ export type DeskChatContextPeriod = 'today' | '7d' | 'month' | null;
 export interface DeskChatContext {
   card_id: DeskChatContextCardId;
   date?: DeskChatContextDate;
+  dept?: DeskChatContextDept;
   gate_id?: DeskChatContextGateId;
   memo_id?: DeskChatContextMemoId;
   metric?: DeskChatContextMetric;

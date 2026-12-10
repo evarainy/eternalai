@@ -358,7 +358,9 @@
               "mj_in",
               "mj_search",
               "zhzx_situation",
-              "zhzx_custody"
+              "zhzx_custody",
+              "erp_production",
+              "erp_lines"
             ],
             "title": "Card Id",
             "type": "string"
@@ -374,6 +376,19 @@
               }
             ],
             "title": "Date"
+          },
+          "dept": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dept"
           },
           "gate_id": {
             "anyOf": [

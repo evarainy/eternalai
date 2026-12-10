@@ -33,6 +33,7 @@ import { U8ExecCard, U8TableCard } from './DeskStage3Cards';
 import { MemoCard } from './DeskMemoCard';
 import { MenjinInPrisonCard, MenjinSearchCard, MenjinStatsCard } from './DeskMenjinCards';
 import { ZhzxCustodyCard, ZhzxDrilldownDrawer, ZhzxSituationCard } from './DeskZhzxCards';
+import { ErpDashboardModal, ErpLinesCard, ErpProductionCard } from './DeskErpCards';
 import {
   CARD_IDS,
   CARD_SIZES,
@@ -74,6 +75,8 @@ const CARD_TITLES: Record<CardId, string> = {
   mj_search: '人员进出门查询',
   zhzx_situation: '监管态势',
   zhzx_custody: '押犯情况',
+  erp_production: '生产产值与任务进度',
+  erp_lines: '产线挂图与近7日日报',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -100,6 +103,8 @@ const CARD_NOTES: Record<CardId, string> = {
   mj_search: '按姓名、时间范围与门岗检索进出门核验记录，支持重名区分且不留本地历史',
   zhzx_situation: '突出展示当天在册与实际在押人数、指挥长、值班长、警力及各单位主班领导，支持切换过往日期与门禁联动',
   zhzx_custody: '以叠层对比条展示各单位实际在押与在册人数及差额，支持排序与点击单位查看近 7 日走势',
+  erp_production: '展示分公司本月预估人均、本周日人均、最近出工日产值与月/周任务进度环，支持一键打开生产挂图大屏',
+  erp_lines: '联动切换分公司，按产线挂图与产品占比、近 7 日进度（含零入库与半天班）、挂牌目标及员工分布三视角展示',
 };
 
 const DEFAULT_SIZES: Record<CardId, CardSize> = {
@@ -125,9 +130,11 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   mj_search: 'M',
   zhzx_situation: 'M',
   zhzx_custody: 'M',
+  erp_production: 'M',
+  erp_lines: 'M',
 };
 
-type CardCategory = '办公' | '业务系统' | '监管业务' | '财务' | '门禁安防' | '指挥调度';
+type CardCategory = '办公' | '业务系统' | '监管业务' | '财务' | '门禁安防' | '指挥调度' | '生产经营';
 
 const CARD_LIBRARY_CATEGORIES: readonly ('全部' | CardCategory)[] = [
   '全部',
@@ -137,6 +144,7 @@ const CARD_LIBRARY_CATEGORIES: readonly ('全部' | CardCategory)[] = [
   '财务',
   '门禁安防',
   '指挥调度',
+  '生产经营',
 ];
 
 const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?: readonly [string, string] }> = {
@@ -162,6 +170,8 @@ const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?:
   mj_search: { category: '门禁安防', source: '智能门禁 · 进出门核验', mono: ['门', '#2f4b70'] },
   zhzx_situation: { category: '指挥调度', source: '指挥中心 · 监管态势与值班', mono: ['指', '#7d2e46'] },
   zhzx_custody: { category: '指挥调度', source: '指挥中心 · 押犯情况对比', mono: ['指', '#7d2e46'] },
+  erp_production: { category: '生产经营', source: 'ERP 生产经营 · 产值与任务进度', mono: ['产', '#1d6f5f'] },
+  erp_lines: { category: '生产经营', source: 'ERP 生产经营 · 产线挂图与日报', mono: ['产', '#1d6f5f'] },
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -448,6 +458,8 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   mj_search: MenjinSearchCard,
   zhzx_situation: ZhzxSituationCard,
   zhzx_custody: ZhzxCustodyCard,
+  erp_production: ErpProductionCard,
+  erp_lines: ErpLinesCard,
 };
 
 interface Stat {
@@ -733,6 +745,8 @@ export const Desk = memo(function Desk({
   const [libraryState, setLibraryState] = useState<{ open: boolean; column: number }>({ open: false, column: 0 });
   const [drilldown, setDrilldown] = useState<ZhywDrilldownTarget | null>(null);
   const [zhzxDrilldown, setZhzxDrilldown] = useState<ZhzxDrilldownTarget | null>(null);
+  const [erpDept, setErpDept] = useState<string | undefined>(undefined);
+  const [erpModalOpen, setErpModalOpen] = useState(false);
   const placed = useMemo(() => new Set(columns.flat().map((slot) => slot.id)), [columns]);
 
   useEffect(() => subscribeZhzxBindingChanged(() => {
@@ -804,9 +818,12 @@ export const Desk = memo(function Desk({
                     style={style}
                   >
                     <Card
+                      erpDept={erpDept}
                       oldNotifications={oldNotifications}
                       onAsk={onAsk}
+                      onChangeErpDept={setErpDept}
                       onDrilldown={setDrilldown}
+                      onOpenErpModal={() => setErpModalOpen(true)}
                       onZhzxDrilldown={setZhzxDrilldown}
                       size={slot.size}
                     />
@@ -872,6 +889,13 @@ export const Desk = memo(function Desk({
         onChangeTarget={setZhzxDrilldown}
         onClose={() => setZhzxDrilldown(null)}
         target={zhzxDrilldown}
+      />
+      <ErpDashboardModal
+        erpDept={erpDept}
+        onAsk={onAsk}
+        onChangeErpDept={setErpDept}
+        onClose={() => setErpModalOpen(false)}
+        open={erpModalOpen}
       />
     </div>
   );

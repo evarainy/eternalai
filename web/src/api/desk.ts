@@ -712,3 +712,222 @@ export function getDeskWorkSummary(
     signal,
   });
 }
+
+export type DeskErpStatus =
+  | 'ok'
+  | 'not_configured'
+  | 'invalid_dept'
+  | 'timeout'
+  | 'upstream_error';
+
+export type ErpDailyStatus =
+  | 'met_stretch'
+  | 'met_strive'
+  | 'met_ensure'
+  | 'below_ensure'
+  | 'zero_output'
+  | 'in_progress'
+  | 'undetermined'
+  | 'rest_day';
+
+export type ErpTargetTier = 'ensure' | 'strive' | 'stretch';
+
+export interface ErpDeptsResult {
+  status: DeskErpStatus;
+  items: string[];
+  default_dept: string | null;
+  message?: string | null;
+}
+
+export interface ErpPeriodData {
+  current_date: string;
+  dashboard_title: string;
+  latest_work_date: string | null;
+  effective_month: string | null;
+  effective_month_label: string | null;
+  month_start_date: string | null;
+  month_end_date: string | null;
+  month_planned_workdays: number | null;
+  month_worked_days: number;
+  prev_month_start_date: string | null;
+  prev_month_end_date: string | null;
+  prev_month_planned_workdays: number | null;
+  week_start_date: string | null;
+  week_worked_days: number;
+  current_week_start_date: string | null;
+  prev_week_start_date: string | null;
+  prev_week_end_date: string | null;
+  prev_week_worked_days: number;
+  red_yellow_ratio: number;
+}
+
+export interface ErpTaskProgressData {
+  dept: string;
+  project: string | null;
+  effective_month: string | null;
+  latest_work_date: string | null;
+  target_ensure: number | null;
+  target_strive: number | null;
+  target_stretch: number | null;
+  month_min_task_total: number | null;
+  month_strive_task_total: number | null;
+  week_task: number | null;
+  weekly_actual: number;
+  weekly_progress_rate: number | null;
+  latest_day_output: number;
+  week_to_latest_output: number;
+  realtime_week_output: number;
+  prev_week_output: number;
+  month_to_latest_output: number;
+  realtime_month_output: number;
+  prev_month_output: number;
+  latest_day_headcount: number | null;
+  week_avg_headcount: number | null;
+  prev_week_avg_headcount: number | null;
+  month_avg_headcount: number | null;
+  prev_month_avg_headcount: number | null;
+  est_month_per_capita: number | null;
+  prev_month_per_capita: number | null;
+  est_month_mom_rate: number | null;
+  week_daily_per_capita: number | null;
+  prev_week_daily_per_capita: number | null;
+  week_daily_wow_rate: number | null;
+  latest_day_per_capita: number | null;
+  month_per_capita: number | null;
+  month_progress_rate: number | null;
+  daily_notice: string | null;
+}
+
+export interface ErpLineProductItem {
+  line_name: string;
+  customer_short: string;
+  product_short: string;
+  output_amount: number;
+  line_total_amount: number | null;
+  share_ratio: number | null;
+}
+
+export interface ErpLineProgressItem {
+  line_name: string;
+  avg_headcount: number | null;
+  mtd_output: number;
+  target_ensure: number | null;
+  target_strive: number | null;
+  target_stretch: number | null;
+  target_source: 'line' | 'dept' | 'none';
+  est_month_output: number | null;
+  est_month_per_capita: number | null;
+  achieved_tier: ErpTargetTier | null;
+  owner_name: string | null;
+  owner_avatar_file: string | null;
+  products: ErpLineProductItem[];
+}
+
+export interface ErpDailyProgressItem {
+  work_date: string;
+  date_label: string;
+  effective_month: string | null;
+  planned_weight: number;
+  is_planned_workday: boolean;
+  in_count: number;
+  avg_headcount: number | null;
+  actual_output: number;
+  daily_min_target: number | null;
+  daily_strive_target: number | null;
+  daily_stretch_target: number | null;
+  strive_rate: number | null;
+  status: ErpDailyStatus;
+  owners: string | null;
+}
+
+export interface ErpMeasureItem {
+  measure_id: number;
+  target_id: number;
+  submitted_at: string;
+  content: string;
+}
+
+export interface ErpStageTargetItem {
+  id: number;
+  stage_goal: string | null;
+  problem_desc: string | null;
+  improvement_plan: string | null;
+  start_time: string | null;
+  created_at: string | null;
+  last_update_time: string | null;
+  matched_fields: string[];
+  recent_measures: ErpMeasureItem[];
+}
+
+export interface ErpLeaderItem {
+  name: string;
+  role: string;
+  avatar_file: string | null;
+  source_date: string | null;
+}
+
+export interface ErpStaffCountsData {
+  status: DeskErpStatus;
+  dept: string;
+  snapshot_date: string | null;
+  registered: number | null;
+  working: number | null;
+  hospitalized: number | null;
+  outside: number | null;
+  on_duty: number | null;
+  auxiliary: number | null;
+  new_staff: number | null;
+}
+
+export interface ErpDashboardResult {
+  status: DeskErpStatus;
+  dept: string;
+  available_depts: string[];
+  period: ErpPeriodData | null;
+  task_progress: ErpTaskProgressData | null;
+  lines: ErpLineProgressItem[];
+  daily_progress: ErpDailyProgressItem[];
+  stage_targets: ErpStageTargetItem[];
+  active_customer_initials: string;
+  duty_leader: ErpLeaderItem | null;
+  labor_deputy: ErpLeaderItem | null;
+  staff_counts: ErpStaffCountsData | null;
+  synced_at?: string | null;
+  message?: string | null;
+}
+
+/** ERP 生产经营分公司列表（只读）。 */
+export function getDeskErpDepts(
+  signal?: AbortSignal,
+): Promise<ErpDeptsResult> {
+  return customInstance({
+    url: '/api/v1/desk/erp/depts',
+    method: 'GET',
+    signal,
+  });
+}
+
+/** ERP 生产经营全量挂图数据（可选分公司与 YYYY-MM-DD 日期）。 */
+export function getDeskErpDashboard(
+  dept?: string,
+  date?: string,
+  signal?: AbortSignal,
+): Promise<ErpDashboardResult> {
+  const params: Record<string, string> = {};
+  if (dept) params.dept = dept;
+  if (date) params.date = date;
+  return customInstance({
+    url: '/api/v1/desk/erp/dashboard',
+    method: 'GET',
+    params: Object.keys(params).length > 0 ? params : undefined,
+    signal,
+  });
+}
+
+/** 受鉴权 ERP 领导/责任人头像代理 URL；文件名无效时返回 null 以便降级为首字徽章。 */
+export function erpAvatarUrl(file: string | null | undefined): string | null {
+  if (!file) return null;
+  const trimmed = file.trim();
+  if (!trimmed) return null;
+  return `/api/v1/desk/erp/avatar?file=${encodeURIComponent(trimmed)}`;
+}

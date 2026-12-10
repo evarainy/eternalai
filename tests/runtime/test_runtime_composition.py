@@ -926,6 +926,7 @@ def test_production_app_warns_when_session_cookie_secure_is_disabled(
         desk_memos=None,
         desk_menjin=None,
         desk_zhzx=None,
+        desk_erp=None,
         close_system_entry=None,
         credential_polling_scheduler=None,
         organization_directory_scheduler=None,
