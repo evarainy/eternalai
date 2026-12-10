@@ -1,4 +1,5 @@
 import { requestWorkDispatch } from '../../api/workDispatchTransport';
+import type { AttachmentView } from '../../api/workDispatchTransport';
 import type { DepartmentDispatchOption, UserDispatchOption, DispatchOptionsResponse as GeneratedOptions, DispatchWorkObjectsRequest, DispatchWorkObjectsResponse } from '../../generated/work-objects/work-objects.schemas';
 
 export type DispatchOption = DepartmentDispatchOption | UserDispatchOption;
@@ -43,6 +44,20 @@ export async function postDispatch(body: DispatchRequest, key: string): Promise<
   const result = await requestWorkDispatch<DispatchWorkObjectsResponse>({ url: '/api/v1/work-objects/dispatch', method: 'POST',
     headers: { 'Idempotency-Key': key }, data: body });
   return result.data;
+}
+
+export async function importArtifactAttachment(
+  artifactId: string,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<AttachmentView> {
+  return (await requestWorkDispatch<AttachmentView>({
+    url: '/api/v1/work-objects/attachments/from-artifact',
+    method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
+    data: { artifact_id: artifactId, purpose: 'task_material' },
+    signal,
+  })).data;
 }
 
 export function validReceipt(value: unknown, targetCount: number): value is DispatchWorkObjectsResponse {

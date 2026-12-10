@@ -118,6 +118,12 @@ import {
 } from '../stores/aiDockStore';
 import { useAuthStore } from '../stores/authStore';
 import {
+  chatReplyDispatchText,
+  NEW_DISPATCH_HREF,
+  pendingDispatchMessage,
+} from '../stores/messageDispatchHandoff';
+import { useDraftSession } from '../stores/sessionDraftStore';
+import {
   currentIdentityPending, requestIdentityRecheck, useIdentityPending, useIdentityQuery,
 } from '../app/identity';
 import {
@@ -676,6 +682,7 @@ function HistoryDetails({ entry }: { entry: ProjectedResponse }) {
 export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const location = useLocation();
   const navigate = useNavigate();
+  const draftSession = useDraftSession();
   const memoEntryState: unknown = isRecord(location.state) ? location.state.deskMemoEntry : undefined;
   const memoEntry = useMemo(() => isRecord(memoEntryState)
     ? parseDeskMemoEntry(memoEntryState.operation, memoEntryState.memoId)
@@ -1820,7 +1827,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             && entry.sheetFillPlan === undefined
                             && entry.userSkill === undefined
                             && hasText;
-                          if (!hasText) return null;
+                          const dispatchText = chatReplyDispatchText(entry);
+                          if (!hasText && dispatchText === null) return null;
                           return (
                             <div aria-label="回复操作" className={styles.messageActions} role="toolbar">
                               {hasText ? <CopyAnswerButton text={entry.text} /> : null}
@@ -1842,6 +1850,22 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                                   key={`${authGeneration}/${currentSessionId}/${index}`}
                                   text={entry.text}
                                 />
+                              ) : null}
+                              {dispatchText !== null ? (
+                                <button
+                                  className={styles.actionBtn}
+                                  disabled={draftSession === null}
+                                  onClick={() => {
+                                    const messageDraftId = randomUuid();
+                                    if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text: dispatchText })) return;
+                                    console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'chat_reply' });
+                                    navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
+                                  }}
+                                  type="button"
+                                >
+                                  <Icon name="todo" size={13} strokeWidth={1.9} />
+                                  <span>转为交办</span>
+                                </button>
                               ) : null}
                             </div>
                           );

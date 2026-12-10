@@ -3,10 +3,13 @@
 
 import { useEffect, useState } from 'react';
 import { Alert, Button, Card, Flex, Space, Tag, Typography } from 'antd';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { ApiError } from '../../api/mutator';
 import { prepareDeliveryHref } from '../../api/delivery';
 import type { BackgroundJobResponse } from '../../generated/background-jobs/background-jobs.schemas';
+import { randomUuid } from '../../shared/lib/randomUuid';
+import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
+import { useDraftSession } from '../../stores/sessionDraftStore';
 import { cancelJob, isActive, readJob } from './selfCheckApi';
 import {
   REPORT_KIND,
@@ -104,6 +107,8 @@ interface ReportJobCardProps {
 }
 
 export function ReportJobCard({ jobId, onDismiss }: ReportJobCardProps) {
+  const navigate = useNavigate();
+  const draftSession = useDraftSession();
   const [job, setJob] = useState<BackgroundJobResponse | null>(null);
   const [readState, setReadState] = useState<'ok' | 'missing' | 'retrying'>('ok');
   const [cancelling, setCancelling] = useState(false);
@@ -153,7 +158,8 @@ export function ReportJobCard({ jobId, onDismiss }: ReportJobCardProps) {
     }
   };
 
-  const view = job === null ? null : KIND_VIEWS[job.kind] ?? null;
+  const currentJob = job !== null && job.job_id === jobId ? job : null;
+  const view = currentJob === null ? null : KIND_VIEWS[currentJob.kind] ?? null;
 
   if (readState === 'missing') {
     return (
@@ -162,10 +168,21 @@ export function ReportJobCard({ jobId, onDismiss }: ReportJobCardProps) {
     );
   }
 
-  const active = job !== null && isActive(job);
-  const result = job === null || view === null ? null : view.result(job);
-  const status = job === null ? null : STATUS[job.status];
+  const active = currentJob !== null && isActive(currentJob);
+  const result = currentJob === null || view === null ? null : view.result(currentJob);
+  const status = currentJob === null ? null : STATUS[currentJob.status];
   const title = view?.title ?? '后台任务';
+  const toDispatch = () => {
+    if (result === null || draftSession === null) return;
+    const messageDraftId = randomUuid();
+    if (!pendingDispatchMessage.save(draftSession, {
+      id: messageDraftId,
+      text: `${title}：${result.text}`,
+      artifactId: result.artifactId,
+    })) return;
+    console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'report_job' });
+    navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
+  };
 
   return (
     <Card aria-label={title} size="small">
@@ -175,12 +192,12 @@ export function ReportJobCard({ jobId, onDismiss }: ReportJobCardProps) {
           {status === null ? <Tag>读取中</Tag> : <Tag color={status.color}>{status.label}</Tag>}
         </Space>
         <Space>
-          {active && job?.status !== 'cancel_requested' ? (
+          {active && currentJob?.status !== 'cancel_requested' ? (
             <Button loading={cancelling} disabled={cancelling} onClick={() => void cancel()}>
               {view?.cancelText ?? '取消'}
             </Button>
           ) : null}
-          {job !== null && !active && onDismiss ? (
+          {currentJob !== null && !active && onDismiss ? (
             <Button onClick={onDismiss}>移除</Button>
           ) : null}
         </Space>
@@ -191,16 +208,19 @@ export function ReportJobCard({ jobId, onDismiss }: ReportJobCardProps) {
         <p>
           <Text>{result.text}</Text>{' '}
           <a href={reportDownloadUrl(result.artifactId)} download>下载 Excel</a>{' '}
-          <Link to={prepareDeliveryHref(result.artifactId, jobId)}>准备送核</Link>
+          <Link to={prepareDeliveryHref(result.artifactId, jobId)}>准备送核</Link>{' '}
+          <Button size="small" type="link" style={{ paddingInline: 0 }} disabled={draftSession === null} onClick={toDispatch}>
+            转为交办
+          </Button>
         </p>
       ) : null}
-      {job?.status === 'succeeded' && result === null && view !== null ? (
+      {currentJob?.status === 'succeeded' && result === null && view !== null ? (
         <Alert type="warning" showIcon title={view.resultUnavailableText} />
       ) : null}
-      {job?.status === 'failed' && view !== null ? (
-        <Alert type="error" showIcon title={view.failureText(job.result_code)} />
+      {currentJob?.status === 'failed' && view !== null ? (
+        <Alert type="error" showIcon title={view.failureText(currentJob.result_code)} />
       ) : null}
-      {job?.status === 'cancelled' ? <p>已取消。</p> : null}
+      {currentJob?.status === 'cancelled' ? <p>已取消。</p> : null}
       {readState === 'retrying' ? (
         <Alert type="warning" showIcon title="暂时读不到任务状态，正在重试" />
       ) : null}

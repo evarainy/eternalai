@@ -638,6 +638,7 @@ class ProtectedWorkRoute(APIRoute):
                     "dispatch_work_objects": "dispatch_request_invalid",
                     "list_dispatch_options": "dispatch_options_request_invalid",
                     "upload_attachment": "work_object_attachment_invalid",
+                    "import_attachment_from_artifact": "work_object_attachment_invalid",
                 }.get(self.name, "work_object_lifecycle_request_invalid")
                 if "series" in self.name:
                     code = "work_object_series_request_invalid"
@@ -688,6 +689,12 @@ AttachmentRequest: TypeAlias = Annotated[AttachmentLinkRequest, BeforeValidator(
 class EditRemarkRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     text: str = Field(max_length=2000)
+
+
+class ImportArtifactAttachmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    artifact_id: UUID
+    purpose: Literal["task_material"] = "task_material"
 
 
 class RemarkResponse(BaseModel):
@@ -918,6 +925,33 @@ def make_router(
             purpose=purpose,
             payload=bytes(payload),
             idempotency_key=key,
+        )
+
+    @router.post(
+        "/attachments/from-artifact",
+        response_model=AttachmentView,
+        status_code=201,
+        responses={
+            **errors,
+            201: {
+                "headers": {"Cache-Control": {"schema": {"const": "no-store", "type": "string"}}}
+            },
+            410: {
+                "model": WorkObjectError,
+                "headers": {"Cache-Control": {"schema": {"type": "string", "const": "no-store"}}},
+            },
+        },
+        openapi_extra=mutation_schema(versioned=False),
+    )
+    async def import_attachment_from_artifact(
+        body: ImportArtifactAttachmentRequest,
+        request: Request,
+        principal: Principal = Depends(require_principal),
+    ) -> AttachmentView:
+        return await attachments().import_from_artifact(
+            principal,
+            artifact_id=body.artifact_id,
+            idempotency_key=request_key(request),
         )
 
     @router.get(
@@ -1492,6 +1526,9 @@ _DISPATCH_HTTP = {
     "work_object_version_conflict": 412,
     "work_object_precondition_required": 428,
     "work_object_attachment_too_large": 413,
+    "file_artifact_not_found": 404,
+    "file_artifact_expired": 410,
+    "file_artifact_unavailable": 503,
     "organization_directory_missing": 503,
     "organization_directory_stale": 503,
     "organization_directory_unavailable": 503,
@@ -1530,6 +1567,9 @@ _LIFECYCLE_MESSAGES = {
     "work_object_unavailable": "Work Object provider is not configured.",
     "work_object_audit_unavailable": "Work object audit is unavailable.",
     "work_object_lifecycle_failed": "Work object lifecycle operation failed.",
+    "file_artifact_not_found": "File artifact was not found.",
+    "file_artifact_expired": "File artifact has expired or is no longer available.",
+    "file_artifact_unavailable": "File artifact service is not configured.",
 }
 
 
