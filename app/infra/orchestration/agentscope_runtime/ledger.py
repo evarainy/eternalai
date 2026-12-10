@@ -40,6 +40,8 @@ FIRST_TURN_READ_TOOLS = (
     "menjin__list_gates",
     "zhzx__get_situation",
     "zhzx__list_daily_reports",
+    "tijian__get_stats",
+    "tijian__get_event",
 )
 
 

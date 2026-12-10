@@ -11,6 +11,7 @@ const SOURCE_LABELS: Record<string, string> = {
   menjin: '智能门禁',
   zhzx: '指挥中心',
   erp: 'ERP 生产经营',
+  tijian: '职工体检',
   u8: 'U8 财务',
   desk: '案头',
   work: '工作事项',

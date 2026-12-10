@@ -70,6 +70,7 @@ const PERSISTABLE_NORMAL_DESK_CARDS = new Set<DeskChatContextCardId>([
   'zhzx_custody',
   'erp_production',
   'erp_lines',
+  'tj_exam',
 ]);
 const GATE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MEMO_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -132,6 +133,7 @@ export const DESK_CARD_LABELS: Record<DeskChatContextCardId, string> = {
   zhzx_custody: '押犯情况',
   erp_production: '生产脉搏',
   erp_lines: '值守与产线',
+  tj_exam: '职工体检',
 };
 
 export const ZHYW_METRIC_LABELS: Record<ZhywMetricKey, string> = {
@@ -189,6 +191,7 @@ export interface DeskContextInput {
   readonly page?: number | null;
   readonly date?: string | null;
   readonly dept?: string | null;
+  readonly event_id?: number | null;
 }
 
 /**
@@ -247,6 +250,14 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
       result.dept = trimmed;
     }
   }
+  if (
+    typeof input.event_id === 'number' &&
+    Number.isSafeInteger(input.event_id) &&
+    input.event_id >= 1 &&
+    input.card_id === 'tj_exam'
+  ) {
+    result.event_id = input.event_id;
+  }
   return result;
 }
 
@@ -292,6 +303,9 @@ export function describeDeskContext(context: DeskChatContext): string {
   }
   if (context.dept != null) {
     parts.push(context.dept);
+  }
+  if (context.event_id != null) {
+    parts.push(`活动 #${context.event_id}`);
   }
   return parts.join(' · ');
 }

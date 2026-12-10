@@ -100,6 +100,7 @@ from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPor
 from app.ports.desk_erp import DeskErpReaderPort
 from app.ports.desk_memos import DeskMemoStorePort
 from app.ports.desk_menjin import DeskMenjinReaderPort
+from app.ports.desk_tijian import DeskTijianReaderPort
 from app.ports.desk_zhzx import DeskZhzxReaderPort
 from app.ports.runtime import RuntimePort
 from app.ports.user_memories import UserMemoryStore
@@ -137,6 +138,7 @@ def create_app(
     desk_menjin: DeskMenjinReaderPort | None = None,
     desk_zhzx: DeskZhzxReaderPort | None = None,
     desk_erp: DeskErpReaderPort | None = None,
+    desk_tijian: DeskTijianReaderPort | None = None,
     system_entry_service: SystemEntryService | None = None,
     close_system_entry: Callable[[], Awaitable[None]] | None = None,
     user_profile: UserProfilePort | None = None,
@@ -319,6 +321,7 @@ def create_app(
             desk_menjin=desk_menjin,
             desk_zhzx=desk_zhzx,
             desk_erp=desk_erp,
+            desk_tijian=desk_tijian,
             desk_work=partial(query_desk_work, work_object_service)
             if work_object_service
             else None,
@@ -676,6 +679,7 @@ def create_production_app(
         desk_menjin=components.desk_menjin,
         desk_zhzx=components.desk_zhzx,
         desk_erp=components.desk_erp,
+        desk_tijian=components.desk_tijian,
         close_system_entry=components.close_system_entry,
         user_profile=components.user_profile,
         user_preferences=components.user_preferences,

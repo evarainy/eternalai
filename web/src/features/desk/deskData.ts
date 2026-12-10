@@ -8,6 +8,10 @@ import {
   getDeskMenjinStats,
   getDeskOaPendingDocuments,
   getDeskOaSystemMessages,
+  getDeskTijianCurrentEvent,
+  getDeskTijianEvent,
+  getDeskTijianEvents,
+  getDeskTijianStats,
   getDeskU8Budget,
   getDeskWorkSummary,
   getDeskZhywSummary,
@@ -357,6 +361,36 @@ export function useDeskErpDashboard(dept?: string, date?: string, enabled = true
   return useDeskQuery(
     ['erp-dashboard', dept ?? '', date ?? ''] as const,
     ({ signal }) => getDeskErpDashboard(dept || undefined, date || undefined, signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** 职工体检活动列表（按登录代次隔离）。 */
+export function useDeskTijianEvents(enabled = true) {
+  return useDeskQuery(
+    ['tijian', 'events'] as const,
+    ({ signal }) => getDeskTijianEvents(undefined, signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** 职工体检活动详情与机构列表（含地址/备注/名额）。 */
+export function useDeskTijianEventDetail(eventId: number | null, enabled = true) {
+  return useDeskQuery(
+    ['tijian', 'event', eventId ?? 'current'] as const,
+    ({ signal }) =>
+      eventId === null
+        ? getDeskTijianCurrentEvent(signal)
+        : getDeskTijianEvent(eventId, signal),
+    { enabled, retry: false, refetchOnWindowFocus: false },
+  );
+}
+
+/** 职工体检活动汇总统计（名额/机构/部门/性别/年龄/每日/交叉）。 */
+export function useDeskTijianStats(eventId: number | null, enabled = true) {
+  return useDeskQuery(
+    ['tijian', 'stats', eventId ?? 'default'] as const,
+    ({ signal }) => getDeskTijianStats(eventId, signal),
     { enabled, retry: false, refetchOnWindowFocus: false },
   );
 }

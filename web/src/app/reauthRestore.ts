@@ -784,6 +784,7 @@ function storedPendingDeskContext(value: unknown): DeskChatContext | null {
     page: typeof value.page === 'number' ? value.page : null,
     date: typeof value.date === 'string' ? value.date : null,
     dept: typeof value.dept === 'string' ? value.dept : null,
+    event_id: typeof value.event_id === 'number' ? value.event_id : null,
   });
   return isPersistableNormalDeskContext(normalized) ? normalized : null;
 }

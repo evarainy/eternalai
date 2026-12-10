@@ -6,6 +6,7 @@ import { useIdentityUnconfirmed } from '../../app/identity';
 import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
 import { subscribeZhzxBindingChanged } from '../../shared/systems/passwordAccounts';
 import { Icon } from '../../shared/ui/Icon';
+import { useAuthStore } from '../../stores/authStore';
 import {
   useDeskWorkSummary,
   useDeskZhywSummary,
@@ -19,7 +20,14 @@ import {
 } from './deskWorkSummary';
 import type { DeskDueDisplayRow } from './deskWorkSummary';
 import { CardState, DeskCard, QueryBody } from './deskCardPrimitives';
-import type { Ask, CardProps, ErpModalTarget, ZhzxDrilldownTarget, ZhywDrilldownTarget } from './deskCardPrimitives';
+import type {
+  Ask,
+  CardProps,
+  ErpModalTarget,
+  TijianDrilldownTarget,
+  ZhzxDrilldownTarget,
+  ZhywDrilldownTarget,
+} from './deskCardPrimitives';
 import { AppsCard, NoticesCard, OaCard, OaReadCard } from './DeskStage1Cards';
 import {
   ZhywCustodyCard,
@@ -34,6 +42,7 @@ import { MemoCard } from './DeskMemoCard';
 import { MenjinInPrisonCard, MenjinSearchCard, MenjinStatsCard } from './DeskMenjinCards';
 import { ZhzxCustodyCard, ZhzxDrilldownDrawer, ZhzxSituationCard } from './DeskZhzxCards';
 import { ErpDashboardModal, ErpLinesCard, ErpProductionCard } from './DeskErpCards';
+import { TijianCard, TijianDrilldownDrawer } from './DeskTijianCard';
 import {
   CARD_IDS,
   CARD_SIZES,
@@ -77,6 +86,7 @@ const CARD_TITLES: Record<CardId, string> = {
   zhzx_custody: '押犯情况',
   erp_production: '生产脉搏',
   erp_lines: '值守与产线',
+  tj_exam: '职工体检',
 };
 
 /** 卡片库里每张卡片下面的一句话。 */
@@ -105,6 +115,7 @@ const CARD_NOTES: Record<CardId, string> = {
   zhzx_custody: '以叠层对比条展示各单位实际在押与在册人数及差额，支持排序与点击单位查看近 7 日走势',
   erp_production: '三档目标阶梯定位本月预估人均，对照序时追踪月/周任务进度与近 7 日争取率，一键打开生产挂图作战大屏',
   erp_lines: '值班领导与分管劳务呈像、在册开工比例带、产线三档归一进度与挂牌作战，点击直达挂图作战大屏',
+  tj_exam: '展示职工体检活动进度、各体检机构剩余名额、部门分布与人员报名快查，支持统计总览与名单下钻',
 };
 
 const DEFAULT_SIZES: Record<CardId, CardSize> = {
@@ -132,6 +143,7 @@ const DEFAULT_SIZES: Record<CardId, CardSize> = {
   zhzx_custody: 'M',
   erp_production: 'M',
   erp_lines: 'M',
+  tj_exam: 'M',
 };
 
 type CardCategory = '办公' | '业务系统' | '监管业务' | '财务' | '门禁安防' | '指挥调度' | '生产经营';
@@ -172,6 +184,7 @@ const CARD_META: Record<CardId, { category: CardCategory; source: string; mono?:
   zhzx_custody: { category: '指挥调度', source: '指挥中心 · 押犯情况对比', mono: ['指', '#7d2e46'] },
   erp_production: { category: '生产经营', source: 'ERP 生产经营 · 产值与任务进度', mono: ['产', '#121a2b'] },
   erp_lines: { category: '生产经营', source: 'ERP 生产经营 · 值守与产线挂图', mono: ['产', '#121a2b'] },
+  tj_exam: { category: '业务系统', source: '体检系统 · 职工体检报名', mono: ['体', '#13795b'] },
 };
 
 /** 服务端一次最多给这么多条；超过时数字是「至少」，不能说成总数。 */
@@ -460,6 +473,7 @@ const CARD_COMPONENTS: Record<CardId, (props: CardProps) => ReactNode> = {
   zhzx_custody: ZhzxCustodyCard,
   erp_production: ErpProductionCard,
   erp_lines: ErpLinesCard,
+  tj_exam: TijianCard,
 };
 
 interface Stat {
@@ -747,7 +761,15 @@ export const Desk = memo(function Desk({
   const [zhzxDrilldown, setZhzxDrilldown] = useState<ZhzxDrilldownTarget | null>(null);
   const [erpDept, setErpDept] = useState<string | undefined>(undefined);
   const [erpModalState, setErpModalState] = useState<{ open: boolean; target?: ErpModalTarget }>({ open: false });
+  const [tijianDrilldown, setTijianDrilldown] = useState<TijianDrilldownTarget | null>(null);
+  const authGeneration = useAuthStore((state) => state.generation);
   const placed = useMemo(() => new Set(columns.flat().map((slot) => slot.id)), [columns]);
+
+  useEffect(() => {
+    setTijianDrilldown(null);
+    setErpModalState({ open: false });
+    setErpDept(undefined);
+  }, [authGeneration]);
 
   useEffect(() => subscribeZhzxBindingChanged(() => {
     setZhzxDrilldown(null);
@@ -824,6 +846,7 @@ export const Desk = memo(function Desk({
                       onChangeErpDept={setErpDept}
                       onDrilldown={setDrilldown}
                       onOpenErpModal={(target) => setErpModalState({ open: true, target })}
+                      onTijianDrilldown={setTijianDrilldown}
                       onZhzxDrilldown={setZhzxDrilldown}
                       size={slot.size}
                     />
@@ -898,6 +921,12 @@ export const Desk = memo(function Desk({
         onChangeErpDept={setErpDept}
         onClose={() => setErpModalState({ open: false })}
         open={erpModalState.open}
+      />
+      <TijianDrilldownDrawer
+        onAsk={onAsk}
+        onChangeTarget={setTijianDrilldown}
+        onClose={() => setTijianDrilldown(null)}
+        target={tijianDrilldown}
       />
     </div>
   );

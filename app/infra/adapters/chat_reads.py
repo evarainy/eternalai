@@ -8,8 +8,10 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime
 from time import monotonic
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 from app.chat_sources import (
+    _TIJIAN_MAX_SAFE_INT,
     U8_BUDGET_VIEW_FIELDS,
     ZHYW_METRIC_LABELS,
     SourceAction,
@@ -48,6 +50,11 @@ from app.ports.desk_menjin import (
     MenjinAccessSearchResult,
     MenjinPeriod,
     MenjinSearchRange,
+)
+from app.ports.desk_tijian import (
+    DeskTijianReaderPort,
+    TijianEventSummary,
+    mask_phone,
 )
 from app.ports.desk_zhzx import DeskZhzxReaderPort, ZhzxPageResult, clean_person_name
 from app.ports.error_codes import ErrorCode
@@ -96,6 +103,8 @@ _SOURCE_ERRORS: dict[str, tuple[str, ErrorCode, str]] = {
     ),
     "timeout": ("adapter_timeout", "adapter_timeout", "源查询超时"),
     "upstream_error": ("adapter_error", "adapter_error", "此来源暂未能返回数据"),
+    "not_found": ("tijian_not_found", "adapter_error", "未找到指定的体检活动"),
+    "rate_limited": ("tijian_rate_limited", "adapter_error", "源系统触发限流，请稍后重试"),
     "needs_binding_scope": (
         "needs_binding_scope",
         "needs_binding_scope",
@@ -391,11 +400,13 @@ class DeskChatReadAdapter:
         applications: ReadPersonal,
         additional: dict[str, AdditionalRead] | None = None,
         zhzx: DeskZhzxReaderPort | None = None,
+        tijian: DeskTijianReaderPort | None = None,
     ) -> None:
         self._oa = oa
         self._zhyw = zhyw
         self._menjin = menjin
         self._zhzx = zhzx
+        self._tijian = tijian
         self._u8 = u8
         self._memos = memos
         self._work = work
@@ -461,6 +472,8 @@ class DeskChatReadAdapter:
             return await self._zhzx_read(principal, operation, arguments)
         if source == "menjin":
             return await self._menjin_read(principal, operation, arguments)
+        if source == "tijian":
+            return await self._tijian_read(principal, operation, arguments)
         if source == "u8":
             if self._u8 is None:
                 return "not_configured", None
@@ -977,6 +990,219 @@ class DeskChatReadAdapter:
             observed_at=access.synced_at,
             scope=scope,
         )
+
+    async def _tijian_read(
+        self,
+        principal: Principal,
+        operation: str,
+        arguments: dict[str, Any],
+    ) -> tuple[str, SourceReadView | None]:
+        if self._tijian is None:
+            return "not_configured", None
+        integers: dict[str, int] = {}
+        for name in ("event_id", "institution_id", "page", "page_size"):
+            if name not in arguments:
+                continue
+            value = arguments[name]
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not 1 <= value <= _TIJIAN_MAX_SAFE_INT
+                or (isinstance(value, float) and not value.is_integer())
+            ):
+                return "protocol_error", None
+            integers[name] = int(value)
+
+        event_id = integers.get("event_id")
+        shanghai = ZoneInfo("Asia/Shanghai")
+        status_labels = {"draft": "草稿", "published": "已发布", "closed": "已关闭"}
+        phase_labels = {
+            "not_started": "未开始",
+            "open": "报名中",
+            "ended": "已截止",
+        }
+
+        def fmt_ms(ms: int) -> str:
+            return datetime.fromtimestamp(ms / 1000, tz=shanghai).strftime("%Y-%m-%d %H:%M")
+
+        def fmt_event(ev: TijianEventSummary) -> dict[str, Any]:
+            return {
+                "id": ev.id,
+                "title": ev.title,
+                "status": ev.status,
+                "status_label": status_labels[ev.status],
+                "phase": ev.phase,
+                "phase_label": phase_labels[ev.phase] if ev.phase else status_labels[ev.status],
+                "start_at": fmt_ms(ev.start_at),
+                "end_at": fmt_ms(ev.end_at),
+            }
+
+        if operation == "list_events":
+            res = await self._tijian.list_events(principal, status=arguments.get("status"))
+            if res.status != "ok":
+                return res.status, None
+            items = [
+                {
+                    **fmt_event(item),
+                    "description": item.description,
+                    "institution_count": item.institution_count,
+                    "quota_total": item.quota_total,
+                    "registration_count": item.registration_count,
+                    "remaining_total": item.remaining_total,
+                }
+                for item in res.items
+            ]
+            pub_count = sum(1 for item in res.items if item.status == "published")
+            summary = (
+                f"共查询到 {len(items)} 场体检活动（其中 {pub_count} 场已发布）"
+                if items
+                else "当前暂无体检活动"
+            )
+            return "ok", SourceReadView(
+                summary=summary,
+                scope={"kind": "approved_pilot", "label": "全部体检活动"},
+                data={"tijian_kind": "events", "items": items},
+                observed_at=res.synced_at,
+                coverage=SourceCoverage(
+                    total=len(items), returned_count=len(items), has_more=False,
+                ),
+            )
+
+        if operation == "get_event":
+            detail = (
+                await self._tijian.get_event(principal, event_id)
+                if event_id is not None
+                else await self._tijian.get_current_event(principal)
+            )
+            if detail.status != "ok":
+                return detail.status, None
+            if detail.event is None:
+                return "ok", SourceReadView(
+                    summary="当前暂无已发布的体检活动",
+                    scope={"kind": "approved_pilot"},
+                    data={"tijian_kind": "event_detail", "event": None, "institutions": []},
+                    observed_at=detail.synced_at,
+                )
+            ev_dict = fmt_event(detail.event)
+            insts = [item.model_dump() for item in detail.institutions]
+            quota_total = sum(item.quota for item in detail.institutions)
+            reg_total = sum(item.count for item in detail.institutions)
+            rem_total = max(quota_total - reg_total, 0)
+            return "ok", SourceReadView(
+                summary=(
+                    f"{detail.event.title}（{ev_dict['phase_label']}）："
+                    f"{len(insts)} 家体检机构，已报名 {reg_total}/{quota_total} 人，"
+                    f"剩余 {rem_total} 名额"
+                ),
+                scope={"kind": "approved_pilot", "label": detail.event.title},
+                data={
+                    "tijian_kind": "event_detail",
+                    "event": {**ev_dict, "description": detail.event.description},
+                    "totals": {
+                        "registrations": reg_total,
+                        "quota": quota_total,
+                        "remaining": rem_total,
+                    },
+                    "institutions": insts,
+                },
+                observed_at=detail.synced_at,
+            )
+
+        if operation == "get_stats":
+            stats = await self._tijian.get_stats(principal, event_id=event_id)
+            if stats.status != "ok":
+                return stats.status, None
+            if stats.event is None or stats.totals is None:
+                return "ok", SourceReadView(
+                    summary="当前暂无可统计的体检活动",
+                    scope={"kind": "approved_pilot"},
+                    data={"tijian_kind": "stats", "event": None},
+                    observed_at=stats.synced_at,
+                )
+            ev_dict = fmt_event(stats.event)
+            totals = stats.totals
+            rate_pct = (
+                round(totals.registrations / totals.quota * 100, 1) if totals.quota > 0 else 0.0
+            )
+            return "ok", SourceReadView(
+                summary=(
+                    f"{stats.event.title}（{ev_dict['phase_label']}）："
+                    f"已报名 {totals.registrations}/{totals.quota} 人（报名率 {rate_pct:.1f}%），"
+                    f"剩余 {totals.remaining} 名额，今日新增 {totals.today} 人"
+                ),
+                scope={"kind": "approved_pilot", "label": stats.event.title},
+                data={
+                    "tijian_kind": "stats",
+                    "event": ev_dict,
+                    "totals": {**totals.model_dump(), "rate_pct": rate_pct},
+                    "institutions": [item.model_dump() for item in stats.institutions],
+                    "departments": [item.model_dump() for item in stats.departments],
+                    "gender": stats.gender.model_dump() if stats.gender is not None else None,
+                    "age_groups": [item.model_dump() for item in stats.age_groups],
+                    "daily": [item.model_dump() for item in stats.daily],
+                    "breakdown": [item.model_dump() for item in stats.breakdown],
+                },
+                observed_at=stats.synced_at,
+            )
+
+        if operation == "list_registrations":
+            regs = await self._tijian.list_registrations(
+                principal,
+                event_id=event_id,
+                institution_id=integers.get("institution_id"),
+                institution_name=arguments.get("institution_name"),
+                department_name=arguments.get("department_name"),
+                gender=arguments.get("gender"),
+                keyword=arguments.get("keyword"),
+                page=integers.get("page", 1),
+                page_size=integers.get("page_size", 50),
+            )
+            if regs.status != "ok":
+                return regs.status, None
+            if regs.event is None:
+                return "ok", SourceReadView(
+                    summary="当前暂无体检活动及报名记录",
+                    scope={"kind": "approved_pilot"},
+                    data={"tijian_kind": "registrations", "event": None, "items": []},
+                    observed_at=regs.synced_at,
+                )
+            ev_dict = fmt_event(regs.event)
+            source_labels = {"self": "自助报名", "admin": "后台录入"}
+            items = [
+                {
+                    "id": item.id,
+                    "name": item.name,
+                    "gender": item.gender,
+                    "age": item.age,
+                    "department_name": item.department_name,
+                    "institution_name": item.institution_name,
+                    "id_card_masked": item.id_card_masked,
+                    "phone_masked": mask_phone(item.phone),
+                    "source": source_labels[item.source],
+                    "created_at": fmt_ms(item.created_at),
+                }
+                for item in regs.items
+            ]
+            coverage = _coverage(
+                regs.page,
+                regs.page_size,
+                regs.total,
+                len(items),
+                distinct_count=len(items),
+            )
+            return "ok", SourceReadView(
+                summary=_page_summary(f"{regs.event.title} 报名名单", coverage),
+                scope={"kind": "approved_pilot", "label": regs.event.title},
+                data={
+                    "tijian_kind": "registrations",
+                    "event": ev_dict,
+                    "items": items,
+                },
+                observed_at=regs.synced_at,
+                coverage=coverage,
+            )
+
+        return "not_configured", None
 
     async def _memo_view(
         self, principal: Principal, arguments: dict[str, Any], selected: DeskMemoItem | None = None,

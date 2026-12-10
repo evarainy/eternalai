@@ -42,6 +42,7 @@ export const CARD_IDS = [
   'zhzx_custody',
   'erp_production',
   'erp_lines',
+  'tj_exam',
 ] as const;
 
 export type CardId = (typeof CARD_IDS)[number];

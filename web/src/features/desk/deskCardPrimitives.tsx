@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { UseQueryResult } from '@tanstack/react-query';
-import type { ZhywMetricKey } from '../../api/desk';
+import type { TijianRegistrationItem, ZhywMetricKey } from '../../api/desk';
 import { ApiError } from '../../api/mutator';
 import type { DeskChatContext, DeskChatContextCardId } from '../../generated/runtime/runtime.schemas';
 import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
@@ -36,6 +36,33 @@ export interface ErpModalTarget {
   day?: string;
 }
 
+export type TijianDrilldownTarget =
+  | { kind: 'stats'; eventId: number | null; portalUrl?: string | null }
+  | {
+      kind: 'institution';
+      eventId: number | null;
+      institutionId: number;
+      institutionName: string;
+      portalUrl?: string | null;
+    }
+  | {
+      kind: 'registrations';
+      eventId: number | null;
+      departmentName?: string;
+      institutionId?: number;
+      institutionName?: string;
+      gender?: '男' | '女';
+      keyword?: string;
+      title?: string;
+      portalUrl?: string | null;
+    }
+  | {
+      kind: 'person';
+      eventId: number | null;
+      person: TijianRegistrationItem;
+      portalUrl?: string | null;
+    };
+
 export interface CardProps {
   onAsk: Ask;
   size: CardSize | 'auto';
@@ -45,6 +72,7 @@ export interface CardProps {
   erpDept?: string;
   onChangeErpDept?: (nextDept: string | undefined) => void;
   onOpenErpModal?: (target?: ErpModalTarget) => void;
+  onTijianDrilldown?: (target: TijianDrilldownTarget) => void;
 }
 
 /** 取数的三种非正常状态都画在卡片里，卡片位置和大小不变。 */

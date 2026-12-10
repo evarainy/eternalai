@@ -532,6 +532,34 @@ class MenjinSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class TijianSettings:
+    """Optional staff medical-exam (/api/ai/*) read-only API settings."""
+
+    base_url: str
+    ai_token: SecretStr = field(repr=False)
+    timeout_seconds: float = 15.0
+
+    @classmethod
+    def from_env(cls, source: Mapping[str, str]) -> TijianSettings | None:
+        token = (
+            source.get("tijian_AiToken", "").strip()
+            or source.get("TIJIAN_AI_TOKEN", "").strip()
+        )
+        if not token:
+            return None
+        base_url = (
+            source.get("TIJIAN_BASE_URL", "").strip()
+            or source.get("tijian_base_url", "").strip()
+            or "http://localhost:3000"
+        )
+        return cls(
+            base_url=_http_base_url({"TIJIAN_BASE_URL": base_url}, "TIJIAN_BASE_URL"),
+            ai_token=SecretStr(token),
+            timeout_seconds=_positive_float(source, "TIJIAN_TIMEOUT_S", 15.0),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ProductionSettings:
     """Validated values needed to construct the production application."""
 
@@ -632,6 +660,7 @@ class ProductionSettings:
     emobile_socket_path: str | None = None
     menjin: MenjinSettings | None = None
     erp: ErpSettings | None = None
+    tijian: TijianSettings | None = None
 
     def __post_init__(self) -> None:
         if self.zulip is not None and (
@@ -762,6 +791,7 @@ class ProductionSettings:
             if source.get("ZHYW_SSO_KEY_B64") else None,
             menjin=MenjinSettings.from_env(source),
             erp=ErpSettings.from_env(source),
+            tijian=TijianSettings.from_env(source),
             oa_base_url=_http_base_url(source, "OA_BASE_URL"),
             oa_timeout_seconds=_positive_float(
                 source,
