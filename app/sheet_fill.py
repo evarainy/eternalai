@@ -63,6 +63,7 @@ FIELD_CATALOG: Mapping[str, tuple[str, tuple[str, ...]]] = {
     "document": ("question", ("quote",)),
 }
 MAX_MAPPINGS = 5
+MAX_LEGACY_FILLS = 5
 MAX_FILLS = 20
 DATASET_MAX_ROWS = 2000
 DATASET_MAX_BYTES = 2 * 1024 * 1024
@@ -192,7 +193,7 @@ class SheetFillMapping(_Strict):
     source: SheetFillSource
     key_column: StrictStr = Field(pattern=r"^[A-Z]{1,2}$")
     key_header: StrictStr = Field(min_length=1, max_length=65)
-    fills: tuple[SheetFillTarget, ...] = Field(min_length=1, max_length=MAX_FILLS)
+    fills: tuple[SheetFillTarget, ...] = Field(min_length=1, max_length=MAX_LEGACY_FILLS)
 
 
 class SheetFillDatasetTarget(_Strict):
@@ -414,8 +415,8 @@ def _dataset_paths(payload: dict[str, Any]) -> Iterator[tuple[str, list[dict[str
                     yield f"{name}.{key}", []
             if (
                 members
-                and any(not (isinstance(item, list) and not item) for item in members.values())
                 and all(_is_cell_value(item) for item in members.values())
+                and any(_cell_text(item) is not None for item in members.values())
             ):
                 yield name, [members]
         elif not name.endswith("_kind") and _is_cell_value(value):
@@ -640,6 +641,8 @@ def validate_plan(
         catalog = FIELD_CATALOG.get(item.source)
         if catalog is None and (mode is None or ref is None):
             raise _invalid("source")
+        if catalog is not None and len(item.fills) > MAX_LEGACY_FILLS:
+            raise _invalid("fill_column")
         first = HEADER_ROW + 1 if item.first_row is None else item.first_row
         max_row = sheet.max_row
         if mode == "append":

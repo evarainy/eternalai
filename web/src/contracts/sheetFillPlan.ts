@@ -71,6 +71,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const DATASET_ID = /^[A-Za-z0-9_-]{16,64}$/;
 const COLUMN = /^[A-Z]{1,2}$/;
 const MAX_EXCEL_ROW = 1048576;
+const MAX_LEGACY_FILLS = 5;
 const MAX_FILLS = 20;
 const DATASET_MAX_ROWS = 2000;
 const FIELDS: Record<SheetFillLegacySource, readonly SheetFillField[]> = {
@@ -173,7 +174,7 @@ function mapping(value: unknown): SheetFillMapping | null {
   if (!text(sheet, 31) || !row(firstRow) || !row(lastRow) || firstRow > lastRow
       || (source !== 'oa_pending' && source !== 'document')
       || typeof keyColumn !== 'string' || !COLUMN.test(keyColumn) || !text(keyHeader, 65)
-      || !Array.isArray(fills) || fills.length < 1 || fills.length > MAX_FILLS) return null;
+      || !Array.isArray(fills) || fills.length < 1 || fills.length > MAX_LEGACY_FILLS) return null;
   const targets = fills.map((item: unknown) => legacyTarget(item, source));
   if (targets.some((item) => item === null)) return null;
   const columns = new Set([keyColumn, ...targets.map((item) => item!.column)]);
