@@ -16,6 +16,7 @@ from procrastinate.job_context import JobContext
 from sqlalchemy.engine import make_url
 
 from app.infra.jobs.queue_sql import (
+    AI_SCHEDULES_EXECUTE_TASK,
     GENERAL_QUEUE,
     MAINTENANCE_QUEUE,
     QUEUE_SCHEMA,
@@ -33,6 +34,8 @@ FILE_ARTIFACTS_CONTEXT_KEY = "file_artifact_service"
 _FILE_ARTIFACT_LOGGER = logging.getLogger("uvicorn.error.file_artifacts")
 IM_DELIVERY_CONTEXT_KEY = "im_delivery_service"
 PERSONAL_AGENT_CONTEXT_KEY = "personal_agent_service"
+AI_SCHEDULES_CONTEXT_KEY = "ai_schedules"
+AI_SCHEDULES_SCAN_TASK = "ai_schedules.scan_due"
 
 
 def psycopg_conninfo(database_url: str) -> str:
@@ -68,6 +71,18 @@ def build_procrastinate_app(conninfo: str) -> App:
         if service is None:
             raise RuntimeError("personal_agent_unavailable")
         await service.answer(UUID(inbox_id))
+
+    @app.periodic(
+        cron="*/1 * * * *", periodic_id="ai_schedules_scan", queueing_lock=AI_SCHEDULES_SCAN_TASK,
+    )
+    @app.task(name=AI_SCHEDULES_SCAN_TASK, queue=MAINTENANCE_QUEUE, pass_context=True, retry=False)
+    async def scan_ai_schedules(context: JobContext, timestamp: int) -> None:
+        del timestamp
+        await context.additional_context[AI_SCHEDULES_CONTEXT_KEY].scan_due()
+
+    @app.task(name=AI_SCHEDULES_EXECUTE_TASK, queue=GENERAL_QUEUE, pass_context=True, retry=False)
+    async def execute_ai_schedule(context: JobContext, run_id: str) -> None:
+        await context.additional_context[AI_SCHEDULES_CONTEXT_KEY].execute_run(UUID(run_id))
 
     @app.periodic(
         cron=RECONCILE_CRON, periodic_id="im_delivery_maintenance",
@@ -110,6 +125,9 @@ def build_procrastinate_app(conninfo: str) -> App:
 
 
 __all__ = (
+    "AI_SCHEDULES_CONTEXT_KEY",
+    "AI_SCHEDULES_EXECUTE_TASK",
+    "AI_SCHEDULES_SCAN_TASK",
     "FILE_ARTIFACTS_CLEANUP_TASK",
     "FILE_ARTIFACTS_CONTEXT_KEY",
     "RECONCILE_TASK",

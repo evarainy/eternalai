@@ -30,6 +30,7 @@ from app.infra.communication.composition import build_im_delivery, build_persona
 from app.infra.jobs.execution import BackgroundJobRunner
 from app.infra.jobs.ledger import PostgreSQLBackgroundJobLedger
 from app.infra.jobs.procrastinate_app import (
+    AI_SCHEDULES_CONTEXT_KEY,
     FILE_ARTIFACTS_CONTEXT_KEY,
     IM_DELIVERY_CONTEXT_KEY,
     PERSONAL_AGENT_CONTEXT_KEY,
@@ -71,6 +72,7 @@ async def run_worker(settings: WorkerSettings) -> None:
     engine = make_async_engine(database_url)
     sessions = make_async_session_factory(engine)
     delivery_client = None
+    zhzx_reader = None
     sheet_fill_dataset_store = None
     try:
         file_artifacts = build_file_artifact_service(settings.file_artifacts, sessions)
@@ -108,6 +110,7 @@ async def run_worker(settings: WorkerSettings) -> None:
         )
         kinds = build_job_kinds(settings.self_check_max_hold_seconds)
         oa_session_keeper = None
+        worker_user_skills = None
         if settings.oa_report is not None:
             from app.infra.jobs.oa_pending_report import (
                 build_worker_oa_pending_report_kind,
@@ -119,10 +122,16 @@ async def run_worker(settings: WorkerSettings) -> None:
                 settings.oa_report, sessions, session_keeper=oa_session_keeper
             )
             kinds[report.name] = report
-            from app.infra.jobs.user_skill_report import build_worker_user_skill_report_kind
+            from app.infra.jobs.user_skill_report import (
+                build_worker_user_skill_report_kind,
+                build_worker_user_skill_service,
+            )
 
+            worker_user_skills = build_worker_user_skill_service(settings.oa_report, sessions)
             export = build_worker_user_skill_report_kind(
-                settings.oa_report, sessions, session_keeper=oa_session_keeper
+                settings.oa_report,
+                service=worker_user_skills,
+                session_keeper=oa_session_keeper,
             )
             kinds[export.name] = export
         if file_artifacts is not None:
@@ -141,6 +150,13 @@ async def run_worker(settings: WorkerSettings) -> None:
                 dataset_store=sheet_fill_dataset_store,
             )
             kinds[sheet_fill.name] = sheet_fill
+        from app.infra.jobs.ai_schedules import build_worker_ai_schedules
+
+        ai_schedules, zhzx_reader = build_worker_ai_schedules(
+            settings, sessions, session_keeper=oa_session_keeper,
+            user_skill_service=worker_user_skills,
+            sender=delivery_service.sender if delivery_service is not None else None,
+        )
         runner = BackgroundJobRunner(
             PostgreSQLBackgroundJobLedger(sessions),
             kinds,
@@ -172,12 +188,17 @@ async def run_worker(settings: WorkerSettings) -> None:
                     FILE_ARTIFACTS_CONTEXT_KEY: file_artifacts,
                     IM_DELIVERY_CONTEXT_KEY: delivery_service,
                     PERSONAL_AGENT_CONTEXT_KEY: personal_service,
+                    AI_SCHEDULES_CONTEXT_KEY: ai_schedules,
                 },
             )
     finally:
         try:
-            if delivery_client is not None:
-                await delivery_client.aclose()
+            try:
+                if zhzx_reader is not None:
+                    await zhzx_reader.close()
+            finally:
+                if delivery_client is not None:
+                    await delivery_client.aclose()
         finally:
             try:
                 if sheet_fill_dataset_store is not None:

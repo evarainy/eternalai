@@ -1,6 +1,7 @@
 const DEFAULT_RETURN_PATH = '/';
 const NAMED_PROTECTED_PATHS = new Set([
   '/',
+  '/ai-schedules',
   '/apps',
   '/chat',
   '/messages',

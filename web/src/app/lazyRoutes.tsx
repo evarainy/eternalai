@@ -1,5 +1,6 @@
 import { lazy } from 'react';
 import type { ComponentType } from 'react';
+import { Link } from 'react-router-dom';
 
 /**
  * 只在通过 ProtectedRoute 后才下载 Ant App 上下文和壳层。它持续包住 AppShell 的 Outlet，保持页面对
@@ -10,13 +11,19 @@ const LazyAuthenticatedAppShell = lazy(() =>
     default: AuthenticatedAppShell,
   })),
 );
+const LazyAISchedulesPage = lazy(() => import('../features/ai-schedules/AISchedulesPage'));
 const LazyAccountBindingsPage = lazy(() => import('../features/apps/AccountBindingsPage'));
 const LazyAppsPage = lazy(() => Promise.all([
   import('../features/apps/AppsPage'),
   import('../features/my-skills/MySkillsSection'),
 ]).then(([apps, mySkills]) => ({
   default: function AppsWithMySkills() {
-    return <apps.default extra={<mySkills.MySkillsSection />} />;
+    return (
+      <apps.default
+        actions={<Link className="wb-btn wb-btn-quiet" to="/ai-schedules">AI 定时巡检</Link>}
+        extra={<mySkills.MySkillsSection />}
+      />
+    );
   },
 })));
 const LazyLeaderRosterPage = lazy(() => import('../features/leader-roster/LeaderRosterPage'));
@@ -39,6 +46,7 @@ const LazyWorkObjectsPage = lazy(() => import('../pages/WorkObjectsPage'));
 
 export interface LazyRouteComponents {
   LazyAuthenticatedAppShell: ComponentType;
+  LazyAISchedulesPage: ComponentType;
   LazyAccountBindingsPage: ComponentType;
   LazyAppsPage: ComponentType;
   LazyBindingsPage: ComponentType;
@@ -59,6 +67,7 @@ export interface LazyRouteComponents {
 /** The production route modules; tests may supply controlled loaders without changing route semantics. */
 export const lazyRouteComponents: LazyRouteComponents = {
   LazyAuthenticatedAppShell,
+  LazyAISchedulesPage,
   LazyAccountBindingsPage,
   LazyAppsPage,
   LazyBindingsPage,

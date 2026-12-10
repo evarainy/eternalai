@@ -38,6 +38,7 @@ QUEUE_SCHEMA = "eternalai_queue"
 GENERAL_QUEUE = "general"
 MAINTENANCE_QUEUE = "maintenance"
 RUN_BACKGROUND_JOB_TASK = "run_background_job"
+AI_SCHEDULES_EXECUTE_TASK = "ai_schedules.execute_run"
 
 _QUEUE_SEARCH_PATH = text(f"SET LOCAL search_path TO {QUEUE_SCHEMA}, public")
 _DEFER = text(
@@ -110,6 +111,7 @@ async def read_job_state(session: AsyncSession, queue_job_id: int) -> QueueJobSt
 
 
 __all__ = (
+    "AI_SCHEDULES_EXECUTE_TASK",
     "GENERAL_QUEUE",
     "MAINTENANCE_QUEUE",
     "QUEUE_SCHEMA",

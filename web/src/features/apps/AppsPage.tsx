@@ -156,7 +156,7 @@ function SystemCard({ index, availability, availabilityFailed, onClose, onToggle
  * 点齿轮绑定账号。系统清单在 `systems.ts`。
  */
 /** `extra`: sections other features add below the systems grid (wired by the app routes). */
-export default function AppsPage({ extra }: { extra?: ReactNode }) {
+export default function AppsPage({ actions, extra }: { actions?: ReactNode; extra?: ReactNode }) {
   const [openKey, setOpenKey] = useState<BusinessSystem['key'] | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const close = useCallback(() => setOpenKey(null), []);
@@ -168,7 +168,7 @@ export default function AppsPage({ extra }: { extra?: ReactNode }) {
   });
 
   return (
-    <PageFrame title="软件中心">
+    <PageFrame actions={actions} title="软件中心">
       <div className={styles.page}>
         <div className={styles.secRow}>
           <h2 className={styles.sec}>业务系统</h2>

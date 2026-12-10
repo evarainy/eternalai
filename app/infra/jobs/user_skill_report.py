@@ -270,13 +270,11 @@ def _log(
     )
 
 
-def build_worker_user_skill_report_kind(
+def build_worker_user_skill_service(
     settings: OAReportWorkerSettings,
     sessions: async_sessionmaker[AsyncSession],
-    *,
-    session_keeper: OASessionKeeper | None,
-) -> JobKindSpec:
-    """The export kind with its worker handler over an OA-query-only Gateway."""
+) -> UserSkillService:
+    """Assemble the OA-query-only saved skills service for the worker."""
 
     oa_read = settings.oa_read
     registry = PostgreSQLCapabilityRegistry(sessions)
@@ -313,7 +311,7 @@ def build_worker_user_skill_report_kind(
         response_builder=ResponseEnvelopeBuilder(),
         confirmation_barrier=True,
     )
-    service = UserSkillService(
+    return UserSkillService(
         store=PostgreSQLUserSkillStore(sessions),
         sessions=PostgreSQLUserSkillSessionStore(sessions),
         runner=UserSkillRunner(
@@ -329,8 +327,16 @@ def build_worker_user_skill_report_kind(
         registry=view,
         read_workflow_leaves={},
     )
+
+
+def build_worker_user_skill_report_kind(
+    settings: OAReportWorkerSettings,
+    *,
+    service: UserSkillService,
+    session_keeper: OASessionKeeper | None,
+) -> JobKindSpec:
     return user_skill_report_kind(
-        oa_read.source_tenant_id,
+        settings.oa_read.source_tenant_id,
         service=service,
         handler=UserSkillReportHandler(service, session_keeper=session_keeper),
     )
@@ -340,5 +346,6 @@ __all__ = (
     "USER_SKILL_REPORT_KIND",
     "UserSkillReportHandler",
     "build_worker_user_skill_report_kind",
+    "build_worker_user_skill_service",
     "user_skill_report_kind",
 )

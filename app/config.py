@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -1619,6 +1620,12 @@ def _oa_report_worker_settings(source: Mapping[str, str]) -> OAReportWorkerSetti
     mode = _oa_read_adapter_mode(source)
     if mode == "mock":
         return None
+    if not all(source.get(key) for key in (
+        "ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64", "ETERNALAI_IDENTITY_HMAC_KEY_B64",
+        "OA_CREDENTIAL_TTL_S",
+    )):
+        logging.getLogger(__name__).info("oa_report_worker_disabled code=credentials_unconfigured")
+        return None
     paths = {name: _oa_capability_path(source, mode, key) for name, key in _OA_PENDING_PATH_KEYS}
     forms = {
         name: _oa_live_form_parameter(source, mode, key, allow_empty=allow_empty)
@@ -1759,6 +1766,9 @@ class WorkerSettings:
     oa_report: OAReportWorkerSettings | None = field(default=None, repr=False)
     # Fixed-document Q&A for sheet filling; None refuses document mappings in this worker.
     document_qa: WorkerDocumentQASettings | None = field(default=None, repr=False)
+    credential_encryption_key: bytes | None = field(default=None, repr=False)
+    zhzx_base_url: str = "http://34.74.11.41:40110"
+    zhzx_timeout_seconds: float = 15.0
 
     @classmethod
     def from_env(cls, environment: Mapping[str, str] | None = None) -> WorkerSettings:
@@ -1784,6 +1794,14 @@ class WorkerSettings:
             personal_agents=PersonalAgentSettings.from_env(source),
             oa_report=_oa_report_worker_settings(source),
             document_qa=_worker_document_qa_settings(source),
+            credential_encryption_key=(
+                _base64_key(source, "ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64", exact_bytes=32)
+                if source.get("ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64") else None
+            ),
+            zhzx_base_url=_http_base_url(
+                source, "ZHZX_BASE_URL", default="http://34.74.11.41:40110",
+            ),
+            zhzx_timeout_seconds=_positive_float(source, "ZHZX_TIMEOUT_SECONDS", 15.0),
         )
 
 
@@ -1808,8 +1826,7 @@ WORKER_ENVIRONMENT_KEYS: tuple[str, ...] = (
     "IM_DELIVERY_BOT_API_KEY",
     "IM_DELIVERY_RECIPIENTS_JSON",
     "IM_PERSONAL_AGENTS_JSON",
-    # OA pending-workflow report: read-only OA values plus the credential decryption key.
-    # No identity HMAC, session, password-login, renewal or heartbeat settings.
+    # OA reads use the credential store and the existing active-session keeper.
     "OA_READ_ADAPTER_MODE",
     "OA_TENANT_ID",
     "OA_BASE_URL",
@@ -1822,6 +1839,10 @@ WORKER_ENVIRONMENT_KEYS: tuple[str, ...] = (
     *(key for _, key in _OA_PENDING_PATH_KEYS),
     *(key for _, key, _ in _OA_FORM_PARAMETER_KEYS),
     "ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64",
+    "ETERNALAI_IDENTITY_HMAC_KEY_B64",
+    "OA_CREDENTIAL_TTL_S",
+    "ZHZX_BASE_URL",
+    "ZHZX_TIMEOUT_SECONDS",
     # Sheet fill document sources: the fixed document and its Q&A model, nothing else.
     "FIXED_DOCUMENT_PATH",
     "FIXED_DOCUMENT_MAX_BYTES",

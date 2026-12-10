@@ -208,6 +208,7 @@ interface AppProps {
 export default function App({ routes = lazyRouteComponents }: AppProps) {
   const {
     LazyAuthenticatedAppShell,
+    LazyAISchedulesPage,
     LazyAccountBindingsPage,
     LazyAppsPage,
     LazyBindingsPage,
@@ -313,6 +314,14 @@ export default function App({ routes = lazyRouteComponents }: AppProps) {
                   element={(
                     <RouteLoadBoundary label="正在打开页面">
                       <LazyAppsPage />
+                    </RouteLoadBoundary>
+                  )}
+                />
+                <Route
+                  path="/ai-schedules"
+                  element={(
+                    <RouteLoadBoundary label="正在打开定时巡检">
+                      <GenerationKeyed><LazyAISchedulesPage /></GenerationKeyed>
                     </RouteLoadBoundary>
                   )}
                 />

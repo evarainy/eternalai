@@ -569,3 +569,14 @@ app/infra/user_skills/*
 !app/infra/orchestration/agentscope_runtime/source_results.py
 !app/infra/organization_directory/oa_source.py
 !app/work_dispatch/desk_summary.py
+
+# AI scheduled checks and reminders (P3-AI-SCHEDULED-CHECK-001): exact source files only.
+!app/ai_schedules/
+app/ai_schedules/*
+!app/ai_schedules/__init__.py
+!app/ai_schedules/executor.py
+!app/ai_schedules/service.py
+!app/api/v1/ai_schedules.py
+!app/ports/ai_schedules.py
+!app/infra/persistence/ai_schedules.py
+!app/infra/jobs/ai_schedules.py
