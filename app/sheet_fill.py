@@ -1,30 +1,37 @@
-"""Chat sheet filling: approved field catalog, plan v1 and its shared admission.
+"""Chat sheet filling: plan v1, same-turn datasets and shared admission.
 
-The model only proposes "column -> approved lookup key / field" mappings over row 1
-headers of one chat attachment (row 1 is the fixed header row). ``validate_plan`` turns a
-proposal into a plan bound to the attachment's digest, sheets, row ranges and header
-texts; the chat tool and a direct ``POST /background-jobs`` go through the same
-``SheetFillAdmission`` (owner, bound session, purpose, expiry, digest, headers, object
-fidelity, OA binding and the fixed-document allow list). Cell values never come from the
-model: the worker looks them up deterministically and writes only blank target cells.
+The model maps attachment columns to source fields. Admission binds the plan to the
+attachment and any query snapshots, then the worker resolves values and fills blank cells.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import re
-from collections.abc import Mapping
-from typing import Any, Literal, cast
+import secrets
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Annotated, Any, Literal, Protocol, Self, TypedDict, cast
 from uuid import UUID
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    StrictBool,
     StrictInt,
     StrictStr,
+    ValidationError,
     model_serializer,
+    model_validator,
 )
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from app.background_jobs import (
     JobHandler,
@@ -56,7 +63,15 @@ FIELD_CATALOG: Mapping[str, tuple[str, tuple[str, ...]]] = {
     "document": ("question", ("quote",)),
 }
 MAX_MAPPINGS = 5
-MAX_FILLS = 5
+MAX_LEGACY_FILLS = 5
+MAX_FILLS = 20
+DATASET_MAX_ROWS = 2000
+DATASET_MAX_BYTES = 2 * 1024 * 1024
+MAX_PLAN_JSON_BYTES = 4096
+_PROPOSED_DATASET_TTL_SECONDS = 1800
+_ADMITTED_DATASET_TTL_SECONDS = 86400
+_DATASET_KEY_PREFIX = "sheet-fill-dataset:v1:"
+_DATASET_NONCE_BYTES = 12
 OA_MAX_ROWS = 2000
 DOCUMENT_MAX_QUESTIONS = 30
 HEADER_ROW = 1
@@ -64,6 +79,7 @@ MAX_EXCEL_ROW = 1048576
 _COLUMN = re.compile(r"^[A-Z]{1,2}$")
 _HEADER_COLUMNS = 50
 _SHA256_HEX = r"^[0-9a-f]{64}$"
+_ILLEGAL_CELL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]+")
 
 # Fixed, recoverable texts for the model; they never echo user data.
 FIDELITY_MESSAGE = "表格含图表、图片等对象，首版暂不支持，请另存为仅含数据的表格后重试"
@@ -72,35 +88,82 @@ _INVALID_MESSAGES = {
     "sheet": "工作表名称不在该附件中，请使用 untrusted_attachments 里的工作表名称。",
     "duplicate_sheet": "每个工作表只能有一个映射。",
     "source": (
-        "source 只能是 oa_pending（本人 OA 待办，按标题查）"
-        "或 document（固定文档问答，按问题查）。"
+        "source 只能是 oa_pending（本人 OA 待办）、document（固定文档问答）"
+        "或 dataset（本轮只读查询结果）。"
     ),
-    "rows": "行范围需满足 2 ≤ first_row ≤ last_row ≤ 工作表行数（第 1 行是表头）。",
+    "rows": (
+        "行范围需满足 2 ≤ first_row ≤ last_row ≤ 工作表行数（第 1 行是表头）；"
+        "若工作表只有第 1 行表头，请使用 source=dataset 且 mode=append 按行填入。"
+    ),
     "key_column": "key_column 必须是第 1 行表头非空的列字母。",
     "fill_column": "fills 的列必须是第 1 行表头非空的列字母，互不重复且不能等于 key_column。",
     "field": "field 不在所选来源的可填字段内。",
+    "dataset_rows": "请缩小填写行范围。每表最多填写 2000 行，append 不能超过数据集行数。",
+    "dataset_keys": "lookup 必须指定 key_column 和 key_field，append 请省略这两项。",
     "attachment": "attachment_id 不是本轮附件。",
     "skipped": "skipped_sheets 只能列该附件里没有放进 mappings 的工作表名称，且不能重复。",
     "coverage": (
         "untrusted_attachments 中还有行数大于 1 的工作表既不在 mappings 也不在 skipped_sheets："
-        "有待办标题列的用 oa_pending、有问题列的用 document 放进 mappings，"
-        "两类列都没有、没有可填写的列或用户明确说不填的才列入 skipped_sheets，"
-        "再重新调用。"
+        "用匹配的数据来源放进 mappings，没有可用来源、没有可填列或用户明确说不填的"
+        "列入 skipped_sheets，再重新调用。"
     ),
 }
 _SIZE_UNKNOWN_MESSAGE = "该工作表的行列数未知，暂不能填写；请让用户另存后重新上传。"
 _TOO_MANY_ROWS_MESSAGE = (
     "数据行超过上限：OA 待办每表最多 2000 行，文档问答每次合计最多 30 个问题；请缩小行范围。"
 )
+_PLAN_TOO_LARGE_MESSAGE = "填表方案超过大小限制，请减少工作表或列映射后重试。"
+_DATASET_UNAVAILABLE_MESSAGE = "查询数据暂时无法保存，请稍后重试。"
 
 
 class SheetFillRejected(Exception):
-    """A proposal or plan refused with a closed code and a fixed model-facing text."""
+    """A refusal with a closed code and a model-facing message."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(code)
         self.code = code
         self.message = message
+
+
+@dataclass(frozen=True)
+class TurnDataset:
+    call_index: int
+    capability_id: str
+    dataset_path: str
+    source_label: str
+    fields: tuple[str, ...]
+    rows: tuple[dict[str, str | None], ...] = field(repr=False)
+    truncated: bool
+
+
+@dataclass(frozen=True)
+class StoredSheetFillDataset:
+    plan_sha256: str
+    dataset_sha256: str
+    source_label: str
+    fields: tuple[str, ...]
+    rows: tuple[dict[str, str | None], ...] = field(repr=False)
+
+
+class SheetFillDatasetError(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class SheetFillDatasetStore(Protocol):
+    async def save(
+        self, owner: FileArtifactOwner, session_id: str, dataset_id: str,
+        dataset: StoredSheetFillDataset, *, ttl: int,
+    ) -> None: ...
+
+    async def load(
+        self, owner: FileArtifactOwner, session_id: str, dataset_id: str,
+    ) -> StoredSheetFillDataset | None: ...
+
+    async def touch(
+        self, owner: FileArtifactOwner, session_id: str, dataset_id: str, *, ttl: int,
+    ) -> bool: ...
 
 
 def column_index(letters: str) -> int:
@@ -130,7 +193,61 @@ class SheetFillMapping(_Strict):
     source: SheetFillSource
     key_column: StrictStr = Field(pattern=r"^[A-Z]{1,2}$")
     key_header: StrictStr = Field(min_length=1, max_length=65)
-    fills: tuple[SheetFillTarget, ...] = Field(min_length=1, max_length=MAX_FILLS)
+    fills: tuple[SheetFillTarget, ...] = Field(min_length=1, max_length=MAX_LEGACY_FILLS)
+
+
+class SheetFillDatasetTarget(_Strict):
+    column: StrictStr = Field(pattern=r"^[A-Z]{1,2}$")
+    header: StrictStr = Field(min_length=1, max_length=65)
+    field: StrictStr = Field(min_length=1, max_length=64)
+
+
+class SheetFillDatasetMapping(_Strict):
+    source: Literal["dataset"]
+    mode: Literal["lookup", "append"]
+    sheet: StrictStr = Field(min_length=1, max_length=31)
+    first_row: StrictInt = Field(ge=2, le=MAX_EXCEL_ROW)
+    last_row: StrictInt = Field(ge=2, le=MAX_EXCEL_ROW)
+    source_label: StrictStr = Field(min_length=1, max_length=120)
+    dataset_id: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{16,64}$")
+    dataset_sha256: StrictStr = Field(pattern=_SHA256_HEX)
+    dataset_rows: StrictInt = Field(ge=1, le=DATASET_MAX_ROWS)
+    dataset_truncated: StrictBool
+    key_column: StrictStr | None = Field(default=None, pattern=r"^[A-Z]{1,2}$")
+    key_header: StrictStr | None = Field(default=None, min_length=1, max_length=65)
+    key_field: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+    fills: tuple[SheetFillDatasetTarget, ...] = Field(min_length=1, max_length=MAX_FILLS)
+
+    @model_validator(mode="after")
+    def _validate_mapping(self) -> Self:
+        columns = {fill.column for fill in self.fills}
+        if len(columns) != len(self.fills) or self.key_column in columns:
+            raise ValueError("duplicate columns")
+        row_count = self.last_row - self.first_row + 1
+        if not 1 <= row_count <= DATASET_MAX_ROWS:
+            raise ValueError("invalid row range")
+        if self.mode == "lookup":
+            if self.key_column is None or self.key_header is None or self.key_field is None:
+                raise ValueError("lookup key required")
+        elif (
+            self.model_fields_set & {"key_column", "key_header", "key_field"}
+            or row_count > self.dataset_rows
+        ):
+            raise ValueError("invalid append mapping")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_append_keys(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.mode == "append":
+            for name in ("key_column", "key_header", "key_field"):
+                data.pop(name, None)
+        return data
+
+
+SheetFillPlanMapping = Annotated[
+    SheetFillMapping | SheetFillDatasetMapping, Field(discriminator="source")
+]
 
 
 class SheetFillPlan(_Strict):
@@ -138,7 +255,7 @@ class SheetFillPlan(_Strict):
     artifact_id: UUID
     sha256: StrictStr = Field(pattern=_SHA256_HEX)
     filename: StrictStr = Field(min_length=1, max_length=255)
-    mappings: tuple[SheetFillMapping, ...] = Field(min_length=1, max_length=MAX_MAPPINGS)
+    mappings: tuple[SheetFillPlanMapping, ...] = Field(min_length=1, max_length=MAX_MAPPINGS)
     skipped_sheets: tuple[StrictStr, ...] = Field(default=(), max_length=100)
 
     @model_serializer(mode="wrap")
@@ -156,6 +273,199 @@ def parse_sheet_fill_plan(raw: Mapping[str, Any]) -> BaseModel:
     return SheetFillPlan.model_validate(dict(raw))
 
 
+def _canonical_json(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def _plan_json(plan: SheetFillPlan) -> bytes:
+    encoded = _canonical_json(plan.model_dump(mode="json"))
+    if len(encoded) > MAX_PLAN_JSON_BYTES:
+        raise SheetFillRejected("sheet_fill_plan_too_large", _PLAN_TOO_LARGE_MESSAGE)
+    return encoded
+
+
+def plan_digest(plan: SheetFillPlan) -> str:
+    return hashlib.sha256(_plan_json(plan)).hexdigest()
+
+
+class _DatasetPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plan_sha256: StrictStr = Field(pattern=_SHA256_HEX)
+    source_label: StrictStr = Field(min_length=1, max_length=120)
+    fields: tuple[StrictStr, ...] = Field(min_length=1)
+    rows: tuple[dict[str, StrictStr | None], ...] = Field(min_length=1, max_length=DATASET_MAX_ROWS)
+
+
+class RedisSheetFillDatasetStore:
+    def __init__(self, redis: Redis, mac_key: bytes) -> None:
+        self._redis = redis
+        self._cipher = AESGCM(hmac.digest(mac_key, b"eternalai-sheet-fill-dataset-v1", "sha256"))
+
+    @staticmethod
+    def _key(owner: FileArtifactOwner, session_id: str, dataset_id: str) -> str:
+        parts = [owner.tenant_id, owner.ai_user_id, session_id, dataset_id]
+        return _DATASET_KEY_PREFIX + hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
+
+    async def save(
+        self, owner: FileArtifactOwner, session_id: str, dataset_id: str,
+        dataset: StoredSheetFillDataset, *, ttl: int,
+    ) -> None:
+        key = self._key(owner, session_id, dataset_id)
+        payload = json.dumps({
+            "plan_sha256": dataset.plan_sha256,
+            "source_label": dataset.source_label,
+            "fields": dataset.fields,
+            "rows": dataset.rows,
+        }, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        nonce = secrets.token_bytes(_DATASET_NONCE_BYTES)
+        encrypted = nonce + self._cipher.encrypt(nonce, payload, key.encode("ascii"))
+        try:
+            saved = await self._redis.set(key, encrypted, ex=ttl, nx=True)
+        except RedisError:
+            raise SheetFillDatasetError("sheet_fill_dataset_unavailable") from None
+        if not saved:
+            raise SheetFillDatasetError("sheet_fill_dataset_unavailable")
+
+    async def load(
+        self, owner: FileArtifactOwner, session_id: str, dataset_id: str,
+    ) -> StoredSheetFillDataset | None:
+        key = self._key(owner, session_id, dataset_id)
+        try:
+            encrypted = await self._redis.get(key)
+        except RedisError:
+            raise SheetFillDatasetError("sheet_fill_dataset_unavailable") from None
+        if not isinstance(encrypted, bytes) or len(encrypted) < _DATASET_NONCE_BYTES:
+            return None
+        try:
+            payload = _DatasetPayload.model_validate_json(self._cipher.decrypt(
+                encrypted[:_DATASET_NONCE_BYTES], encrypted[_DATASET_NONCE_BYTES:],
+                key.encode("ascii"),
+            ))
+        except (InvalidTag, ValidationError):
+            return None
+        return StoredSheetFillDataset(
+            plan_sha256=payload.plan_sha256,
+            dataset_sha256=hashlib.sha256(dataset_json(payload.fields, payload.rows)).hexdigest(),
+            source_label=payload.source_label,
+            fields=payload.fields,
+            rows=payload.rows,
+        )
+
+    async def touch(
+        self, owner: FileArtifactOwner, session_id: str, dataset_id: str, *, ttl: int,
+    ) -> bool:
+        try:
+            return bool(await self._redis.expire(self._key(owner, session_id, dataset_id), ttl))
+        except RedisError:
+            raise SheetFillDatasetError("sheet_fill_dataset_unavailable") from None
+
+    async def aclose(self) -> None:
+        await self._redis.aclose()
+
+
+def dataset_json(
+    fields: tuple[str, ...], rows: tuple[dict[str, str | None], ...],
+) -> bytes:
+    return _canonical_json({"fields": fields, "rows": rows})
+
+
+_SCALAR_TYPES = (str, int, float, type(None))  # bool is an int, with its own display text.
+
+
+def _is_cell_value(value: object) -> bool:
+    if isinstance(value, list):
+        return all(isinstance(item, _SCALAR_TYPES) for item in value)
+    return isinstance(value, _SCALAR_TYPES)
+
+
+def _cell_text(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, list):
+        return "、".join(text for item in value if (text := _cell_text(item)) is not None) or None
+    # Preserve lookup keys. The workbook child normalizes text when writing cells.
+    text = str(value)
+    return text if text and _ILLEGAL_CELL_CHARACTERS.fullmatch(text) is None else None
+
+
+def _record_list(value: object) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(row, dict) for row in value)
+
+
+def _dataset_paths(payload: dict[str, Any]) -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    root: dict[str, Any] = {}
+    for name, value in payload.items():
+        if name == "actions":
+            continue
+        if _record_list(value):
+            yield name, value
+        elif isinstance(value, list) and not value:
+            yield name, []
+        elif isinstance(value, dict):
+            members = {key: item for key, item in value.items() if key != "actions"}
+            for key, item in members.items():
+                if _record_list(item):
+                    yield f"{name}.{key}", item
+                elif isinstance(item, list) and not item:
+                    yield f"{name}.{key}", []
+            if (
+                members
+                and all(_is_cell_value(item) for item in members.values())
+                and any(_cell_text(item) is not None for item in members.values())
+            ):
+                yield name, [members]
+        elif not name.endswith("_kind") and _is_cell_value(value):
+            root[name] = value
+    if root:
+        yield "root", [root]
+
+
+def extract_turn_datasets(
+    executions: Sequence[tuple[int, str, str, dict[str, Any], bool]],
+) -> tuple[TurnDataset, ...]:
+    """Extract datasets from already eligible, display-sanitized projections."""
+
+    datasets: list[TurnDataset] = []
+    for call_index, capability_id, capability_name, projected, is_read_view in executions:
+        payload = (
+            projected.get("data")
+            if is_read_view or {"summary", "data"} <= projected.keys()
+            else projected
+        )
+        if not isinstance(payload, dict):
+            continue
+        coverage = projected.get("coverage")
+        truncated = projected.get("is_complete") is False or (
+            isinstance(coverage, dict)
+            and (coverage.get("has_more") is True or coverage.get("truncated") is True)
+        )
+        for path, records in _dataset_paths(payload):
+            label = capability_name if path in {"items", "root"} else f"{capability_name}（{path}）"
+            rows = tuple(
+                {
+                    name: _cell_text(value) for name, value in record.items()
+                    if name != "actions" and 1 <= len(name) <= 64 and _is_cell_value(value)
+                }
+                for record in records[:DATASET_MAX_ROWS]
+            )
+            if not any(value is not None for row in rows for value in row.values()):
+                datasets.append(TurnDataset(
+                    call_index, capability_id, path, label[:120], (), (), truncated,
+                ))
+                continue
+            fields = tuple(dict.fromkeys(name for row in rows for name in row))
+            datasets.append(TurnDataset(
+                call_index, capability_id, path, label[:120], fields, rows,
+                truncated or len(records) > DATASET_MAX_ROWS,
+            ))
+    return tuple(datasets)
+
+
 # ---- Model proposal (tool input; checked field by field with fixed texts) ------------
 
 
@@ -163,7 +473,7 @@ class SheetFillProposalFill(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     column: StrictStr = Field(max_length=8)
-    field: StrictStr = Field(max_length=32)
+    field: StrictStr = Field(max_length=64)
 
 
 class SheetFillProposalMapping(BaseModel):
@@ -173,7 +483,12 @@ class SheetFillProposalMapping(BaseModel):
     first_row: StrictInt | None = None
     last_row: StrictInt | None = None
     source: StrictStr = Field(max_length=32)
-    key_column: StrictStr = Field(max_length=8)
+    key_column: StrictStr | None = Field(default=None, max_length=8)
+    mode: Literal["append", "lookup"] | None = None
+    capability_id: StrictStr | None = None
+    dataset_path: StrictStr | None = None
+    call_index: StrictInt | None = None
+    key_field: StrictStr | None = Field(default=None, max_length=64)
     fills: list[SheetFillProposalFill] = Field(min_length=1, max_length=MAX_FILLS)
 
 
@@ -204,10 +519,35 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
                         "type": "integer", "minimum": 2, "description": "可省略，默认第 2 行",
                     },
                     "last_row": {
-                        "type": "integer", "minimum": 2, "description": "可省略，默认最后一行",
+                        "type": "integer", "minimum": 2,
+                        "description": "append 默认按数据集行数填入，其余来源默认工作表末行",
                     },
-                    "source": {"type": "string", "enum": ["oa_pending", "document"]},
-                    "key_column": {"type": "string", "description": "查找键所在列字母，如 A"},
+                    "source": {
+                        "type": "string", "enum": ["oa_pending", "document", "dataset"],
+                    },
+                    "key_column": {
+                        "type": "string", "description": "查找键所在列字母，如 A，append 省略",
+                    },
+                    "mode": {
+                        "type": "string", "enum": ["append", "lookup"],
+                        "description": "提供 key_column 默认 lookup，省略则默认 append",
+                    },
+                    "capability_id": {
+                        "type": "string",
+                        "description": "只读查询的能力标识，仅一次合资格执行时可省略",
+                    },
+                    "dataset_path": {
+                        "type": "string",
+                        "description": "结果中的数据集路径，如 items 或 root，唯一时可省略",
+                    },
+                    "call_index": {
+                        "type": "integer", "minimum": 1,
+                        "description": "查询序号，从 1 开始。同一工具在本轮调用多次时必填",
+                    },
+                    "key_field": {
+                        "type": "string", "maxLength": 64, "minLength": 1,
+                        "description": "lookup 用此字段匹配工作表 key_column，append 省略",
+                    },
                     "fills": {
                         "type": "array",
                         "minItems": 1,
@@ -217,11 +557,8 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
                             "properties": {
                                 "column": {"type": "string", "description": "要填写的列字母"},
                                 "field": {
-                                    "type": "string",
-                                    "enum": [
-                                        "status", "received_at", "created_at",
-                                        "workflow_type_id", "todo_id", "quote",
-                                    ],
+                                    "type": "string", "minLength": 1, "maxLength": 64,
+                                    "description": "来源中实际存在的字段名",
                                 },
                             },
                             "required": ["column", "field"],
@@ -229,7 +566,7 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
                         },
                     },
                 },
-                "required": ["sheet", "source", "key_column", "fills"],
+                "required": ["sheet", "source", "fills"],
                 "additionalProperties": False,
             },
         },
@@ -237,7 +574,7 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "既没有待办标题列也没有问题列、没有可填写的列，或用户明确说不填的工作表名称；"
+                "缺少可用来源、没有可填写的列，或用户明确说不填的工作表名称。"
                 "行数大于 1 的工作表都必须出现在 mappings 或这里"
             ),
         },
@@ -261,7 +598,24 @@ def _header_at(header: tuple[str, ...], letters: str) -> str | None:
     return text if text.strip() else None
 
 
-def validate_plan(proposal: SheetFillProposal, inspection: ChatInputInspection) -> SheetFillPlan:
+class _DatasetReference(TypedDict):
+    source_label: str
+    dataset_id: str
+    dataset_sha256: str
+    dataset_rows: int
+    dataset_truncated: bool
+
+
+def _dataset_mode(item: SheetFillProposalMapping) -> Literal["append", "lookup"]:
+    return item.mode or ("lookup" if item.key_column is not None else "append")
+
+
+def validate_plan(
+    proposal: SheetFillProposal,
+    inspection: ChatInputInspection,
+    *,
+    dataset_refs: Mapping[str, _DatasetReference] | None = None,
+) -> SheetFillPlan:
     """Pure check of a proposal against one inspected attachment; raises SheetFillRejected."""
 
     descriptor = inspection.descriptor
@@ -272,7 +626,7 @@ def validate_plan(proposal: SheetFillProposal, inspection: ChatInputInspection) 
     sheets = {sheet.name: sheet for sheet in descriptor.sheets}
     seen: set[str] = set()
     questions = 0
-    mappings: list[SheetFillMapping] = []
+    mappings: list[SheetFillPlanMapping] = []
     for item in proposal.mappings:
         sheet = sheets.get(item.sheet)
         if sheet is None:
@@ -282,40 +636,66 @@ def validate_plan(proposal: SheetFillProposal, inspection: ChatInputInspection) 
         seen.add(item.sheet)
         if sheet.max_row is None or sheet.max_column is None or sheet.header is None:
             raise SheetFillRejected("sheet_fill_sheet_size_unknown", _SIZE_UNKNOWN_MESSAGE)
+        ref = dataset_refs.get(item.sheet) if dataset_refs is not None else None
+        mode = _dataset_mode(item) if item.source == "dataset" else None
         catalog = FIELD_CATALOG.get(item.source)
-        if catalog is None:
+        if catalog is None and (mode is None or ref is None):
             raise _invalid("source")
+        if catalog is not None and len(item.fills) > MAX_LEGACY_FILLS:
+            raise _invalid("fill_column")
         first = HEADER_ROW + 1 if item.first_row is None else item.first_row
-        last = sheet.max_row if item.last_row is None else item.last_row
-        if not HEADER_ROW + 1 <= first <= last <= sheet.max_row:
-            raise _invalid("rows")
+        max_row = sheet.max_row
+        if mode == "append":
+            assert ref is not None
+            max_row = min(first + ref["dataset_rows"] - 1, MAX_EXCEL_ROW)
+        last = max_row if item.last_row is None else item.last_row
+        if not HEADER_ROW + 1 <= first <= last <= max_row:
+            raise _invalid("dataset_rows" if mode == "append" else "rows")
         rows = last - first + 1
+        if mode is not None and rows > DATASET_MAX_ROWS:
+            raise _invalid("dataset_rows")
         if item.source == "oa_pending" and rows > OA_MAX_ROWS:
             raise SheetFillRejected("sheet_fill_too_many_rows", _TOO_MANY_ROWS_MESSAGE)
         if item.source == "document":
             questions += rows
-        key_column = item.key_column.strip().upper()
-        key_header = _header_at(sheet.header, key_column)
-        if key_header is None:
+
+        key_column = item.key_column.strip().upper() if item.key_column is not None else None
+        key_header = _header_at(sheet.header, key_column) if key_column is not None else None
+        if mode == "append":
+            if key_column is not None or item.key_field is not None:
+                raise _invalid("dataset_keys")
+        elif key_header is None:
             raise _invalid("key_column")
-        targets: list[SheetFillTarget] = []
-        columns = {key_column}
+        elif mode == "lookup" and item.key_field is None:
+            raise _invalid("dataset_keys")
+
+        targets: list[dict[str, str]] = []
+        columns = {key_column} if key_column is not None else set()
         for fill in item.fills:
             column = fill.column.strip().upper()
             header = _header_at(sheet.header, column)
             if header is None or column in columns:
                 raise _invalid("fill_column")
             columns.add(column)
-            if fill.field not in catalog[1]:
+            if catalog is not None and fill.field not in catalog[1]:
                 raise _invalid("field")
-            targets.append(SheetFillTarget.model_validate(
-                {"column": column, "header": header, "field": fill.field}
+            targets.append({"column": column, "header": header, "field": fill.field})
+        if mode is not None:
+            assert ref is not None
+            keys = {"key_column": key_column, "key_header": key_header, "key_field": item.key_field}
+            mappings.append(SheetFillDatasetMapping.model_validate({
+                "sheet": item.sheet, "first_row": first, "last_row": last,
+                "source": "dataset", "mode": mode, "fills": targets, **ref,
+                **(keys if mode == "lookup" else {}),
+            }))
+        else:
+            assert key_column is not None and key_header is not None
+            mappings.append(SheetFillMapping(
+                sheet=item.sheet, first_row=first, last_row=last,
+                source=cast(SheetFillSource, item.source),  # checked against FIELD_CATALOG
+                key_column=key_column, key_header=key_header,
+                fills=tuple(SheetFillTarget.model_validate(target) for target in targets),
             ))
-        mappings.append(SheetFillMapping(
-            sheet=item.sheet, first_row=first, last_row=last,
-            source=cast(SheetFillSource, item.source),  # checked against FIELD_CATALOG
-            key_column=key_column, key_header=key_header, fills=tuple(targets),
-        ))
     if questions > DOCUMENT_MAX_QUESTIONS:
         raise SheetFillRejected("sheet_fill_too_many_rows", _TOO_MANY_ROWS_MESSAGE)
     mapped = {mapping.sheet for mapping in mappings}
@@ -358,6 +738,8 @@ def proposal_from_plan(plan: SheetFillPlan) -> SheetFillProposal:
                 last_row=mapping.last_row,
                 source=mapping.source,
                 key_column=mapping.key_column,
+                mode=mapping.mode if mapping.source == "dataset" else None,
+                key_field=mapping.key_field if mapping.source == "dataset" else None,
                 fills=[
                     SheetFillProposalFill(column=fill.column, field=fill.field)
                     for fill in mapping.fills
@@ -366,6 +748,65 @@ def proposal_from_plan(plan: SheetFillPlan) -> SheetFillProposal:
             for mapping in plan.mappings
         ],
     )
+
+
+def _dataset_fields(mapping: SheetFillDatasetMapping | SheetFillProposalMapping) -> set[str]:
+    fields = {fill.field for fill in mapping.fills}
+    if mapping.key_field is not None:
+        fields.add(mapping.key_field)
+    return fields
+
+
+def _dataset_rejection(message: str, datasets: Sequence[TurnDataset]) -> SheetFillRejected:
+    lines: list[str] = []
+    for dataset in datasets[:5]:
+        if dataset.rows:
+            fields = "、".join(dataset.fields[:12]) + ("…" if len(dataset.fields) > 12 else "")
+            lines.append(
+                f"[#{dataset.call_index}] {dataset.capability_id} / {dataset.dataset_path}"
+                f"（{len(dataset.rows)}行，字段：{fields}）"
+            )
+        else:
+            lines.append(
+                f"[#{dataset.call_index}] {dataset.capability_id} / {dataset.dataset_path}（0行）"
+            )
+    schema = "\n".join(lines)
+    return SheetFillRejected(
+        "sheet_fill_proposal_invalid", f"{message}\n{schema}" if schema else message,
+    )
+
+
+def _select_dataset(
+    item: SheetFillProposalMapping,
+    datasets: tuple[TurnDataset, ...],
+    calls: Mapping[int, str],
+) -> TurnDataset:
+    if item.capability_id is None and len(calls) != 1:
+        raise _dataset_rejection("本轮有多次查询，请指定 capability_id。", datasets)
+    capability_id = (
+        next(iter(calls.values())) if item.capability_id is None
+        else item.capability_id.replace("__", ".")
+    )
+    indexes = {
+        index for index, capability in calls.items()
+        if capability == capability_id and (item.call_index is None or index == item.call_index)
+    }
+    if len(indexes) > 1:
+        raise _dataset_rejection("该查询执行了多次，请指定 call_index。", datasets)
+    candidates = [
+        dataset for dataset in datasets if dataset.call_index in indexes
+        and (item.dataset_path is None or dataset.dataset_path == item.dataset_path)
+    ]
+    if not candidates:
+        raise _dataset_rejection("所选查询或数据集为空或不存在，请核对来源和路径。", datasets)
+    if len(candidates) > 1:
+        raise _dataset_rejection(
+            "所选查询有多个结果，请指定唯一的 dataset_path 和 call_index。", candidates,
+        )
+    selected = candidates[0]
+    if not selected.rows:
+        raise _dataset_rejection("所选查询或数据集为空，不能用于填表。", datasets)
+    return selected
 
 
 _SOURCE_REFUSAL_MESSAGES = {
@@ -387,12 +828,14 @@ class SheetFillAdmission:
         document_qa: DocumentQAService | None,
         oa_session_probe: OASessionProbe | None = None,
         oa_session_keeper: OASessionKeeper | None = None,
+        dataset_store: SheetFillDatasetStore | None = None,
     ) -> None:
         self._files = files
         self._identity_mapping = identity_mapping
         self._document_qa = document_qa
         self._oa_session_probe = oa_session_probe
         self._oa_session_keeper = oa_session_keeper
+        self._dataset_store = dataset_store
 
     async def _inspect(
         self, principal: Principal, session_id: str, artifact_id: UUID
@@ -431,17 +874,73 @@ class SheetFillAdmission:
         return None
 
     async def propose(
-        self, principal: Principal, session_id: str, proposal: SheetFillProposal
+        self, principal: Principal, session_id: str, proposal: SheetFillProposal, *,
+        datasets: tuple[TurnDataset, ...] = (), blocked_temporary: bool = False,
+        dataset_calls: Mapping[int, str] | None = None,
     ) -> SheetFillPlan:
+        dataset_items = [item for item in proposal.mappings if item.source == "dataset"]
+        if dataset_items:
+            if self._dataset_store is None:
+                raise SheetFillRejected(
+                    "sheet_fill_dataset_unavailable", _DATASET_UNAVAILABLE_MESSAGE,
+                )
+            if blocked_temporary:
+                raise _dataset_rejection("受限临时来源不支持填表保存。", ())
+            if not any(dataset.rows for dataset in datasets):
+                raise _dataset_rejection("本轮没有可用的非空数据集，请先调用可导出的只读查询。", ())
         inspection = await self._inspect(principal, session_id, proposal.attachment_id)
-        plan = validate_plan(proposal, inspection)
+        calls = dataset_calls or {}
+        refs: dict[str, _DatasetReference] = {}
+        snapshots: dict[str, tuple[tuple[str, ...], tuple[dict[str, str | None], ...]]] = {}
+        for item in dataset_items:
+            dataset = _select_dataset(item, datasets, calls)
+            fields = tuple(sorted(_dataset_fields(item)))
+            if not set(fields).issubset(dataset.fields):
+                raise _dataset_rejection(_INVALID_MESSAGES["field"], (dataset,))
+            rows = tuple({name: row.get(name) for name in fields} for row in dataset.rows)
+            encoded = dataset_json(fields, rows)
+            if len(encoded) > DATASET_MAX_BYTES:
+                raise SheetFillRejected(
+                    "sheet_fill_dataset_too_large",
+                    "查询数据超过大小限制，请减少来源行数或字段后重试。",
+                )
+            refs[item.sheet] = {
+                "source_label": dataset.source_label,
+                "dataset_id": secrets.token_urlsafe(24),
+                "dataset_sha256": hashlib.sha256(encoded).hexdigest(),
+                "dataset_rows": len(rows),
+                "dataset_truncated": dataset.truncated,
+            }
+            snapshots[item.sheet] = (fields, rows)
+        try:
+            plan = validate_plan(proposal, inspection, dataset_refs=refs)
+        except SheetFillRejected as rejected:
+            if dataset_items and rejected.code == "sheet_fill_proposal_invalid":
+                raise _dataset_rejection(rejected.message, datasets) from None
+            raise
         _require_coverage(proposal, inspection)
+        digest = plan_digest(plan) if refs else ""
         refused = await self._source_refusal(
             principal, plan, session_probe=self._oa_session_probe,
             session_keeper=self._oa_session_keeper,
         )
         if refused is not None:
             raise SheetFillRejected(refused, _SOURCE_REFUSAL_MESSAGES[refused])
+        if refs:
+            assert self._dataset_store is not None
+            owner = FileArtifactOwner(principal.org_ctx.tenant_id, principal.ai_user_id)
+            for sheet, ref in refs.items():
+                fields, rows = snapshots[sheet]
+                try:
+                    await self._dataset_store.save(
+                        owner, session_id, ref["dataset_id"],
+                        StoredSheetFillDataset(
+                            digest, ref["dataset_sha256"], ref["source_label"], fields, rows,
+                        ),
+                        ttl=_PROPOSED_DATASET_TTL_SECONDS,
+                    )
+                except SheetFillDatasetError as error:
+                    raise SheetFillRejected(error.code, _DATASET_UNAVAILABLE_MESSAGE) from None
         return plan
 
     async def admit(
@@ -450,11 +949,25 @@ class SheetFillAdmission:
         if session_id is None:
             return "report_session_required"
         assert isinstance(params, SheetFillPlan)
+        dataset_mappings = tuple(
+            mapping for mapping in params.mappings if mapping.source == "dataset"
+        )
+        refs: dict[str, _DatasetReference] = {
+            mapping.sheet: {
+                "source_label": mapping.source_label,
+                "dataset_id": mapping.dataset_id,
+                "dataset_sha256": mapping.dataset_sha256,
+                "dataset_rows": mapping.dataset_rows,
+                "dataset_truncated": mapping.dataset_truncated,
+            }
+            for mapping in dataset_mappings
+        }
         try:
+            encoded = _plan_json(params) if dataset_mappings else None
             inspection = await self._inspect(principal, session_id, params.artifact_id)
             if inspection.sha256 != params.sha256:
                 return "sheet_fill_source_changed"
-            plan = validate_plan(proposal_from_plan(params), inspection)
+            plan = validate_plan(proposal_from_plan(params), inspection, dataset_refs=refs)
         except SheetFillRejected as rejected:
             if rejected.code == "sheet_fill_proposal_invalid":
                 return "sheet_fill_source_changed"
@@ -462,7 +975,33 @@ class SheetFillAdmission:
         if plan != params:
             # Header texts, file name or defaults differ from what the card showed.
             return "sheet_fill_source_changed"
-        return await self._source_refusal(principal, plan)
+        if refusal := await self._source_refusal(principal, plan):
+            return refusal
+        if dataset_mappings:
+            assert encoded is not None
+            if self._dataset_store is None:
+                return "sheet_fill_dataset_unavailable"
+            owner = FileArtifactOwner(principal.org_ctx.tenant_id, principal.ai_user_id)
+            actual_plan_sha256 = hashlib.sha256(encoded).hexdigest()
+            try:
+                for mapping in dataset_mappings:
+                    stored = await self._dataset_store.load(owner, session_id, mapping.dataset_id)
+                    if (
+                        stored is None
+                        or stored.dataset_sha256 != mapping.dataset_sha256
+                        or not hmac.compare_digest(stored.plan_sha256, actual_plan_sha256)
+                        or stored.source_label != mapping.source_label
+                        or len(stored.rows) != mapping.dataset_rows
+                    ):
+                        return "sheet_fill_dataset_expired"
+                for mapping in dataset_mappings:
+                    if not await self._dataset_store.touch(
+                        owner, session_id, mapping.dataset_id, ttl=_ADMITTED_DATASET_TTL_SECONDS,
+                    ):
+                        return "sheet_fill_dataset_expired"
+            except SheetFillDatasetError as error:
+                return error.code
+        return None
 
 
 def sheet_fill_kind(
@@ -489,6 +1028,7 @@ __all__ = (
     "FIELD_CATALOG",
     "OA_MAX_ROWS",
     "PROPOSAL_INPUT_SCHEMA",
+    "RedisSheetFillDatasetStore",
     "SHEET_FILL_KIND",
     "SheetFillAdmission",
     "SheetFillMapping",

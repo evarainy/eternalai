@@ -61,6 +61,10 @@ _ERRORS: dict[str, tuple[int, str]] = {
         422,
         "填写的数据行超过上限（OA 待办每表 2000 行，文档问答合计 30 个问题）。",
     ),
+    "sheet_fill_dataset_expired": (409, "查询数据已失效，请重新查询并生成填表方案。"),
+    "sheet_fill_dataset_unavailable": (503, "查询数据暂时不可用，请稍后重试。"),
+    "sheet_fill_dataset_too_large": (422, "查询数据超过大小限制，请减少查询行数或填写字段。"),
+    "sheet_fill_plan_too_large": (422, "填表方案超过大小限制，请减少工作表或列映射。"),
     # Admission refusals of the personal flow export kind.
     "user_skill_unavailable": (404, "没有找到这个功能。"),
     "user_skill_changed": (409, "功能已更新或已暂停，请重新查询后再导出。"),

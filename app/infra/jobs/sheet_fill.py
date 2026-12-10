@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -53,7 +54,14 @@ from app.ports.file_artifacts import (
     FileArtifactOwner,
 )
 from app.runtime.document_qa import DocumentQAService
-from app.sheet_fill import SheetFillMapping, SheetFillPlan, sheet_fill_kind
+from app.sheet_fill import (
+    SheetFillDatasetError,
+    SheetFillDatasetStore,
+    SheetFillPlan,
+    SheetFillPlanMapping,
+    StoredSheetFillDataset,
+    sheet_fill_kind,
+)
 
 _LOGGER = logging.getLogger("uvicorn.error.background_jobs")
 _CHILD = (Path(__file__).resolve().parents[1] / "spreadsheets" / "fill_child.py").resolve()
@@ -61,6 +69,9 @@ _ENVIRONMENT = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH")
 _HEADER = struct.Struct(">I")
 CHILD_TIMEOUT_SECONDS = 120.0
 _MAX_CHILD_OUTPUT_BYTES = 96 * 1024 * 1024
+MAX_EXPANDED_WRITE_BYTES = 16 * 1024 * 1024
+_DATE_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_MIDNIGHT_KEY = re.compile(r"(\d{4}-\d{2}-\d{2}) 00:00:00")
 MAX_CELL_CHARACTERS = 32767
 NOT_FOUND = "（未找到）"
 MULTIPLE = "（匹配到多条）"
@@ -71,6 +82,7 @@ _CHILD_FAILURES = {
     "source_changed": "sheet_fill_source_changed",
     "fidelity": "sheet_fill_fidelity_unsupported",
     "verify_failed": "sheet_fill_verify_failed",
+    "append_nonempty": "sheet_fill_append_nonempty",
 }
 # Closed mark categories -> result_summary counters.
 _MARK_KEYS = {
@@ -151,6 +163,7 @@ class _Row:
     row: int
     key: str
     blank: tuple[bool, ...]
+    key_too_long: bool = False
 
 
 def _extracted(result: dict[str, Any], plan: SheetFillPlan) -> list[list[_Row]]:
@@ -170,14 +183,16 @@ def _extracted(result: dict[str, Any], plan: SheetFillPlan) -> list[list[_Row]]:
             parsed: list[_Row] = []
             for expected, row in enumerate(rows, start=mapping.first_row):
                 blank = tuple(row["blank"])
+                key_too_long = row.get("key_too_long", False)
                 if (
                     row["row"] != expected
                     or type(row["key"]) is not str
+                    or type(key_too_long) is not bool
                     or len(blank) != len(mapping.fills)
                     or any(type(flag) is not bool for flag in blank)
                 ):
                     raise ValueError
-                parsed.append(_Row(expected, row["key"], blank))
+                parsed.append(_Row(expected, row["key"], blank, key_too_long))
             extracted.append(parsed)
     except (KeyError, TypeError, ValueError):
         raise BackgroundJobError("sheet_fill_child_failed") from None
@@ -197,6 +212,14 @@ def _child_mappings(plan: SheetFillPlan) -> list[dict[str, Any]]:
     ]
 
 
+def _dataset_cell(value: str | None) -> tuple[str, str | None]:
+    if not value:
+        return NOT_FOUND, "not_found"
+    if len(value) > MAX_CELL_CHARACTERS:
+        return TOO_LONG, "too_long"
+    return value, None
+
+
 def result_filename(original: str, finished_at: datetime) -> str:
     stem = original[:-5] if original.lower().endswith(".xlsx") else original
     return f"{stem[:180]}_已填写_{finished_at:%Y%m%d_%H%M}.xlsx"
@@ -212,6 +235,7 @@ class SheetFillHandler:
         document_qa: DocumentQAService | None,
         oa_session_probe: WorkerSessionProbe | None = None,
         oa_session_keeper: OASessionKeeper | None = None,
+        dataset_store: SheetFillDatasetStore | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now().astimezone(),
     ) -> None:
         self._files = files
@@ -220,6 +244,7 @@ class SheetFillHandler:
         self._oa_session_probe = oa_session_probe
         self._oa_session_keeper = oa_session_keeper
         self._document_qa = document_qa
+        self._dataset_store = dataset_store
         self._clock = clock
 
     async def __call__(self, params: BaseModel, execution: JobExecution) -> JobOutcome:
@@ -239,6 +264,8 @@ class SheetFillHandler:
 
     def _check_sources(self, plan: SheetFillPlan, tenant_id: str, ai_user_id: str) -> None:
         sources = {mapping.source for mapping in plan.mappings}
+        if "dataset" in sources and self._dataset_store is None:
+            raise BackgroundJobError("sheet_fill_dataset_unavailable")
         if "document" in sources:
             if self._document_qa is None:
                 raise BackgroundJobError("sheet_fill_document_unavailable")
@@ -256,11 +283,10 @@ class SheetFillHandler:
         if outputs is None:
             raise BackgroundJobError("file_artifacts_unavailable")
         self._check_sources(plan, owner.tenant_id, owner.ai_user_id)
+        file_owner = FileArtifactOwner(tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id)
         try:
             content = await self._files.read_chat_input(
-                FileArtifactOwner(tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id),
-                owner.session_id,
-                plan.artifact_id,
+                file_owner, owner.session_id, plan.artifact_id,
             )
         except (ChatAttachmentError, FileArtifactError):
             raise BackgroundJobError("sheet_fill_source_changed") from None
@@ -276,12 +302,45 @@ class SheetFillHandler:
         total_rows = sum(len(rows) for rows in extracted)
         _log("extract", job_id, rows=total_rows, started=started)
 
+        datasets: dict[str, StoredSheetFillDataset] = {}
+        lookup_indexes: dict[str, tuple[dict[str, list[dict[str, str | None]]], bool]] = {}
+        for mapping in plan.mappings:
+            if mapping.source != "dataset":
+                continue
+            assert self._dataset_store is not None
+            try:
+                snapshot = await self._dataset_store.load(
+                    file_owner, owner.session_id, mapping.dataset_id,
+                )
+            except SheetFillDatasetError as error:
+                raise BackgroundJobError(error.code) from None
+            if snapshot is None or snapshot.dataset_sha256 != mapping.dataset_sha256:
+                raise BackgroundJobError("sheet_fill_dataset_expired")
+            datasets[mapping.sheet] = snapshot
+            if mapping.mode == "lookup":
+                assert mapping.key_field is not None
+                by_key: dict[str, list[dict[str, str | None]]] = {}
+                date_only = True
+                for data_row in snapshot.rows:
+                    raw_key = data_row.get(mapping.key_field)
+                    dataset_key = raw_key.strip() if raw_key is not None else ""
+                    if dataset_key:
+                        date_only = date_only and _DATE_KEY.fullmatch(dataset_key) is not None
+                        by_key.setdefault(dataset_key, []).append(data_row)
+                lookup_indexes[mapping.sheet] = by_key, bool(by_key) and date_only
+        if datasets:
+            _log(
+                "dataset_read", job_id,
+                rows=sum(len(item.rows) for item in datasets.values()), started=started,
+            )
+
         skipped_nonempty = 0
-        # (mapping, row, blank fills) for rows with a lookup key and a blank target.
-        work: list[tuple[SheetFillMapping, _Row, list[int]]] = []
+        work: list[tuple[SheetFillPlanMapping, _Row, list[int]]] = []
         for mapping, rows in zip(plan.mappings, extracted, strict=True):
+            append = mapping.source == "dataset" and mapping.mode == "append"
+            dataset_lookup = mapping.source == "dataset" and mapping.mode == "lookup"
             for row in rows:
-                if not row.key.strip():
+                if not append and not (dataset_lookup and row.key_too_long) and not row.key.strip():
                     continue
                 skipped_nonempty += row.blank.count(False)
                 targets = [index for index, blank in enumerate(row.blank) if blank]
@@ -303,11 +362,33 @@ class SheetFillHandler:
 
         writes: list[dict[str, Any]] = []
         categories: list[str | None] = []  # None = filled value, else a mark category
+        expanded_bytes = 0
         questions = 0
         for mapping, row, targets in work:
             key = row.key.strip()
             values: dict[int, tuple[str, str | None]] = {}
-            if mapping.source == "oa_pending":
+            if mapping.source == "dataset" and mapping.mode == "append":
+                data_row = datasets[mapping.sheet].rows[row.row - mapping.first_row]
+                for index in targets:
+                    values[index] = _dataset_cell(data_row.get(mapping.fills[index].field))
+            elif mapping.source == "dataset" and mapping.mode == "lookup":
+                if row.key_too_long:
+                    for index in targets:
+                        values[index] = (TOO_LONG, "too_long")
+                else:
+                    by_key, date_only = lookup_indexes[mapping.sheet]
+                    midnight = _MIDNIGHT_KEY.fullmatch(key) if date_only else None
+                    dataset_matches = by_key.get(midnight[1] if midnight else key, [])
+                    for index in targets:
+                        if len(dataset_matches) > 1:
+                            values[index] = (MULTIPLE, "multiple")
+                        elif dataset_matches:
+                            values[index] = _dataset_cell(
+                                dataset_matches[0].get(mapping.fills[index].field)
+                            )
+                        else:
+                            values[index] = (NOT_FOUND, "not_found")
+            elif mapping.source == "oa_pending":
                 assert oa_index is not None
                 matches = oa_index.get(key, [])
                 for index in targets:
@@ -317,7 +398,7 @@ class SheetFillHandler:
                         values[index] = (MULTIPLE, "multiple")
                     else:
                         values[index] = (getattr(matches[0], mapping.fills[index].field), None)
-            else:
+            elif mapping.source == "document":
                 assert self._document_qa is not None
                 questions += 1
                 answer = await self._document_qa.answer(
@@ -336,11 +417,15 @@ class SheetFillHandler:
                     values[index] = (text, category)
             for index in targets:
                 text, category = values[index]
-                writes.append({
+                entry = {
                     "sheet": mapping.sheet, "row": row.row,
                     "column": mapping.fills[index].column, "text": text,
                     "mark": category is not None,
-                })
+                }
+                expanded_bytes += len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
+                if expanded_bytes > MAX_EXPANDED_WRITE_BYTES:
+                    raise BackgroundJobError("sheet_fill_dataset_too_large")
+                writes.append(entry)
                 categories.append(category)
         if questions:
             _log("doc_qa", job_id, rows=questions, started=started)
@@ -418,6 +503,7 @@ def build_worker_sheet_fill_kind(
     oa_report: OAReportWorkerSettings | None,
     document_qa: WorkerDocumentQASettings | None,
     oa_session_keeper: OASessionKeeper | None = None,
+    dataset_store: SheetFillDatasetStore | None = None,
 ) -> JobKindSpec:
     """Sources the worker is not configured for refuse only the jobs that use them."""
 
@@ -434,6 +520,7 @@ def build_worker_sheet_fill_kind(
             else build_worker_session_probe(oa_report, sessions),
             oa_session_keeper=oa_session_keeper,
             document_qa=None if document_qa is None else build_document_qa(document_qa),
+            dataset_store=dataset_store,
         ),
     )
 

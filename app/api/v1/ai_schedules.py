@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 _NO_STORE = {"Cache-Control": "no-store"}
 _HTTP_ERRORS = {
     401: ("authentication_required", "请先登录。"),
-    403: ("csrf_validation_failed", "请求来源验证失败。"),
+    403: ("csrf_validation_failed", "CSRF validation failed."),
     422: ("ai_schedule_request_invalid", "请检查巡检请求参数。"),
 }
 
