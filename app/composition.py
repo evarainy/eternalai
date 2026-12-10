@@ -131,7 +131,6 @@ from app.infra.identity.mcp_identity import McpIdentityMapping
 from app.infra.identity.postgresql import PostgreSQLOAIdentityMapping
 from app.infra.job_queue.in_memory import InMemoryJobQueue
 from app.infra.jobs.ledger import PostgreSQLBackgroundJobLedger
-from app.infra.jobs.sheet_fill import RedisSheetFillDatasetStore
 from app.infra.jobs.user_skill_report import user_skill_report_kind
 from app.infra.llm.json_structured_output import JSONStructuredOutputProvider
 from app.infra.llm.openai_compatible import OpenAICompatibleLLMProvider
@@ -253,7 +252,7 @@ from app.ports.user_profile import UserProfilePort
 from app.ports.workflow_store import McpRecoveryPolicyPort
 from app.runtime.document_qa import DocumentQAService
 from app.runtime.runtime import RuntimeImpl
-from app.sheet_fill import SheetFillAdmission, sheet_fill_kind
+from app.sheet_fill import RedisSheetFillDatasetStore, SheetFillAdmission, sheet_fill_kind
 from app.system_entry.service import SystemEntryService
 from app.user_skills.runner import UserSkillRunner
 from app.user_skills.service import UserSkillService

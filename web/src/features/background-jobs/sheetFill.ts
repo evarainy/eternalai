@@ -80,7 +80,7 @@ function submitOnce(item: PendingSheetFill): Promise<BackgroundJobAcceptResponse
 
 export type SheetFillSubmitOutcome =
   | { readonly kind: 'accepted'; readonly jobId: string }
-  | { readonly kind: 'refused'; readonly code: string }
+  | { readonly kind: 'refused'; readonly code: string; readonly afterUnknown?: boolean }
   | { readonly kind: 'unconfirmed' };
 
 /**
@@ -107,6 +107,12 @@ export async function submitSheetFill(item: PendingSheetFill): Promise<SheetFill
       }
       if (error.code === 'identity_changed' || error.status === 401) {
         return { kind: 'refused', code: error.code };
+      }
+      if (attempt === 1 && error.code === 'sheet_fill_dataset_unavailable') {
+        return { kind: 'refused', code: error.code };
+      }
+      if (attempt === 2 && error.code === 'sheet_fill_dataset_expired') {
+        return { kind: 'refused', code: error.code, afterUnknown: true };
       }
       // 5xx after an unknown first outcome or any server failure: never claimed refused.
       if (error.status >= 500 || attempt === 2) return { kind: 'unconfirmed' };
@@ -228,6 +234,10 @@ export function sheetFillFailureText(code: string | null): string {
       return '本次查询到的业务数据已过期，请重新查询后再填表。';
     case 'sheet_fill_dataset_unavailable':
       return '填表数据暂存服务暂不可用，请稍后重新填表。';
+    case 'sheet_fill_dataset_too_large':
+      return '填表展开数据体积超过上限，请减少目标行数或字段后重新填表。';
+    case 'sheet_fill_append_nonempty':
+      return '目标数据行已有内容，不能按顺序追加填写，请改用按键匹配方式重新填表。';
     case 'oa_session_expired':
       return 'OA 登录已过期。' + REAUTHORIZE;
     case 'oa_unbound':

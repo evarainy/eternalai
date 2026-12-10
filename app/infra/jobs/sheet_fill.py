@@ -13,13 +13,10 @@ never cell values, headers, questions, file names or document text.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import json
 import logging
 import os
 import re
-import secrets
 import struct
 import subprocess
 import sys
@@ -31,11 +28,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
-from redis.asyncio import Redis
-from redis.exceptions import RedisError
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.background_jobs import JobExecution, JobKindSpec, JobOutcome
@@ -62,13 +55,11 @@ from app.ports.file_artifacts import (
 )
 from app.runtime.document_qa import DocumentQAService
 from app.sheet_fill import (
-    DATASET_MAX_ROWS,
     SheetFillDatasetError,
     SheetFillDatasetStore,
     SheetFillPlan,
     SheetFillPlanMapping,
     StoredSheetFillDataset,
-    dataset_json,
     sheet_fill_kind,
 )
 
@@ -78,8 +69,7 @@ _ENVIRONMENT = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH")
 _HEADER = struct.Struct(">I")
 CHILD_TIMEOUT_SECONDS = 120.0
 _MAX_CHILD_OUTPUT_BYTES = 96 * 1024 * 1024
-_DATASET_KEY_PREFIX = "sheet-fill-dataset:v1:"
-_DATASET_NONCE_BYTES = 12
+MAX_EXPANDED_WRITE_BYTES = 16 * 1024 * 1024
 _DATE_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _MIDNIGHT_KEY = re.compile(r"(\d{4}-\d{2}-\d{2}) 00:00:00")
 MAX_CELL_CHARACTERS = 32767
@@ -92,6 +82,7 @@ _CHILD_FAILURES = {
     "source_changed": "sheet_fill_source_changed",
     "fidelity": "sheet_fill_fidelity_unsupported",
     "verify_failed": "sheet_fill_verify_failed",
+    "append_nonempty": "sheet_fill_append_nonempty",
 }
 # Closed mark categories -> result_summary counters.
 _MARK_KEYS = {
@@ -101,82 +92,6 @@ _MARK_KEYS = {
     "doc_failed": "marked_doc_failed",
     "too_long": "marked_too_long",
 }
-
-
-class _DatasetPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    plan_sha256: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
-    source_label: StrictStr = Field(min_length=1, max_length=120)
-    fields: tuple[StrictStr, ...] = Field(min_length=1)
-    rows: tuple[dict[str, StrictStr | None], ...] = Field(min_length=1, max_length=DATASET_MAX_ROWS)
-
-
-class RedisSheetFillDatasetStore:
-    def __init__(self, redis: Redis, mac_key: bytes) -> None:
-        self._redis = redis
-        self._cipher = AESGCM(hmac.digest(mac_key, b"eternalai-sheet-fill-dataset-v1", "sha256"))
-
-    @staticmethod
-    def _key(owner: FileArtifactOwner, session_id: str, dataset_id: str) -> str:
-        parts = [owner.tenant_id, owner.ai_user_id, session_id, dataset_id]
-        return _DATASET_KEY_PREFIX + hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
-
-    async def save(
-        self, owner: FileArtifactOwner, session_id: str, dataset_id: str,
-        dataset: StoredSheetFillDataset, *, ttl: int,
-    ) -> None:
-        key = self._key(owner, session_id, dataset_id)
-        payload = json.dumps({
-            "plan_sha256": dataset.plan_sha256,
-            "source_label": dataset.source_label,
-            "fields": dataset.fields,
-            "rows": dataset.rows,
-        }, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        nonce = secrets.token_bytes(_DATASET_NONCE_BYTES)
-        encrypted = nonce + self._cipher.encrypt(nonce, payload, key.encode("ascii"))
-        try:
-            saved = await self._redis.set(key, encrypted, ex=ttl, nx=True)
-        except RedisError:
-            raise SheetFillDatasetError("sheet_fill_dataset_unavailable") from None
-        if not saved:
-            raise SheetFillDatasetError("sheet_fill_dataset_unavailable")
-
-    async def load(
-        self, owner: FileArtifactOwner, session_id: str, dataset_id: str,
-    ) -> StoredSheetFillDataset | None:
-        key = self._key(owner, session_id, dataset_id)
-        try:
-            encrypted = await self._redis.get(key)
-        except RedisError:
-            raise SheetFillDatasetError("sheet_fill_dataset_unavailable") from None
-        if not isinstance(encrypted, bytes) or len(encrypted) < _DATASET_NONCE_BYTES:
-            return None
-        try:
-            payload = _DatasetPayload.model_validate_json(self._cipher.decrypt(
-                encrypted[:_DATASET_NONCE_BYTES], encrypted[_DATASET_NONCE_BYTES:],
-                key.encode("ascii"),
-            ))
-        except (InvalidTag, ValidationError):
-            return None
-        return StoredSheetFillDataset(
-            plan_sha256=payload.plan_sha256,
-            dataset_sha256=hashlib.sha256(dataset_json(payload.fields, payload.rows)).hexdigest(),
-            source_label=payload.source_label,
-            fields=payload.fields,
-            rows=payload.rows,
-        )
-
-    async def touch(
-        self, owner: FileArtifactOwner, session_id: str, dataset_id: str, *, ttl: int,
-    ) -> bool:
-        try:
-            return bool(await self._redis.expire(self._key(owner, session_id, dataset_id), ttl))
-        except RedisError:
-            raise SheetFillDatasetError("sheet_fill_dataset_unavailable") from None
-
-    async def aclose(self) -> None:
-        await self._redis.aclose()
 
 
 def _log(
@@ -248,6 +163,7 @@ class _Row:
     row: int
     key: str
     blank: tuple[bool, ...]
+    key_too_long: bool = False
 
 
 def _extracted(result: dict[str, Any], plan: SheetFillPlan) -> list[list[_Row]]:
@@ -267,14 +183,16 @@ def _extracted(result: dict[str, Any], plan: SheetFillPlan) -> list[list[_Row]]:
             parsed: list[_Row] = []
             for expected, row in enumerate(rows, start=mapping.first_row):
                 blank = tuple(row["blank"])
+                key_too_long = row.get("key_too_long", False)
                 if (
                     row["row"] != expected
                     or type(row["key"]) is not str
+                    or type(key_too_long) is not bool
                     or len(blank) != len(mapping.fills)
                     or any(type(flag) is not bool for flag in blank)
                 ):
                     raise ValueError
-                parsed.append(_Row(expected, row["key"], blank))
+                parsed.append(_Row(expected, row["key"], blank, key_too_long))
             extracted.append(parsed)
     except (KeyError, TypeError, ValueError):
         raise BackgroundJobError("sheet_fill_child_failed") from None
@@ -421,7 +339,7 @@ class SheetFillHandler:
         for mapping, rows in zip(plan.mappings, extracted, strict=True):
             append = mapping.source == "dataset" and mapping.mode == "append"
             for row in rows:
-                if not append and not row.key.strip():
+                if not append and not row.key_too_long and not row.key.strip():
                     continue
                 skipped_nonempty += row.blank.count(False)
                 targets = [index for index, blank in enumerate(row.blank) if blank]
@@ -443,6 +361,7 @@ class SheetFillHandler:
 
         writes: list[dict[str, Any]] = []
         categories: list[str | None] = []  # None = filled value, else a mark category
+        expanded_bytes = 0
         questions = 0
         for mapping, row, targets in work:
             key = row.key.strip()
@@ -452,18 +371,22 @@ class SheetFillHandler:
                 for index in targets:
                     values[index] = _dataset_cell(data_row.get(mapping.fills[index].field))
             elif mapping.source == "dataset" and mapping.mode == "lookup":
-                by_key, date_only = lookup_indexes[mapping.sheet]
-                midnight = _MIDNIGHT_KEY.fullmatch(key) if date_only else None
-                dataset_matches = by_key.get(midnight[1] if midnight else key, [])
-                for index in targets:
-                    if len(dataset_matches) > 1:
-                        values[index] = (MULTIPLE, "multiple")
-                    elif dataset_matches:
-                        values[index] = _dataset_cell(
-                            dataset_matches[0].get(mapping.fills[index].field)
-                        )
-                    else:
-                        values[index] = (NOT_FOUND, "not_found")
+                if row.key_too_long:
+                    for index in targets:
+                        values[index] = (TOO_LONG, "too_long")
+                else:
+                    by_key, date_only = lookup_indexes[mapping.sheet]
+                    midnight = _MIDNIGHT_KEY.fullmatch(key) if date_only else None
+                    dataset_matches = by_key.get(midnight[1] if midnight else key, [])
+                    for index in targets:
+                        if len(dataset_matches) > 1:
+                            values[index] = (MULTIPLE, "multiple")
+                        elif dataset_matches:
+                            values[index] = _dataset_cell(
+                                dataset_matches[0].get(mapping.fills[index].field)
+                            )
+                        else:
+                            values[index] = (NOT_FOUND, "not_found")
             elif mapping.source == "oa_pending":
                 assert oa_index is not None
                 matches = oa_index.get(key, [])
@@ -493,6 +416,9 @@ class SheetFillHandler:
                     values[index] = (text, category)
             for index in targets:
                 text, category = values[index]
+                expanded_bytes += len(text.encode("utf-8"))
+                if expanded_bytes > MAX_EXPANDED_WRITE_BYTES:
+                    raise BackgroundJobError("sheet_fill_dataset_too_large")
                 writes.append({
                     "sheet": mapping.sheet, "row": row.row,
                     "column": mapping.fills[index].column, "text": text,
@@ -599,7 +525,6 @@ def build_worker_sheet_fill_kind(
 
 __all__ = (
     "CHILD_TIMEOUT_SECONDS",
-    "RedisSheetFillDatasetStore",
     "SheetFillHandler",
     "build_worker_sheet_fill_kind",
     "result_filename",

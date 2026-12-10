@@ -155,14 +155,20 @@ def extract(command: dict[str, Any], content: bytes) -> dict[str, Any]:
     result: list[dict[str, Any]] = []
     for mapping in _mappings(command, workbook):
         sheet = mapping["sheet"]
+        if mapping["key"] is None:
+            for (row_index, _column), cell in sheet._cells.items():
+                if mapping["first"] <= row_index <= mapping["last"] and not _blank(cell):
+                    raise Refused("append_nonempty")
         rows: list[dict[str, Any]] = []
         for row in range(mapping["first"], mapping["last"] + 1):
             key_cell = _peek(sheet, row, mapping["key"]) if mapping["key"] is not None else None
             key = "" if key_cell is None or _is_merged(key_cell) else _text(key_cell.value)
+            key_too_long = len(key) > MAX_KEY_CHARACTERS and bool(key.strip())
             rows.append(
                 {
                     "row": row,
                     "key": key[:MAX_KEY_CHARACTERS],
+                    "key_too_long": key_too_long,
                     "blank": [_blank(_peek(sheet, row, column)) for column in mapping["columns"]],
                 }
             )

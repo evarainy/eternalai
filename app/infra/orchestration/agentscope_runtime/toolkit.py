@@ -734,7 +734,9 @@ class ProposeSheetFill(_ControlTool):
         "逐个处理行数大于 1 的工作表，缺少可用来源、没有可填列"
         "或用户明确说不填的列入 skipped_sheets。"
         "每个工作表最多一个映射，fills 的列必须是表头非空的空白待填列。"
-        "first_row 默认第 2 行，last_row 默认工作表末行，append 则按数据集行数填入。"
+        "first_row 默认第 2 行，last_row 默认工作表末行，"
+        "append 仅适用于目标数据行全为空白的模板并按数据集行数填入，"
+        "若第 2 行起已有姓名/科室/单号等索引键，必须用 lookup 并提供 key_column 和 key_field。"
         "系统校验通过后会给用户一张确认卡，用户确认后才在后台填写，只填空白格；"
         "不需要先查询 OA 待办或文档，取数由系统在确认后完成；"
         "不要和其他工具同时调用；校验未通过会返回原因，可修正后重试。"
@@ -748,13 +750,13 @@ class ProposeSheetFill(_ControlTool):
         admission: SheetFillAdmission,
         attachment_ids: frozenset[UUID],
         *,
-        capability_names: Mapping[str, str] | None = None,
+        capability_names: Mapping[str, str],
     ) -> None:
         super().__init__(ledger)
         self._scope = scope
         self._admission = admission
         self._attachment_ids = attachment_ids
-        self._capability_names = capability_names or {}
+        self._capability_names = capability_names
         self._attempts = 0
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:

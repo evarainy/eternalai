@@ -4,8 +4,6 @@
  */
 
 export type SheetFillLegacySource = 'oa_pending' | 'document';
-export type SheetFillSource = SheetFillLegacySource | 'dataset';
-export type SheetFillDatasetMode = 'append' | 'lookup';
 export type SheetFillField =
   | 'status' | 'received_at' | 'created_at' | 'workflow_type_id' | 'todo_id' | 'quote';
 
@@ -100,7 +98,9 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
 }
 
 function text(value: unknown, max: number): value is string {
-  return typeof value === 'string' && value.length >= 1 && value.length <= max;
+  if (typeof value !== 'string') return false;
+  const count = Array.from(value).length;
+  return count >= 1 && count <= max;
 }
 
 function row(value: unknown): value is number {
