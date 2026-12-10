@@ -78,6 +78,7 @@ def test_type_alias_literals_match_phase0_response_envelope_contract() -> None:
         "business_platform",
         "zhyw",
         "menjin",
+        "zhzx",
     )
     assert TargetSystem is CapabilityTargetSystem
     assert _literal_values(ResponseEnvelopeStatus) == (
@@ -122,6 +123,7 @@ def test_ui_component_fields_types_defaults_and_extra_forbid_are_exact() -> None
         "business_platform",
         "zhyw",
         "menjin",
+        "zhzx",
     )
     assert _optional_type_args(hints["reason_code"]) == (str, NoneType)
     assert _dict_args(hints["payload"]) == (str, Any)
