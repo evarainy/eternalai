@@ -1530,7 +1530,9 @@ def build_production_components(
         directory_max_age_s=settings.organization_directory_max_age_s,
     )
     work_attachment_service = WorkObjectAttachmentService(
-        PostgreSQLWorkObjectAttachmentStore(session_factory), work_dispatch_service,
+        PostgreSQLWorkObjectAttachmentStore(session_factory),
+        work_dispatch_service,
+        file_artifacts=file_artifacts,
     )
     work_series_service = WorkObjectSeriesService(
         PostgreSQLWorkObjectSeriesStore(session_factory), work_dispatch_service,

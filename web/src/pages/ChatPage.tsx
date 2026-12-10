@@ -117,6 +117,8 @@ import {
   VIEW_ONLY_NOTICE,
 } from '../stores/aiDockStore';
 import { useAuthStore } from '../stores/authStore';
+import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../stores/messageDispatchHandoff';
+import { useDraftSession } from '../stores/sessionDraftStore';
 import {
   currentIdentityPending, requestIdentityRecheck, useIdentityPending, useIdentityQuery,
 } from '../app/identity';
@@ -621,6 +623,7 @@ function HistoryDetails({ entry }: { entry: ProjectedResponse }) {
 export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const location = useLocation();
   const navigate = useNavigate();
+  const draftSession = useDraftSession();
   const memoEntryState: unknown = isRecord(location.state) ? location.state.deskMemoEntry : undefined;
   const memoEntry = useMemo(() => isRecord(memoEntryState)
     ? parseDeskMemoEntry(memoEntryState.operation, memoEntryState.memoId)
@@ -1695,8 +1698,23 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           && entry.multiSource?.completion !== 'none'
                           && entry.reportJobId === undefined && entry.sheetFillPlan === undefined
                           && entry.userSkill === undefined && entry.text.trim() ? (
-                          <DeliveryComposerButton key={`${authGeneration}/${currentSessionId}/${index}`}
-                            text={entry.text} attachments={deliveryAttachments} />
+                          <Space size={8} wrap>
+                            <DeliveryComposerButton key={`${authGeneration}/${currentSessionId}/${index}`}
+                              text={entry.text} attachments={deliveryAttachments} />
+                            {entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry) ? (
+                              <Button
+                                disabled={draftSession === null}
+                                onClick={() => {
+                                  const messageDraftId = randomUuid();
+                                  if (!pendingDispatchMessage.save(draftSession, { id: messageDraftId, text: entry.text })) return;
+                                  console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'chat_reply' });
+                                  navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
+                                }}
+                              >
+                                转为交办
+                              </Button>
+                            ) : null}
+                          </Space>
                         ) : null}
                         {entry.role === 'assistant' ? entry.readOnly ? (
                           <HistoryDetails entry={entry} />
