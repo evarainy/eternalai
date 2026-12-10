@@ -59,10 +59,10 @@ function resolveDailyStatusMeta(
   return DAILY_STATUS_META[item.status] ?? DAILY_STATUS_META.undetermined;
 }
 
-const TIER_META: Record<ErpTargetTier, { label: string; className: string | undefined }> = {
-  stretch: { label: '超争', className: erpStyles.badgeStretch },
-  strive: { label: '争取', className: erpStyles.badgeStrive },
-  ensure: { label: '确保', className: erpStyles.badgeEnsure },
+const TIER_META: Record<ErpTargetTier, { label: string; className: string | undefined; barColor: string }> = {
+  stretch: { label: '超争', className: erpStyles.badgeStretch, barColor: '#0e856c' },
+  strive: { label: '争取', className: erpStyles.badgeStrive, barColor: 'var(--ok)' },
+  ensure: { label: '确保', className: erpStyles.badgeEnsure, barColor: 'var(--primary)' },
 };
 
 function shortDate(iso: string | null | undefined): string {
@@ -368,6 +368,12 @@ function renderTierBadge(line: ErpLineProgressItem): ReactNode {
   return <span className={`${erpStyles.badge} ${erpStyles.badgeBelow}`}>未达标</span>;
 }
 
+function lineBarColor(line: ErpLineProgressItem): string {
+  if (line.achieved_tier !== null) return TIER_META[line.achieved_tier].barColor;
+  if (line.est_month_per_capita === null || line.target_source === 'none') return 'var(--line-3)';
+  return 'var(--seal)';
+}
+
 function ErpLineList({
   lines,
   defaultExpandFirst = false,
@@ -406,6 +412,9 @@ function ErpLineList({
         const isOpen = expanded.has(line.line_name);
         const primaryTarget = line.target_strive ?? line.target_ensure;
         const primaryTargetLabel = line.target_strive !== null ? '争取' : '确保';
+        const barPct = line.est_month_per_capita !== null && primaryTarget !== null && primaryTarget > 0
+          ? Math.max(4, Math.min(100, (line.est_month_per_capita / primaryTarget) * 100))
+          : 0;
         return (
           <div className={erpStyles.lineItem} key={line.line_name}>
             <button
@@ -430,7 +439,18 @@ function ErpLineList({
                     </span>
                   ) : null}
                   {renderTierBadge(line)}
+                  <Icon
+                    className={isOpen ? `${erpStyles.lineChevron} ${erpStyles.lineChevronOpen}` : erpStyles.lineChevron}
+                    name="right"
+                    size={13}
+                  />
                 </span>
+              </div>
+              <div aria-hidden="true" className={erpStyles.lineBarTrack}>
+                <i
+                  className={erpStyles.lineBarFill}
+                  style={{ width: `${barPct.toFixed(1)}%`, background: lineBarColor(line) }}
+                />
               </div>
               <div className={`${erpStyles.lineStats} wb-num`}>
                 <span title={fmtAmountCompact(line.mtd_output).full}>
@@ -680,7 +700,7 @@ function LeaderMiniChip({
 }) {
   return (
     <div
-      className={erpStyles.leaderChip}
+      className={erpStyles.leaderMini}
       title={leader?.source_date ? `${leader.role || fallbackRole} · ${leader.name}（${leader.source_date}）` : undefined}
     >
       <ErpAvatar file={leader?.avatar_file} name={leader?.name} size="md" />
@@ -787,84 +807,66 @@ export function ErpProductionCard({
                   <div className={erpStyles.noticeBar}>{tp.daily_notice}</div>
                 ) : null}
 
-                <div className={erpStyles.kpi3}>
+                <div className={erpStyles.hero2}>
                   <div
-                    className={`${erpStyles.kpiBox} ${erpStyles.kpiBoxAccent}`}
+                    className={`${erpStyles.hbox} ${erpStyles.hboxFocus}`}
                     title={`本月预估人均 ${fmtPerCapita(tp.est_month_per_capita)} 元 · 上月人均 ${fmtPerCapita(tp.prev_month_per_capita)} 元`}
                   >
-                    <div className={erpStyles.kpiLabel}>
-                      <span>本月预估人均</span>
-                    </div>
-                    <div className={erpStyles.kpiVal}>
-                      <b className="wb-num">{fmtPerCapita(tp.est_month_per_capita)}</b>
-                      {tp.est_month_per_capita !== null ? <small>元</small> : null}
-                    </div>
-                    <div className={`${erpStyles.kpiSub} wb-num`}>
-                      <span className={erpStyles.kpiSubText}>较上月</span>
+                    <div className={erpStyles.hlbl}>
+                      <span className={erpStyles.hlblText}>本月预估人均</span>
                       <span
-                        className={
+                        className={`${erpStyles.deltaPill} ${
                           mom.tone === 'up'
-                            ? erpStyles.deltaUp
+                            ? erpStyles.deltaPillUp
                             : mom.tone === 'down'
-                              ? erpStyles.deltaDown
-                              : erpStyles.deltaFlat
-                        }
+                              ? erpStyles.deltaPillDown
+                              : erpStyles.deltaPillFlat
+                        }`}
                       >
                         {mom.text}
                       </span>
                     </div>
+                    <div className={erpStyles.hval}>
+                      <b className="wb-num">{fmtPerCapita(tp.est_month_per_capita)}</b>
+                      {tp.est_month_per_capita !== null ? <span>元</span> : null}
+                    </div>
+                    <small className="wb-num">
+                      上月人均 {fmtPerCapita(tp.prev_month_per_capita)} 元
+                    </small>
                   </div>
 
                   <div
-                    className={erpStyles.kpiBox}
+                    className={erpStyles.hbox}
                     title={`本周日人均 ${fmtPerCapita(tp.week_daily_per_capita)} 元 · 上周日人均 ${fmtPerCapita(tp.prev_week_daily_per_capita)} 元`}
                   >
-                    <div className={erpStyles.kpiLabel}>
-                      <span>本周日人均</span>
-                    </div>
-                    <div className={erpStyles.kpiVal}>
-                      <b className="wb-num">{fmtPerCapita(tp.week_daily_per_capita)}</b>
-                      {tp.week_daily_per_capita !== null ? <small>元</small> : null}
-                    </div>
-                    <div className={`${erpStyles.kpiSub} wb-num`}>
-                      <span className={erpStyles.kpiSubText}>较上周</span>
+                    <div className={erpStyles.hlbl}>
+                      <span className={erpStyles.hlblText}>本周日人均</span>
                       <span
-                        className={
+                        className={`${erpStyles.deltaPill} ${
                           wow.tone === 'up'
-                            ? erpStyles.deltaUp
+                            ? erpStyles.deltaPillUp
                             : wow.tone === 'down'
-                              ? erpStyles.deltaDown
-                              : erpStyles.deltaFlat
-                        }
+                              ? erpStyles.deltaPillDown
+                              : erpStyles.deltaPillFlat
+                        }`}
                       >
                         {wow.text}
                       </span>
                     </div>
-                  </div>
-
-                  <div
-                    className={erpStyles.kpiBox}
-                    title={`最近出工日 ${tp.latest_work_date ?? period?.latest_work_date ?? '—'} 产值 ${latestOut.full} · 日人均 ${fmtPerCapita(tp.latest_day_per_capita)} 元`}
-                  >
-                    <div className={erpStyles.kpiLabel}>
-                      <span>出工日 {shortDate(tp.latest_work_date ?? period?.latest_work_date)}</span>
+                    <div className={erpStyles.hval}>
+                      <b className="wb-num">{fmtPerCapita(tp.week_daily_per_capita)}</b>
+                      {tp.week_daily_per_capita !== null ? <span>元</span> : null}
                     </div>
-                    <div className={erpStyles.kpiVal}>
-                      <b className="wb-num">{latestOut.text}</b>
-                      {latestOut.unit ? <small>{latestOut.unit}</small> : null}
-                    </div>
-                    <div className={`${erpStyles.kpiSub} wb-num`}>
-                      <span className={erpStyles.kpiSubText}>
-                        人均 {fmtPerCapita(tp.latest_day_per_capita)} 元
-                      </span>
-                    </div>
+                    <small className="wb-num">
+                      上周日人均 {fmtPerCapita(tp.prev_week_daily_per_capita)} 元
+                    </small>
                   </div>
                 </div>
 
                 <div className={erpStyles.ringsGrid}>
                   <div
                     className={erpStyles.ringCard}
-                    title={`月完成 ${fmtAmountCompact(tp.month_to_latest_output).full} / 争取目标 ${fmtAmountCompact(tp.month_strive_task_total).full}`}
+                    title={`截至最近出工月产值（全有效） ${fmtAmountCompact(tp.month_to_latest_output).full} / 争取目标 ${fmtAmountCompact(tp.month_strive_task_total).full}`}
                   >
                     <ErpProgressRing
                       label="月进度"
@@ -909,9 +911,23 @@ export function ErpProductionCard({
                   </div>
                 </div>
 
-                <div className={erpStyles.leaderRow}>
-                  <LeaderMiniChip fallbackRole="值班领导" leader={result.duty_leader} />
-                  <LeaderMiniChip fallbackRole="分管劳务" leader={result.labor_deputy} />
+                <div className={erpStyles.summaryStrip}>
+                  <div
+                    className={erpStyles.latestMeta}
+                    title={`最近出工日 ${tp.latest_work_date ?? period?.latest_work_date ?? '—'} 产值 ${latestOut.full} · 日人均 ${fmtPerCapita(tp.latest_day_per_capita)} 元`}
+                  >
+                    <span className={`${erpStyles.latestLabel} wb-num`}>
+                      最近出工日 {shortDate(tp.latest_work_date ?? period?.latest_work_date)}
+                    </span>
+                    <div className={`${erpStyles.latestNums} wb-num`}>
+                      <b>{latestOut.text}{latestOut.unit}</b>
+                      <span>人均 {fmtPerCapita(tp.latest_day_per_capita)} 元</span>
+                    </div>
+                  </div>
+                  <div className={erpStyles.leaderPair}>
+                    <LeaderMiniChip fallbackRole="值班领导" leader={result.duty_leader} />
+                    <LeaderMiniChip fallbackRole="分管劳务" leader={result.labor_deputy} />
+                  </div>
                 </div>
               </>
             );

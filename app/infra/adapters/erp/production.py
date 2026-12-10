@@ -320,7 +320,8 @@ class ProductionQueries:
             return None
         placeholders = ", ".join("%s" for _ in worked_days)
         row = self.sql.one(
-            f"SELECT SUM(shangbang) AS weight, COUNT(DISTINCT DATE(yxtime)) AS matched "
+            f"SELECT SUM(COALESCE(shangbang, 1.0)) AS weight, "
+            f"COUNT(DISTINCT DATE(yxtime)) AS matched "
             f"FROM yxrqshuju "
             f"WHERE yxdeleted = 0 AND tyyxyf = %s AND DATE(yxtime) IN ({placeholders})",
             month.key, *worked_days,
