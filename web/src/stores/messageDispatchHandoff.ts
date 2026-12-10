@@ -100,8 +100,7 @@ function menjinSummaryText(branches: readonly SourceBranchView[]): string {
 /** 提取允许带入本次会话交办草稿的可见业务摘要；严守只读历史与其他临时来源限制。 */
 export function chatReplyDispatchText(entry: ProjectedResponse): string | null {
   if (
-    entry.role !== 'assistant'
-    || entry.presentationKind !== 'completed'
+    entry.presentationKind !== 'completed'
     || entry.readOnly !== undefined
     || entry.reportJobId !== undefined
     || entry.sheetFillPlan !== undefined

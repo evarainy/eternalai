@@ -311,10 +311,8 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const current = () => alive.current && isCurrentDraftSession(token);
   const invalidateSelection = () => setSelected((items) => items.map((item) => ({ ...item, confirmed: false })));
   const clearPrivate = () => {
-    submissionRevision.current += 1; sending.current = false;
     artifactImportOp.current += 1; setArtifactImport(null);
-    setSelected([]); setAttachments([]); setDraftRevision((value) => value + 1);
-    setPage(null); setLeadKey(''); frozen.current = null;
+    setSelected([]); setAttachments([]); setPage(null); setLeadKey(''); frozen.current = null;
     onAccessLost?.();
   };
   const load = async (nextScope: OptionScope, cursor?: string, search = query) => {
@@ -549,12 +547,9 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
                   <button
                     className="wb-btn wb-btn-quiet wb-btn-sm"
                     disabled={locked || attachments.length >= 10}
-                    onClick={() => {
-                      setDraftRevision((value) => value + 1);
-                      setArtifactImport((prev) => prev?.status === 'failed'
-                        ? { status: 'importing', artifactId: prev.artifactId, key: prev.key }
-                        : prev);
-                    }}
+                    onClick={() => setArtifactImport((prev) => prev?.status === 'failed'
+                      ? { status: 'importing', artifactId: prev.artifactId, key: prev.key }
+                      : prev)}
                     type="button"
                   >
                     重试导入附件
@@ -563,7 +558,19 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
               ) : null}
             </p>
           ) : null}
-          <AttachmentsPanel key={draftRevision} onAccessLost={clearPrivate} onChange={setAttachments} purpose="task_material" readOnly={locked || importingArtifact} value={attachments} visibility="shared" />
+          <AttachmentsPanel
+            key={draftRevision}
+            onAccessLost={clearPrivate}
+            onChange={(next) => setAttachments((currentItems) => {
+              if (next.length === 0 || next.length < currentItems.length) return next;
+              const added = next.filter((item) => !currentItems.some((c) => c.attachment_id === item.attachment_id));
+              return [...currentItems, ...added].slice(0, 10);
+            })}
+            purpose="task_material"
+            readOnly={locked || importingArtifact}
+            value={attachments}
+            visibility="shared"
+          />
         </div>
       </div>
 
