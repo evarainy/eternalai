@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, get_args
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -63,13 +64,27 @@ class _WorkerSkillRunner:
         from app.user_skills.service import UserSkillFailure
 
         owner = UserSkillOwner(tenant_id=run.tenant_id, ai_user_id=run.owner_ai_user_id)
+        refusal = await self._service.export_refusal(
+            owner, str(target.skill_id), target.skill_version,
+        )
+        if refusal is not None:
+            return CheckResult("failed", "本人功能已变更或不可用。", refusal)
         if self._keeper is not None:
-            prepared = await prepare_active_oa_read(
-                self._keeper, tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id,
-                trigger="local_expiry",
+            observed = await self._keeper.observe(
+                tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id,
             )
-            if prepared in ("rejected", "captcha_required", "browser_bound", "suspended"):
-                return _credential_invalid()
+            if (
+                observed is not None
+                and observed.binding_state == "active"
+                and observed.session_expires_at is not None
+                and observed.session_expires_at <= datetime.now(UTC)
+            ):
+                prepared = await prepare_active_oa_read(
+                    self._keeper, tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id,
+                    trigger="local_expiry",
+                )
+                if prepared in ("rejected", "captcha_required", "browser_bound", "suspended"):
+                    return _credential_invalid()
         session_id = f"ai-schedule:{run.run_id}"
         ctx = RunContext(
             tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id,
@@ -102,16 +117,17 @@ class _WorkerSkillRunner:
 def build_worker_ai_schedules(
     settings: WorkerSettings, sessions: async_sessionmaker[AsyncSession], *,
     session_keeper: OASessionKeeper | None, sender: CommunicationDeliveryPort | None,
+    user_skill_service: UserSkillService | None = None,
 ) -> tuple[AIScheduleExecutor, DeskZhzxReader | None]:
     im = settings.im_delivery if sender is not None else None
     store = PostgreSQLAIScheduleStore(sessions, im)
     skills = None
-    if settings.oa_report is not None:
+    if user_skill_service is not None:
+        skills = _WorkerSkillRunner(user_skill_service, session_keeper)
+    elif settings.oa_report is not None:
         from app.infra.jobs.user_skill_report import build_worker_user_skill_service
 
-        service = build_worker_user_skill_service(
-            settings.oa_report, sessions, session_keeper=session_keeper,
-        )
+        service = build_worker_user_skill_service(settings.oa_report, sessions)
         skills = _WorkerSkillRunner(service, session_keeper)
     reader = None
     if settings.credential_encryption_key is not None:

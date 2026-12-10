@@ -105,6 +105,19 @@ function SkillInputFields({
                 placeholder={`请选择${label}`}
                 value={current === undefined || current === '' ? undefined : current}
               />
+            ) : prop.type === 'boolean' ? (
+              <Select
+                allowClear={!isReq}
+                disabled={disabled}
+                id={`ai-sched-skill-${key}`}
+                onChange={(val: boolean | undefined) => onChange(key, val)}
+                options={[
+                  { label: '是', value: true },
+                  { label: '否', value: false },
+                ]}
+                placeholder={`请选择${label}`}
+                value={typeof current === 'boolean' ? current : undefined}
+              />
             ) : prop.type === 'integer' || prop.type === 'number' ? (
               <InputNumber
                 disabled={disabled}
@@ -132,24 +145,36 @@ function SkillInputFields({
 }
 
 export interface ScheduleFormModalProps {
-  open: boolean;
   editing: AIScheduleView | null;
-  options: AIScheduleOptionsResponse;
+  options: AIScheduleOptionsResponse | undefined;
+  optionsLoading: boolean;
+  optionsError: boolean;
+  onRetryOptions: () => void;
   saving: boolean;
   onCancel: () => void;
   onSubmit: (body: AIScheduleWriteRequest) => Promise<void>;
 }
 
 export function ScheduleFormModal({
-  open,
   editing,
   options,
+  optionsLoading,
+  optionsError,
+  onRetryOptions,
   saving,
   onCancel,
   onSubmit,
 }: ScheduleFormModalProps) {
   const slot = useMemo(defaultBeijingSlot, []);
   const initialClock = parseClock(editing?.run_time, slot);
+  const originalSkillId =
+    editing?.target_type === 'user_skill' && typeof editing.target_config.skill_id === 'string'
+      ? editing.target_config.skill_id
+      : undefined;
+  const originalSkillVersion =
+    editing?.target_type === 'user_skill' && typeof editing.target_config.skill_version === 'number'
+      ? editing.target_config.skill_version
+      : undefined;
 
   const [name, setName] = useState(editing?.name ?? '');
   const [enabled, setEnabled] = useState(editing?.enabled ?? true);
@@ -176,9 +201,7 @@ export function ScheduleFormModal({
       : '',
   );
   const [skillId, setSkillId] = useState<string | undefined>(
-    editing?.target_type === 'user_skill' && typeof editing.target_config.skill_id === 'string'
-      ? editing.target_config.skill_id
-      : options.user_skills[0]?.skill_id,
+    originalSkillId ?? (editing === null ? options?.user_skills[0]?.skill_id : undefined),
   );
   const [skillInputs, setSkillInputs] = useState<Record<string, unknown>>(() =>
     initialSkillInputs(editing),
@@ -189,13 +212,41 @@ export function ScheduleFormModal({
   const [notifyInApp, setNotifyInApp] = useState(editing?.notify_in_app ?? true);
   const [notifyIm, setNotifyIm] = useState(editing?.notify_im ?? false);
   const [imRecipientId, setImRecipientId] = useState<string | undefined>(
-    editing?.im_recipient_ai_user_id ?? options.im_recipients[0]?.ai_user_id,
+    editing?.im_recipient_ai_user_id ?? options?.im_recipients[0]?.ai_user_id,
   );
   const [actionConfirmed, setActionConfirmed] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
-  const selectedSkill = options.user_skills.find((item) => item.skill_id === skillId) ?? null;
-  const imSelectable = options.im_available && options.im_recipients.length > 0;
+  const userSkills = options?.user_skills ?? [];
+  const imRecipients = options?.im_recipients ?? [];
+  const zhzxAvailable = options?.zhzx_available ?? false;
+  const imAvailable = options?.im_available ?? false;
+  const imSelectable = imAvailable && imRecipients.length > 0;
+
+  const selectedSkill = userSkills.find((item) => item.skill_id === skillId) ?? null;
+  const originalSkillMissing =
+    !optionsLoading &&
+    !optionsError &&
+    targetType === 'user_skill' &&
+    originalSkillId !== undefined &&
+    skillId === originalSkillId &&
+    selectedSkill === null;
+  const skillVersionChanged =
+    selectedSkill !== null &&
+    originalSkillId !== undefined &&
+    selectedSkill.skill_id === originalSkillId &&
+    originalSkillVersion !== undefined &&
+    originalSkillVersion !== selectedSkill.current_version;
+
+  const selectedRecipientValid =
+    imRecipientId !== undefined &&
+    imRecipients.some((person) => person.ai_user_id === imRecipientId);
+  const staleImRecipient =
+    !optionsLoading && !optionsError && notifyIm && (!imSelectable || !selectedRecipientValid);
+
+  const handleClose = () => {
+    if (!saving) onCancel();
+  };
 
   const validateAndSubmit = async () => {
     setErrorText(null);
@@ -220,23 +271,37 @@ export function ScheduleFormModal({
       targetConfig = { unit: unit.trim() };
     } else {
       if (selectedSkill === null) {
-        setErrorText('请选择一个本人可用的查询功能。');
+        setErrorText('请选择一个当前可用的个人查询功能。');
         return;
       }
+      const properties = selectedSkill.form.schema.properties ?? {};
       const requiredKeys = selectedSkill.form.schema.required ?? [];
-      for (const reqKey of requiredKeys) {
-        const val = skillInputs[reqKey];
-        if (val === undefined || val === null || val === '') {
-          const label = selectedSkill.form.labels[reqKey] ?? reqKey;
-          setErrorText(`请填写「${label}」。`);
+      const cleanedInput: Record<string, unknown> = {};
+      for (const [propKey, prop] of Object.entries(properties)) {
+        const val = skillInputs[propKey];
+        const missing =
+          val === undefined ||
+          val === null ||
+          (typeof val === 'string' && val.trim() === '');
+        if (missing) {
+          if (requiredKeys.includes(propKey)) {
+            const label = selectedSkill.form.labels[propKey] ?? propKey;
+            setErrorText(`请填写「${label}」。`);
+            return;
+          }
+          continue;
+        }
+        if (prop.type === 'boolean' && typeof val !== 'boolean') {
+          const label = selectedSkill.form.labels[propKey] ?? propKey;
+          setErrorText(`「${label}」请选择是或否。`);
           return;
         }
-      }
-      const cleanedInput: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(skillInputs)) {
-        if (v !== undefined && v !== null && v !== '') {
-          cleanedInput[k] = typeof v === 'string' ? v.trim() : v;
+        if ((prop.type === 'integer' || prop.type === 'number') && typeof val !== 'number') {
+          const label = selectedSkill.form.labels[propKey] ?? propKey;
+          setErrorText(`「${label}」请填写数字。`);
+          return;
         }
+        cleanedInput[propKey] = typeof val === 'string' ? val.trim() : val;
       }
       targetConfig = {
         skill_id: selectedSkill.skill_id,
@@ -249,12 +314,8 @@ export function ScheduleFormModal({
       setErrorText('请至少勾选一种提醒渠道（站内提醒或授权 IM 单聊）。');
       return;
     }
-    if (notifyIm && !imRecipientId) {
-      setErrorText('勾选 IM 单聊提醒时，请选择已授权的接收人。');
-      return;
-    }
-    if (!actionConfirmed) {
-      setErrorText('保存前请先勾选底部的本人授权确认框。');
+    if (notifyIm && (!imSelectable || !selectedRecipientValid)) {
+      setErrorText('请先选择当前可用的授权 IM 接收人，或取消勾选 IM 单聊提醒。');
       return;
     }
 
@@ -285,14 +346,13 @@ export function ScheduleFormModal({
 
   return (
     <Modal
-      confirmLoading={saving}
-      destroyOnHidden
+      closable={!saving}
       footer={[
-        <Button disabled={saving} key="cancel" onClick={onCancel}>
+        <Button disabled={saving} key="cancel" onClick={handleClose}>
           取消
         </Button>,
         <Button
-          disabled={!actionConfirmed}
+          disabled={!actionConfirmed || optionsLoading || optionsError}
           key="submit"
           loading={saving}
           onClick={() => void validateAndSubmit()}
@@ -301,12 +361,28 @@ export function ScheduleFormModal({
           {editing ? '保存修改' : '确认创建'}
         </Button>,
       ]}
-      onCancel={onCancel}
-      open={open}
+      maskClosable={!saving}
+      onCancel={handleClose}
+      open
       title={editing ? '编辑定时巡检规则' : '新建定时巡检规则'}
       width={620}
     >
       <div className={styles.formGrid}>
+        {optionsLoading ? (
+          <Alert showIcon title="正在读取可用核查目标与提醒接收人…" type="info" />
+        ) : null}
+        {optionsError ? (
+          <Alert
+            action={
+              <Button onClick={onRetryOptions} size="small">
+                重试
+              </Button>
+            }
+            showIcon
+            title="可用配置项暂时无法读取，请重试后再保存。"
+            type="error"
+          />
+        ) : null}
         {errorText !== null ? <Alert showIcon title={errorText} type="error" /> : null}
 
         <div className={styles.field}>
@@ -382,9 +458,9 @@ export function ScheduleFormModal({
           >
             <div className={styles.formGrid}>
               <Radio value="work_dispatch_progress">本人交办与填报进度核查</Radio>
-              <Radio disabled={!options.zhzx_available} value="zhzx_duty_status">
+              <Radio disabled={!zhzxAvailable} value="zhzx_duty_status">
                 指挥中心值班表与填报核查
-                {!options.zhzx_available ? '（暂未配置）' : ''}
+                {!optionsLoading && !zhzxAvailable ? '（暂未配置）' : ''}
               </Radio>
               <Radio value="user_skill">「我的功能」只读查询核查</Radio>
             </div>
@@ -433,7 +509,21 @@ export function ScheduleFormModal({
               <label className={styles.fieldLabel} htmlFor="ai-sched-skill">
                 选择「我的功能」
               </label>
-              {options.user_skills.length === 0 ? (
+              {originalSkillMissing ? (
+                <Alert
+                  showIcon
+                  title="原关联的个人功能已暂停、删除或不再支持定时核查，请重新选择可用功能或更换核查目标。"
+                  type="warning"
+                />
+              ) : null}
+              {skillVersionChanged && selectedSkill !== null ? (
+                <Alert
+                  showIcon
+                  title={`该功能已更新至版本 v${selectedSkill.current_version}，请重新核对下方填写项后再保存。`}
+                  type="info"
+                />
+              ) : null}
+              {userSkills.length === 0 ? (
                 <span className={styles.fieldHint}>
                   暂无可用于后台定时核查的个人功能（需先在 AI 助手中保存为「我的功能」且当前状态为可用）。
                 </span>
@@ -446,12 +536,12 @@ export function ScheduleFormModal({
                       setSkillId(val);
                       setSkillInputs({});
                     }}
-                    options={options.user_skills.map((item) => ({
+                    options={userSkills.map((item) => ({
                       label: `${item.name}（v${item.current_version}）`,
                       value: item.skill_id,
                     }))}
                     placeholder="请选择本人可用的查询功能"
-                    value={skillId}
+                    value={selectedSkill?.skill_id}
                   />
                   {selectedSkill ? (
                     <>
@@ -496,22 +586,34 @@ export function ScheduleFormModal({
 
             <Checkbox
               checked={notifyIm}
-              disabled={saving || !imSelectable}
+              disabled={saving || (!notifyIm && !imSelectable)}
               onChange={(event) => {
                 const next = event.target.checked;
                 setNotifyIm(next);
-                if (next && !imRecipientId) {
-                  setImRecipientId(options.im_recipients[0]?.ai_user_id);
+                if (next && !selectedRecipientValid) {
+                  setImRecipientId(imRecipients[0]?.ai_user_id);
                 }
               }}
             >
               授权 IM 单聊提醒（仅限 1 对 1 私聊，严禁群发）
-              {!options.im_available
+              {!optionsLoading && !imAvailable
                 ? ' — 当前环境未启用 IM 投递'
-                : options.im_recipients.length === 0
+                : !optionsLoading && imRecipients.length === 0
                   ? ' — 暂无可用授权接收人（需先完成 IM 账号绑定）'
                   : ''}
             </Checkbox>
+
+            {staleImRecipient ? (
+              <Alert
+                showIcon
+                title={
+                  imSelectable
+                    ? '原 IM 接收人当前不可用或绑定已变更，请重新选择可用接收人或取消勾选 IM 提醒。'
+                    : '当前环境暂不可用 IM 提醒，请取消勾选 IM 单聊提醒后再保存。'
+                }
+                type="warning"
+              />
+            ) : null}
 
             {notifyIm && imSelectable ? (
               <div className={styles.field}>
@@ -522,12 +624,12 @@ export function ScheduleFormModal({
                   disabled={saving}
                   id="ai-sched-im-recipient"
                   onChange={setImRecipientId}
-                  options={options.im_recipients.map((person) => ({
+                  options={imRecipients.map((person) => ({
                     label: person.is_self ? `${person.display_name}（本人）` : person.display_name,
                     value: person.ai_user_id,
                   }))}
                   placeholder="请选择接收人"
-                  value={imRecipientId}
+                  value={selectedRecipientValid ? imRecipientId : undefined}
                 />
                 <span className={styles.fieldHint}>
                   IM 仅发送固定脱敏提示文（类型、数据日期与状态），不外发规则名、人员姓名或业务正文；凭据失效仅站内提醒本人。

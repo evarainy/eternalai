@@ -2,6 +2,13 @@
  * AI 定时巡检：遵循工作台「墨、纸、印」体系。
  * 纸面白底实色卡片，细线分隔；蓝色仅作主操作；朱红仅用于未读/异常提醒与授权确认框。
  */
+.actionsWrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 .page {
   display: grid;
   width: min(1080px, 100%);
@@ -32,7 +39,7 @@
 .stateError {
   color: var(--seal);
   background: var(--seal-soft);
-  border-color: rgb(201 58 38 / 28%);
+  border-color: color-mix(in srgb, var(--seal) 28%, transparent);
 }
 
 .notice {
@@ -68,7 +75,7 @@
   gap: 0.65rem;
   padding: 1rem 1.2rem;
   background: var(--paper);
-  border: 1px solid rgb(201 58 38 / 26%);
+  border: 1px solid color-mix(in srgb, var(--seal) 26%, transparent);
   border-left: 4px solid var(--seal);
   border-radius: var(--r-card);
 }
@@ -204,7 +211,7 @@
 
 .cardMetaGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
   gap: 0.5rem 1rem;
   padding: 0.65rem 0.85rem;
   background: var(--paper-2);
@@ -375,7 +382,7 @@
   gap: 0.35rem;
   padding: 0.75rem 0.9rem;
   background: var(--seal-soft);
-  border: 1px solid rgb(201 58 38 / 38%);
+  border: 1px solid color-mix(in srgb, var(--seal) 38%, transparent);
   border-radius: var(--r-ctl);
 }
 

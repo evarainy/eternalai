@@ -196,3 +196,8 @@ export function isRunInFlight(run: AIScheduleRunView | null | undefined): boolea
   if (run == null) return false;
   return run.status === 'queued' || run.status === 'running' || run.im_status === 'sending';
 }
+
+export function isRunBlockingDelete(run: AIScheduleRunView | null | undefined): boolean {
+  if (run == null) return false;
+  return run.status === 'running' || run.im_status === 'sending';
+}

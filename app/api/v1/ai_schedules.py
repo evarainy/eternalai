@@ -135,7 +135,7 @@ def make_ai_schedules_router(
 
     @router.get("/{schedule_id}/runs")
     async def runs(
-        schedule_id: UUID, limit: Annotated[int, Query(ge=1)] = 20,
+        schedule_id: UUID, limit: Annotated[int, Query(ge=1, le=50)] = 20,
         principal: Principal = Depends(require_principal),
     ) -> AIScheduleRunList:
         return AIScheduleRunList(items=await configured().runs(principal, schedule_id, limit))

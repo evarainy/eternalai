@@ -3,7 +3,7 @@ import { Button, Popconfirm, Switch, Tag } from 'antd';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError } from '../../api/mutator';
-import { useIdentityUnconfirmed } from '../../app/identity';
+import { currentIdentityPending, useIdentityUnconfirmed } from '../../app/identity';
 import { randomUuid } from '../../shared/lib/randomUuid';
 import { PageFrame } from '../../shared/ui/PageFrame';
 import { useAuthStore } from '../../stores/authStore';
@@ -12,6 +12,7 @@ import {
   createSchedule,
   deleteSchedule,
   getScheduleOptions,
+  isRunBlockingDelete,
   isRunInFlight,
   listScheduleNotifications,
   listScheduleRuns,
@@ -21,6 +22,7 @@ import {
   updateSchedule,
 } from './api';
 import type {
+  AIScheduleRunView,
   AIScheduleView,
   AIScheduleWriteRequest,
   IMStatus,
@@ -58,10 +60,39 @@ const IN_APP_LABELS: Record<InAppStatus, string> = {
 const IM_STATUS_META: Record<IMStatus, { label: string; color?: string }> = {
   not_needed: { label: '未启用/无需发送' },
   sending: { label: 'IM 发送中', color: 'processing' },
-  sent: { label: 'IM 已接收', color: 'success' },
+  sent: { label: 'IM 平台已受理', color: 'success' },
   failed: { label: 'IM 发送失败', color: 'error' },
   skipped_unconfigured: { label: 'IM 未配置已跳过', color: 'default' },
   unknown: { label: 'IM 结果待核实（不重发）', color: 'warning' },
+};
+
+const RUN_ERROR_LABELS: Record<string, string> = {
+  credential_invalid: '目标账号未绑定或凭据已失效，请重新绑定。',
+  zhzx_partial_permission: '当前账号缺少部分模块查看权限。',
+  zhzx_not_configured: '指挥中心查询暂未配置。',
+  zhzx_timeout: '指挥中心查询超时。',
+  zhzx_upstream_error: '指挥中心暂不可用。',
+  zhzx_protocol_error: '指挥中心返回格式异常。',
+  user_skill_unavailable: '关联功能不可用或已删除。',
+  user_skill_changed: '关联功能已更新，请重新编辑保存。',
+  user_skill_export_unsupported: '该功能不支持后台定时核查。',
+  needs_input: '关联功能缺少必要输入项。',
+  check_failed: '业务核查条件命中。',
+  user_skill_run_failed: '查询未能完整执行。',
+  worker_interrupted: '后台执行中断，请稍后重试。',
+  ai_schedule_check_failed: '核查执行异常。',
+};
+
+const IM_ERROR_LABELS: Record<string, string> = {
+  im_action_changed: '提醒配置已变更，已停止发送',
+  im_binding_changed: 'IM 绑定或授权已变更，已停止发送',
+  im_unconfigured: '未配置 IM 投递',
+  im_delivery_rejected: 'IM 平台拒绝投递',
+  im_delivery_target_changed: '收件目标校验未通过',
+  im_bot_identity_changed: '提醒发送端身份未通过校验',
+  im_bot_identity_unavailable: '无法连接 IM 服务',
+  im_send_unknown: '发送结果待核实',
+  worker_interrupted: '发送中断，结果待核实',
 };
 
 type Notice = { tone: 'ok' | 'warn' | 'error'; text: string };
@@ -105,10 +136,17 @@ function channelText(item: AIScheduleView): string {
   const parts: string[] = [];
   if (item.notify_in_app) parts.push('站内提醒');
   if (item.notify_im) {
-    const who = item.im_recipient_display_name ?? item.im_recipient_ai_user_id ?? '已授权对象';
-    parts.push(`IM 单聊 → ${who}`);
+    parts.push(`IM 单聊 → ${item.im_recipient_display_name ?? '已授权接收人'}`);
   }
   return parts.join(' + ') || '未配置';
+}
+
+function runSummaryFallback(run: AIScheduleRunView): string {
+  if (run.summary) return run.summary;
+  if (run.status === 'cancelled') return '已取消执行。';
+  if (run.status === 'queued') return '已入队，等待后台执行…';
+  if (run.status === 'running') return '后台巡检执行中…';
+  return '—';
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -124,29 +162,28 @@ function errorMessage(error: unknown, fallback: string): string {
 
 /**
  * AI 定时巡检与主动提醒：本人私有规则，按北京时间每日/每周由后台定时核查并发送提醒。
- * 身份复核期间停止取数，切换登录身份时按 generation 隔离所有缓存与回调。
+ * 路由层已由 GenerationKeyed 按登录代次重挂；身份复核期间停止读写并收起弹窗与重试入口。
  */
 export default function AISchedulesPage() {
   const generation = useAuthStore((state) => state.generation);
-  const unconfirmed = useIdentityUnconfirmed();
-  return (
-    <AISchedulesContent generation={generation} key={generation} paused={unconfirmed} />
-  );
-}
-
-function AISchedulesContent({ generation, paused }: { generation: number; paused: boolean }) {
+  const paused = useIdentityUnconfirmed();
   const queryClient = useQueryClient();
+
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [modalState, setModalState] = useState<{ open: boolean; editing: AIScheduleView | null }>({
-    open: false,
-    editing: null,
-  });
+  const [modalState, setModalState] = useState<{
+    open: boolean;
+    editing: AIScheduleView | null;
+    session: number;
+  }>({ open: false, editing: null, session: 0 });
   const [notice, setNotice] = useState<Notice | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [retryRunNow, setRetryRunNow] = useState<PendingRunNow | null>(null);
+  const [watchedRun, setWatchedRun] = useState<{ scheduleId: string; runId: string } | null>(null);
   const [ackingRunId, setAckingRunId] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const prevInFlightRef = useRef(false);
+  const modalSessionRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -155,11 +192,16 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
     };
   }, []);
 
+  const canActNow = () =>
+    mountedRef.current &&
+    currentIdentityPending() === null &&
+    useAuthStore.getState().generation === generation;
+
   const isCurrentGen = () => mountedRef.current && useAuthStore.getState().generation === generation;
 
-  const schedulesKey = ['ai-schedules', generation] as const;
-  const optionsKey = ['ai-schedules-options', generation] as const;
-  const notificationsKey = ['ai-schedules-notifications', generation] as const;
+  const schedulesKey = ['ai-schedules', 'list', generation] as const;
+  const optionsKey = ['ai-schedules', 'options', generation] as const;
+  const notificationsKey = ['ai-schedules', 'notifications', generation] as const;
 
   const schedulesQuery = useQuery({
     queryKey: schedulesKey,
@@ -167,6 +209,7 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
     enabled: !paused,
     refetchOnWindowFocus: false,
     refetchInterval: (query) => {
+      if (paused) return false;
       const items = query.state.data?.items ?? [];
       return items.some((item) => isRunInFlight(item.latest_run)) ? 1500 : false;
     },
@@ -184,10 +227,6 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
     queryFn: ({ signal }) => listScheduleNotifications(signal),
     enabled: !paused,
     refetchOnWindowFocus: false,
-    refetchInterval: () => {
-      const items = schedulesQuery.data?.items ?? [];
-      return items.some((item) => isRunInFlight(item.latest_run)) ? 2000 : false;
-    },
   });
 
   const schedules = schedulesQuery.data?.items ?? [];
@@ -198,32 +237,75 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
   const selectedSchedule =
     schedules.find((item) => item.schedule_id === activeSelectedId) ?? null;
 
-  const runsKey = ['ai-schedule-runs', generation, activeSelectedId] as const;
+  const runsKey = ['ai-schedules', 'runs', generation, activeSelectedId] as const;
   const runsQuery = useQuery({
     queryKey: runsKey,
     queryFn: ({ signal }) => listScheduleRuns(activeSelectedId!, 20, signal),
     enabled: !paused && activeSelectedId !== null,
     refetchOnWindowFocus: false,
     refetchInterval: (query) => {
+      if (paused) return false;
       const items = query.state.data?.items ?? [];
       return items.some((run) => isRunInFlight(run)) ? 1500 : false;
     },
   });
 
+  const hasInFlight =
+    schedules.some((item) => isRunInFlight(item.latest_run)) ||
+    (runsQuery.data?.items ?? []).some((run) => isRunInFlight(run));
+
+  useEffect(() => {
+    if (paused) return;
+    if (prevInFlightRef.current && !hasInFlight) {
+      void queryClient.invalidateQueries({
+        queryKey: ['ai-schedules', 'notifications', generation],
+      });
+      if (activeSelectedId !== null) {
+        void queryClient.invalidateQueries({
+          queryKey: ['ai-schedules', 'runs', generation, activeSelectedId],
+        });
+      }
+      if (watchedRun !== null) {
+        setWatchedRun(null);
+        setNotice({ tone: 'ok', text: '试跑已完成，请查看最新运行记录与提醒状态。' });
+      }
+    }
+    prevInFlightRef.current = hasInFlight;
+  }, [activeSelectedId, generation, hasInFlight, paused, queryClient, watchedRun]);
+
   const refreshAll = () => {
+    if (!canActNow()) return;
     void queryClient.invalidateQueries({ queryKey: schedulesKey });
+    void queryClient.invalidateQueries({ queryKey: optionsKey });
     void queryClient.invalidateQueries({ queryKey: notificationsKey });
     if (activeSelectedId !== null) {
-      void queryClient.invalidateQueries({ queryKey: ['ai-schedule-runs', generation, activeSelectedId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['ai-schedules', 'runs', generation, activeSelectedId],
+      });
     }
   };
 
   const saveMutation = useMutation({
-    mutationFn: ({ id, body }: { id: string | null; body: AIScheduleWriteRequest }) =>
-      id === null ? createSchedule(body) : updateSchedule(id, body),
+    mutationFn: ({
+      id,
+      body,
+    }: {
+      id: string | null;
+      body: AIScheduleWriteRequest;
+      modalSession: number;
+    }) => {
+      if (!canActNow()) {
+        return Promise.reject(new ApiError(409, 'identity_unconfirmed', '请等待登录身份确认后再提交。'));
+      }
+      return id === null ? createSchedule(body) : updateSchedule(id, body);
+    },
     onSuccess: (saved, variables) => {
       if (!isCurrentGen()) return;
-      setModalState({ open: false, editing: null });
+      setModalState((current) =>
+        current.session === variables.modalSession
+          ? { open: false, editing: null, session: current.session }
+          : current,
+      );
       setSelectedId(saved.schedule_id);
       setNotice({
         tone: 'ok',
@@ -234,7 +316,12 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
   });
 
   const toggleMutation = useMutation({
-    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) => toggleSchedule(id, enabled),
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) => {
+      if (!canActNow()) {
+        return Promise.reject(new ApiError(409, 'identity_unconfirmed', '请等待登录身份确认后再操作。'));
+      }
+      return toggleSchedule(id, enabled);
+    },
     onMutate: ({ id }) => {
       setTogglingId(id);
       setNotice(null);
@@ -258,7 +345,12 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => deleteSchedule(id),
+    mutationFn: (id: string) => {
+      if (!canActNow()) {
+        return Promise.reject(new ApiError(409, 'identity_unconfirmed', '请等待登录身份确认后再删除。'));
+      }
+      return deleteSchedule(id);
+    },
     onSuccess: (_, id) => {
       if (!isCurrentGen()) return;
       if (selectedId === id) setSelectedId(null);
@@ -269,12 +361,28 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
     onError: (error) => {
       if (!isCurrentGen()) return;
       setNotice({ tone: 'error', text: errorMessage(error, '删除失败，请稍后重试。') });
-      if (error instanceof ApiError && error.status === 404) refreshAll();
+      if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
+        refreshAll();
+      }
     },
   });
 
-  const triggerRunNow = async (scheduleId: string, existingKey?: string) => {
-    const key = existingKey ?? randomUuid();
+  const selectSchedule = (scheduleId: string) => {
+    setSelectedId(scheduleId);
+    if (retryRunNow !== null && retryRunNow.scheduleId !== scheduleId) {
+      setRetryRunNow(null);
+    }
+  };
+
+  const triggerRunNow = async (scheduleId: string) => {
+    if (!canActNow()) {
+      setNotice({ tone: 'error', text: '请等待登录身份确认后再发起试跑。' });
+      return;
+    }
+    const key = retryRunNow?.scheduleId === scheduleId ? retryRunNow.key : randomUuid();
+    if (retryRunNow !== null && retryRunNow.scheduleId !== scheduleId) {
+      setRetryRunNow(null);
+    }
     setRunningId(scheduleId);
     setSelectedId(scheduleId);
     setNotice(null);
@@ -283,16 +391,23 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
       if (!isCurrentGen()) return;
       setRetryRunNow(null);
       if (isRunInFlight(run)) {
+        setWatchedRun({ scheduleId, runId: run.run_id });
         setNotice({ tone: 'warn', text: '已提交后台试跑，正在等待执行完成，结果将自动刷新。' });
       } else if (run.status === 'credential_invalid') {
+        setWatchedRun(null);
         setNotice({ tone: 'error', text: '试跑完成：目标系统凭据失效，已发送站内重绑提醒，未外发 IM。' });
       } else if (run.status === 'failed') {
-        setNotice({ tone: 'error', text: `试跑执行失败（${run.error_code ?? 'unknown'}），请查看运行记录。` });
+        setWatchedRun(null);
+        const detail = run.error_code ? (RUN_ERROR_LABELS[run.error_code] ?? '请查看运行记录。') : '请查看运行记录。';
+        setNotice({ tone: 'error', text: `试跑执行失败：${detail}` });
       } else {
+        setWatchedRun(null);
         setNotice({ tone: 'ok', text: `试跑完成：${RUN_STATUS_META[run.status].label}。` });
       }
       refreshAll();
-      void queryClient.invalidateQueries({ queryKey: ['ai-schedule-runs', generation, scheduleId] });
+      void queryClient.invalidateQueries({
+        queryKey: ['ai-schedules', 'runs', generation, scheduleId],
+      });
     } catch (error) {
       if (!isCurrentGen()) return;
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
@@ -308,7 +423,12 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
   };
 
   const ackMutation = useMutation({
-    mutationFn: (runId: string) => ackScheduleRun(runId),
+    mutationFn: (runId: string) => {
+      if (!canActNow()) {
+        return Promise.reject(new ApiError(409, 'identity_unconfirmed', '请等待登录身份确认后再操作。'));
+      }
+      return ackScheduleRun(runId);
+    },
     onMutate: (runId) => {
       setAckingRunId(runId);
       setNotice(null);
@@ -329,27 +449,25 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
   });
 
   const openCreateModal = () => {
+    if (!canActNow()) return;
     setNotice(null);
-    setModalState({ open: true, editing: null });
+    modalSessionRef.current += 1;
+    setModalState({ open: true, editing: null, session: modalSessionRef.current });
   };
 
   const openEditModal = (item: AIScheduleView) => {
+    if (!canActNow()) return;
     setNotice(null);
-    setModalState({ open: true, editing: item });
+    modalSessionRef.current += 1;
+    setModalState({ open: true, editing: item, session: modalSessionRef.current });
   };
 
   const unreadItems = notificationsQuery.data?.items ?? [];
-  const defaultOptions = optionsQuery.data ?? {
-    user_skills: [],
-    zhzx_available: false,
-    im_available: false,
-    im_recipients: [],
-  };
 
   return (
     <PageFrame
       actions={
-        <>
+        <div className={styles.actionsWrap}>
           <Link className="wb-btn wb-btn-quiet" to="/apps">
             返回软件中心
           </Link>
@@ -360,10 +478,10 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
           >
             重新读取
           </Button>
-          <Button disabled={paused || optionsQuery.isError} onClick={openCreateModal} type="primary">
+          <Button disabled={paused} onClick={openCreateModal} type="primary">
             新建巡检规则
           </Button>
-        </>
+        </div>
       }
       title="AI 定时巡检"
     >
@@ -378,17 +496,9 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
           </div>
         ) : null}
 
-        {notice !== null ? (
+        {!paused && notice !== null ? (
           <div className={styles.notice} data-tone={notice.tone} role="status">
             <span>{notice.text}</span>
-            {retryRunNow !== null && runningId === null ? (
-              <Button
-                onClick={() => void triggerRunNow(retryRunNow.scheduleId, retryRunNow.key)}
-                size="small"
-              >
-                重试原试跑
-              </Button>
-            ) : null}
           </div>
         ) : null}
 
@@ -479,7 +589,8 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
               const latest = item.latest_run;
               const latestMeta = latest ? RUN_STATUS_META[latest.status] : null;
               const isSelected = item.schedule_id === activeSelectedId;
-              const inFlight = isRunInFlight(latest);
+              const blocksDelete = isRunBlockingDelete(latest);
+              const hasRetryForThis = retryRunNow?.scheduleId === item.schedule_id;
               return (
                 <li
                   className={`${styles.card} ${isSelected ? styles.cardSelected : ''}`}
@@ -535,7 +646,7 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
                         最近运行：{formatBeijingTime(latest.finished_at ?? latest.started_at ?? latest.created_at)}
                       </span>
                       {latest.data_date ? <span>数据日期：{latest.data_date}</span> : null}
-                      <span>{latest.summary || '正在处理中…'}</span>
+                      <span>{runSummaryFallback(latest)}</span>
                     </div>
                   ) : null}
 
@@ -548,14 +659,18 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
                         size="small"
                         type="primary"
                       >
-                        立即试跑一次
+                        {hasRetryForThis ? '重试原试跑' : '立即试跑一次'}
                       </Button>
-                      <span className={styles.runNowHint}>按当前规则执行核查并发送已勾选提醒</span>
+                      <span className={styles.runNowHint}>
+                        {hasRetryForThis
+                          ? '上次试跑结果未确认，将复用原请求键重试避免重复发送'
+                          : '按当前规则执行核查并发送已勾选提醒'}
+                      </span>
                     </div>
 
                     <div className={styles.cardButtons}>
                       <Button
-                        onClick={() => setSelectedId(item.schedule_id)}
+                        onClick={() => selectSchedule(item.schedule_id)}
                         size="small"
                         type={isSelected ? 'default' : 'text'}
                       >
@@ -567,11 +682,11 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
                       <Popconfirm
                         cancelText="取消"
                         description={
-                          inFlight
+                          blocksDelete
                             ? '当前存在运行中或发送中的任务，请等待结束后再删除。'
-                            : '删除后该规则及其历史运行记录将被移除，确认删除？'
+                            : '删除后该规则及历史运行记录将被移除（未开始的排队任务将自动取消），确认删除？'
                         }
-                        okButtonProps={{ danger: true, disabled: inFlight }}
+                        okButtonProps={{ danger: true, disabled: blocksDelete }}
                         okText="删除"
                         onConfirm={() => deleteMutation.mutate(item.schedule_id)}
                         title={`删除「${item.name}」？`}
@@ -634,6 +749,13 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
                     {runsQuery.data!.items.map((run) => {
                       const statusMeta = RUN_STATUS_META[run.status];
                       const imMeta = IM_STATUS_META[run.im_status];
+                      const runReason =
+                        run.error_code && run.status !== 'ok' && run.status !== 'issue_detected'
+                          ? (RUN_ERROR_LABELS[run.error_code] ?? '请稍后重试或核对账号配置')
+                          : null;
+                      const imReason = run.im_error_code
+                        ? (IM_ERROR_LABELS[run.im_error_code] ?? '请检查 IM 绑定与配置')
+                        : null;
                       return (
                         <tr key={run.run_id}>
                           <td className="wb-num">
@@ -645,11 +767,9 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
                           <td>{run.trigger_source === 'scheduled' ? '定时触发' : '手动试跑'}</td>
                           <td>
                             <Tag color={statusMeta.color}>{statusMeta.label}</Tag>
-                            {run.error_code ? (
-                              <span className={styles.subLine}>{run.error_code}</span>
-                            ) : null}
+                            {runReason ? <span className={styles.subLine}>{runReason}</span> : null}
                           </td>
-                          <td className={styles.runSummaryCell}>{run.summary || '—'}</td>
+                          <td className={styles.runSummaryCell}>{runSummaryFallback(run)}</td>
                           <td>
                             {IN_APP_LABELS[run.in_app_status]}
                             {run.in_app_status === 'delivered' ? (
@@ -671,14 +791,7 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
                           </td>
                           <td>
                             <Tag color={imMeta.color}>{imMeta.label}</Tag>
-                            {run.im_remote_message_id ? (
-                              <span className={styles.subLine}>
-                                消息 #{run.im_remote_message_id}
-                              </span>
-                            ) : null}
-                            {run.im_error_code ? (
-                              <span className={styles.subLine}>{run.im_error_code}</span>
-                            ) : null}
+                            {imReason ? <span className={styles.subLine}>{imReason}</span> : null}
                           </td>
                         </tr>
                       );
@@ -691,19 +804,24 @@ function AISchedulesContent({ generation, paused }: { generation: number; paused
         ) : null}
       </div>
 
-      {modalState.open ? (
+      {!paused && modalState.open ? (
         <ScheduleFormModal
           editing={modalState.editing}
-          key={modalState.editing ? modalState.editing.schedule_id : 'new'}
-          onCancel={() => setModalState({ open: false, editing: null })}
+          key={modalState.session}
+          onCancel={() =>
+            setModalState((current) => ({ ...current, open: false, editing: null }))
+          }
+          onRetryOptions={() => void optionsQuery.refetch()}
           onSubmit={async (body) => {
             await saveMutation.mutateAsync({
               id: modalState.editing?.schedule_id ?? null,
               body,
+              modalSession: modalState.session,
             });
           }}
-          open={modalState.open}
-          options={defaultOptions}
+          options={optionsQuery.data}
+          optionsError={optionsQuery.isError}
+          optionsLoading={optionsQuery.isLoading}
           saving={saveMutation.isPending}
         />
       ) : null}

@@ -37,21 +37,29 @@ def _duty_result(situation: ZhzxSituationResult, unit: str) -> CheckResult:
     if situation.status in ("unbound", "expired"):
         return CheckResult("credential_invalid", "请重新绑定本人指挥中心账号。",
                            "credential_invalid", data_date=day)
-    if (
-        situation.status == "permission_denied"
-        or situation.status == "ok"
-        and (situation.data_level == "none" or "没有此模块的查询权限" in (situation.message or ""))
-    ):
+    if situation.status == "permission_denied":
         return CheckResult("failed", "指挥中心部分数据不可见。",
                            "zhzx_partial_permission", data_date=day)
     if situation.status != "ok":
         return CheckResult("failed", "指挥中心查询失败。",
                            f"zhzx_{situation.status}", data_date=day)
+    partial_denied = "没有此模块的查询权限" in (situation.message or "")
     if unit:
         row = next((item for item in situation.units if item.unit == unit), None)
-        leader, police = (row.duty_leader, row.duty_police) if row is not None else (None, None)
+        if row is not None:
+            leader, police = row.duty_leader, row.duty_police
+        elif situation.data_level == "none" or (not situation.units and partial_denied):
+            return CheckResult("failed", "指挥中心部分数据不可见。",
+                               "zhzx_partial_permission", data_date=day)
+        else:
+            leader, police = None, None
     else:
         leader, police = situation.duty_leader, situation.duty_police
+        if (not leader or not police) and (
+            situation.data_level == "none" or (not situation.units and partial_denied)
+        ):
+            return CheckResult("failed", "指挥中心部分数据不可见。",
+                               "zhzx_partial_permission", data_date=day)
     if not leader or not police:
         return CheckResult("issue_detected", "值班领导或值班警力缺报。", data_date=day)
     return CheckResult("ok", "值班领导和值班警力均已填报。", data_date=day)

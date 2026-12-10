@@ -111,6 +111,7 @@ async def run_worker(settings: WorkerSettings) -> None:
         )
         kinds = build_job_kinds(settings.self_check_max_hold_seconds)
         oa_session_keeper = None
+        worker_user_skills = None
         if settings.oa_report is not None:
             from app.infra.jobs.oa_pending_report import (
                 build_worker_oa_pending_report_kind,
@@ -122,10 +123,15 @@ async def run_worker(settings: WorkerSettings) -> None:
                 settings.oa_report, sessions, session_keeper=oa_session_keeper
             )
             kinds[report.name] = report
-            from app.infra.jobs.user_skill_report import build_worker_user_skill_report_kind
+            from app.infra.jobs.user_skill_report import (
+                build_worker_user_skill_report_kind,
+                build_worker_user_skill_service,
+            )
 
+            worker_user_skills = build_worker_user_skill_service(settings.oa_report, sessions)
             export = build_worker_user_skill_report_kind(
-                settings.oa_report, sessions, session_keeper=oa_session_keeper
+                settings.oa_report, sessions, session_keeper=oa_session_keeper,
+                service=worker_user_skills,
             )
             kinds[export.name] = export
         if file_artifacts is not None:
@@ -141,6 +147,7 @@ async def run_worker(settings: WorkerSettings) -> None:
 
         ai_schedules, zhzx_reader = build_worker_ai_schedules(
             settings, sessions, session_keeper=oa_session_keeper,
+            user_skill_service=worker_user_skills,
             sender=delivery_service.sender if delivery_service is not None else None,
         )
         runner = BackgroundJobRunner(

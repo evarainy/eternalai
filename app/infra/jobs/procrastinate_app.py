@@ -16,6 +16,7 @@ from procrastinate.job_context import JobContext
 from sqlalchemy.engine import make_url
 
 from app.infra.jobs.queue_sql import (
+    AI_SCHEDULES_EXECUTE_TASK,
     GENERAL_QUEUE,
     MAINTENANCE_QUEUE,
     QUEUE_SCHEMA,
@@ -35,7 +36,6 @@ IM_DELIVERY_CONTEXT_KEY = "im_delivery_service"
 PERSONAL_AGENT_CONTEXT_KEY = "personal_agent_service"
 AI_SCHEDULES_CONTEXT_KEY = "ai_schedules"
 AI_SCHEDULES_SCAN_TASK = "ai_schedules.scan_due"
-AI_SCHEDULES_EXECUTE_TASK = "ai_schedules.execute_run"
 
 
 def psycopg_conninfo(database_url: str) -> str:

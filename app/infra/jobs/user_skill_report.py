@@ -273,12 +273,9 @@ def _log(
 def build_worker_user_skill_service(
     settings: OAReportWorkerSettings,
     sessions: async_sessionmaker[AsyncSession],
-    *,
-    session_keeper: OASessionKeeper | None,
 ) -> UserSkillService:
     """Assemble the OA-query-only saved skills service for the worker."""
 
-    del session_keeper  # Read preparation belongs to the calling job handler.
     oa_read = settings.oa_read
     registry = PostgreSQLCapabilityRegistry(sessions)
     view = _OAQueryRegistry(registry)
@@ -337,12 +334,13 @@ def build_worker_user_skill_report_kind(
     sessions: async_sessionmaker[AsyncSession],
     *,
     session_keeper: OASessionKeeper | None,
+    service: UserSkillService | None = None,
 ) -> JobKindSpec:
-    service = build_worker_user_skill_service(settings, sessions, session_keeper=session_keeper)
+    resolved = build_worker_user_skill_service(settings, sessions) if service is None else service
     return user_skill_report_kind(
         settings.oa_read.source_tenant_id,
-        service=service,
-        handler=UserSkillReportHandler(service, session_keeper=session_keeper),
+        service=resolved,
+        handler=UserSkillReportHandler(resolved, session_keeper=session_keeper),
     )
 
 

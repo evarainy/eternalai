@@ -15,8 +15,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import IMDeliverySettings
-from app.infra.jobs.procrastinate_app import AI_SCHEDULES_EXECUTE_TASK
 from app.infra.jobs.queue_sql import (
+    AI_SCHEDULES_EXECUTE_TASK,
     GENERAL_QUEUE,
     QUEUE_SCHEMA,
     cancel_job,
@@ -47,6 +47,8 @@ from app.ports.im_deliveries import DeliveryBinding
 _TASKS = "public.ai_scheduled_tasks"
 _RUNS = "public.ai_schedule_runs"
 _OWNER = "tenant_id=:tenant AND owner_ai_user_id=:owner"
+AI_SCHEDULE_OWNER_LIMIT = 30
+AI_SCHEDULE_LIST_LIMIT = 50
 _ACTION_FIELDS = (
     "notify_in_app", "notify_im", "im_recipient_ai_user_id", "remind_condition",
     "target_type", "target_config",
@@ -165,11 +167,15 @@ class PostgreSQLAIScheduleStore:
         ), strict=True))
 
     async def im_options(self, principal: Principal) -> tuple[bool, list[IMRecipientOption]]:
+        directory_user_id = principal.org_ctx.directory_user_id
+        if principal.org_ctx.tenant_id != "default" or not directory_user_id:
+            return False, []
         owner = principal.ai_user_id
         labels = {**self._recipient_labels, owner: principal.display_name or "本人"}
         async with self._session() as session:
             bindings = await self._bindings(session, principal.org_ctx.tenant_id, list(labels))
-        if owner not in bindings:
+        owner_binding = bindings.get(owner)
+        if owner_binding is None or owner_binding.directory_user_id != directory_user_id:
             return False, []
         return True, [
             IMRecipientOption(ai_user_id=user, display_name=labels[user], is_self=user == owner)
@@ -199,8 +205,8 @@ class PostgreSQLAIScheduleStore:
     async def list_schedules(self, principal: Principal) -> list[AIScheduleView]:
         async with self._session() as session:
             rows = await _rows(
-                session, _RULE_VIEWS + " ORDER BY s.created_at DESC, s.schedule_id DESC",
-                **_scope(principal),
+                session, _RULE_VIEWS + " ORDER BY s.created_at DESC, s.schedule_id DESC LIMIT :lim",
+                lim=AI_SCHEDULE_LIST_LIMIT, **_scope(principal),
             )
         return [self._view(row, principal) for row in rows]
 
@@ -225,20 +231,21 @@ class PostgreSQLAIScheduleStore:
             if request.notify_im:
                 recipient = request.im_recipient_ai_user_id
                 assert recipient is not None
+                directory_user_id = principal.org_ctx.directory_user_id
                 if self._im is None or principal.org_ctx.tenant_id != "default":
                     raise AIScheduleError("im_unconfigured", 409, "当前环境未配置 IM 提醒。")
+                if not directory_user_id:
+                    raise AIScheduleError("im_binding_changed", 409, "IM 绑定或收件授权不可用。")
                 pair = await self._binding_pair(
                     session, principal.org_ctx.tenant_id, principal.ai_user_id, recipient,
                 )
-                if pair is None:
+                if pair is None or pair[0].directory_user_id != directory_user_id:
                     raise AIScheduleError("im_binding_changed", 409, "IM 绑定或收件授权不可用。")
                 snapshot = self._snapshot(*pair)
-                if current is not None and not changed and any(
+                if current is not None and any(
                     current[key] != value for key, value in snapshot.items()
                 ):
-                    raise AIScheduleError(
-                        "im_binding_changed", 409, "IM 绑定已变化，请重新配置提醒。",
-                    )
+                    changed = True
             due = None
             if request.enabled:
                 if current is None or not current["enabled"] or (
@@ -253,9 +260,25 @@ class PostgreSQLAIScheduleStore:
                 **request.model_dump(exclude={"action_confirmed"}), **snapshot, **_scope(principal),
                 "id": rule_id, "run_time": run_time, "next_run_at": due, "now": now,
                 "target_config": json.dumps(request.target_config, ensure_ascii=False),
-                "confirmed": now if changed or current is None else current["action_confirmed_at"],
+                "confirmed": now,
             }
             if current is None:
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                    {
+                        "key": json.dumps([
+                            "ai_scheduled_tasks", principal.org_ctx.tenant_id, principal.ai_user_id,
+                        ]),
+                    },
+                )
+                count_row = await _row(
+                    session, f"SELECT count(*) AS total FROM {_TASKS} WHERE {_OWNER}",
+                    **_scope(principal),
+                )
+                if count_row is not None and int(count_row["total"]) >= AI_SCHEDULE_OWNER_LIMIT:
+                    raise AIScheduleError(
+                        "ai_schedule_limit_reached", 409, "巡检规则数量已达上限。",
+                    )
                 await session.execute(text(f"""
                     INSERT INTO {_TASKS} (
                         schedule_id, tenant_id, owner_ai_user_id, name, enabled, frequency,
@@ -272,6 +295,8 @@ class PostgreSQLAIScheduleStore:
                     )
                 """), params)
             else:
+                if not changed:
+                    params["confirmed"] = current["action_confirmed_at"]
                 await session.execute(text(f"""
                     UPDATE {_TASKS} SET name=:name, enabled=:enabled, frequency=:frequency,
                         weekdays=CAST(:weekdays AS smallint[]), run_time=:run_time,
@@ -284,7 +309,9 @@ class PostgreSQLAIScheduleStore:
                         action_confirmed_at=:confirmed, updated_at=:now
                     WHERE schedule_id=:id
                 """), params)
-                if changed or (current["enabled"] and not request.enabled):
+                if changed:
+                    await self._cancel_queued(session, rule_id, scheduled_only=False)
+                elif current["enabled"] and not request.enabled:
                     await self._cancel_queued(session, rule_id, scheduled_only=True)
             return await self._rule_view(session, principal, rule_id)
 
@@ -445,6 +472,22 @@ class PostgreSQLAIScheduleStore:
             rule = await self._lock_parent(session, run_id)
             if rule is None:
                 return None
+            queued = await _row(
+                session, f"SELECT * FROM {_RUNS} WHERE run_id=:id AND status='queued' FOR UPDATE",
+                id=run_id,
+            )
+            if queued is None:
+                return None
+            if (
+                queued["action_confirmed_at"] != rule["action_confirmed_at"]
+                or (queued["trigger_source"] == "scheduled" and not rule["enabled"])
+            ):
+                await session.execute(
+                    text(f"UPDATE {_RUNS} SET status='cancelled', finished_at=clock_timestamp() "
+                         "WHERE run_id=:id AND status='queued'"),
+                    {"id": run_id},
+                )
+                return None
             now, token = datetime.now(UTC), uuid4()
             row = await _row(
                 session, f"UPDATE {_RUNS} SET status='running', started_at=:now, "
@@ -482,7 +525,7 @@ class PostgreSQLAIScheduleStore:
                     ON r.tenant_id=w.tenant_id AND r.work_object_id=w.work_object_id
                     AND r.superseded_at IS NULL AND r.submitted_at IS NULL
                 WHERE w.tenant_id=:tenant AND w.initiator_ai_user_id=:owner
-                  AND w.source_kind='manual_dispatch'
+                  AND w.state_authority='internal' AND w.source_kind='manual_dispatch'
                   AND w.status IN ('assigned','department_pending','in_progress',
                                    'awaiting_department_review','awaiting_acceptance')
                   AND strpos(lower(w.title), lower(:keyword)) > 0
@@ -506,7 +549,10 @@ class PostgreSQLAIScheduleStore:
             if active is None:
                 return None
             credential_invalid = result.status == "credential_invalid"
-            remind = run.remind_condition == "always" or result.status == "issue_detected"
+            remind = (
+                result.status in ("ok", "issue_detected")
+                and (run.remind_condition == "always" or result.status == "issue_detected")
+            )
             in_app = credential_invalid or (remind and run.notify_in_app)
             attempt = None
             im_status, im_code = "not_needed", None
