@@ -35,7 +35,7 @@ U8_BUDGET_VIEW_FIELDS = {
 }
 BudgetOverrunScope = Literal["visible_account_set", "page"]
 
-MAX_SAFE_INTEGER = 9_007_199_254_740_991
+_TIJIAN_MAX_SAFE_INT = 9_007_199_254_740_991
 SourceRetention = Literal["normal", "temporary"]
 
 
@@ -48,10 +48,15 @@ _IM_CONTENT_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _TIJIAN_LOOKUP = re.compile(r"(?<!\d)(?:\d{17}[\dXx]|1[3-9]\d{9})(?!\d)")
+_HISTORY_BUSINESS_LABEL = r"批次号|单号|流水号|订单号|工单号"
 _HISTORY_NUMBER = re.compile(
-    r"(?P<business_label>(?:批次号|单号|编号|流水号|订单号|工单号)\s*(?:[:：]\s*)?)?"
+    rf"(?P<business_label>(?:{_HISTORY_BUSINESS_LABEL})(?:\s*(?:[:：]|为|是))?\s*)?"
     rf"(?P<number>{_TIJIAN_LOOKUP.pattern})"
 )
+_HISTORY_BUSINESS_NUMBER_KEYS = frozenset(_HISTORY_BUSINESS_LABEL.split("|")) | {
+    "batchNo", "batch_no", "orderNo", "order_no", "serialNo", "serial_no",
+    "workOrderNo", "work_order_no", "number",
+}
 _ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 _ID_CHECK_DIGITS = "10X98765432"
 
@@ -260,7 +265,7 @@ class DeskChatContext(BaseModel):
     page: int | None = Field(default=None, ge=1, le=1000, strict=True)
 
     date: str | None = Field(default=None, pattern=ZHZX_DATE_PATTERN)
-    event_id: int | None = Field(default=None, ge=1, strict=True)
+    event_id: int | None = Field(default=None, ge=1, le=_TIJIAN_MAX_SAFE_INT, strict=True)
 
     @model_validator(mode="after")
     def validate_card_controls(self) -> Self:
@@ -533,11 +538,8 @@ def source_display_data(value: Any) -> Any:
 def _mask_personal_number(number: str) -> str:
     if len(number) == 11:
         return mask_phone(number)
-    year = int(number[6:10])
-    if not 1900 <= year <= 2099:
-        return number
     try:
-        date(year, int(number[10:12]), int(number[12:14]))
+        date(int(number[6:10]), int(number[10:12]), int(number[12:14]))
     except ValueError:
         return number
     checksum = sum(
@@ -554,7 +556,9 @@ def _redact_history_number(match: re.Match[str]) -> str:
     return _mask_personal_number(match["number"])
 
 
-def _redact_history_value(value: Any, legacy_redactions: dict[str, str] | None = None) -> Any:
+def _redact_history_value(
+    value: Any, legacy_redactions: dict[str, str] | None = None, *, key: str | None = None,
+) -> Any:
     if isinstance(value, str):
         if legacy_redactions is not None:
             return _TIJIAN_LOOKUP.sub(
@@ -562,11 +566,17 @@ def _redact_history_value(value: Any, legacy_redactions: dict[str, str] | None =
             )
         return _HISTORY_NUMBER.sub(_redact_history_number, value)
     if isinstance(value, dict):
-        return {key: _redact_history_value(item, legacy_redactions) for key, item in value.items()}
+        return {
+            item_key: _redact_history_value(item, legacy_redactions, key=item_key)
+            for item_key, item in value.items()
+        }
     if isinstance(value, list):
         return [_redact_history_value(item, legacy_redactions) for item in value]
-    if legacy_redactions is None and type(value) is int and (
-        13_000_000_000 <= value <= 19_999_999_999 or 10**17 <= value < 10**18
+    if (
+        legacy_redactions is None
+        and type(value) is int
+        and key not in _HISTORY_BUSINESS_NUMBER_KEYS
+        and (13_000_000_000 <= value <= 19_999_999_999 or 10**17 <= value < 10**18)
     ):
         number = str(value)
         redacted = _mask_personal_number(number)
@@ -933,8 +943,7 @@ _ZHZX_YEAR = {"type": "integer", "minimum": 1, "maximum": 9999}
 _ZHZX_PAGE = {
     "page": _PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 200},
 }
-_TIJIAN_ID = {"type": "integer", "minimum": 1}
-_TIJIAN_PAGE = {"type": "integer", "minimum": 1, "maximum": MAX_SAFE_INTEGER}
+_TIJIAN_ID = {"type": "integer", "minimum": 1, "maximum": _TIJIAN_MAX_SAFE_INT}
 
 LOCAL_READS = {
     item.spec.capability_id: item
@@ -1195,8 +1204,8 @@ LOCAL_READS = {
                 "department_name": _TEXT,
                 "gender": {"type": "string", "enum": ["男", "女"]},
                 "keyword": _TEXT,
-                "page": _TIJIAN_PAGE,
-                "page_size": _TIJIAN_PAGE,
+                "page": _TIJIAN_ID,
+                "page_size": _TIJIAN_ID,
             },
         ),
         *PLATFORM_READS,

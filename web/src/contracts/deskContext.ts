@@ -225,7 +225,7 @@ export function buildDeskChatContext(input: DeskContextInput): DeskChatContext {
   }
   if (
     typeof input.event_id === 'number' &&
-    Number.isInteger(input.event_id) &&
+    Number.isSafeInteger(input.event_id) &&
     input.event_id >= 1 &&
     input.card_id === 'tj_exam'
   ) {

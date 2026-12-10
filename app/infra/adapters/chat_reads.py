@@ -11,6 +11,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from app.chat_sources import (
+    _TIJIAN_MAX_SAFE_INT,
     U8_BUDGET_VIEW_FIELDS,
     ZHYW_METRIC_LABELS,
     SourceAction,
@@ -908,6 +909,21 @@ class DeskChatReadAdapter:
     ) -> tuple[str, SourceReadView | None]:
         if self._tijian is None:
             return "not_configured", None
+        integers: dict[str, int] = {}
+        for name in ("event_id", "institution_id", "page", "page_size"):
+            if name not in arguments:
+                continue
+            value = arguments[name]
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not 1 <= value <= _TIJIAN_MAX_SAFE_INT
+                or (isinstance(value, float) and not value.is_integer())
+            ):
+                return "protocol_error", None
+            integers[name] = int(value)
+
+        event_id = integers.get("event_id")
         shanghai = ZoneInfo("Asia/Shanghai")
         status_labels = {"draft": "草稿", "published": "已发布", "closed": "已关闭"}
         phase_labels = {
@@ -963,7 +979,6 @@ class DeskChatReadAdapter:
             )
 
         if operation == "get_event":
-            event_id = arguments.get("event_id")
             detail = (
                 await self._tijian.get_event(principal, event_id)
                 if event_id is not None
@@ -1004,7 +1019,7 @@ class DeskChatReadAdapter:
             )
 
         if operation == "get_stats":
-            stats = await self._tijian.get_stats(principal, event_id=arguments.get("event_id"))
+            stats = await self._tijian.get_stats(principal, event_id=event_id)
             if stats.status != "ok":
                 return stats.status, None
             if stats.event is None or stats.totals is None:
@@ -1041,18 +1056,16 @@ class DeskChatReadAdapter:
             )
 
         if operation == "list_registrations":
-            page = arguments.get("page", 1)
-            page_size = arguments.get("page_size", 50)
             regs = await self._tijian.list_registrations(
                 principal,
-                event_id=arguments.get("event_id"),
-                institution_id=arguments.get("institution_id"),
+                event_id=event_id,
+                institution_id=integers.get("institution_id"),
                 institution_name=arguments.get("institution_name"),
                 department_name=arguments.get("department_name"),
                 gender=arguments.get("gender"),
                 keyword=arguments.get("keyword"),
-                page=page,
-                page_size=page_size,
+                page=integers.get("page", 1),
+                page_size=integers.get("page_size", 50),
             )
             if regs.status != "ok":
                 return regs.status, None
