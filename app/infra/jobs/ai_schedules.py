@@ -44,9 +44,25 @@ class AIScheduleSkillOptions:
         ]
 
     async def refusal(self, principal: Principal, target: UserSkillTarget) -> str | None:
-        return await self._service.export_refusal(
-            _owner(principal), str(target.skill_id), target.skill_version,
+        owner = _owner(principal)
+        code = await self._service.export_refusal(
+            owner, str(target.skill_id), target.skill_version,
         )
+        if code is not None:
+            return code
+        current = await self._service.current(owner, str(target.skill_id))
+        if current is None:
+            return "user_skill_unavailable"
+        from app.user_skills.definition import UserSkillDefinition
+        from app.user_skills.runner import InputInvalid, check_inputs
+
+        try:
+            check_inputs(
+                UserSkillDefinition.model_validate(current.payload.definition), target.input,
+            )
+        except InputInvalid:
+            return "user_skill_input_invalid"
+        return None
 
 
 def _credential_invalid() -> CheckResult:
@@ -117,18 +133,14 @@ class _WorkerSkillRunner:
 def build_worker_ai_schedules(
     settings: WorkerSettings, sessions: async_sessionmaker[AsyncSession], *,
     session_keeper: OASessionKeeper | None, sender: CommunicationDeliveryPort | None,
-    user_skill_service: UserSkillService | None = None,
+    user_skill_service: UserSkillService | None,
 ) -> tuple[AIScheduleExecutor, DeskZhzxReader | None]:
     im = settings.im_delivery if sender is not None else None
     store = PostgreSQLAIScheduleStore(sessions, im)
-    skills = None
-    if user_skill_service is not None:
-        skills = _WorkerSkillRunner(user_skill_service, session_keeper)
-    elif settings.oa_report is not None:
-        from app.infra.jobs.user_skill_report import build_worker_user_skill_service
-
-        service = build_worker_user_skill_service(settings.oa_report, sessions)
-        skills = _WorkerSkillRunner(service, session_keeper)
+    skills = (
+        _WorkerSkillRunner(user_skill_service, session_keeper)
+        if user_skill_service is not None else None
+    )
     reader = None
     if settings.credential_encryption_key is not None:
         from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader

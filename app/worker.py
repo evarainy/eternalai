@@ -130,8 +130,9 @@ async def run_worker(settings: WorkerSettings) -> None:
 
             worker_user_skills = build_worker_user_skill_service(settings.oa_report, sessions)
             export = build_worker_user_skill_report_kind(
-                settings.oa_report, sessions, session_keeper=oa_session_keeper,
+                settings.oa_report,
                 service=worker_user_skills,
+                session_keeper=oa_session_keeper,
             )
             kinds[export.name] = export
         if file_artifacts is not None:

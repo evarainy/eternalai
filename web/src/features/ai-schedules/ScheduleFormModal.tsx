@@ -67,6 +67,47 @@ function parseClock(runTime: string | undefined, fallback: { hour: string; minut
   return { hour: hour ?? fallback.hour, minute: minute ?? fallback.minute };
 }
 
+function isIsoDate(text: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const [y, m, d] = text.split('-').map(Number);
+  if (y === undefined || m === undefined || d === undefined) return false;
+  const parsed = new Date(Date.UTC(y, m - 1, d));
+  return (
+    parsed.getUTCFullYear() === y &&
+    parsed.getUTCMonth() === m - 1 &&
+    parsed.getUTCDate() === d
+  );
+}
+
+function isSkillValueValid(value: unknown, prop: UserSkillFormProperty): boolean {
+  if (Array.isArray(prop.enum) && !prop.enum.some((choice) => Object.is(choice, value))) {
+    return false;
+  }
+  if (prop.type === 'boolean') return typeof value === 'boolean';
+  if (prop.type === 'integer' || prop.type === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return false;
+    if (prop.type === 'integer' && !Number.isInteger(value)) return false;
+    if (typeof prop.minimum === 'number' && value < prop.minimum) return false;
+    if (typeof prop.maximum === 'number' && value > prop.maximum) return false;
+    return true;
+  }
+  if (prop.type === 'string' || prop.type === undefined) {
+    if (typeof value !== 'string') return false;
+    if (typeof prop.minLength === 'number' && value.length < prop.minLength) return false;
+    if (typeof prop.maxLength === 'number' && value.length > prop.maxLength) return false;
+    if (prop.format === 'date' && !isIsoDate(value)) return false;
+    if (typeof prop.pattern === 'string') {
+      try {
+        if (!new RegExp(prop.pattern).test(value)) return false;
+      } catch {
+        // Ignore non-ECMA regex patterns on client; backend Draft202012Validator enforces them.
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
 function SkillInputFields({
   skill,
   values,
@@ -88,6 +129,12 @@ function SkillInputFields({
         const label = skill.form.labels[key] ?? key;
         const isReq = required.has(key);
         const current = values[key];
+        const hasValue =
+          current !== undefined &&
+          current !== null &&
+          !(typeof current === 'string' && current.trim() === '');
+        const normalizedCurrent = typeof current === 'string' ? current.trim() : current;
+        const staleInvalid = hasValue && !isSkillValueValid(normalizedCurrent, prop);
         const choices = Array.isArray(prop.enum) ? prop.enum : null;
         return (
           <div className={styles.field} key={key}>
@@ -100,10 +147,11 @@ function SkillInputFields({
                 allowClear={!isReq}
                 disabled={disabled}
                 id={`ai-sched-skill-${key}`}
-                onChange={(val) => onChange(key, val ?? '')}
+                onChange={(val) => onChange(key, val === undefined ? undefined : val)}
                 options={choices.map((item) => ({ label: String(item), value: item }))}
                 placeholder={`请选择${label}`}
-                value={current === undefined || current === '' ? undefined : current}
+                status={staleInvalid ? 'error' : undefined}
+                value={hasValue && !staleInvalid ? current : undefined}
               />
             ) : prop.type === 'boolean' ? (
               <Select
@@ -116,14 +164,18 @@ function SkillInputFields({
                   { label: '否', value: false },
                 ]}
                 placeholder={`请选择${label}`}
+                status={staleInvalid ? 'error' : undefined}
                 value={typeof current === 'boolean' ? current : undefined}
               />
             ) : prop.type === 'integer' || prop.type === 'number' ? (
               <InputNumber
                 disabled={disabled}
                 id={`ai-sched-skill-${key}`}
+                max={prop.maximum}
+                min={prop.minimum}
                 onChange={(val) => onChange(key, val)}
                 precision={prop.type === 'integer' ? 0 : undefined}
+                status={staleInvalid ? 'error' : undefined}
                 style={{ width: '100%' }}
                 value={typeof current === 'number' ? current : undefined}
               />
@@ -131,12 +183,18 @@ function SkillInputFields({
               <Input
                 disabled={disabled}
                 id={`ai-sched-skill-${key}`}
-                maxLength={120}
+                maxLength={prop.maxLength ?? 120}
                 onChange={(event) => onChange(key, event.target.value)}
                 placeholder={prop.description ?? `请输入${label}`}
+                status={staleInvalid ? 'error' : undefined}
                 value={typeof current === 'string' ? current : ''}
               />
             )}
+            {staleInvalid ? (
+              <span className={styles.fieldHint}>
+                当前值不符合此版本要求，请重新填写或选择。
+              </span>
+            ) : null}
           </div>
         );
       })}
@@ -149,6 +207,7 @@ export interface ScheduleFormModalProps {
   options: AIScheduleOptionsResponse | undefined;
   optionsLoading: boolean;
   optionsError: boolean;
+  paused: boolean;
   onRetryOptions: () => void;
   saving: boolean;
   onCancel: () => void;
@@ -160,6 +219,7 @@ export function ScheduleFormModal({
   options,
   optionsLoading,
   optionsError,
+  paused,
   onRetryOptions,
   saving,
   onCancel,
@@ -231,12 +291,14 @@ export function ScheduleFormModal({
     originalSkillId !== undefined &&
     skillId === originalSkillId &&
     selectedSkill === null;
-  const skillVersionChanged =
+  const updatedSkill =
     selectedSkill !== null &&
     originalSkillId !== undefined &&
     selectedSkill.skill_id === originalSkillId &&
     originalSkillVersion !== undefined &&
-    originalSkillVersion !== selectedSkill.current_version;
+    originalSkillVersion !== selectedSkill.current_version
+      ? selectedSkill
+      : null;
 
   const selectedRecipientValid =
     imRecipientId !== undefined &&
@@ -291,17 +353,13 @@ export function ScheduleFormModal({
           }
           continue;
         }
-        if (prop.type === 'boolean' && typeof val !== 'boolean') {
+        const normalized = typeof val === 'string' ? val.trim() : val;
+        if (!isSkillValueValid(normalized, prop)) {
           const label = selectedSkill.form.labels[propKey] ?? propKey;
-          setErrorText(`「${label}」请选择是或否。`);
+          setErrorText(`「${label}」的值不符合当前版本要求，请重新选择或填写。`);
           return;
         }
-        if ((prop.type === 'integer' || prop.type === 'number') && typeof val !== 'number') {
-          const label = selectedSkill.form.labels[propKey] ?? propKey;
-          setErrorText(`「${label}」请填写数字。`);
-          return;
-        }
-        cleanedInput[propKey] = typeof val === 'string' ? val.trim() : val;
+        cleanedInput[propKey] = normalized;
       }
       targetConfig = {
         skill_id: selectedSkill.skill_id,
@@ -336,13 +394,23 @@ export function ScheduleFormModal({
     try {
       await onSubmit(body);
     } catch (error) {
-      if (error instanceof ApiError && error.message) {
-        setErrorText(error.message);
+      if (error instanceof ApiError) {
+        if (
+          error.code === 'im_binding_changed' ||
+          error.code === 'im_unconfigured' ||
+          error.code === 'user_skill_unavailable' ||
+          error.code === 'user_skill_changed'
+        ) {
+          onRetryOptions();
+        }
+        setErrorText(error.message || '保存失败，请稍后重试。');
       } else {
         setErrorText('保存失败，请稍后重试。');
       }
     }
   };
+
+  if (paused) return null;
 
   return (
     <Modal
@@ -516,10 +584,10 @@ export function ScheduleFormModal({
                   type="warning"
                 />
               ) : null}
-              {skillVersionChanged && selectedSkill !== null ? (
+              {updatedSkill !== null ? (
                 <Alert
                   showIcon
-                  title={`该功能已更新至版本 v${selectedSkill.current_version}，请重新核对下方填写项后再保存。`}
+                  title={`该功能已更新至版本 v${updatedSkill.current_version}，请重新核对下方填写项后再保存。`}
                   type="info"
                 />
               ) : null}
@@ -567,7 +635,7 @@ export function ScheduleFormModal({
             onChange={(event) => setRemindCondition(event.target.value as RemindCondition)}
             options={[
               { label: '仅发现待回执/缺项/异常时提醒', value: 'on_issue' },
-              { label: '每次巡检完成后均发送汇总提醒', value: 'always' },
+              { label: '每次取得核查结果后发送汇总提醒', value: 'always' },
             ]}
             value={remindCondition}
           />

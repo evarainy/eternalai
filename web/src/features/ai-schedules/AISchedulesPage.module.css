@@ -39,6 +39,7 @@
 .stateError {
   color: var(--seal);
   background: var(--seal-soft);
+  border-color: var(--seal);
   border-color: color-mix(in srgb, var(--seal) 28%, transparent);
 }
 
@@ -75,7 +76,8 @@
   gap: 0.65rem;
   padding: 1rem 1.2rem;
   background: var(--paper);
-  border: 1px solid color-mix(in srgb, var(--seal) 26%, transparent);
+  border: 1px solid var(--line-2);
+  border-color: color-mix(in srgb, var(--seal) 26%, transparent);
   border-left: 4px solid var(--seal);
   border-radius: var(--r-card);
 }
@@ -382,7 +384,8 @@
   gap: 0.35rem;
   padding: 0.75rem 0.9rem;
   background: var(--seal-soft);
-  border: 1px solid color-mix(in srgb, var(--seal) 38%, transparent);
+  border: 1px solid var(--seal);
+  border-color: color-mix(in srgb, var(--seal) 38%, transparent);
   border-radius: var(--r-ctl);
 }
 

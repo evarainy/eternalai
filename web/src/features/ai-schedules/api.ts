@@ -27,6 +27,12 @@ export interface UserSkillFormProperty {
   type?: string;
   enum?: unknown[];
   description?: string;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  format?: string;
 }
 
 export interface UserSkillFormSpec {

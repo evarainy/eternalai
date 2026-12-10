@@ -97,6 +97,7 @@ const IM_ERROR_LABELS: Record<string, string> = {
 
 type Notice = { tone: 'ok' | 'warn' | 'error'; text: string };
 type PendingRunNow = { scheduleId: string; key: string };
+const EMPTY_SCHEDULES: AIScheduleView[] = [];
 
 function formatBeijingTime(value: string | null): string {
   if (!value) return '—';
@@ -149,6 +150,22 @@ function runSummaryFallback(run: AIScheduleRunView): string {
   return '—';
 }
 
+function terminalRunNotice(run: AIScheduleRunView): Notice {
+  if (run.status === 'credential_invalid') {
+    return { tone: 'error', text: '试跑完成：目标系统凭据失效，已发送站内重绑提醒，未外发 IM。' };
+  }
+  if (run.status === 'failed') {
+    const detail = run.error_code
+      ? (RUN_ERROR_LABELS[run.error_code] ?? '请查看运行记录。')
+      : '请查看运行记录。';
+    return { tone: 'error', text: `试跑执行失败：${detail}` };
+  }
+  if (run.status === 'cancelled') {
+    return { tone: 'warn', text: '试跑已取消执行。' };
+  }
+  return { tone: 'ok', text: `试跑完成：${RUN_STATUS_META[run.status].label}。` };
+}
+
 function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     if (error.status === 404) return '该规则或记录不存在，列表已刷新。';
@@ -184,6 +201,7 @@ export default function AISchedulesPage() {
   const mountedRef = useRef(true);
   const prevInFlightRef = useRef(false);
   const modalSessionRef = useRef(0);
+  const selectionSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -210,6 +228,7 @@ export default function AISchedulesPage() {
     refetchOnWindowFocus: false,
     refetchInterval: (query) => {
       if (paused) return false;
+      if (watchedRun !== null) return 1500;
       const items = query.state.data?.items ?? [];
       return items.some((item) => isRunInFlight(item.latest_run)) ? 1500 : false;
     },
@@ -229,7 +248,7 @@ export default function AISchedulesPage() {
     refetchOnWindowFocus: false,
   });
 
-  const schedules = schedulesQuery.data?.items ?? [];
+  const schedules = schedulesQuery.data?.items ?? EMPTY_SCHEDULES;
   const activeSelectedId =
     selectedId !== null && schedules.some((item) => item.schedule_id === selectedId)
       ? selectedId
@@ -245,6 +264,7 @@ export default function AISchedulesPage() {
     refetchOnWindowFocus: false,
     refetchInterval: (query) => {
       if (paused) return false;
+      if (watchedRun !== null && watchedRun.scheduleId === activeSelectedId) return 1500;
       const items = query.state.data?.items ?? [];
       return items.some((run) => isRunInFlight(run)) ? 1500 : false;
     },
@@ -253,6 +273,57 @@ export default function AISchedulesPage() {
   const hasInFlight =
     schedules.some((item) => isRunInFlight(item.latest_run)) ||
     (runsQuery.data?.items ?? []).some((run) => isRunInFlight(run));
+
+  useEffect(() => {
+    if (paused || watchedRun === null) return;
+    const matchedFromRuns =
+      activeSelectedId === watchedRun.scheduleId
+        ? (runsQuery.data?.items ?? []).find((run) => run.run_id === watchedRun.runId)
+        : undefined;
+    const ownerRule = schedules.find((item) => item.schedule_id === watchedRun.scheduleId);
+    const matchedFromLatest =
+      ownerRule?.latest_run?.run_id === watchedRun.runId ? ownerRule.latest_run : undefined;
+    const tracked = matchedFromRuns ?? matchedFromLatest;
+
+    if (tracked !== undefined && !isRunInFlight(tracked)) {
+      setWatchedRun(null);
+      setNotice(terminalRunNotice(tracked));
+      void queryClient.invalidateQueries({ queryKey: ['ai-schedules', 'notifications', generation] });
+      void queryClient.invalidateQueries({ queryKey: ['ai-schedules', 'list', generation] });
+      void queryClient.invalidateQueries({
+        queryKey: ['ai-schedules', 'runs', generation, watchedRun.scheduleId],
+      });
+      return;
+    }
+
+    if (schedulesQuery.isSuccess) {
+      if (ownerRule === undefined) {
+        setWatchedRun(null);
+      } else if (
+        ownerRule.latest_run !== null &&
+        ownerRule.latest_run.run_id !== watchedRun.runId &&
+        !isRunInFlight(ownerRule.latest_run)
+      ) {
+        setWatchedRun(null);
+        setNotice({ tone: 'ok', text: '试跑已完成，请查看最新运行记录与提醒状态。' });
+        void queryClient.invalidateQueries({
+          queryKey: ['ai-schedules', 'notifications', generation],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ['ai-schedules', 'runs', generation, watchedRun.scheduleId],
+        });
+      }
+    }
+  }, [
+    activeSelectedId,
+    generation,
+    paused,
+    queryClient,
+    runsQuery.data?.items,
+    schedules,
+    schedulesQuery.isSuccess,
+    watchedRun,
+  ]);
 
   useEffect(() => {
     if (paused) return;
@@ -265,24 +336,29 @@ export default function AISchedulesPage() {
           queryKey: ['ai-schedules', 'runs', generation, activeSelectedId],
         });
       }
-      if (watchedRun !== null) {
-        setWatchedRun(null);
-        setNotice({ tone: 'ok', text: '试跑已完成，请查看最新运行记录与提醒状态。' });
-      }
     }
     prevInFlightRef.current = hasInFlight;
-  }, [activeSelectedId, generation, hasInFlight, paused, queryClient, watchedRun]);
+  }, [activeSelectedId, generation, hasInFlight, paused, queryClient]);
 
-  const refreshAll = () => {
+  const refreshAll = (targetScheduleId?: string | null) => {
     if (!canActNow()) return;
     void queryClient.invalidateQueries({ queryKey: schedulesKey });
     void queryClient.invalidateQueries({ queryKey: optionsKey });
     void queryClient.invalidateQueries({ queryKey: notificationsKey });
-    if (activeSelectedId !== null) {
+    const runsTargetId = targetScheduleId === undefined ? activeSelectedId : targetScheduleId;
+    if (runsTargetId !== null) {
       void queryClient.invalidateQueries({
-        queryKey: ['ai-schedules', 'runs', generation, activeSelectedId],
+        queryKey: ['ai-schedules', 'runs', generation, runsTargetId],
       });
     }
+  };
+
+  const selectSchedule = (scheduleId: string | null) => {
+    selectionSeqRef.current += 1;
+    setSelectedId(scheduleId);
+    setRetryRunNow((current) =>
+      current !== null && current.scheduleId !== scheduleId ? null : current,
+    );
   };
 
   const saveMutation = useMutation({
@@ -306,12 +382,12 @@ export default function AISchedulesPage() {
           ? { open: false, editing: null, session: current.session }
           : current,
       );
-      setSelectedId(saved.schedule_id);
+      selectSchedule(saved.schedule_id);
       setNotice({
         tone: 'ok',
         text: variables.id === null ? '定时巡检规则已创建。' : '定时巡检规则已更新。',
       });
-      refreshAll();
+      refreshAll(saved.schedule_id);
     },
   });
 
@@ -353,26 +429,20 @@ export default function AISchedulesPage() {
     },
     onSuccess: (_, id) => {
       if (!isCurrentGen()) return;
-      if (selectedId === id) setSelectedId(null);
+      if (selectedId === id) selectSchedule(null);
       if (retryRunNow?.scheduleId === id) setRetryRunNow(null);
+      if (watchedRun?.scheduleId === id) setWatchedRun(null);
       setNotice({ tone: 'ok', text: '定时巡检规则已删除。' });
-      refreshAll();
+      refreshAll(null);
     },
-    onError: (error) => {
+    onError: (error, id) => {
       if (!isCurrentGen()) return;
       setNotice({ tone: 'error', text: errorMessage(error, '删除失败，请稍后重试。') });
       if (error instanceof ApiError && (error.status === 404 || error.status === 409)) {
-        refreshAll();
+        refreshAll(id);
       }
     },
   });
-
-  const selectSchedule = (scheduleId: string) => {
-    setSelectedId(scheduleId);
-    if (retryRunNow !== null && retryRunNow.scheduleId !== scheduleId) {
-      setRetryRunNow(null);
-    }
-  };
 
   const triggerRunNow = async (scheduleId: string) => {
     if (!canActNow()) {
@@ -380,43 +450,31 @@ export default function AISchedulesPage() {
       return;
     }
     const key = retryRunNow?.scheduleId === scheduleId ? retryRunNow.key : randomUuid();
-    if (retryRunNow !== null && retryRunNow.scheduleId !== scheduleId) {
-      setRetryRunNow(null);
-    }
+    selectSchedule(scheduleId);
+    const seq = selectionSeqRef.current;
     setRunningId(scheduleId);
-    setSelectedId(scheduleId);
     setNotice(null);
     try {
       const run = await runScheduleNow(scheduleId, key);
       if (!isCurrentGen()) return;
-      setRetryRunNow(null);
+      setRetryRunNow((current) => (current?.scheduleId === scheduleId ? null : current));
       if (isRunInFlight(run)) {
         setWatchedRun({ scheduleId, runId: run.run_id });
         setNotice({ tone: 'warn', text: '已提交后台试跑，正在等待执行完成，结果将自动刷新。' });
-      } else if (run.status === 'credential_invalid') {
-        setWatchedRun(null);
-        setNotice({ tone: 'error', text: '试跑完成：目标系统凭据失效，已发送站内重绑提醒，未外发 IM。' });
-      } else if (run.status === 'failed') {
-        setWatchedRun(null);
-        const detail = run.error_code ? (RUN_ERROR_LABELS[run.error_code] ?? '请查看运行记录。') : '请查看运行记录。';
-        setNotice({ tone: 'error', text: `试跑执行失败：${detail}` });
       } else {
         setWatchedRun(null);
-        setNotice({ tone: 'ok', text: `试跑完成：${RUN_STATUS_META[run.status].label}。` });
+        setNotice(terminalRunNotice(run));
       }
-      refreshAll();
-      void queryClient.invalidateQueries({
-        queryKey: ['ai-schedules', 'runs', generation, scheduleId],
-      });
+      refreshAll(scheduleId);
     } catch (error) {
       if (!isCurrentGen()) return;
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
-        setRetryRunNow(null);
-      } else {
+        setRetryRunNow((current) => (current?.scheduleId === scheduleId ? null : current));
+      } else if (selectionSeqRef.current === seq) {
         setRetryRunNow({ scheduleId, key });
       }
       setNotice({ tone: 'error', text: errorMessage(error, '触发试跑失败，请重试。') });
-      if (error instanceof ApiError && error.status === 404) refreshAll();
+      if (error instanceof ApiError && error.status === 404) refreshAll(scheduleId);
     } finally {
       if (isCurrentGen()) setRunningId(null);
     }
@@ -474,7 +532,7 @@ export default function AISchedulesPage() {
           <Button
             disabled={paused}
             loading={schedulesQuery.isFetching || notificationsQuery.isFetching}
-            onClick={refreshAll}
+            onClick={() => refreshAll()}
           >
             重新读取
           </Button>
@@ -804,7 +862,7 @@ export default function AISchedulesPage() {
         ) : null}
       </div>
 
-      {!paused && modalState.open ? (
+      {modalState.open ? (
         <ScheduleFormModal
           editing={modalState.editing}
           key={modalState.session}
@@ -822,6 +880,7 @@ export default function AISchedulesPage() {
           options={optionsQuery.data}
           optionsError={optionsQuery.isError}
           optionsLoading={optionsQuery.isLoading}
+          paused={paused}
           saving={saveMutation.isPending}
         />
       ) : null}

@@ -55,9 +55,7 @@ def _duty_result(situation: ZhzxSituationResult, unit: str) -> CheckResult:
             leader, police = None, None
     else:
         leader, police = situation.duty_leader, situation.duty_police
-        if (not leader or not police) and (
-            situation.data_level == "none" or (not situation.units and partial_denied)
-        ):
+        if situation.data_level == "none" or (not leader and partial_denied):
             return CheckResult("failed", "指挥中心部分数据不可见。",
                                "zhzx_partial_permission", data_date=day)
     if not leader or not police:

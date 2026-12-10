@@ -1796,7 +1796,7 @@ class WorkerSettings:
             document_qa=_worker_document_qa_settings(source),
             credential_encryption_key=(
                 _base64_key(source, "ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64", exact_bytes=32)
-                if source.get("ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64", "").strip() else None
+                if source.get("ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64") else None
             ),
             zhzx_base_url=_http_base_url(
                 source, "ZHZX_BASE_URL", default="http://34.74.11.41:40110",

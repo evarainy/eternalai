@@ -331,16 +331,14 @@ def build_worker_user_skill_service(
 
 def build_worker_user_skill_report_kind(
     settings: OAReportWorkerSettings,
-    sessions: async_sessionmaker[AsyncSession],
     *,
+    service: UserSkillService,
     session_keeper: OASessionKeeper | None,
-    service: UserSkillService | None = None,
 ) -> JobKindSpec:
-    resolved = build_worker_user_skill_service(settings, sessions) if service is None else service
     return user_skill_report_kind(
         settings.oa_read.source_tenant_id,
-        service=resolved,
-        handler=UserSkillReportHandler(resolved, session_keeper=session_keeper),
+        service=service,
+        handler=UserSkillReportHandler(service, session_keeper=session_keeper),
     )
 
 

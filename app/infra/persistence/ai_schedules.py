@@ -214,6 +214,21 @@ class PostgreSQLAIScheduleStore:
         async with self._session() as session:
             await self._own_rule(session, principal, schedule_id)
 
+    async def _verify_im_write(
+        self, session: AsyncSession, principal: Principal, recipient: str | None,
+    ) -> dict[str, Any]:
+        directory_user_id = principal.org_ctx.directory_user_id
+        if self._im is None or principal.org_ctx.tenant_id != "default":
+            raise AIScheduleError("im_unconfigured", 409, "当前环境未配置 IM 提醒。")
+        if not directory_user_id or not recipient:
+            raise AIScheduleError("im_binding_changed", 409, "IM 绑定或收件授权不可用。")
+        pair = await self._binding_pair(
+            session, principal.org_ctx.tenant_id, principal.ai_user_id, recipient,
+        )
+        if pair is None or pair[0].directory_user_id != directory_user_id:
+            raise AIScheduleError("im_binding_changed", 409, "IM 绑定或收件授权不可用。")
+        return self._snapshot(*pair)
+
     async def write(
         self, principal: Principal, request: AIScheduleWriteRequest, schedule_id: UUID | None,
     ) -> AIScheduleView:
@@ -225,23 +240,18 @@ class PostgreSQLAIScheduleStore:
             now = datetime.now(UTC)
             run_time = time.fromisoformat(request.run_time)
             changed = current is None or any(
-                current[key] != getattr(request, key) for key in _ACTION_FIELDS
+                (
+                    json.dumps(current[key], sort_keys=True)
+                    != json.dumps(request.target_config, sort_keys=True)
+                    if key == "target_config" else current[key] != getattr(request, key)
+                )
+                for key in _ACTION_FIELDS
             )
             snapshot: dict[str, Any] = dict.fromkeys(_IM_FIELDS)
             if request.notify_im:
-                recipient = request.im_recipient_ai_user_id
-                assert recipient is not None
-                directory_user_id = principal.org_ctx.directory_user_id
-                if self._im is None or principal.org_ctx.tenant_id != "default":
-                    raise AIScheduleError("im_unconfigured", 409, "当前环境未配置 IM 提醒。")
-                if not directory_user_id:
-                    raise AIScheduleError("im_binding_changed", 409, "IM 绑定或收件授权不可用。")
-                pair = await self._binding_pair(
-                    session, principal.org_ctx.tenant_id, principal.ai_user_id, recipient,
+                snapshot = await self._verify_im_write(
+                    session, principal, request.im_recipient_ai_user_id,
                 )
-                if pair is None or pair[0].directory_user_id != directory_user_id:
-                    raise AIScheduleError("im_binding_changed", 409, "IM 绑定或收件授权不可用。")
-                snapshot = self._snapshot(*pair)
                 if current is not None and any(
                     current[key] != value for key, value in snapshot.items()
                 ):
@@ -271,11 +281,15 @@ class PostgreSQLAIScheduleStore:
                         ]),
                     },
                 )
-                count_row = await _row(
-                    session, f"SELECT count(*) AS total FROM {_TASKS} WHERE {_OWNER}",
-                    **_scope(principal),
+                total = int(
+                    (
+                        await session.execute(
+                            text(f"SELECT count(*) FROM {_TASKS} WHERE {_OWNER}"),
+                            _scope(principal),
+                        )
+                    ).scalar_one()
                 )
-                if count_row is not None and int(count_row["total"]) >= AI_SCHEDULE_OWNER_LIMIT:
+                if total >= AI_SCHEDULE_OWNER_LIMIT:
                     raise AIScheduleError(
                         "ai_schedule_limit_reached", 409, "巡检规则数量已达上限。",
                     )
@@ -321,6 +335,10 @@ class PostgreSQLAIScheduleStore:
         async with self._session(write=True) as session:
             rule = await self._own_rule(session, principal, schedule_id, lock=True)
             if rule["enabled"] != enabled:
+                if enabled and rule["notify_im"]:
+                    await self._verify_im_write(
+                        session, principal, rule["im_recipient_ai_user_id"],
+                    )
                 now = datetime.now(UTC)
                 due = next_window(rule["weekdays"], rule["run_time"], now) if enabled else None
                 await session.execute(text(
@@ -419,7 +437,16 @@ class PostgreSQLAIScheduleStore:
         self, principal: Principal, schedule_id: UUID, key: UUID,
     ) -> AIScheduleRunView:
         async with self._session(write=True) as session:
-            await self._own_rule(session, principal, schedule_id, lock=True)
+            rule = await self._own_rule(session, principal, schedule_id, lock=True)
+            existing = await _row(
+                session, f"SELECT run_id FROM {_RUNS} WHERE schedule_id=:id "
+                "AND trigger_source='manual' AND window_key=:key",
+                id=schedule_id, key=str(key),
+            )
+            if existing is not None:
+                return await self._get_run(session, principal, cast(UUID, existing["run_id"]))
+            if rule["notify_im"]:
+                await self._verify_im_write(session, principal, rule["im_recipient_ai_user_id"])
             run_id = await self._enqueue(session, schedule_id, "manual", str(key))
             return await self._get_run(session, principal, run_id)
 
