@@ -188,18 +188,16 @@ def _police(rows: list[_Json], field: str, *, prison: bool) -> str | None:
     if prison or len(rows) == 1:
         return "、".join(values)
     total = 0
-    matched = 0
     unmatched = 0
     for value in values:
         match = _POLICE_COUNT_RE.fullmatch(value.strip())
         if match is not None:
             total += int(match[1])
-            matched += 1
         else:
             unmatched += 1
-    if matched == len(values):
+    if unmatched == 0:
         return f"{total} 人"
-    if matched > 0:
+    if unmatched < len(values):
         return f"{total} 人（另有 {unmatched} 单位非数字填报）"
     return "、".join(values)
 
@@ -234,7 +232,10 @@ class DeskZhzxReader:
         filter_transport_logs()
         self._client = httpx.AsyncClient(
             base_url=base_url, trust_env=False, follow_redirects=False, timeout=timeout_seconds,
-            transport=_BearerTransport(trust_env=False),
+            transport=_BearerTransport(
+                trust_env=False,
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=0),
+            ),
         )
 
     async def close(self) -> None:
