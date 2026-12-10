@@ -320,12 +320,16 @@ class ProductionQueries:
             return None
         placeholders = ", ".join("%s" for _ in worked_days)
         row = self.sql.one(
-            f"SELECT SUM(shangbang) AS weight FROM yxrqshuju "
+            f"SELECT SUM(shangbang) AS weight, COUNT(DISTINCT DATE(yxtime)) AS matched "
+            f"FROM yxrqshuju "
             f"WHERE yxdeleted = 0 AND tyyxyf = %s AND DATE(yxtime) IN ({placeholders})",
             month.key, *worked_days,
         )
         weight = number(row["weight"]) if row is not None else None
-        return weight if weight and weight > 0 else float(len(worked_days))
+        matched = int(row["matched"] or 0) if row is not None else 0
+        missing = max(0, len(worked_days) - matched)
+        total = (weight or 0.0) + float(missing)
+        return total if total > 0 else float(len(worked_days))
 
     def _attendance(self, span: Span, *, month: WorkMonth | None = None) -> list[Row]:
         month_filter = " AND rsyxyf = %s" if month is not None else ""
@@ -621,7 +625,8 @@ class ProductionQueries:
         dept_targets, _ = self._targets(month)
         dept_worked_row = self.sql.one(
             f"""
-            SELECT SUM(c.shangbang) AS worked_weight, COUNT(DISTINCT s.ydtime) AS worked_days
+            SELECT SUM(COALESCE(c.shangbang, 1.0)) AS worked_weight,
+                   COUNT(DISTINCT s.ydtime) AS worked_days
             FROM (
                 SELECT DISTINCT ydtime
                 FROM stockin4

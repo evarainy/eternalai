@@ -1594,8 +1594,20 @@ function renderErpData(
     if (typeof tp.month_to_latest_output === 'number') {
       kpis.push({ label: '截至最近出工月产值（全有效）', value: `${fmtNumber(tp.month_to_latest_output)} 元` });
     }
+    if (typeof tp.month_min_task_total === 'number') {
+      kpis.push({ label: '月确保任务', value: `${fmtNumber(tp.month_min_task_total)} 元` });
+    }
+    if (typeof tp.month_strive_task_total === 'number') {
+      kpis.push({ label: '月争取任务', value: `${fmtNumber(tp.month_strive_task_total)} 元` });
+    }
     if (typeof tp.month_progress_rate === 'number') {
       kpis.push({ label: '月任务进度', value: `${fmtNumber(tp.month_progress_rate * 100, 1)}%` });
+    }
+    if (typeof tp.weekly_actual === 'number') {
+      kpis.push({ label: '本周完成', value: `${fmtNumber(tp.weekly_actual)} 元` });
+    }
+    if (typeof tp.week_task === 'number') {
+      kpis.push({ label: '本周任务', value: `${fmtNumber(tp.week_task)} 元` });
     }
     if (typeof tp.weekly_progress_rate === 'number') {
       kpis.push({ label: '周任务进度', value: `${fmtNumber(tp.weekly_progress_rate * 100, 1)}%` });
