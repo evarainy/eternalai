@@ -35,6 +35,7 @@ const SOURCE_LABELS: Record<string, string> = {
   zhyw: '综合业务',
   menjin: '智能门禁',
   zhzx: '指挥中心',
+  tijian: '职工体检',
   u8: 'U8 财务',
   desk: '案头',
   work: '工作事项',
@@ -94,6 +95,8 @@ const ERROR_CODE_LABELS: Record<string, string> = {
   desk_memo_not_found: '未找到本人的该备忘录',
   directory_scope_denied: '当前账号无该组织目录范围权限',
   organization_directory_unavailable: '组织目录服务暂不可用',
+  tijian_not_found: '未找到指定的体检活动',
+  tijian_rate_limited: '体检系统接口触发限流，请稍后重试',
 };
 
 const SCOPE_KIND_LABELS: Record<string, string> = {
@@ -238,6 +241,26 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   deadline: '整改期限',
   report_type: '报表类型',
   message: '说明',
+  registrations: '已报名',
+  quota: '总名额',
+  remaining: '剩余名额',
+  today: '今日新增',
+  rate_pct: '报名率',
+  institution_name: '体检机构',
+  id_card_masked: '身份证（脱敏）',
+  phone_masked: '手机号（脱敏）',
+  gender: '性别',
+  age: '年龄',
+  phase_label: '阶段',
+  status_label: '状态',
+  start_at: '开始时间',
+  end_at: '结束时间',
+  address: '地址',
+  note: '备注',
+  institution_count: '机构数',
+  quota_total: '总名额',
+  registration_count: '已报名',
+  remaining_total: '剩余名额',
 };
 
 const SAFE_RESOURCE_ID_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
@@ -705,6 +728,379 @@ function renderU8Budget(data: Record<string, unknown>, unit: string): ReactNode 
       ) : null}
     </div>
   );
+}
+
+function renderTijianData(data: Record<string, unknown>): ReactNode {
+  const kind = typeof data.tijian_kind === 'string' ? data.tijian_kind : null;
+  if (kind === null) return null;
+  const ev = isRecord(data.event) ? data.event : null;
+  const evHeader = ev !== null ? (
+    <div className={styles.subMeta}>
+      {typeof ev.title === 'string' ? <span>{ev.title}</span> : null}
+      {typeof ev.phase_label === 'string' ? <span>状态：{ev.phase_label}</span> : null}
+      {typeof ev.start_at === 'string' && typeof ev.end_at === 'string' ? (
+        <span className="wb-num">{ev.start_at} ~ {ev.end_at}</span>
+      ) : null}
+    </div>
+  ) : null;
+
+  if (kind === 'events') {
+    const items = Array.isArray(data.items) ? data.items.filter(isRecord) : [];
+    if (items.length === 0) return <p className={styles.emptyNote}>当前暂无体检活动。</p>;
+    return (
+      <div className={styles.tableWrap}>
+        <table className={`${styles.table} wb-num`}>
+          <thead>
+            <tr>
+              <th>活动名称</th>
+              <th>阶段</th>
+              <th>机构数</th>
+              <th>已报 / 名额</th>
+              <th>剩余</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item, idx) => {
+              const quota = typeof item.quota_total === 'number' ? item.quota_total : null;
+              const remaining = typeof item.remaining_total === 'number' ? item.remaining_total : null;
+              return (
+                <tr key={String(item.id ?? idx)}>
+                  <td>
+                    <div className={styles.cellMain}>{typeof item.title === 'string' ? item.title : '未命名活动'}</div>
+                    {typeof item.start_at === 'string' && typeof item.end_at === 'string' ? (
+                      <div className={styles.cellSub}>{item.start_at} ~ {item.end_at}</div>
+                    ) : null}
+                  </td>
+                  <td>{typeof item.phase_label === 'string' ? item.phase_label : '—'}</td>
+                  <td>{typeof item.institution_count === 'number' ? fmtNumber(item.institution_count) : '—'}</td>
+                  <td>
+                    {typeof item.registration_count === 'number' ? fmtNumber(item.registration_count) : '—'}
+                    {' / '}
+                    {quota !== null ? fmtNumber(quota) : '—'}
+                  </td>
+                  <td>
+                    {remaining === null
+                      ? '—'
+                      : quota !== null && quota > 0 && remaining <= 0
+                        ? '已满'
+                        : fmtNumber(remaining)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  if (kind === 'event_detail') {
+    if (ev === null) return <p className={styles.emptyNote}>当前暂无已发布的体检活动。</p>;
+    const totals = isRecord(data.totals) ? data.totals : null;
+    const institutions = Array.isArray(data.institutions) ? data.institutions.filter(isRecord) : [];
+    const description = typeof ev.description === 'string' && ev.description.trim() ? ev.description.trim() : null;
+    return (
+      <div className={styles.dataStack}>
+        {evHeader}
+        {description !== null ? <p className={styles.errorHint}>{description}</p> : null}
+        {totals !== null ? (
+          <dl className={styles.kpiGrid}>
+            {typeof totals.registrations === 'number' ? (
+              <div className={styles.kpiBox}>
+                <dt>已报名</dt>
+                <dd className="wb-num">{fmtNumber(totals.registrations)} 人</dd>
+              </div>
+            ) : null}
+            {typeof totals.quota === 'number' ? (
+              <div className={styles.kpiBox}>
+                <dt>总名额</dt>
+                <dd className="wb-num">{fmtNumber(totals.quota)} 人</dd>
+              </div>
+            ) : null}
+            {typeof totals.remaining === 'number' ? (
+              <div className={styles.kpiBox}>
+                <dt>剩余名额</dt>
+                <dd className="wb-num">{fmtNumber(totals.remaining)} 人</dd>
+              </div>
+            ) : null}
+          </dl>
+        ) : null}
+        {institutions.length === 0 ? (
+          <p className={styles.emptyNote}>该活动暂未配置体检机构。</p>
+        ) : (
+          <div className={styles.tableWrap}>
+            <table className={`${styles.table} wb-num`}>
+              <thead>
+                <tr>
+                  <th>体检机构</th>
+                  <th>已报</th>
+                  <th>名额</th>
+                  <th>剩余</th>
+                </tr>
+              </thead>
+              <tbody>
+                {institutions.map((inst, idx) => {
+                  const sub = [inst.address, inst.note]
+                    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+                    .join(' · ');
+                  const quota = typeof inst.quota === 'number' ? inst.quota : null;
+                  const remaining = typeof inst.remaining === 'number' ? inst.remaining : null;
+                  return (
+                    <tr key={String(inst.id ?? idx)}>
+                      <td>
+                        <div className={styles.cellMain}>{typeof inst.name === 'string' ? inst.name : '—'}</div>
+                        {sub ? <div className={styles.cellSub}>{sub}</div> : null}
+                      </td>
+                      <td>{typeof inst.count === 'number' ? fmtNumber(inst.count) : '—'}</td>
+                      <td>{quota !== null ? fmtNumber(quota) : '—'}</td>
+                      <td>
+                        {remaining === null
+                          ? '—'
+                          : quota !== null && quota > 0 && remaining <= 0
+                            ? '已满'
+                            : fmtNumber(remaining)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (kind === 'stats') {
+    if (ev === null) return <p className={styles.emptyNote}>当前暂无可统计的体检活动。</p>;
+    const totals = isRecord(data.totals) ? data.totals : null;
+    const institutions = Array.isArray(data.institutions) ? data.institutions.filter(isRecord) : [];
+    const departments = Array.isArray(data.departments) ? data.departments.filter(isRecord) : [];
+    const gender = isRecord(data.gender) ? data.gender : null;
+    const ageGroups = Array.isArray(data.age_groups) ? data.age_groups.filter(isRecord) : [];
+    const daily = Array.isArray(data.daily) ? data.daily.filter(isRecord) : [];
+    const breakdown = Array.isArray(data.breakdown) ? data.breakdown.filter(isRecord) : [];
+    return (
+      <div className={styles.dataStack}>
+        {evHeader}
+        {totals !== null ? (
+          <dl className={styles.kpiGrid}>
+            {typeof totals.registrations === 'number' ? (
+              <div className={styles.kpiBox}>
+                <dt>已报名</dt>
+                <dd className="wb-num">{fmtNumber(totals.registrations)} 人</dd>
+              </div>
+            ) : null}
+            {typeof totals.quota === 'number' ? (
+              <div className={styles.kpiBox}>
+                <dt>总名额</dt>
+                <dd className="wb-num">{fmtNumber(totals.quota)} 人</dd>
+              </div>
+            ) : null}
+            {typeof totals.remaining === 'number' ? (
+              <div className={styles.kpiBox}>
+                <dt>剩余名额</dt>
+                <dd className="wb-num">{fmtNumber(totals.remaining)} 人</dd>
+              </div>
+            ) : null}
+            {typeof totals.today === 'number' ? (
+              <div className={styles.kpiBox}>
+                <dt>今日新增</dt>
+                <dd className="wb-num">{fmtNumber(totals.today)} 人</dd>
+              </div>
+            ) : null}
+            {typeof totals.rate_pct === 'number' ? (
+              <div className={styles.kpiBox}>
+                <dt>报名率</dt>
+                <dd className="wb-num">{fmtNumber(totals.rate_pct, 1)}%</dd>
+              </div>
+            ) : null}
+          </dl>
+        ) : null}
+        {institutions.length > 0 ? (
+          <div className={styles.tableWrap}>
+            <table className={`${styles.table} wb-num`}>
+              <thead>
+                <tr>
+                  <th>体检机构</th>
+                  <th>已报</th>
+                  <th>名额</th>
+                  <th>剩余</th>
+                </tr>
+              </thead>
+              <tbody>
+                {institutions.map((inst, idx) => {
+                  const quota = typeof inst.quota === 'number' ? inst.quota : null;
+                  const remaining = typeof inst.remaining === 'number' ? inst.remaining : null;
+                  return (
+                    <tr key={String(inst.id ?? idx)}>
+                      <td>{typeof inst.name === 'string' ? inst.name : '—'}</td>
+                      <td>{typeof inst.count === 'number' ? fmtNumber(inst.count) : '—'}</td>
+                      <td>{quota !== null ? fmtNumber(quota) : '—'}</td>
+                      <td>
+                        {remaining === null
+                          ? '—'
+                          : quota !== null && quota > 0 && remaining <= 0
+                            ? '已满'
+                            : fmtNumber(remaining)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : null}
+        {departments.length > 0 ? (
+          <>
+            <span className={styles.subMeta}>各部门报名（共 {departments.length} 个部门）</span>
+            <ul className={styles.tagList}>
+              {departments.map((dept, idx) => {
+                const count = typeof dept.count === 'number' ? dept.count : 0;
+                return (
+                  <li
+                    className={count === 0 ? `${styles.tagChip} ${styles.tagWarn}` : styles.tagChip}
+                    key={String(dept.name ?? idx)}
+                  >
+                    <span>{typeof dept.name === 'string' ? dept.name : '—'}</span>
+                    <b className="wb-num">{count === 0 ? '暂未报名' : `${fmtNumber(count)} 人`}</b>
+                  </li>
+                );
+              })}
+            </ul>
+          </>
+        ) : null}
+        {gender !== null || ageGroups.length > 0 ? (
+          <ul className={styles.tagList}>
+            {gender !== null && typeof gender.male === 'number' ? (
+              <li className={styles.tagChip}>
+                <span>男</span>
+                <b className="wb-num">{fmtNumber(gender.male)} 人</b>
+              </li>
+            ) : null}
+            {gender !== null && typeof gender.female === 'number' ? (
+              <li className={styles.tagChip}>
+                <span>女</span>
+                <b className="wb-num">{fmtNumber(gender.female)} 人</b>
+              </li>
+            ) : null}
+            {ageGroups.map((g, idx) => (
+              <li className={styles.tagChip} key={String(g.label ?? idx)}>
+                <span>{typeof g.label === 'string' ? g.label : '—'}</span>
+                <b className="wb-num">{typeof g.count === 'number' ? `${fmtNumber(g.count)} 人` : '—'}</b>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {daily.length > 0 ? (
+          <>
+            <span className={styles.subMeta}>每日报名（共 {daily.length} 天）</span>
+            <div className={styles.tableWrap}>
+              <table className={`${styles.table} wb-num`}>
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th>报名人数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {daily.map((day, idx) => (
+                    <tr key={String(day.date ?? idx)}>
+                      <td>{typeof day.date === 'string' && day.date.trim() ? day.date : '—'}</td>
+                      <td>{typeof day.count === 'number' ? `${fmtNumber(day.count)} 人` : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : null}
+        {breakdown.length > 0 ? (
+          <>
+            <span className={styles.subMeta}>机构 × 部门 × 性别明细（共 {breakdown.length} 项）</span>
+            <div className={styles.tableWrap}>
+              <table className={`${styles.table} wb-num`}>
+                <thead>
+                  <tr>
+                    <th>体检机构</th>
+                    <th>部门</th>
+                    <th>性别</th>
+                    <th>人数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {breakdown.map((row, idx) => (
+                    <tr key={`${String(row.institution_id ?? idx)}-${String(row.department_name ?? '')}-${String(row.gender ?? '')}-${idx}`}>
+                      <td>{typeof row.institution_name === 'string' ? row.institution_name : '—'}</td>
+                      <td>{typeof row.department_name === 'string' ? row.department_name : '—'}</td>
+                      <td>{typeof row.gender === 'string' ? row.gender : '—'}</td>
+                      <td>{typeof row.count === 'number' ? fmtNumber(row.count) : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (kind === 'registrations') {
+    const items = Array.isArray(data.items) ? data.items.filter(isRecord) : [];
+    const showPhone = items.some((row) => typeof row.phone_masked === 'string' && row.phone_masked.trim().length > 0);
+    return (
+      <div className={styles.dataStack}>
+        {evHeader}
+        {items.length === 0 ? (
+          <p className={styles.emptyNote}>
+            {ev === null ? '当前暂无体检活动及报名记录。' : '当前条件下暂无符合条件的报名记录。'}
+          </p>
+        ) : (
+          <div className={styles.tableWrap}>
+            <table className={`${styles.table} wb-num`}>
+              <thead>
+                <tr>
+                  <th>姓名</th>
+                  <th>性别/年龄</th>
+                  <th>部门</th>
+                  <th>体检机构</th>
+                  <th>来源</th>
+                  <th>身份证（脱敏）</th>
+                  {showPhone ? <th>手机号（脱敏）</th> : null}
+                  <th>报名时间</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((row, idx) => (
+                  <tr key={String(row.id ?? idx)}>
+                    <td><b>{typeof row.name === 'string' ? row.name : '—'}</b></td>
+                    <td>
+                      {typeof row.gender === 'string' ? row.gender : '—'}
+                      {typeof row.age === 'number' ? ` · ${row.age}` : ''}
+                    </td>
+                    <td>{typeof row.department_name === 'string' ? row.department_name : '—'}</td>
+                    <td>{typeof row.institution_name === 'string' ? row.institution_name : '—'}</td>
+                    <td>{typeof row.source === 'string' ? row.source : '—'}</td>
+                    <td>{typeof row.id_card_masked === 'string' ? row.id_card_masked : '—'}</td>
+                    {showPhone ? (
+                      <td>
+                        {typeof row.phone_masked === 'string' && row.phone_masked.trim()
+                          ? row.phone_masked
+                          : '—'}
+                      </td>
+                    ) : null}
+                    <td>{typeof row.created_at === 'string' ? row.created_at : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    );
+  }
+  return null;
 }
 
 function renderMenjinData(data: Record<string, unknown>): ReactNode {
@@ -1489,6 +1885,10 @@ function renderBranchData(
     isRecord(data.total_row)
   ) {
     return renderU8Budget(data, unit);
+  }
+  if (branch.source === 'tijian') {
+    const tijianView = renderTijianData(data);
+    if (tijianView !== null) return tijianView;
   }
   if (
     typeof data.external_person_total === 'number' ||

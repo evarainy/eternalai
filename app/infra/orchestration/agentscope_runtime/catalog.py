@@ -72,6 +72,7 @@ LOCAL_GROUP_BY_SOURCE = {
     "files": "files_query", "history": "history_query",
     "knowledge": "knowledge_query", "platform": "platform_entry",
     "zulip": "zulip_query", "mcp_status": "mcp_status_query",
+    "tijian": "tijian_query",
 }
 # Workflow capabilities only; a write tool never joins a read group.
 WRITE_GROUP_BY_TARGET: dict[str | None, str] = {
@@ -108,6 +109,9 @@ _GROUP_PURPOSES: dict[str, str] = {
     "zhzx_query": (
         "指挥中心监管态势（今日/历史逐日在册与实际在押、指挥长、值班长、值班与备勤警力、各单位主班领导）、"
         "数据日报、月度值班表、值班日志、督察、隐患与协调处置报表。"
+    ),
+    "tijian_query": (
+        "职工体检活动列表、当前或指定活动详情及机构地址备注和剩余名额、汇总统计（部门/性别/年龄/每日/交叉）与报名名单查询。"
     ),
     "desk_query": "案头备忘录、常用应用与本人的绑定状态。",
     "work_query": "工作台事项的到期、超期、办理方式、交办情况、办结和周期。",
@@ -149,6 +153,11 @@ GROUP_INSTRUCTIONS: dict[str, str] = {
     "zhzx.list_daily_reports": (
         "查一周逐日在册或实际在押，一次调用 zhzx__list_daily_reports，"
         "传 date_from、date_to，省略 date，按 daily_totals 回答。"
+    ),
+    "tijian.get_stats": (
+        "查体检报名总数、剩余名额及机构/部门/性别/年龄/每日/交叉统计用 tijian__get_stats"
+        "（可省 event_id）；查某人或某部门名单用 tijian__list_registrations，"
+        "不主动透出手机号和身份证。"
     ),
     "person_find": (
         "按姓名查人员时，用户没有指定页码或每页条数就不要填写 page、pageSize，"

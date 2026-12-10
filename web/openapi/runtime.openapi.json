@@ -358,7 +358,8 @@
               "mj_in",
               "mj_search",
               "zhzx_situation",
-              "zhzx_custody"
+              "zhzx_custody",
+              "tj_exam"
             ],
             "title": "Card Id",
             "type": "string"
@@ -374,6 +375,19 @@
               }
             ],
             "title": "Date"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
           },
           "gate_id": {
             "anyOf": [

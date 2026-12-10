@@ -207,12 +207,13 @@ if TYPE_CHECKING:
 
 # m2-3: per-response tool-call limit rule (user decision 2026-12-03).
 M1_PROMPT_VERSION = "m2-4"
-ORDINARY_READ_PROMPT_VERSION = "m3-7"
+ORDINARY_READ_PROMPT_VERSION = "m3-8"
 _READ_SETTLEMENT_SECONDS = 2.0
 _ORDINARY_READ_PROMPT = (
     "查实时在押汇总和在押人员名单用综合业务；查历史或本周逐日实际在押、在册日报，"
     "以及今日或某日指挥长、值班长、值班警力、备勤警力和各单位主班领导，先查指挥中心工具再回答。"
-    "当前在内和期间人次查门禁，预算查 U8。"
+    "当前在内和期间人次查门禁，预算查 U8；"
+    "职工体检活动、机构名额、各部门/性别/年龄统计及报名名单查体检系统工具。"
     "独立纯查询一次最多激活 6 组，每条回复最多同批调用 6 个已曝光的只读工具，"
     "可以跨系统或查询同系统不同视图。重选组时显式保留继续使用的已有组。"
     "先从完整目录选择相关组，分步查询可使用目录工具返回的会话或门岗编号。"

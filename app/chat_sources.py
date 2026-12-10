@@ -7,7 +7,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal, Protocol, Self, get_args
 from uuid import UUID, uuid4
 
@@ -22,6 +22,7 @@ from app.ports.auth import (
 from app.ports.capability_registry import CapabilitySpec, CapabilityTargetSystem
 from app.ports.desk import ZhywMetricKey
 from app.ports.desk_memos import DeskMemoItem
+from app.ports.desk_tijian import mask_phone
 from app.ports.desk_zhzx import ZHZX_DATE_PATTERN
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
 from app.ports.response_projection_contract import canonical_schema_digest
@@ -34,6 +35,7 @@ U8_BUDGET_VIEW_FIELDS = {
 }
 BudgetOverrunScope = Literal["visible_account_set", "page"]
 
+_TIJIAN_MAX_SAFE_INT = 9_007_199_254_740_991
 SourceRetention = Literal["normal", "temporary"]
 
 
@@ -45,6 +47,20 @@ _IM_CONTENT_REQUEST = re.compile(
     r"(?:群|频道|私聊|Zulip|E[- ]?Mobile).{0,36}(?:消息|会话历史|聊天记录)",
     re.IGNORECASE,
 )
+_TIJIAN_LOOKUP = re.compile(r"(?<!\d)(?:\d{17}[\dXx]|1[3-9]\d{9})(?!\d)")
+_HISTORY_BUSINESS_LABEL = r"批次号|单号|流水号|订单号|工单号"
+_HISTORY_NUMBER = re.compile(
+    rf"(?P<business_label>(?:{_HISTORY_BUSINESS_LABEL})(?:\s*(?:[:：]|为|是))?\s*)?"
+    rf"(?P<number>{_TIJIAN_LOOKUP.pattern})"
+)
+_HISTORY_BUSINESS_NUMBER_KEYS = frozenset(_HISTORY_BUSINESS_LABEL.split("|")) | {
+    "batchNo", "batch_no", "orderNo", "order_no", "serialNo", "serial_no",
+    "workOrderNo", "work_order_no", "number",
+}
+_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+_ID_CHECK_DIGITS = "10X98765432"
+
+
 def asks_private_messages(message: str) -> bool:
     return _IM_CONTENT_REQUEST.search(message) is not None
 
@@ -189,6 +205,7 @@ DeskCardId = Literal[
     "mj_search",
     "zhzx_situation",
     "zhzx_custody",
+    "tj_exam",
 ]
 DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "todo": ("work.list_assigned", "oa.list_pending_workflows"),
@@ -213,6 +230,12 @@ DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "mj_search": ("menjin.search_access", "menjin.list_gates"),
     "zhzx_situation": ("zhzx.get_situation",),
     "zhzx_custody": ("zhzx.list_daily_reports", "zhzx.get_situation"),
+    "tj_exam": (
+        "tijian.get_stats",
+        "tijian.get_event",
+        "tijian.list_events",
+        "tijian.list_registrations",
+    ),
 }
 _CARD_ZHYW_METRICS: dict[DeskCardId, frozenset[str]] = {
     "zhyw_custody": frozenset({
@@ -242,11 +265,14 @@ class DeskChatContext(BaseModel):
     page: int | None = Field(default=None, ge=1, le=1000, strict=True)
 
     date: str | None = Field(default=None, pattern=ZHZX_DATE_PATTERN)
+    event_id: int | None = Field(default=None, ge=1, le=_TIJIAN_MAX_SAFE_INT, strict=True)
 
     @model_validator(mode="after")
     def validate_card_controls(self) -> Self:
         if self.date is not None and self.card_id not in {"zhzx_situation", "zhzx_custody"}:
             raise ValueError("date is not a control on this card")
+        if self.event_id is not None and self.card_id != "tj_exam":
+            raise ValueError("event_id is only available on the tj_exam card")
         if self.memo_id is not None and self.card_id != "memo":
             raise ValueError("memo_id is only available on the memo card")
         if self.metric is not None and self.metric not in _CARD_ZHYW_METRICS.get(self.card_id, ()):
@@ -289,6 +315,7 @@ class ChatReadRequest:
     snapshots: dict[str, asyncio.Task[Any]] = field(default_factory=dict, repr=False)
     temporary: bool = False
     discovering: bool = False
+    used_tijian: bool = False
     invalidated: bool = False
     selected_memo: DeskMemoItem | None = field(default=None, repr=False)
     receipt_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
@@ -508,19 +535,70 @@ def source_display_data(value: Any) -> Any:
     return value
 
 
+def _mask_personal_number(number: str) -> str:
+    if len(number) == 11:
+        return mask_phone(number)
+    try:
+        date(int(number[6:10]), int(number[10:12]), int(number[12:14]))
+    except ValueError:
+        return number
+    checksum = sum(
+        int(digit) * weight for digit, weight in zip(number[:17], _ID_WEIGHTS, strict=True)
+    )
+    if number[-1].upper() != _ID_CHECK_DIGITS[checksum % 11]:
+        return number
+    return f"{number[:6]}********{number[-4:]}"
+
+
+def _redact_history_number(match: re.Match[str]) -> str:
+    if match["business_label"] is not None:
+        return match[0]
+    return _mask_personal_number(match["number"])
+
+
+def _redact_history_value(
+    value: Any, legacy_redactions: dict[str, str] | None = None, *, key: str | None = None,
+) -> Any:
+    if isinstance(value, str):
+        if legacy_redactions is not None:
+            return _TIJIAN_LOOKUP.sub(
+                lambda match: legacy_redactions.get(match[0].upper(), match[0]), value,
+            )
+        return _HISTORY_NUMBER.sub(_redact_history_number, value)
+    if isinstance(value, dict):
+        return {
+            item_key: _redact_history_value(item, legacy_redactions, key=item_key)
+            for item_key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_history_value(item, legacy_redactions) for item in value]
+    if (
+        legacy_redactions is None
+        and type(value) is int
+        and key not in _HISTORY_BUSINESS_NUMBER_KEYS
+        and (13_000_000_000 <= value <= 19_999_999_999 or 10**17 <= value < 10**18)
+    ):
+        number = str(value)
+        redacted = _mask_personal_number(number)
+        if redacted != number:
+            return redacted
+    return value
+
+
 def history_projection(
     message: str,
     result: ResponseEnvelope,
     *,
     temporary: bool,
+    tijian_context: bool = False,
 ) -> tuple[str, ResponseEnvelope]:
+    projected = (
+        MultiSourceResult.model_validate(result.data)
+        if result.data and result.data.get("kind") == "multi_source_result" else None
+    )
+    data = None
     summary = "本轮含仅临时展示的来源，受限内容未保存。"
-    if not result.data or result.data.get("kind") != "multi_source_result":
-        if not temporary:
-            return message, result
-        data = None
-    else:
-        projected = MultiSourceResult.model_validate(result.data)
+    if projected is not None:
         temporary = (
             temporary or projected.retention == "temporary" or projected.clarification is not None
         )
@@ -539,29 +617,43 @@ def history_projection(
             for branch in projected.branches
             if not temporary or branch.retention == "normal"
         ]
-        if not temporary:
-            return message, result.model_copy(update={
-                "data": projected.model_copy(update={"branches": branches}).model_dump(mode="json"),
-            })
-        if branches:
-            summary = "\n".join([summary, *(source_branch_text(branch) for branch in branches)])
-        data = projected.model_copy(
-            update={
-                "branches": branches,
+        updates: dict[str, Any] = {"branches": branches}
+        if temporary:
+            if branches:
+                summary = "\n".join([summary, *(source_branch_text(branch) for branch in branches)])
+            updates.update({
                 "completion": "partial" if branches else "none",
                 "confirmation_data": None,
                 "clarification": None,
+            })
+        data = projected.model_copy(update=updates).model_dump(mode="json")
+    if temporary:
+        # Preserve the lookup masking applied to retained branches of temporary turns.
+        redactions: dict[str, str] = {}
+        if (
+            tijian_context or "体检" in message
+            or (
+                projected is not None
+                and any(branch.source == "tijian" for branch in projected.branches)
+            )
+        ):
+            redactions = {
+                number.upper(): mask_phone(number) if len(number) == 11
+                else f"{number[:6]}********{number[-4:]}"
+                for number in _TIJIAN_LOOKUP.findall(message)
             }
-        ).model_dump(mode="json")
-    return "受限来源查询", result.model_copy(
-        update={
-            "message": summary,
+        return "受限来源查询", result.model_copy(update={
+            "message": _redact_history_value(summary, redactions) if redactions else summary,
             "fallback_text": summary,
-            "data": data,
+            "data": _redact_history_value(data, redactions) if redactions else data,
             "trace_summary": None,
             "ui": UIComponent(component_type="none"),
-        }
-    )
+        })
+    return _HISTORY_NUMBER.sub(_redact_history_number, message), result.model_copy(update={
+        "message": _redact_history_value(result.message),
+        "fallback_text": _redact_history_value(result.fallback_text),
+        "data": _redact_history_value(data if projected is not None else result.data),
+    })
 
 
 @dataclass(frozen=True, slots=True)
@@ -617,7 +709,9 @@ def _read(
             status="active",
             short_description=description,
             target_system=target,
-            execution_identity="system_scope" if target == "menjin" else "user_delegated",
+            execution_identity=(
+                "system_scope" if target == "menjin" or source == "tijian" else "user_delegated"
+            ),
             binding_required=target in {"oa", "zhyw", "u8", "zhzx"} or source == "emobile",
         ),
         source,
@@ -849,6 +943,7 @@ _ZHZX_YEAR = {"type": "integer", "minimum": 1, "maximum": 9999}
 _ZHZX_PAGE = {
     "page": _PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 200},
 }
+_TIJIAN_ID = {"type": "integer", "minimum": 1, "maximum": _TIJIAN_MAX_SAFE_INT}
 
 LOCAL_READS = {
     item.spec.capability_id: item
@@ -1071,6 +1166,47 @@ LOCAL_READS = {
             source="emobile",
             target=None,
             properties={"cursor": _IM_CURSOR},
+        ),
+        _read(
+            "tijian.list_events",
+            "职工体检活动列表",
+            "按状态查看全部体检活动及各活动总名额、已报和剩余名额。",
+            source="tijian",
+            target=None,
+            properties={"status": {"type": "string", "enum": ["draft", "published", "closed"]}},
+        ),
+        _read(
+            "tijian.get_event",
+            "职工体检活动与机构名额",
+            "当前已发布或指定体检活动详情、起止时间及各机构地址、备注和剩余名额。",
+            source="tijian",
+            target=None,
+            properties={"event_id": _TIJIAN_ID},
+        ),
+        _read(
+            "tijian.get_stats",
+            "职工体检汇总统计",
+            "体检活动总名额、已报名、剩余、今日新增及机构、部门、性别、年龄、每日和交叉统计。",
+            source="tijian",
+            target=None,
+            properties={"event_id": _TIJIAN_ID},
+        ),
+        _read(
+            "tijian.list_registrations",
+            "职工体检报名名单查询",
+            "按姓名、手机号、身份证、部门、机构或性别分页查体检报名名单。",
+            source="tijian",
+            target=None,
+            properties={
+                "event_id": _TIJIAN_ID,
+                "institution_id": _TIJIAN_ID,
+                "institution_name": _TEXT,
+                "department_name": _TEXT,
+                "gender": {"type": "string", "enum": ["男", "女"]},
+                "keyword": _TEXT,
+                "page": _TIJIAN_ID,
+                "page_size": _TIJIAN_ID,
+            },
         ),
         *PLATFORM_READS,
         *INTEGRATION_READS,

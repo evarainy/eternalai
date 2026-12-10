@@ -661,6 +661,10 @@ def make_router(
                     result, temporary=unknown_sensitive or (
                         read_scope is not None and read_scope.temporary
                     ),
+                    tijian_context=(
+                        (body.desk_context is not None and body.desk_context.card_id == "tj_exam")
+                        or (read_scope is not None and read_scope.used_tijian)
+                    ),
                 )
                 try:
                     await history.append_turn(

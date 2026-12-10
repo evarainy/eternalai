@@ -439,6 +439,171 @@ export interface ZhzxCustodyTrendResult {
   message: string | null;
 }
 
+export type DeskTijianStatus =
+  | 'ok'
+  | 'not_configured'
+  | 'permission_denied'
+  | 'not_found'
+  | 'rate_limited'
+  | 'timeout'
+  | 'upstream_error'
+  | 'protocol_error';
+
+export type TijianEventStatus = 'draft' | 'published' | 'closed';
+export type TijianEventPhase = 'not_started' | 'open' | 'ended';
+export type TijianGender = '男' | '女';
+export type TijianSource = 'self' | 'admin';
+
+export interface TijianEventSummary {
+  id: number;
+  title: string;
+  status: TijianEventStatus;
+  phase: TijianEventPhase | null;
+  start_at: number;
+  end_at: number;
+}
+
+export interface TijianEventDetail extends TijianEventSummary {
+  description: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TijianEventItem extends TijianEventDetail {
+  institution_count: number;
+  quota_total: number;
+  registration_count: number;
+  remaining_total: number;
+}
+
+export interface TijianEventsResult {
+  status: DeskTijianStatus;
+  items: TijianEventItem[];
+  now: number | null;
+  portal_url: string | null;
+  synced_at: string | null;
+  message: string | null;
+}
+
+export interface TijianInstitutionItem {
+  id: number;
+  name: string;
+  address: string;
+  note: string;
+  quota: number;
+  sort: number;
+  count: number;
+  remaining: number;
+}
+
+export interface TijianEventDetailResult {
+  status: DeskTijianStatus;
+  event: TijianEventDetail | null;
+  institutions: TijianInstitutionItem[];
+  now: number | null;
+  portal_url: string | null;
+  synced_at: string | null;
+  message: string | null;
+}
+
+export interface TijianTotals {
+  registrations: number;
+  quota: number;
+  remaining: number;
+  today: number;
+}
+
+export interface TijianStatsInstitutionItem {
+  id: number;
+  name: string;
+  quota: number;
+  count: number;
+  remaining: number;
+}
+
+export interface TijianDepartmentCount {
+  name: string;
+  count: number;
+}
+
+export interface TijianGenderStats {
+  male: number;
+  female: number;
+}
+
+export interface TijianAgeGroupItem {
+  label: string;
+  count: number;
+}
+
+export interface TijianDailyItem {
+  date: string;
+  count: number;
+}
+
+export interface TijianBreakdownItem {
+  institution_id: number;
+  institution_name: string;
+  department_name: string;
+  gender: TijianGender;
+  count: number;
+}
+
+export interface TijianStatsResult {
+  status: DeskTijianStatus;
+  event: TijianEventSummary | null;
+  totals: TijianTotals | null;
+  institutions: TijianStatsInstitutionItem[];
+  departments: TijianDepartmentCount[];
+  gender: TijianGenderStats | null;
+  age_groups: TijianAgeGroupItem[];
+  daily: TijianDailyItem[];
+  breakdown: TijianBreakdownItem[];
+  now: number | null;
+  portal_url: string | null;
+  synced_at: string | null;
+  message: string | null;
+}
+
+export interface TijianRegistrationItem {
+  id: number;
+  event_id: number;
+  name: string;
+  gender: TijianGender;
+  age: number;
+  id_card_masked: string;
+  phone: string;
+  department_id: number | null;
+  department_name: string;
+  institution_id: number;
+  institution_name: string;
+  source: TijianSource;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TijianRegistrationsSearchInput {
+  event_id?: number | null;
+  institution_id?: number | null;
+  institution_name?: string | null;
+  department_name?: string | null;
+  gender?: TijianGender | null;
+  keyword?: string | null;
+  page?: number;
+  page_size?: number;
+}
+
+export interface TijianRegistrationsResult {
+  status: DeskTijianStatus;
+  event: TijianEventSummary | null;
+  total: number;
+  page: number;
+  page_size: number;
+  items: TijianRegistrationItem[];
+  synced_at: string | null;
+  message: string | null;
+}
+
 export function getDeskOaPendingDocuments(
   page = 1,
   signal?: AbortSignal,
@@ -666,6 +831,77 @@ export function getDeskZhzxCustodyTrend(
       date_to: dateTo,
       ...(unit ? { unit } : {}),
     },
+    signal,
+  });
+}
+
+export function getDeskTijianEvents(
+  status?: TijianEventStatus,
+  signal?: AbortSignal,
+): Promise<TijianEventsResult> {
+  return customInstance({
+    url: '/api/v1/desk/tijian/events',
+    method: 'GET',
+    params: status ? { status } : undefined,
+    signal,
+  });
+}
+
+export function getDeskTijianCurrentEvent(
+  signal?: AbortSignal,
+): Promise<TijianEventDetailResult> {
+  return customInstance({
+    url: '/api/v1/desk/tijian/events/current',
+    method: 'GET',
+    signal,
+  });
+}
+
+export function getDeskTijianEvent(
+  eventId: number,
+  signal?: AbortSignal,
+): Promise<TijianEventDetailResult> {
+  return customInstance({
+    url: `/api/v1/desk/tijian/events/${eventId}`,
+    method: 'GET',
+    signal,
+  });
+}
+
+export function getDeskTijianStats(
+  eventId?: number | null,
+  signal?: AbortSignal,
+): Promise<TijianStatsResult> {
+  return customInstance({
+    url: '/api/v1/desk/tijian/stats',
+    method: 'GET',
+    params: typeof eventId === 'number' ? { event_id: eventId } : undefined,
+    signal,
+  });
+}
+
+export function searchDeskTijianRegistrations(
+  input: TijianRegistrationsSearchInput,
+  signal?: AbortSignal,
+): Promise<TijianRegistrationsResult> {
+  const data: Record<string, unknown> = {
+    page: input.page ?? 1,
+    page_size: input.page_size ?? 50,
+  };
+  if (typeof input.event_id === 'number') data.event_id = input.event_id;
+  if (typeof input.institution_id === 'number') data.institution_id = input.institution_id;
+  if (input.institution_name && input.institution_name.trim()) {
+    data.institution_name = input.institution_name.trim();
+  }
+  if (input.department_name && input.department_name.trim()) {
+    data.department_name = input.department_name.trim();
+  }
+  if (input.gender === '男' || input.gender === '女') data.gender = input.gender;
+  if (input.keyword && input.keyword.trim()) data.keyword = input.keyword.trim();
+  return customInstance({
+    url: '/api/v1/desk/tijian/registrations/search',
+    method: 'POST',
+    data,
     signal,
   });
 }

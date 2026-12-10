@@ -18,6 +18,8 @@
 !app/infra/adapters/
 !app/infra/adapters/business_mcp/
 !app/infra/adapters/oa/
+!app/infra/adapters/tijian/
+app/infra/adapters/tijian/*
 !app/infra/adapters/zhzx/
 app/infra/adapters/zhzx/*
 !app/infra/auth/
@@ -116,6 +118,8 @@ app/infra/adapters/zhzx/*
 !app/infra/adapters/oa/orginfo.py
 !app/infra/adapters/oa/profile.py
 !app/infra/adapters/oa/provider.py
+!app/infra/adapters/tijian/__init__.py
+!app/infra/adapters/tijian/desk_tijian.py
 !app/infra/adapters/zhzx/__init__.py
 !app/infra/adapters/zhzx/desk_zhzx.py
 !app/infra/auth/__init__.py
@@ -248,6 +252,7 @@ app/infra/adapters/zhzx/*
 !app/ports/capability_registry.py
 !app/ports/credential_binding.py
 !app/ports/credential_vault.py
+!app/ports/desk_tijian.py
 !app/ports/desk_zhzx.py
 !app/ports/evaluation.py
 !app/ports/human_gate.py

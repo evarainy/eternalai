@@ -101,6 +101,7 @@ from app.infra.adapters.oa.profile import (
     OAUserProfileAdapter,
 )
 from app.infra.adapters.oa.provider import OASessionHeartbeat
+from app.infra.adapters.tijian.desk_tijian import DeskTijianReader
 from app.infra.adapters.u8.desk_u8 import DeskU8Reader
 from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
 from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader
@@ -224,6 +225,7 @@ from app.ports.credential_binding import CredentialBindingVerifierPort, OASessio
 from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
 from app.ports.desk_memos import DeskMemoStorePort
 from app.ports.desk_menjin import DeskMenjinReaderPort
+from app.ports.desk_tijian import DeskTijianReaderPort
 from app.ports.desk_zhzx import DeskZhzxReaderPort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
@@ -328,6 +330,7 @@ class ProductionComponents:
     desk_memos: DeskMemoStorePort | None = None
     desk_menjin: DeskMenjinReaderPort | None = None
     desk_zhzx: DeskZhzxReaderPort | None = None
+    desk_tijian: DeskTijianReaderPort | None = None
     chat_progress: ChatProgressStore | None = None
     chat_continuations: ChatContinuationStore | None = None
     platform_chat: PlatformChatReads | None = None
@@ -1582,6 +1585,9 @@ def build_production_components(
         base_url=settings.zhzx_base_url, timeout_seconds=settings.zhzx_timeout_seconds,
         binding_store=credential_store, password_reader=credential_store,
     )
+    desk_tijian = (
+        DeskTijianReader(settings=settings.tijian) if settings.tijian is not None else None
+    )
     chat_redis = (
         make_entry_redis(settings.redis_url) if settings.runtime_engine == "agentscope" else None
     )
@@ -1634,6 +1640,8 @@ def build_production_components(
                 return "owner-scoped"
             if source == "menjin" and settings.menjin is not None:
                 return f"pilot:{tenant}"
+            if source == "tijian" and settings.tijian is not None:
+                return f"tijian:{tenant}"
         except (CredentialStoreError, SystemEntryError, InvalidTag, ValueError):
             return None
         return None
@@ -1664,7 +1672,11 @@ def build_production_components(
                         if desk_menjin is not None:
                             await desk_menjin.close()
                     finally:
-                        await desk_zhzx.close()
+                        try:
+                            if desk_tijian is not None:
+                                await desk_tijian.close()
+                        finally:
+                            await desk_zhzx.close()
 
     oa_entry_verifier = OAEntryVerifier(resolved_binding_verifier)
     system_entry_service = SystemEntryService(
@@ -2047,6 +2059,7 @@ def build_production_components(
     )
     gateway.install_local_reads(DeskChatReadAdapter(
         oa=desk_oa, zhyw=desk_zhyw, menjin=desk_menjin, u8=desk_u8, zhzx=desk_zhzx,
+        tijian=desk_tijian,
         memos=desk_memo_store, work=partial(query_desk_work, work_object_service),
         applications=read_applications,
         additional={
@@ -2086,6 +2099,7 @@ def build_production_components(
         desk_u8=desk_u8,
         desk_menjin=desk_menjin,
         desk_zhzx=desk_zhzx,
+        desk_tijian=desk_tijian,
         chat_progress=chat_progress,
         chat_continuations=chat_continuations,
         platform_chat=platform_chat,
