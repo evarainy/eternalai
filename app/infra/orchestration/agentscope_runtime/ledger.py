@@ -42,6 +42,9 @@ FIRST_TURN_READ_TOOLS = (
     "zhzx__list_daily_reports",
     "tijian__get_stats",
     "tijian__get_event",
+    "erp__get_task_progress",
+    "erp__list_line_progress",
+    "erp__get_duty",
 )
 
 

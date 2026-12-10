@@ -17,6 +17,7 @@ from app.chat_sources import (
     SourceAction,
     SourceCoverage,
     SourceReadView,
+    chat_read_request,
     gate_name_key,
 )
 from app.infra.adapters.menjin.desk_menjin import parse_access_timestamp
@@ -29,6 +30,19 @@ from app.ports.desk import (
     DeskZhywReaderPort,
     U8BudgetResult,
     ZhywMetricKey,
+)
+from app.ports.desk_erp import (
+    DeskErpReaderPort,
+    ErpDailyProgressResult,
+    ErpDutyResult,
+    ErpInvalidQuery,
+    ErpLineProductsResult,
+    ErpLineProgressResult,
+    ErpOutputTotalResult,
+    ErpPeriodResult,
+    ErpStaffCountsResult,
+    ErpStageSearchResult,
+    ErpTaskProgressResult,
 )
 from app.ports.desk_memos import DeskMemoItem, DeskMemoStoreError, DeskMemoStorePort
 from app.ports.desk_menjin import (
@@ -58,6 +72,8 @@ _BIND_ACTIONS = {
 _VERIFY_U8 = SourceAction(kind="u8_verify", label="验证财务会话")
 _SOURCE_ERRORS: dict[str, tuple[str, ErrorCode, str]] = {
     "not_configured": ("source_not_configured", "capability_not_found", "当前环境未配置此来源"),
+    "invalid_dept": ("erp_invalid_dept", "adapter_payload_invalid", "请选择 ERP 中有效的分公司"),
+    "invalid_erp_query": ("erp_invalid_query", "adapter_payload_invalid", "ERP 查询参数无效"),
     "unbound": ("identity_unbound", "identity_unbound", "当前人未绑定此来源"),
     "expired": ("identity_expired", "identity_expired", "此来源会话已过期"),
     "oa_login_required": ("source_session_required", "identity_expired", "需先验证本人 OA 会话"),
@@ -203,6 +219,83 @@ def _page_view(
         observed_at=observed_at,
         coverage=coverage,
     )
+
+
+ErpReadResult = (
+    ErpPeriodResult | ErpTaskProgressResult | ErpOutputTotalResult | ErpDailyProgressResult
+    | ErpLineProgressResult | ErpLineProductsResult | ErpStageSearchResult | ErpDutyResult
+    | ErpStaffCountsResult
+)
+_ERP_DATE_ARGUMENTS = frozenset({
+    "as_of_date", "date", "date_from", "date_to", "effective_month",
+    "compare_date_from", "compare_date_to", "compare_effective_month",
+})
+
+
+def erp_chat_handlers(reader: DeskErpReaderPort | None) -> dict[str, AdditionalRead]:
+    if reader is None:
+        return {}
+    methods: dict[str, Callable[..., Awaitable[ErpReadResult]]] = {
+        "erp.get_period": reader.get_period,
+        "erp.get_task_progress": reader.get_task_progress,
+        "erp.get_output_total": reader.get_output_total,
+        "erp.list_daily_progress": reader.list_daily_progress,
+        "erp.list_line_progress": reader.list_line_progress,
+        "erp.list_line_products": reader.list_line_products,
+        "erp.search_stage_targets": reader.search_stage_targets,
+        "erp.get_duty": reader.get_duty,
+        "erp.get_staff_counts": reader.get_staff_counts,
+    }
+
+    def bind(method: Callable[..., Awaitable[ErpReadResult]]) -> AdditionalRead:
+        async def read(
+            principal: Principal, arguments: dict[str, Any], _: dict[str, Any],
+        ) -> SourceReadView:
+            request = chat_read_request.get()
+            card = request.card_context if request is not None else None
+            inputs = dict(arguments)
+            if card is not None and card.dept is not None:
+                inputs.setdefault("dept", card.dept)
+            try:
+                for key in inputs.keys() & _ERP_DATE_ARGUMENTS:
+                    inputs[key] = date.fromisoformat(inputs[key])
+            except ValueError:
+                raise SourceReadUnavailable(
+                    "invalid_erp_query", summary="ERP 日期须为有效的公历日期。",
+                ) from None
+            if "date" in inputs:
+                inputs["target_date"] = inputs.pop("date")
+            try:
+                result = await method(principal, **inputs)
+            except ErpInvalidQuery as error:
+                raise SourceReadUnavailable("invalid_erp_query", summary=str(error)) from None
+            if result.status != "ok":
+                raise SourceReadUnavailable(result.status)
+            values = result.model_dump(
+                mode="json", exclude={"status", "dept", "synced_at", "message", "business_date"},
+            )
+            scope = {"kind": "system_scope", "dept": result.dept}
+            if isinstance(result, ErpDailyProgressResult) and result.business_date:
+                scope["business_date"] = result.business_date
+            coverage = None
+            summary = f"{result.dept} ERP 查询完成"
+            if isinstance(result, (
+                ErpDailyProgressResult, ErpLineProgressResult, ErpLineProductsResult,
+                ErpStageSearchResult,
+            )):
+                coverage = _coverage(
+                    result.page, result.page_size, result.total, len(result.items),
+                    has_more=result.has_more,
+                )
+                summary = _page_summary(f"{result.dept} ERP 查询", coverage)
+            return SourceReadView(
+                summary=summary, data=values, scope=scope,
+                observed_at=result.synced_at, coverage=coverage,
+            )
+
+        return read
+
+    return {capability: bind(method) for capability, method in methods.items()}
 
 
 def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceReadView | None:

@@ -118,7 +118,7 @@ if TYPE_CHECKING:
     from app.user_skills.service import UserSkillService
 
 MAX_TOOL_RESULT_BYTES = 8192
-_CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw", "tijian"})
+_CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw", "erp", "tijian"})
 _READ_FAILED_TEXT = "读取失败。"
 _CLOSE_TIMEOUT_SECONDS = 5.0
 _PENDING_CLOSES: set[asyncio.Future[None]] = set()
@@ -1113,6 +1113,11 @@ class ToolExecutor:
                 if capability.capability_id == "tijian.list_registrations" and view.data:
                     # The first page may have let the upstream select the event.
                     next_input["event_id"] = view.data["event"]["id"]
+                if (
+                    capability.capability_id.startswith("erp.")
+                    and isinstance(view.scope.get("dept"), str) and view.scope["dept"]
+                ):
+                    next_input["dept"] = view.scope["dept"]
         if next_input is not None:
             if budget_overrun is not None and view.data and "fiscal_year" in view.data:
                 next_input["fiscal_year"] = view.data["fiscal_year"]

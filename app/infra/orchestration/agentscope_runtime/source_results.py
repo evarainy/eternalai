@@ -55,6 +55,7 @@ _SOURCE_LABELS = {
     "zhyw": "综合业务",
     "menjin": "智能门禁",
     "zhzx": "指挥中心",
+    "erp": "ERP 生产经营",
     "tijian": "职工体检",
     "u8": "U8",
     "desk": "案头",

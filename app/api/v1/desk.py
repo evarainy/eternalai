@@ -37,6 +37,14 @@ from app.ports.desk import (
     ZhywSummaryResult,
     ZhywTodosResult,
 )
+from app.ports.desk_erp import (
+    ERP_AVATAR_PATTERN,
+    ERP_DATE_PATTERN,
+    DeskErpReaderPort,
+    ErpAvatarUnavailable,
+    ErpDashboardResult,
+    ErpDeptsResult,
+)
 from app.ports.desk_memos import (
     DESK_MEMO_CONTENT_MAX_LEN,
     DESK_MEMO_TAG_MAX_LEN,
@@ -225,6 +233,7 @@ def make_router(
     desk_work: Callable[[Principal, str, datetime, str | None], Awaitable[SourceReadView]]
     | None = None,
     desk_zhzx: DeskZhzxReaderPort | None = None,
+    desk_erp: DeskErpReaderPort | None = None,
     desk_tijian: DeskTijianReaderPort | None = None,
 ) -> APIRouter:
     router = APIRouter()
@@ -346,6 +355,52 @@ def make_router(
             )
         return await desk_zhzx.get_custody_trend(
             principal, date_from=start, date_to=end, unit=unit,
+        )
+
+    @router.get("/erp/depts")
+    async def erp_depts(
+        response: Response,
+        principal: Principal = Depends(require_principal),
+    ) -> ErpDeptsResult:
+        response.headers.update(DESK_RESPONSE_HEADERS)
+        if desk_erp is None:
+            return ErpDeptsResult(status="not_configured")
+        return await desk_erp.list_depts(principal)
+
+    @router.get("/erp/dashboard")
+    async def erp_dashboard(
+        response: Response,
+        dept: str | None = Query(None, min_length=1, max_length=32),
+        target_date: str | None = Query(None, alias="date", pattern=ERP_DATE_PATTERN),
+        principal: Principal = Depends(require_principal),
+    ) -> ErpDashboardResult:
+        try:
+            day = date.fromisoformat(target_date) if target_date is not None else None
+        except ValueError:
+            raise HTTPException(status_code=422, detail={"code": "erp_date_invalid"}) from None
+        response.headers.update(DESK_RESPONSE_HEADERS)
+        if desk_erp is None:
+            return ErpDashboardResult(status="not_configured", dept=dept or "")
+        return await desk_erp.get_dashboard(principal, dept=dept, as_of_date=day)
+
+    @router.get("/erp/avatar")
+    async def erp_avatar(
+        file: str = Query(pattern=ERP_AVATAR_PATTERN),
+        principal: Principal = Depends(require_principal),
+    ) -> Response:
+        if file in {".", ".."}:
+            raise HTTPException(status_code=422, detail={"code": "erp_avatar_filename_invalid"})
+        if desk_erp is None:
+            raise HTTPException(status_code=503, detail={"code": "source_not_configured"})
+        try:
+            content, media_type = await desk_erp.get_avatar(principal, filename=file)
+        except ErpAvatarUnavailable:
+            raise HTTPException(
+                status_code=502, detail={"code": "erp_avatar_unavailable"},
+            ) from None
+        return Response(
+            content=content, media_type=media_type,
+            headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"},
         )
 
     @router.get("/menjin/gates")

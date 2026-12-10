@@ -21,6 +21,7 @@ from app.ports.auth import (
 )
 from app.ports.capability_registry import CapabilitySpec, CapabilityTargetSystem
 from app.ports.desk import ZhywMetricKey
+from app.ports.desk_erp import ERP_DATE_PATTERN
 from app.ports.desk_memos import DeskMemoItem
 from app.ports.desk_tijian import mask_phone
 from app.ports.desk_zhzx import ZHZX_DATE_PATTERN
@@ -205,6 +206,8 @@ DeskCardId = Literal[
     "mj_search",
     "zhzx_situation",
     "zhzx_custody",
+    "erp_production",
+    "erp_lines",
     "tj_exam",
 ]
 DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
@@ -230,6 +233,13 @@ DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "mj_search": ("menjin.search_access", "menjin.list_gates"),
     "zhzx_situation": ("zhzx.get_situation",),
     "zhzx_custody": ("zhzx.list_daily_reports", "zhzx.get_situation"),
+    "erp_production": (
+        "erp.get_period", "erp.get_task_progress", "erp.get_duty", "erp.get_staff_counts",
+    ),
+    "erp_lines": (
+        "erp.list_line_progress", "erp.list_line_products",
+        "erp.list_daily_progress", "erp.search_stage_targets",
+    ),
     "tj_exam": (
         "tijian.get_stats",
         "tijian.get_event",
@@ -265,10 +275,13 @@ class DeskChatContext(BaseModel):
     page: int | None = Field(default=None, ge=1, le=1000, strict=True)
 
     date: str | None = Field(default=None, pattern=ZHZX_DATE_PATTERN)
+    dept: str | None = Field(default=None, min_length=1, max_length=32)
     event_id: int | None = Field(default=None, ge=1, le=_TIJIAN_MAX_SAFE_INT, strict=True)
 
     @model_validator(mode="after")
     def validate_card_controls(self) -> Self:
+        if self.dept is not None and self.card_id not in {"erp_production", "erp_lines"}:
+            raise ValueError("dept is not a control on this card")
         if self.date is not None and self.card_id not in {"zhzx_situation", "zhzx_custody"}:
             raise ValueError("date is not a control on this card")
         if self.event_id is not None and self.card_id != "tj_exam":
@@ -710,7 +723,9 @@ def _read(
             short_description=description,
             target_system=target,
             execution_identity=(
-                "system_scope" if target == "menjin" or source == "tijian" else "user_delegated"
+                "system_scope"
+                if target == "menjin" or source in {"erp", "tijian"}
+                else "user_delegated"
             ),
             binding_required=target in {"oa", "zhyw", "u8", "zhzx"} or source == "emobile",
         ),
@@ -945,9 +960,97 @@ _ZHZX_PAGE = {
 }
 _TIJIAN_ID = {"type": "integer", "minimum": 1, "maximum": _TIJIAN_MAX_SAFE_INT}
 
+_ERP_DEPT = {
+    "dept": {"type": "string", "minLength": 1, "maxLength": 32, "description": "分公司名称"},
+}
+_ERP_DATE = {"type": "string", "pattern": ERP_DATE_PATTERN, "description": "公历日期 YYYY-MM-DD"}
+_ERP_MONTH = {**_ERP_DATE, "description": "ERP 有效月份的月首日期"}
+_ERP_DATE_RANGE = {"date_from": _ERP_DATE, "date_to": _ERP_DATE}
+_ERP_LINE = {
+    "line_name": {"type": "string", "minLength": 1, "maxLength": 50, "description": "产线名称"},
+}
+_ERP_SCOPE = {"scope": {
+    "type": "string", "enum": ["posted", "all_valid"],
+    "description": "posted 只含已过账，all_valid 含全部有效入库，默认 all_valid",
+}}
+_ERP_READS = (
+    _platform_read(
+        "erp.get_period", "ERP 生产统计期间", "查询有效月、计划与实际出工天数和周一至周日统计周。",
+        {**_ERP_DEPT, "as_of_date": _ERP_DATE},
+    ),
+    _platform_read(
+        "erp.get_task_progress", "ERP 月周任务和产值",
+        "查询任务、月周产值、完成率、人均产值及同期对比。",
+        {**_ERP_DEPT, "as_of_date": _ERP_DATE, "effective_month": _ERP_MONTH},
+    ),
+    _platform_read(
+        "erp.get_output_total", "ERP 区间产值和对比",
+        "按日期区间或有效月统计产值，可指定同口径的对比区间。",
+        {
+            **_ERP_DEPT, **_ERP_DATE_RANGE, **_ERP_LINE, **_ERP_SCOPE,
+            "effective_month": _ERP_MONTH, "compare_date_from": _ERP_DATE,
+            "compare_date_to": _ERP_DATE, "compare_effective_month": _ERP_MONTH,
+        },
+    ),
+    _platform_read(
+        "erp.list_daily_progress", "ERP 逐日达标进度",
+        "按工作日历查逐日产值和达标情况，含半天班和零入库日。",
+        {
+            **_ERP_DEPT, **_ERP_DATE_RANGE, **_PAGE_ARGUMENTS,
+            "planned_only": {"type": "boolean", "description": "仅列计划工作日"},
+            "target_tier": {"type": "string", "enum": ["ensure", "strive", "stretch"],
+                            "description": "筛选未达标的目标档，默认力争"},
+            "only_unmet": {"type": "boolean", "description": "只列已结算且明确未达指定档的日期"},
+        },
+    ),
+    _platform_read(
+        "erp.list_line_progress", "ERP 产线进度",
+        "查产线产值、人数、月目标、人均预测、负责人及产品构成。",
+        {
+            **_ERP_DEPT, **_ERP_LINE, **_PAGE_ARGUMENTS, "effective_month": _ERP_MONTH,
+            "as_of_date": _ERP_DATE,
+        },
+    ),
+    _platform_read(
+        "erp.list_line_products", "ERP 产线产品构成",
+        "查产线内客户和产品的产值及其占全线产值的比例。",
+        {
+            **_ERP_DEPT, **_ERP_LINE, **_ERP_DATE_RANGE, **_ERP_SCOPE, **_PAGE_ARGUMENTS,
+            "effective_month": _ERP_MONTH,
+            "product_keyword": {**_TEXT, "description": "产品简称关键词"},
+            "customer_keyword": {**_TEXT, "description": "客户简称关键词"},
+        },
+    ),
+    _platform_read(
+        "erp.search_stage_targets", "ERP 挂牌目标与整改",
+        "按编号、创建日期或关键词查活跃挂牌，关键词覆盖历史整改对策。",
+        {
+            **_ERP_DEPT, **_ERP_DATE_RANGE, **_PAGE_ARGUMENTS,
+            "keyword": {**_TEXT, "description": "挂牌或整改内容关键词"},
+            "target_id": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "measure_days": {"type": "integer", "minimum": 0, "maximum": 366,
+                             "description": "附带近期对策的天数，默认七天"},
+        },
+    ),
+    _platform_read(
+        "erp.get_duty", "ERP 值班与分管劳务",
+        "查指定日期的值班领导和分管劳务副职，默认允许回退至前一日。",
+        {
+            **_ERP_DEPT, "date": _ERP_DATE,
+            "mode": {"type": "string", "enum": ["today", "yesterday_fallback"]},
+        },
+    ),
+    _platform_read(
+        "erp.get_staff_counts", "ERP 员工分布",
+        "查最新一期在册、开工、住院、外出、值班、辅岗和新员工人数。",
+        _ERP_DEPT,
+    ),
+)
+
 LOCAL_READS = {
     item.spec.capability_id: item
     for item in (
+        *_ERP_READS,
         _read(
             "oa.list_pending_documents",
             "OA 待阅公文",

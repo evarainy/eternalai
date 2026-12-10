@@ -31,6 +31,11 @@ export type ZhzxDrilldownTarget =
   | { kind: 'custody'; date: string; portalUrl?: string | null }
   | { kind: 'unit'; unit: string; date: string; portalUrl?: string | null };
 
+export interface ErpModalTarget {
+  line?: string;
+  day?: string;
+}
+
 export type TijianDrilldownTarget =
   | { kind: 'stats'; eventId: number | null; portalUrl?: string | null }
   | {
@@ -64,6 +69,9 @@ export interface CardProps {
   oldNotifications?: OldNotificationsSnapshot;
   onDrilldown?: (target: ZhywDrilldownTarget) => void;
   onZhzxDrilldown?: (target: ZhzxDrilldownTarget) => void;
+  erpDept?: string;
+  onChangeErpDept?: (nextDept: string | undefined) => void;
+  onOpenErpModal?: (target?: ErpModalTarget) => void;
   onTijianDrilldown?: (target: TijianDrilldownTarget) => void;
 }
 

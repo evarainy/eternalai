@@ -89,6 +89,7 @@ from app.infra.adapters.chat_communication import CommunicationChatReads
 from app.infra.adapters.chat_mcp import McpChatReads
 from app.infra.adapters.chat_platform import PlatformChatReads
 from app.infra.adapters.chat_reads import DeskChatReadAdapter, SourceReadUnavailable
+from app.infra.adapters.erp.reader import DeskErpReader
 from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
 from app.infra.adapters.oa.adapter import OAReadAdapter
 from app.infra.adapters.oa.desk_oa import DeskOAReader
@@ -223,6 +224,7 @@ from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.credential_binding import CredentialBindingVerifierPort, OASessionRenewalPort
 from app.ports.desk import DeskOAReaderPort, DeskU8ReaderPort, DeskZhywReaderPort
+from app.ports.desk_erp import DeskErpReaderPort
 from app.ports.desk_memos import DeskMemoStorePort
 from app.ports.desk_menjin import DeskMenjinReaderPort
 from app.ports.desk_tijian import DeskTijianReaderPort
@@ -330,6 +332,7 @@ class ProductionComponents:
     desk_memos: DeskMemoStorePort | None = None
     desk_menjin: DeskMenjinReaderPort | None = None
     desk_zhzx: DeskZhzxReaderPort | None = None
+    desk_erp: DeskErpReaderPort | None = None
     desk_tijian: DeskTijianReaderPort | None = None
     chat_progress: ChatProgressStore | None = None
     chat_continuations: ChatContinuationStore | None = None
@@ -1581,6 +1584,9 @@ def build_production_components(
     desk_menjin = (
         DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
     )
+    desk_erp: DeskErpReaderPort | None = (
+        DeskErpReader(settings=settings.erp) if settings.erp is not None else None
+    )
     desk_zhzx = DeskZhzxReader(
         base_url=settings.zhzx_base_url, timeout_seconds=settings.zhzx_timeout_seconds,
         binding_store=credential_store, password_reader=credential_store,
@@ -1640,6 +1646,8 @@ def build_production_components(
                 return "owner-scoped"
             if source == "menjin" and settings.menjin is not None:
                 return f"pilot:{tenant}"
+            if source == "erp" and settings.erp is not None:
+                return f"erp:{tenant}"
             if source == "tijian" and settings.tijian is not None:
                 return f"tijian:{tenant}"
         except (CredentialStoreError, SystemEntryError, InvalidTag, ValueError):
@@ -1676,7 +1684,11 @@ def build_production_components(
                             if desk_tijian is not None:
                                 await desk_tijian.close()
                         finally:
-                            await desk_zhzx.close()
+                            try:
+                                await desk_zhzx.close()
+                            finally:
+                                if desk_erp is not None:
+                                    await desk_erp.close()
 
     oa_entry_verifier = OAEntryVerifier(resolved_binding_verifier)
     system_entry_service = SystemEntryService(
@@ -1999,6 +2011,7 @@ def build_production_components(
         skills=user_skills,
         deliveries=im_deliveries,
         material_answer=read_personal_material,
+        desk_erp=desk_erp,
     )
     mcp_service = McpApiService(
         OAuthConnections(
@@ -2099,6 +2112,7 @@ def build_production_components(
         desk_u8=desk_u8,
         desk_menjin=desk_menjin,
         desk_zhzx=desk_zhzx,
+        desk_erp=desk_erp,
         desk_tijian=desk_tijian,
         chat_progress=chat_progress,
         chat_continuations=chat_continuations,

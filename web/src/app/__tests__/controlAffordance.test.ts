@@ -328,7 +328,7 @@ describe('一个控件同一时刻只画一个焦点环', () => {
       '../../pages/ChatPage.module.css',
       '.composer:focus-within {',
       'data-focus-ring="host"',
-      '0 0 0 4px rgb(139 92 246 / 14%)',
+      '0 0 0 4px rgba(139, 92, 246, 0.14)',
     ],
   ])('%s：焦点标记符合当前控件结构，子树里也确实有人画环', (_name, tsx, css, selector, structure, focusDeclaration) => {
     expect(readSource(tsx)).toContain(structure);

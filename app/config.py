@@ -451,6 +451,35 @@ class PersonalAgentSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ErpSettings:
+    username: str = field(repr=False)
+    password: str = field(repr=False)
+    host: str = "34.73.121.253"
+    port: int = 3306
+    database: str | None = None
+    image_base_url: str = "http://34.73.121.253:18080/uploads/police/"
+    timeout_seconds: float = 15.0
+
+    @classmethod
+    def from_env(cls, source: Mapping[str, str]) -> ErpSettings | None:
+        username = source.get("erp_user") or source.get("ERP_USER")
+        password = source.get("erp_psw") or source.get("ERP_PSW")
+        if not username or not password:
+            return None
+        return cls(
+            username=username,
+            password=password,
+            host=(source.get("ERP_DB_HOST") or source.get("erp_host") or "34.73.121.253").strip(),
+            port=_positive_int(source, "ERP_DB_PORT", 3306),
+            database=(source.get("ERP_DB_NAME") or "").strip() or None,
+            image_base_url=(
+                source.get("ERP_IMAGE_BASE_URL") or "http://34.73.121.253:18080/uploads/police/"
+            ).strip(),
+            timeout_seconds=_positive_float(source, "ERP_TIMEOUT_S", 15.0),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MenjinSettings:
     base_url: str
     username: str = field(repr=False)
@@ -630,6 +659,7 @@ class ProductionSettings:
     zulip: ZulipSettings | None = field(default=None, repr=False)
     emobile_socket_path: str | None = None
     menjin: MenjinSettings | None = None
+    erp: ErpSettings | None = None
     tijian: TijianSettings | None = None
 
     def __post_init__(self) -> None:
@@ -760,6 +790,7 @@ class ProductionSettings:
             zhyw_sso_key=_base64_key(source, "ZHYW_SSO_KEY_B64", minimum_bytes=32)
             if source.get("ZHYW_SSO_KEY_B64") else None,
             menjin=MenjinSettings.from_env(source),
+            erp=ErpSettings.from_env(source),
             tijian=TijianSettings.from_env(source),
             oa_base_url=_http_base_url(source, "OA_BASE_URL"),
             oa_timeout_seconds=_positive_float(
