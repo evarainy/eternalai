@@ -53,13 +53,14 @@ class AIScheduleSkillOptions:
         current = await self._service.current(owner, str(target.skill_id))
         if current is None:
             return "user_skill_unavailable"
+        if current.state != "usable" or current.current_version != target.skill_version:
+            return "user_skill_changed"
         from app.user_skills.definition import UserSkillDefinition
         from app.user_skills.runner import InputInvalid, check_inputs
 
+        clean = {name: value for name, value in target.input.items() if value not in (None, "")}
         try:
-            check_inputs(
-                UserSkillDefinition.model_validate(current.payload.definition), target.input,
-            )
+            check_inputs(UserSkillDefinition.model_validate(current.payload.definition), clean)
         except InputInvalid:
             return "user_skill_input_invalid"
         return None
