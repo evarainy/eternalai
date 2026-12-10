@@ -38,6 +38,8 @@ FIRST_TURN_READ_TOOLS = (
     "u8__get_budget",
     "oa__list_pending_documents",
     "menjin__list_gates",
+    "zhzx__get_situation",
+    "zhzx__list_daily_reports",
 )
 
 
