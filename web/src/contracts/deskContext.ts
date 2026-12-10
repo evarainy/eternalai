@@ -130,8 +130,8 @@ export const DESK_CARD_LABELS: Record<DeskChatContextCardId, string> = {
   mj_search: '人员进出门查询',
   zhzx_situation: '监管态势',
   zhzx_custody: '押犯情况',
-  erp_production: '生产产值与任务进度',
-  erp_lines: '产线挂图与近7日日报',
+  erp_production: '生产脉搏',
+  erp_lines: '值守与产线',
 };
 
 export const ZHYW_METRIC_LABELS: Record<ZhywMetricKey, string> = {

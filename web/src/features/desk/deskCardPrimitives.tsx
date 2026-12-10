@@ -31,6 +31,11 @@ export type ZhzxDrilldownTarget =
   | { kind: 'custody'; date: string; portalUrl?: string | null }
   | { kind: 'unit'; unit: string; date: string; portalUrl?: string | null };
 
+export interface ErpModalTarget {
+  line?: string;
+  day?: string;
+}
+
 export interface CardProps {
   onAsk: Ask;
   size: CardSize | 'auto';
@@ -39,7 +44,7 @@ export interface CardProps {
   onZhzxDrilldown?: (target: ZhzxDrilldownTarget) => void;
   erpDept?: string;
   onChangeErpDept?: (nextDept: string | undefined) => void;
-  onOpenErpModal?: () => void;
+  onOpenErpModal?: (target?: ErpModalTarget) => void;
 }
 
 /** 取数的三种非正常状态都画在卡片里，卡片位置和大小不变。 */
