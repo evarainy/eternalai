@@ -32,6 +32,7 @@ from app.infra.communication.composition import build_im_delivery, build_persona
 from app.infra.jobs.execution import BackgroundJobRunner
 from app.infra.jobs.ledger import PostgreSQLBackgroundJobLedger
 from app.infra.jobs.procrastinate_app import (
+    AI_SCHEDULES_CONTEXT_KEY,
     FILE_ARTIFACTS_CONTEXT_KEY,
     IM_DELIVERY_CONTEXT_KEY,
     PERSONAL_AGENT_CONTEXT_KEY,
@@ -73,6 +74,7 @@ async def run_worker(settings: WorkerSettings) -> None:
     engine = make_async_engine(database_url)
     sessions = make_async_session_factory(engine)
     delivery_client = None
+    zhzx_reader = None
     try:
         file_artifacts = build_file_artifact_service(settings.file_artifacts, sessions)
         delivery_service, delivery_client = build_im_delivery(
@@ -135,6 +137,12 @@ async def run_worker(settings: WorkerSettings) -> None:
                 oa_session_keeper=oa_session_keeper,
             )
             kinds[sheet_fill.name] = sheet_fill
+        from app.infra.jobs.ai_schedules import build_worker_ai_schedules
+
+        ai_schedules, zhzx_reader = build_worker_ai_schedules(
+            settings, sessions, session_keeper=oa_session_keeper,
+            sender=delivery_service.sender if delivery_service is not None else None,
+        )
         runner = BackgroundJobRunner(
             PostgreSQLBackgroundJobLedger(sessions),
             kinds,
@@ -166,12 +174,17 @@ async def run_worker(settings: WorkerSettings) -> None:
                     FILE_ARTIFACTS_CONTEXT_KEY: file_artifacts,
                     IM_DELIVERY_CONTEXT_KEY: delivery_service,
                     PERSONAL_AGENT_CONTEXT_KEY: personal_service,
+                    AI_SCHEDULES_CONTEXT_KEY: ai_schedules,
                 },
             )
     finally:
         try:
-            if delivery_client is not None:
-                await delivery_client.aclose()
+            try:
+                if zhzx_reader is not None:
+                    await zhzx_reader.close()
+            finally:
+                if delivery_client is not None:
+                    await delivery_client.aclose()
         finally:
             await engine.dispose()
         _LOGGER.info("background_worker_stopped")

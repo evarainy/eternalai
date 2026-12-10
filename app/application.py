@@ -12,7 +12,9 @@ from starlette.middleware.base import RequestResponseEndpoint
 from app.admin.d_form import AdminDFormManagementService
 from app.admin.leader_roster import AdminLeaderRosterService
 from app.admin.registry import AdminRegistryService
+from app.ai_schedules.service import AIScheduleService
 from app.api.v1.admin import make_router as make_admin_router
+from app.api.v1.ai_schedules import make_ai_schedules_router
 from app.api.v1.auth import (
     PrincipalRoleLister,
     make_require_principal,
@@ -144,6 +146,7 @@ def create_app(
     user_profile: UserProfilePort | None = None,
     user_preferences: UserPreferencesPort | None = None,
     user_skills: UserSkillService | None = None,
+    ai_schedules: AIScheduleService | None = None,
     chat_history: ConversationHistoryPort | None = None,
     chat_progress: ChatProgressStore | None = None,
     chat_continuations: SourceContinuationPort | None = None,
@@ -355,6 +358,10 @@ def create_app(
     application.include_router(
         make_im_deliveries_router(im_delivery_service, csrf_protected_principal),
         prefix="/api/v1/im-deliveries",
+    )
+    application.include_router(
+        make_ai_schedules_router(ai_schedules, csrf_protected_principal),
+        prefix="/api/v1/ai-schedules",
     )
     application.include_router(
         make_personal_agents_router(personal_agent_service, csrf_protected_principal),
@@ -684,6 +691,7 @@ def create_production_app(
         user_profile=components.user_profile,
         user_preferences=components.user_preferences,
         user_skills=components.user_skills,
+        ai_schedules=components.ai_schedules,
         chat_history=components.chat_history,
         user_memories=components.user_memories,
         authentication=components.authentication,

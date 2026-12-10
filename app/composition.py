@@ -28,6 +28,7 @@ from app.admin.registry import (
     AdminRegistryService,
     AdminRegistryServiceWithBindingMutations,
 )
+from app.ai_schedules.service import AIScheduleService
 from app.api.v1.credential_bindings import CredentialBindingService
 from app.api.v1.health import HealthCheck
 from app.api.v1.mcp import McpApiService
@@ -47,6 +48,7 @@ from app.config import (
     ProductionSettings,
     load_mcp_tls_context,
 )
+from app.credential_markers import has_credential_marker
 from app.credential_polling import (
     CREDENTIAL_POLLING_TASK_TYPE,
     CredentialPollingPolicy,
@@ -131,6 +133,7 @@ from app.infra.human_gate import PostgreSQLHumanGate
 from app.infra.identity.mcp_identity import McpIdentityMapping
 from app.infra.identity.postgresql import PostgreSQLOAIdentityMapping
 from app.infra.job_queue.in_memory import InMemoryJobQueue
+from app.infra.jobs.ai_schedules import AIScheduleSkillOptions
 from app.infra.jobs.ledger import PostgreSQLBackgroundJobLedger
 from app.infra.jobs.user_skill_report import user_skill_report_kind
 from app.infra.llm.json_structured_output import JSONStructuredOutputProvider
@@ -149,6 +152,7 @@ from app.infra.organization_directory.reader import read_directory_snapshot
 from app.infra.organization_directory.source_binding import BoundOrganizationDirectorySourceFactory
 from app.infra.organization_directory.sync_state import PostgreSQLOrganizationDirectorySync
 from app.infra.organization_directory.validation import InvalidDirectorySnapshot
+from app.infra.persistence.ai_schedules import PostgreSQLAIScheduleStore
 from app.infra.persistence.capability_registry.repository import (
     PostgreSQLCapabilityRegistry,
 )
@@ -326,6 +330,7 @@ class ProductionComponents:
     close_system_entry: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
     user_preferences: UserPreferencesPort | None = None
     user_skills: UserSkillService | None = None
+    ai_schedules: AIScheduleService | None = None
     desk_oa: DeskOAReaderPort | None = None
     desk_zhyw: DeskZhywReaderPort | None = None
     desk_u8: DeskU8ReaderPort | None = None
@@ -2083,6 +2088,14 @@ def build_production_components(
     ))
     return ProductionComponents(
         personal_agents=personal_agents,
+        ai_schedules=AIScheduleService(
+            PostgreSQLAIScheduleStore(
+                session_factory, settings.im_delivery if im_deliveries is not None else None,
+            ),
+            skills=AIScheduleSkillOptions(user_skills) if user_skills is not None else None,
+            zhzx_available=desk_zhzx is not None,
+            credential_marker=has_credential_marker,
+        ),
         im_deliveries=im_deliveries,
         close_im_deliveries=delivery_client.aclose if delivery_client is not None else None,
         agentscope_runtime=agentscope_runtime,
