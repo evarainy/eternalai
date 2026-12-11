@@ -29,7 +29,7 @@ async def insert_prepared_dispatch(
 ) -> DispatchResult:
     """Caller owns the transaction. No session factory, begin, commit or application import."""
     recheck_scope(prepared.scope)
-    if time.monotonic() > prepared.valid_until:
+    if prepared.valid_until is not None and time.monotonic() > prepared.valid_until:
         raise WorkDispatchError("organization_directory_stale")
     receipt = prepared.receipt
     params = receipt.model_dump()

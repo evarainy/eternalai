@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from datetime import datetime
 
 import pytest
 
@@ -143,7 +144,6 @@ def test_denied_batch_hides_target_membership_and_other_missing_targets(
         ("actor-missing", "directory_membership_missing", 403),
         ("actor-ambiguous", "directory_membership_ambiguous", 403),
         ("directory-missing", "organization_directory_missing", 503),
-        ("directory-stale", "organization_directory_stale", 503),
         ("directory-unavailable", "organization_directory_unavailable", 503),
     ],
 )
@@ -165,8 +165,6 @@ def test_dispatch_prerequisite_errors_do_not_expose_targets(
             "source_fetched_at=NULL, last_success_at=NULL, last_attempt_started_at=NULL, "
             "last_attempt_finished_at=NULL, last_attempt_status='never', last_error_code=NULL"
         )
-    elif state == "directory-stale":
-        expire_directory(db)
     else:
         async def unavailable():
             raise RuntimeError("synthetic directory failure")
@@ -183,6 +181,26 @@ def test_dispatch_prerequisite_errors_do_not_expose_targets(
     for response in responses:
         assert_error(response, status, code)
         assert response.json() == responses[0].json()
+    assert db.counts() == (0, 0)
+
+
+def test_stale_directory_options_warn_and_preserve_target_authorization(dispatch_db):
+    db = dispatch_db
+    expire_directory(db)
+    response = options(db, "kind=user&department_id=office-a")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["directory_stale"] is True
+    assert datetime.fromisoformat(body["directory_last_synced_at"]).tzinfo is not None
+    assert "local-recipient" in {item["directory_user_id"] for item in body["items"]}
+    for department in ("office-b", "synthetic-nonexistent"):
+        assert_error(
+            options(db, "kind=user&department_id=" + department),
+            403,
+            "cross_department_dispatch_denied",
+        )
+    absent = {"kind": "user", "directory_user_id": "synthetic-absent", "department_id": "office-a"}
+    assert_error(db.post(request_body(targets=[absent])), 404, "dispatch_target_not_found")
     assert db.counts() == (0, 0)
 
 
@@ -384,12 +402,6 @@ def test_authentication_precedes_parameter_validation(dispatch_db):
             "Organization directory has not completed its first successful synchronization.",
         ),
         (
-            "stale",
-            "organization_directory_stale",
-            503,
-            "Organization directory is stale; directory-dependent authorization is unavailable.",
-        ),
-        (
             "query-error",
             "organization_directory_unavailable",
             503,
@@ -407,8 +419,6 @@ def test_remaining_error_paths_match_exact_wire_contract(
     dispatch_db, monkeypatch, case, code, status_code, message
 ):
     monkeypatch.setattr(policy, "_CROSS_DEPARTMENT_DISPATCH_ALLOWED_IDS", frozenset({"office-a"}))
-    from tests.api.test_work_object_dispatch import expire_directory
-
     db = dispatch_db
     query = "kind=department"
     if case == "missing-actor":
@@ -422,8 +432,6 @@ def test_remaining_error_paths_match_exact_wire_contract(
             "last_success_at=NULL,last_attempt_started_at=NULL,last_attempt_finished_at=NULL,"
             "last_attempt_status='never',last_error_code=NULL"
         )
-    elif case == "stale":
-        expire_directory(db)
     elif case == "query-error":
 
         async def failed():

@@ -155,7 +155,7 @@ export interface ApiRequestConfig {
 
 export const requestWithResponse = async <T>(
   config: ApiRequestConfig,
-): Promise<{ data: T; etag: string | null }> => {
+): Promise<{ data: T; etag: string | null; headers: Headers }> => {
   const { url, method, headers, params, data, signal, rawBody, responseType = 'json' } = config;
   const authGeneration = useAuthStore.getState().generation;
   const requestHeaders = { ...headers };
@@ -215,7 +215,7 @@ export const requestWithResponse = async <T>(
   if (!isLogin && useAuthStore.getState().generation !== authGeneration) {
     throw new ApiError(409, 'identity_changed', '身份已变化，请重新读取。');
   }
-  return { data: payload as T, etag: response.headers.get('ETag') };
+  return { data: payload as T, etag: response.headers.get('ETag'), headers: response.headers };
 };
 
 export const customInstance = async <T>(config: ApiRequestConfig): Promise<T> =>

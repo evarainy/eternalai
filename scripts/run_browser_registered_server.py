@@ -103,11 +103,12 @@ async def _serve(
     *, role: Literal["api", "worker"] = "api",
     settings: ProductionSettings | None = None,
     background_sync_enabled: bool = True,
+    organization_directory_sync_enabled: bool | None = None,
     d_form_execution_without_sync: bool = False,
 ) -> None:
     if d_form_execution_without_sync and (
-        background_sync_enabled or role != "api" or host != "127.0.0.1"
-        or settings is None or factory is not open_installation
+        background_sync_enabled or organization_directory_sync_enabled or role != "api"
+        or host != "127.0.0.1" or settings is None or factory is not open_installation
     ):
         raise _DFormExecutionWithoutSyncError
     settings = ProductionSettings.from_environment() if settings is None else settings
@@ -194,6 +195,7 @@ async def _serve(
             production_components=components,
             browser_management=management,
             background_sync_enabled=background_sync_enabled,
+            organization_directory_sync_enabled=organization_directory_sync_enabled,
             d_form_execution_without_sync=d_form_execution_without_sync,
         )
         server = uvicorn.Server(uvicorn.Config(
@@ -245,12 +247,14 @@ def _reject_component_mismatch() -> NoReturn:
 async def _serve_task(
     factory: OperatorFactory, loaded: LoadedDFormConfiguration, port: int, host: str,
     *, background_sync_enabled: bool = True,
+    organization_directory_sync_enabled: bool | None = None,
     d_form_execution_without_sync: bool = False,
 ) -> None:
     async with bind_task_configuration(loaded):
         await _serve(
             factory, port, host, settings=loaded.settings,
             background_sync_enabled=background_sync_enabled,
+            organization_directory_sync_enabled=organization_directory_sync_enabled,
             d_form_execution_without_sync=d_form_execution_without_sync,
         )
 
@@ -267,9 +271,14 @@ def main(argv: list[str] | None = None) -> int:
     sync_modes = parser.add_mutually_exclusive_group()
     sync_modes.add_argument("--disable-background-sync", action="store_true")
     sync_modes.add_argument("--d-form-execution-without-sync", action="store_true", default=False)
+    parser.add_argument("--enable-organization-directory-sync", action="store_true")
     try:
         args = parser.parse_args(argv)
         if args.disable_background_sync and args.role != "api":
+            raise _BackgroundSyncInstallationError
+        if args.enable_organization_directory_sync and (
+            not args.disable_background_sync or args.role != "api"
+        ):
             raise _BackgroundSyncInstallationError
         if args.d_form_execution_without_sync and (
             args.factory != "app.infra.browser.d_form_bootstrap:open_installation"
@@ -306,6 +315,9 @@ def main(argv: list[str] | None = None) -> int:
                 background_sync_enabled=not (
                     args.disable_background_sync or args.d_form_execution_without_sync
                 ),
+                organization_directory_sync_enabled=(
+                    True if args.enable_organization_directory_sync else None
+                ),
                 d_form_execution_without_sync=args.d_form_execution_without_sync,
             )
             if windows_browser_subprocesses:
@@ -324,6 +336,9 @@ def main(argv: list[str] | None = None) -> int:
                 _load_factory(args.factory), args.port, args.host, role=args.role,
                 background_sync_enabled=not (
                     args.disable_background_sync or args.d_form_execution_without_sync
+                ),
+                organization_directory_sync_enabled=(
+                    True if args.enable_organization_directory_sync else None
                 ),
                 d_form_execution_without_sync=args.d_form_execution_without_sync,
             ))

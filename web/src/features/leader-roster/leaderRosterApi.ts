@@ -20,6 +20,8 @@ export interface LeaderRosterEntry {
 export interface LeaderRosterList {
   items: LeaderRosterEntry[];
   directory_unavailable_code: string | null;
+  directory_stale?: boolean;
+  directory_last_synced_at?: string | null;
 }
 
 export interface LeaderRosterCandidate {

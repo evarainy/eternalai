@@ -138,6 +138,8 @@ export interface DepartmentReviewCommand {
   reason?: string;
 }
 
+export type DispatchOptionsResponseDirectoryLastSyncedAt = string | null;
+
 export type DispatchOptionsResponseItems = DepartmentDispatchOption[] | UserDispatchOption[];
 
 export type DispatchOptionsResponseKind = typeof DispatchOptionsResponseKind[keyof typeof DispatchOptionsResponseKind];
@@ -155,6 +157,8 @@ export interface DispatchOptionsResponse {
   can_dispatch_departments: boolean;
   can_dispatch_others: boolean;
   can_self_dispatch: boolean;
+  directory_last_synced_at?: DispatchOptionsResponseDirectoryLastSyncedAt;
+  directory_stale?: boolean;
   has_more: boolean;
   items: DispatchOptionsResponseItems;
   kind: DispatchOptionsResponseKind;

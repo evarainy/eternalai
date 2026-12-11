@@ -234,11 +234,16 @@ def test_event_insert_failure_rolls_back_work_object(dispatch_db):
     assert counts(db, object_id) == (("in_progress", 2, "ai-b"), 1)
 
 
-@pytest.mark.parametrize("expired", [False, True])
-def test_expiry_while_waiting_for_row_lock_blocks_mutation(dispatch_db, monkeypatch, expired):
+@pytest.mark.parametrize(
+    "valid_until,after_wait", [(101.0, 101.0), (101.0, 101.000001), (None, 172901.0)]
+)
+def test_row_lock_wait_respects_only_explicit_scope_expiry(
+    dispatch_db, monkeypatch, valid_until, after_wait
+):
     db = dispatch_db
     object_id = publish_personal(db)
     clock = [100.0]
+    expired = valid_until is not None and after_wait > valid_until
     from app.infra.persistence.work_object import authorization
 
     monkeypatch.setattr(authorization, "time", SimpleNamespace(monotonic=lambda: clock[0]))
@@ -246,6 +251,7 @@ def test_expiry_while_waiting_for_row_lock_blocks_mutation(dispatch_db, monkeypa
     async def exercise():
         who = replace(actor("b"), valid_until=101.0)
         args = await prepared(db, object_id, who)
+        request_scope = scope(who).model_copy(update={"valid_until": valid_until})
         async with db.factory() as blocker:
             async with blocker.begin():
                 blocker_pid = (await blocker.execute(text("SELECT pg_backend_pid()"))).scalar_one()
@@ -258,7 +264,9 @@ def test_expiry_while_waiting_for_row_lock_blocks_mutation(dispatch_db, monkeypa
                     ),
                     {"id": object_id},
                 )
-                task = asyncio.create_task(write(db, object_id, args))
+                task = asyncio.create_task(
+                    db.store.apply_lifecycle_command_for_scope(object_id, request_scope, **args)
+                )
                 for _ in range(100):
                     async with db.factory() as observer:
                         waiting = (
@@ -279,7 +287,7 @@ def test_expiry_while_waiting_for_row_lock_blocks_mutation(dispatch_db, monkeypa
                     "The real competing transaction must be blocked on its row lock"
                 )
                 assert not task.done()
-                clock[0] = 101.000001 if expired else 101.0
+                clock[0] = after_wait
             if expired:
                 with pytest.raises(pg.WorkDispatchError, match="^organization_directory_stale$"):
                     await task

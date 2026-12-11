@@ -511,7 +511,22 @@ class PlatformChatReads:
             ],
             total=len(rows.items),
         )
-        result.scope = {"kind": "admin", "directory_status": rows.directory_unavailable_code}
+        result.scope = {
+            "kind": "admin",
+            "directory_status": (
+                "organization_directory_stale"
+                if rows.directory_stale
+                else rows.directory_unavailable_code
+            ),
+        }
+        if rows.directory_stale:
+            result.stale = True
+            result.observed_at = (
+                rows.directory_last_synced_at.isoformat()
+                if rows.directory_last_synced_at is not None
+                else None
+            )
+            result.summary += "（组织目录超过刷新周期，当前沿用本地目录，请核对近期人员变动）"
         return result
 
     async def self_profile(

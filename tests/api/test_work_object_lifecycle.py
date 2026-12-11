@@ -715,13 +715,13 @@ def test_same_key_replay_reauthorizes_current_actor(lifecycle_http, monkeypatch)
         return result
 
     monkeypatch.setattr(db.store, "get_lifecycle_event_for_scope", delayed)
-    assert_error(
-        command(client, object_id, "accept", key=key, etag=tag), 503, "organization_directory_stale"
-    )
+    replay = command(client, object_id, "accept", key=key, etag=tag)
+    assert replay.status_code == 200 and replay.json()["replayed"] is True
     expire_directory(db)
-    assert_error(
-        command(client, object_id, "accept", key=key, etag=tag), 503, "organization_directory_stale"
-    )
+    stale_replay = command(client, object_id, "accept", key=key, etag=tag)
+    assert stale_replay.status_code == 200 and stale_replay.json() == replay.json()
+    events = client.get(f"/api/v1/work-objects/{object_id}/lifecycle/events")
+    assert events.status_code == 200 and len(events.json()["items"]) == 1
 
 
 def test_lost_response_and_audit_failure_preserve_committed_result(lifecycle_http, monkeypatch):
@@ -777,7 +777,7 @@ def test_lost_response_and_audit_failure_preserve_committed_result(lifecycle_htt
     "mode,expected",
     [
         ("missing", "organization_directory_missing"),
-        ("stale", "organization_directory_stale"),
+        ("stale", None),
         ("unavailable", "organization_directory_unavailable"),
         ("zero", "directory_membership_missing"),
         ("multiple", "directory_membership_ambiguous"),
@@ -792,11 +792,34 @@ def test_freshness_membership_and_no_token_department_fallback(
     db, client, actor, _ = lifecycle_http
     # Self visibility remains while directory writes fail closed.
     object_id = publish(client)["items"][0]["work_object_id"]
+    base = f"/api/v1/work-objects/{object_id}/lifecycle"
+    if mode == "stale":
+        actor("local-recipient")
+        initial = client.get(base)
+        assert initial.status_code == 200
+        assert "accept" in initial.json()["relations"][0]["available_commands"]
+        assert "X-Organization-Directory-Stale" not in initial.headers
+        expire_directory(db)
+        stale = client.get(base)
+        assert stale.status_code == 200
+        assert stale.json() == initial.json()
+        assert stale.json()["unavailable_reason"] is None
+        assert stale.headers["etag"] == initial.headers["etag"]
+        assert stale.headers["X-Organization-Directory-Stale"] == "true"
+        assert datetime.fromisoformat(
+            stale.headers["X-Organization-Directory-Last-Synced-At"]
+        ).tzinfo is not None
+        accepted = command(client, object_id, "accept", etag=initial.headers["etag"])
+        assert accepted.status_code == 200
+        assert accepted.json()["replayed"] is False
+        assert accepted.headers["etag"] != initial.headers["etag"]
+        events = client.get(base + "/events")
+        assert events.status_code == 200 and len(events.json()["items"]) == 1
+        return
     db.execute(
         "UPDATE work_objects SET assignee_directory_user_id='sender' WHERE work_object_id=:id",
         id=object_id,
     )
-    base = f"/api/v1/work-objects/{object_id}/lifecycle"
     tag = client.get(base).headers["etag"]
     if mode == "missing":
         db.execute(
@@ -807,8 +830,6 @@ def test_freshness_membership_and_no_token_department_fallback(
                 "LL,last_error_code=NULL"
             )
         )
-    elif mode == "stale":
-        expire_directory(db)
     elif mode == "zero":
         db.execute("DELETE FROM organization_user_memberships WHERE user_id='sender'")
     elif mode == "multiple":

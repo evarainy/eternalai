@@ -139,6 +139,11 @@ export default function LeaderRosterPage() {
         </Text>
       </div>
       {roster.error ? <Alert type="error" title="领导名单读取失败" description={errorText(roster.error)} /> : null}
+      {roster.data?.directory_stale && !roster.data.directory_unavailable_code ? <Alert
+        type="warning"
+        title="通讯录同步提醒"
+        description={`当前沿用本地目录，仍可正常查看、添加和撤销；如近期有人员变动请核对。${roster.data.directory_last_synced_at ? `上次同步：${new Date(roster.data.directory_last_synced_at).toLocaleString()}。` : ''}`}
+      /> : null}
       {roster.data?.directory_unavailable_code ? (
         <Alert
           type="warning"

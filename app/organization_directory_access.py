@@ -39,7 +39,9 @@ def check_freshness(
     success: datetime | None,
     now: datetime,
     max_age_s: int,
-) -> None:
+    *,
+    allow_stale: bool = False,
+) -> bool:
     values = (now,) + tuple(value for value in (source, success) if value is not None)
     if any(value.tzinfo is None or value.utcoffset() != timedelta(0) for value in values):
         raise DirectoryAccessError("organization_directory_unavailable")
@@ -51,8 +53,10 @@ def check_freshness(
         raise DirectoryAccessError("organization_directory_missing")
     if source is None or success is None or source > success or success > now:
         raise DirectoryAccessError("organization_directory_unavailable")
-    if max((now - source).total_seconds(), (now - success).total_seconds()) > max_age_s:
+    stale = max((now - source).total_seconds(), (now - success).total_seconds()) > max_age_s
+    if stale and not allow_stale:
         raise DirectoryAccessError("organization_directory_stale")
+    return stale
 
 
 @dataclass(frozen=True)
@@ -63,17 +67,19 @@ class FreshDirectoryView:
     max_age_s: int
     departments: dict[str, OrganizationDepartment] = field(repr=False)
     memberships: dict[str, list[OrganizationUserMembership]] = field(repr=False)
+    allow_stale: bool = False
 
-    def recheck(self) -> None:
+    def recheck(self) -> bool:
         elapsed = self.monotonic() - self.started_at
         if elapsed < 0:
             raise DirectoryAccessError("organization_directory_unavailable")
-        check_freshness(
+        return check_freshness(
             self.view.snapshot_version,
             self.view.source_fetched_at,
             self.view.last_success_at,
             self.view.observed_at + timedelta(seconds=elapsed),
             self.max_age_s,
+            allow_stale=self.allow_stale,
         )
 
 
@@ -82,6 +88,7 @@ async def read_fresh_directory_view(
     *,
     max_age_s: int = DEFAULT_MAX_AGE_S,
     monotonic: Callable[[], float] = time.monotonic,
+    allow_stale: bool = False,
 ) -> FreshDirectoryView:
     started = monotonic()
     try:
@@ -93,6 +100,7 @@ async def read_fresh_directory_view(
             view.last_success_at,
             view.observed_at,
             max_age_s,
+            allow_stale=allow_stale,
         )
         departments = {item.department_id: item for item in view.departments}
         memberships: dict[str, list[OrganizationUserMembership]] = defaultdict(list)
@@ -105,7 +113,9 @@ async def read_fresh_directory_view(
                 raise ValueError
             keys.add(key)
             memberships[member.user_id].append(member)
-        result = FreshDirectoryView(view, started, monotonic, max_age_s, departments, memberships)
+        result = FreshDirectoryView(
+            view, started, monotonic, max_age_s, departments, memberships, allow_stale=allow_stale
+        )
         result.recheck()
         return result
     except OrganizationDirectoryReadError as exc:

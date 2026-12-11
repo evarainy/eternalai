@@ -195,6 +195,8 @@ class DispatchOptionsView(DispatchModel):
     can_dispatch_departments: bool
     can_dispatch_others: bool
     can_self_dispatch: bool = True
+    directory_stale: bool = False
+    directory_last_synced_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -208,7 +210,7 @@ class PreparedDispatch:
     receipt: DispatchReceipt
     attachment_ids: tuple[UUID, ...]
     directory_snapshot_version: int
-    valid_until: float
+    valid_until: float | None = None
     scheduled_at: datetime | None = None
 
 

@@ -177,6 +177,7 @@ def create_app(
     browser_management: DFormManagementPort | None = None,
     browser_screen: BrowserScreenPort | None = None,
     background_sync_disabled_receipt: bool = False,
+    directory_sync_enabled: bool = False,
     d_form_execution_without_sync: bool = False,
     background_job_service: BackgroundJobService | None = None,
     file_artifact_service: FileArtifactService | None = None,
@@ -191,7 +192,9 @@ def create_app(
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
         credential_started = organization_started = browser_started = series_started = False
         try:
-            if d_form_execution_without_sync and not background_sync_disabled_receipt:
+            if d_form_execution_without_sync and (
+                not background_sync_disabled_receipt or directory_sync_enabled
+            ):
                 raise RuntimeError("browser_d_form_execution_without_sync_invalid")
             if background_sync_disabled_receipt:
                 worker_valid = (
@@ -199,7 +202,7 @@ def create_app(
                     if d_form_execution_without_sync else browser_worker_supervisor is None
                 )
                 if (credential_polling_scheduler is not None
-                        or organization_directory_scheduler is not None
+                        or (organization_directory_scheduler is not None) != directory_sync_enabled
                         or not worker_valid
                         or validate_workflows is None):
                     raise RuntimeError("browser_background_sync_installation_invalid")
@@ -207,7 +210,10 @@ def create_app(
                     "event": ("d_form_execution_without_sync" if d_form_execution_without_sync
                               else "background_sync_disabled"),
                     "credential_polling": "not_installed",
-                    "organization_directory": "not_installed",
+                    "organization_directory": (
+                        "installed" if organization_directory_scheduler is not None
+                        else "not_installed"
+                    ),
                     "browser_worker": ("installed" if d_form_execution_without_sync
                                        else "not_installed"),
                 }), flush=True)
@@ -500,6 +506,7 @@ def create_production_app(
     browser_gateway_registration: BrowserGatewayRegistration | None = None,
     browser_management: DFormManagement | None = None,
     background_sync_enabled: bool = True,
+    organization_directory_sync_enabled: bool | None = None,
     d_form_execution_without_sync: bool = False,
     _application_factory: Callable[..., FastAPI] | None = None,
     _local_vertical_builder: Callable[..., BrowserVerticalComponents | BrowserVerticalCollection]
@@ -508,9 +515,15 @@ def create_production_app(
 ) -> FastAPI:
     """Create the fail-fast production application with no optional dependency gaps."""
 
+    directory_sync_enabled = (
+        background_sync_enabled
+        if organization_directory_sync_enabled is None
+        else organization_directory_sync_enabled
+    )
     if d_form_execution_without_sync and (
-        background_sync_enabled or settings is None or browser_vertical is not None
-        or browser_installation is None or type(production_components) is not ProductionComponents
+        background_sync_enabled or directory_sync_enabled or settings is None
+        or browser_vertical is not None or browser_installation is None
+        or type(production_components) is not ProductionComponents
     ):
         raise RuntimeError("browser_d_form_execution_without_sync_invalid")
     resolved_settings = ProductionSettings.from_environment() if settings is None else settings
@@ -709,7 +722,7 @@ def create_production_app(
             components.credential_polling_scheduler if background_sync_enabled else None
         ),
         organization_directory_scheduler=(
-            components.organization_directory_scheduler if background_sync_enabled else None
+            components.organization_directory_scheduler if directory_sync_enabled else None
         ),
         diagnostic_checks=dict(components.diagnostic_checks),
         validate_workflows=components.validate_workflows,
@@ -733,6 +746,10 @@ def create_production_app(
         emobile=components.emobile,
         personal_agent_service=components.personal_agents,
         **({"background_sync_disabled_receipt": True} if not background_sync_enabled else {}),
+        **(
+            {"directory_sync_enabled": True}
+            if directory_sync_enabled and not background_sync_enabled else {}
+        ),
         **({"d_form_execution_without_sync": True} if d_form_execution_without_sync else {}),
     )
 

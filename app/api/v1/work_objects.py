@@ -295,6 +295,8 @@ class DispatchOptionsResponse(BaseModel):
     has_more: bool
     snapshot_version: int = Field(ge=1)
     unselectable_count: int = Field(ge=0)
+    directory_stale: bool = False
+    directory_last_synced_at: datetime | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> DispatchOptionsResponse:
@@ -964,6 +966,12 @@ def make_router(
                 "headers": {
                     "Cache-Control": {"schema": {"type": "string", "const": "no-store"}},
                     "ETag": {"schema": {"type": "string", "pattern": '"wolc-[0-9a-f]{64}"'}},
+                    "X-Organization-Directory-Stale": {
+                        "schema": {"type": "string", "const": "true"},
+                    },
+                    "X-Organization-Directory-Last-Synced-At": {
+                        "schema": {"type": "string", "format": "date-time"},
+                    },
                 },
             },
         },
@@ -971,7 +979,17 @@ def make_router(
     async def get_work_object_lifecycle(
         work_object_id: str, response: Response, principal: Principal = Depends(require_principal)
     ) -> LifecycleView:
-        result = await configured().dispatch.get_lifecycle_for_principal(work_object_id, principal)
+        def _set_directory_headers(stale: bool, last_synced_at: datetime | None) -> None:
+            if stale:
+                response.headers["X-Organization-Directory-Stale"] = "true"
+                if last_synced_at is not None:
+                    response.headers["X-Organization-Directory-Last-Synced-At"] = (
+                        last_synced_at.isoformat()
+                    )
+
+        result = await configured().dispatch.get_lifecycle_for_principal(
+            work_object_id, principal, on_directory_state=_set_directory_headers
+        )
         response.headers["ETag"] = result.etag
         return result
 

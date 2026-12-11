@@ -25,6 +25,9 @@ export function validOptions(value: unknown, scope: OptionScope, limit: number):
   if (!record(value) || value.kind !== scope.kind || !Array.isArray(value.items) || value.items.length > limit
     || !Number.isInteger(value.snapshot_version) || (value.snapshot_version as number) < 1
     || !Number.isInteger(value.unselectable_count) || (value.unselectable_count as number) < 0
+    || (value.directory_stale !== undefined && typeof value.directory_stale !== 'boolean')
+    || (value.directory_last_synced_at !== undefined && value.directory_last_synced_at !== null
+      && typeof value.directory_last_synced_at !== 'string')
     || !(value.next_cursor === null || (typeof value.next_cursor === 'string' && value.next_cursor.length > 0 && value.next_cursor.length <= 2048))
     || value.has_more !== (value.next_cursor !== null)) return false;
   return value.items.every((item: unknown) => record(item) && item.kind === scope.kind
