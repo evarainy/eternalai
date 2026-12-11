@@ -25,6 +25,7 @@ _DROP = object()
 _MAX_APPROVED_DEPTH = 64
 _OPAQUE_OBJECT: dict[str, Any] = {"type": "object"}
 _NULL: dict[str, Any] = {"type": "null"}
+_SCALAR_TYPES = frozenset({"string", "boolean", "null", "integer", "number"})
 
 
 @dataclass
@@ -442,7 +443,11 @@ def _schema_is_supported(
                 items, root_schema, ref_stack, path=(*path, ARRAY_ITEM), approval=approval
             )
         )
-    return schema_type in {"string", "boolean", "null", "integer", "number"}
+    if isinstance(schema_type, list):
+        return approval is None and len(schema_type) > 1 and all(
+            isinstance(kind, str) and kind in _SCALAR_TYPES for kind in schema_type
+        )
+    return schema_type in _SCALAR_TYPES
 
 
 def _project(
@@ -492,6 +497,12 @@ def _project(
         return _DROP
 
     schema_type = schema.get("type")
+    if isinstance(schema_type, list):
+        for kind in schema_type:
+            projected = _project(value, {"type": kind}, root_schema, ref_stack)
+            if projected is not _DROP:
+                return projected
+        return _DROP
     if schema_type == "object":
         return _project_object(
             value, schema, root_schema, ref_stack, path=path, approval=approval

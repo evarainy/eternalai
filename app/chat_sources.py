@@ -378,6 +378,7 @@ class ChatReadRequest:
     consumed_continuation_reference: str | None = field(default=None, repr=False)
     original_message: str = field(default="", repr=False)
     pending_skill_records: list[RecordCall] = field(default_factory=list, repr=False)
+    ephemeral_sensitive_values: set[str] = field(default_factory=set, repr=False)
 
     async def issue_continuation(
         self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,
@@ -621,7 +622,9 @@ def _mask_personal_number(number: str) -> str:
 
 def has_personal_number(value: Any) -> bool:
     if isinstance(value, Mapping):
-        return any(has_personal_number(item) for item in value.values())
+        return any(
+            has_personal_number(key) or has_personal_number(item) for key, item in value.items()
+        )
     if isinstance(value, (list, tuple)):
         return any(has_personal_number(item) for item in value)
     return isinstance(value, (str, int)) and _TIJIAN_LOOKUP.search(str(value)) is not None
@@ -1395,6 +1398,7 @@ LOCAL_READS = {
 # These are the fields emitted by the source adapters and the work desk reader.
 _STRING = {"type": "string"}
 _INTEGER = {"type": "integer"}
+_ZHZX_RAW_COUNT = {"type": ["integer", "string", "null"]}
 _NUMBER = {"type": "number"}
 _BOOLEAN = {"type": "boolean"}
 
@@ -1448,13 +1452,17 @@ _ZHZX_SITUATION_SCHEMA["properties"]["unit_leader_names"] = {
 }
 _ZHZX_SITUATION_SCHEMA["required"].append("unit_leader_names")
 _ZHZX_DAILY_ROW = _object_schema(
-    ("prison", "unit", "row_level", "period", "在册", "实际在押",
-              "duty_leader", "duty_police", "reserve_police"),
+    (
+        "prison", "unit", "row_level", "period", "在册", "实际在押",
+        "registered", "actual_custody", "police_count",
+        "duty_leader", "duty_police", "reserve_police",
+    ),
     date=_STRING, prison=_nullable_schema(_STRING), unit=_nullable_schema(_STRING),
     row_level=_nullable_schema(_STRING), period=_nullable_schema(_STRING),
-    在册=_nullable_schema(_INTEGER), 实际在押=_nullable_schema(_INTEGER),
-    duty_leader=_nullable_schema(_STRING), duty_police=_nullable_schema(_STRING),
-    reserve_police=_nullable_schema(_STRING),
+    在册=_ZHZX_RAW_COUNT, 实际在押=_ZHZX_RAW_COUNT,
+    registered=_ZHZX_RAW_COUNT, actual_custody=_ZHZX_RAW_COUNT, police_count=_ZHZX_RAW_COUNT,
+    duty_leader=_nullable_schema(_STRING), duty_police=_ZHZX_RAW_COUNT,
+    reserve_police=_ZHZX_RAW_COUNT,
 )
 _ZHZX_ROSTER_ROW = _object_schema(
     ("commander", "leaders", "officers"),

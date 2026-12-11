@@ -26,7 +26,7 @@ from agentscope.permission import (
 from agentscope.state import AgentState
 from agentscope.tool import ToolBase, ToolChunk
 
-from app.chat_sources import chat_read_request
+from app.chat_sources import chat_read_request, has_personal_number
 from app.infra.llm.agentscope_chat import halt_tool_use
 from app.infra.orchestration.agentscope_read_tools import ReadToolScope
 from app.infra.orchestration.agentscope_runtime.catalog import UserSkillTool
@@ -144,18 +144,21 @@ async def handle_user_skill_response(
 ) -> UserSkillSettled:
     """Decide a model response that called at least one saved flow; nothing else runs."""
 
+    sensitive_message = _mark_sensitive_message(turn.message)
     service, owner = turn.service, turn.owner
     skill_calls = [call for call in calls if call.name in turn.exposures]
     others = [call for call in calls if call.name not in turn.exposures]
     first = list(dict.fromkeys(turn.exposures[c.name].skill_id for c in skill_calls))
     if others or len(skill_calls) > 1 or ledger.executions:
         _LOGGER.info("user_skill.dispatch decision=choice reason=conflict calls=%d", len(calls))
-        return UserSkillSettled(await service.choice(owner, first))
+        payload = await service.choice(owner, first)
+        return UserSkillSettled(_mark_temporary(payload, sensitive_message))
     call = skill_calls[0]
     skill = turn.exposures[call.name]
     if norm(skill.name) not in norm(turn.message) and turn.usable_count != 1:
         _LOGGER.info("user_skill.dispatch decision=choice reason=not_named")
-        return UserSkillSettled(await service.choice(owner, first))
+        payload = await service.choice(owner, first)
+        return UserSkillSettled(_mark_temporary(payload, sensitive_message))
     try:
         raw = json.loads(call.input or "{}")
     except json.JSONDecodeError:
@@ -173,14 +176,26 @@ async def handle_user_skill_response(
         )
     except UserSkillFailure as failure:
         payload = _failure_card(skill.name, skill.skill_id, skill.version, failure)
-        return UserSkillSettled(_mark_temporary(payload), True, _trace_code(failure.code))
-    return UserSkillSettled(_mark_temporary(payload), failed, code)
+        return UserSkillSettled(
+            _mark_temporary(payload, sensitive_message), True, _trace_code(failure.code),
+        )
+    return UserSkillSettled(_mark_temporary(payload, sensitive_message), failed, code)
 
 
-def _mark_temporary(payload: dict[str, Any]) -> dict[str, Any]:
+def _mark_sensitive_message(message: str = "") -> bool:
+    request = chat_read_request.get()
+    if request is not None:
+        message = request.original_message or message
+    sensitive = has_personal_number(message)
+    if sensitive and request is not None:
+        request.temporary = True
+    return sensitive
+
+
+def _mark_temporary(payload: dict[str, Any], sensitive_message: bool = False) -> dict[str, Any]:
     # run_saved marks the verified version before input checks or execution.
     request = chat_read_request.get()
-    if request is not None and request.temporary:
+    if sensitive_message or (request is not None and request.temporary):
         payload["temporary"] = True
     return payload
 
@@ -214,6 +229,7 @@ async def run_explicit_user_skill(
     current name is not the one on the user's tag is refused unrun.
     """
 
+    _mark_sensitive_message()
     owner = UserSkillOwner(tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id)
     key = (scope.tenant_id, scope.ai_user_id, scope.session_id)
     missing = UserSkillFailure("not_found", 404, "没有找到这个功能")
@@ -245,13 +261,17 @@ async def run_explicit_user_skill(
             )
     except UserSkillFailure as failure:
         _LOGGER.info("user_skill.explicit result=not_found")
-        return UserSkillSettled(_failure_card("这个功能", None, None, failure), True,
-                                _trace_code(failure.code))
+        return UserSkillSettled(
+            _mark_temporary(_failure_card("这个功能", None, None, failure)),
+            True, _trace_code(failure.code),
+        )
     except UserSkillError as error:
         _LOGGER.info("user_skill.explicit result=unavailable error=%s", error.code)
         unavailable = UserSkillFailure("unavailable", 503, "功能暂不可用，请稍后再试")
-        return UserSkillSettled(_failure_card("这个功能", None, None, unavailable), True,
-                                "internal_error")
+        return UserSkillSettled(
+            _mark_temporary(_failure_card("这个功能", None, None, unavailable)),
+            True, "internal_error",
+        )
     _LOGGER.info("user_skill.explicit result=%s",
                  "needs_input" if payload.get("kind") == "needs_input" else "ran")
     return UserSkillSettled(_mark_temporary(payload), failed, code)
@@ -327,7 +347,7 @@ class ProposeUserSkill(_UserSkillToolBase):
         if turn.proposal_attempts > MAX_PROPOSAL_ATTEMPTS:
             return _error("提案已多次未通过，请让用户稍后再试。", "user_skill_attempts_exhausted")
         try:
-            view = await turn.service.propose(turn.key, turn.owner, kwargs)
+            view = await turn.service.propose(turn.key, turn.owner, kwargs, message=turn.message)
         except ProposalRejected as rejected:
             _LOGGER.info(
                 "user_skill.proposal rejected=%s reason=%s attempt=%d",

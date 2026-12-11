@@ -28,6 +28,7 @@ REASON_LABELS: dict[str, str] = {
     "adapter_timeout": "查询超时",
     "adapter_http_500": "系统暂时不可用",
     "adapter_error": "系统返回异常",
+    "invalid_arguments": "查询参数不符合要求（例如名单为空或超过数量上限），请调整后重试",
     "adapter_empty_response": "系统没有返回内容",
     "adapter_payload_invalid": "返回内容不符合要求",
     "adapter_missing_required_field": "缺少需要的数据",
@@ -48,6 +49,15 @@ def reason_label(code: str | None) -> str:
     return REASON_LABELS.get(code or "", "处理失败")
 
 
+def _partial_data(data: Mapping[str, Any] | None) -> bool:
+    if data is None:
+        return False
+    source = data.get("data")
+    return data.get("partial") is True or (
+        isinstance(source, Mapping) and source.get("partial") is True
+    )
+
+
 def derive_status(run: DefinitionRunResult) -> RunStatus:
     if run.status in {"failed", "over_limit"}:
         return "failed"
@@ -58,8 +68,10 @@ def derive_status(run: DefinitionRunResult) -> RunStatus:
             any_rows = True
         if outcome.status != "ok" and run.status == "deadline":
             any_gap = True
+        if _partial_data(outcome.data):
+            any_gap = True
         for item in outcome.items or ():
-            if item.status != "ok":
+            if item.status != "ok" or _partial_data(item.data):
                 any_gap = True
     if run.status == "deadline":
         return "partial" if any_rows else "failed"
@@ -171,6 +183,8 @@ def render_result(
         )
     if run.status == "empty":
         result["notice_label"] = "没有查到数据"
+    elif status == "partial":
+        result["notice_label"] = "部分记录查询未完成，仅展示已查到的结果"
     projected = {
         step_id: outcome.data
         for step_id, outcome in run.steps.items()
@@ -260,7 +274,7 @@ def render_result(
         result.update(status="failed", check_failed=True, reason_label=check,
                       error_code=CHECK_TRACE_CODES[run.failed_assertion[1]])
         return result
-    if mismatch:
+    if mismatch and error_code is None:
         result.pop("notice_label", None)
         result.update(status="failed", error_code="adapter_payload_invalid",
                       reason_label=reason_label("adapter_payload_invalid"))

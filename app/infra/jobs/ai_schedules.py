@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, get_args
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai_schedules.executor import AIScheduleExecutor
+from app.chat_sources import has_personal_number
 from app.config import WorkerSettings
 from app.credential_polling import OASessionKeeper
 from app.infra.auth.postgresql import PostgreSQLPrincipalRoleReader
@@ -89,8 +90,12 @@ class _WorkerSkillRunner:
 
     async def run_skill(self, run: ClaimedRun, target: UserSkillTarget) -> CheckResult:
         from app.user_skills.runner import RunContext
-        from app.user_skills.service import UserSkillFailure
+        from app.user_skills.service import UserSkillFailure, _has_credential
 
+        if _has_credential(target.input) or has_personal_number(target.input):
+            return CheckResult(
+                "failed", "巡检功能的输入包含受限信息。", "ai_schedule_request_invalid",
+            )
         owner = UserSkillOwner(tenant_id=run.tenant_id, ai_user_id=run.owner_ai_user_id)
         refusal = await self._service.export_refusal(
             owner, str(target.skill_id), target.skill_version,
@@ -123,6 +128,10 @@ class _WorkerSkillRunner:
         except UserSkillFailure as error:
             code = "user_skill_changed" if error.status == 409 else "user_skill_unavailable"
             return CheckResult("failed", "本人功能已变更或不可用。", code)
+        if payload.get("temporary") or not payload.get("exportable", True):
+            return CheckResult(
+                "failed", "巡检功能的结果仅供临时查询。", "user_skill_export_unsupported",
+            )
         identity_error = worker_skill_identity_error(payload, code)
         if identity_error == "needs_binding_scope":
             return CheckResult("failed", "请选择本人绑定的查询范围。", identity_error)

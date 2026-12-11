@@ -280,7 +280,6 @@ class CapabilityGateway:
                     or request.session_id != session_id
                     or request.login.principal.ai_user_id != ai_user_id
                     or request.login.principal.org_ctx.tenant_id != request_context.tenant_id
-                    or not await request.active()
                 ):
                     request.invalidated = True
                     return ExecutionResult(
@@ -896,12 +895,19 @@ class CapabilityGateway:
         if "mock_error_mode" in arguments:
             execution_context["mock_error_mode"] = arguments["mock_error_mode"]
 
+        if request is not None and not await request.active():
+            request.invalidated = True
+            if oa_read:
+                _record_chat_stage(trace_id, "oa_result", "blocked", reason="policy_denied",
+                                   capability_id=capability_id)
+            return ExecutionResult(status="denied", error_code="policy_denied", trace_id=trace_id)
         adapter_result = await selected_adapter.execute(
             capability_id,
             arguments,
             execution_context,
         )
-        if local_read is not None and request is not None and not await request.active():
+        if request is not None and not await request.active():
+            request.invalidated = True
             adapter_result = AdapterResult(status="permission_denied", error_code="policy_denied")
         if adapter_result.status == "accepted" and (
             browser_invocation is None
@@ -915,7 +921,8 @@ class CapabilityGateway:
             )
 
         result = ExecutionResult(
-            status=_map_adapter_status(adapter_result),
+            status="denied" if request is not None and request.invalidated
+            else _map_adapter_status(adapter_result),
             data=adapter_result.data,
             error_code=adapter_result.error_code,
             trace_id=trace_id,
@@ -988,7 +995,13 @@ class CapabilityGateway:
             self._browser_dispatch is not None
             and capability_id == self._browser_dispatch[0].capability_id
         )
-        code: ErrorCode = "adapter_payload_invalid" if browser else "adapter_error"
+        code: ErrorCode
+        if browser:
+            code = "adapter_payload_invalid"
+        elif capability_id in LOCAL_READS:
+            code = "invalid_arguments"
+        else:
+            code = "adapter_error"
         if capability_id in _CHAT_STAGE_CAPABILITIES:
             _record_chat_stage(trace_id, "oa_result", "blocked", reason=code,
                                capability_id=capability_id)

@@ -195,9 +195,13 @@ def make_router(
         try:
             if not await scope.active():
                 raise HTTPException(401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE)
-            yield
-            if not await scope.active():
-                raise HTTPException(401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE)
+            try:
+                yield
+            finally:
+                if not await scope.active():
+                    raise HTTPException(
+                        401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE,
+                    ) from None
         finally:
             chat_read_request.reset(token)
 

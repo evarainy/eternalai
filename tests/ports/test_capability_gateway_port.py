@@ -39,7 +39,7 @@ EXPECTED_REQUEST_ORG_CONTEXT_FIELDS = {
 # V3 adds trusted IM execution metadata; ordinary Runtime/HTTP keep four channels.
 EXPECTED_REQUEST_CHANNEL_VALUES = ("web", "cli", "api", "mock", "im")
 
-EXPECTED_ERROR_CODE_VALUES = (
+EXPECTED_ERROR_CODE_VALUES: tuple[ErrorCode, ...] = (
     "identity_unbound",
     "identity_expired",
     "identity_revoked",
@@ -48,6 +48,7 @@ EXPECTED_ERROR_CODE_VALUES = (
     "confirm_required",
     "adapter_timeout",
     "capability_not_found",
+    "invalid_arguments",
     "adapter_error",
     "adapter_payload_invalid",
     "adapter_missing_required_field",
@@ -120,7 +121,9 @@ def test_request_org_context_roles_default_is_isolated_between_instances() -> No
 
 def test_request_org_context_rejects_channel_outside_spec_8_6_1() -> None:
     with pytest.raises(ValidationError) as exc_info:
-        RequestOrgContext(request_id="request-001", channel="mobile", tenant_id="default")
+        RequestOrgContext.model_validate({
+            "request_id": "request-001", "channel": "mobile", "tenant_id": "default",
+        })
 
     assert "Input should be" in str(exc_info.value)
 
@@ -161,14 +164,14 @@ def test_execution_result_accepts_valid_data_payload() -> None:
 
 def test_execution_result_rejects_status_outside_spec_8_6_3() -> None:
     with pytest.raises(ValidationError) as exc_info:
-        ExecutionResult(status="clarification_needed", trace_id="trace-001")
+        ExecutionResult.model_validate({"status": "clarification_needed", "trace_id": "trace-001"})
 
     assert "Input should be" in str(exc_info.value)
 
 
 def test_execution_result_requires_trace_id() -> None:
     with pytest.raises(ValidationError) as exc_info:
-        ExecutionResult(status="completed")
+        ExecutionResult.model_validate({"status": "completed"})
 
     assert "trace_id" in str(exc_info.value)
 
@@ -179,7 +182,7 @@ class TestCapabilityGatewayPortProtocol:
         assert not getattr(CapabilityGatewayPort, "_is_runtime_protocol", False)
 
     def test_protocol_defines_only_execute_capability(self) -> None:
-        assert set(CapabilityGatewayPort.__protocol_attrs__) == {"execute_capability"}
+        assert set(getattr(CapabilityGatewayPort, "__protocol_attrs__")) == {"execute_capability"}
 
     def test_execute_capability_signature_matches_spec_8_6_8(self) -> None:
         hints = get_type_hints(CapabilityGatewayPort.execute_capability)

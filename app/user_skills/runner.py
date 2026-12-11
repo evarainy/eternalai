@@ -335,7 +335,7 @@ class UserSkillRunner:
                 queried_at=self._clock(),
                 max_rows=max_rows,
             )
-            error_code = result.get("error_code") or run_result.error_code
+            error_code = run_result.error_code or result.get("error_code")
             completed = result["status"] != "failed"
         finally:
             # Every exit, cancellation included, closes the task before leaving.
@@ -359,9 +359,12 @@ class UserSkillRunner:
                 reversed(target.definition.steps), reversed(admission.leaves), strict=True,
             )
             if (outcome := run_result.steps.get(step.step_id)) is not None
-            and error_code is not None
-            and (outcome.error_code == error_code
-                 or any(item.error_code == error_code for item in outcome.items or ()))
+            and run_result.error_code is not None
+            and (
+                outcome.status == "failed" and outcome.error_code == run_result.error_code
+                or any(item.status == "failed" and item.error_code == run_result.error_code
+                       for item in outcome.items or ())
+            )
         ), None)
         if failed_step is None and run_result.failed_assertion is not None:
             failed_step = next((

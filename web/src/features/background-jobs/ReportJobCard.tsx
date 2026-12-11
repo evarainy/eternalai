@@ -40,7 +40,7 @@ function userSkillExportFailureText(code: string | null): string {
     case 'credential_invalid':
       return '业务系统凭据已失效，请重新绑定后再试。';
     case 'needs_binding_scope':
-      return '该账号存在多个业务绑定范围，请先在软件中心确认绑定范围后再试。';
+      return '请核对本次查询范围、条件或业务绑定范围后再试。';
     default:
       return reportFailureText(code);
   }

@@ -109,6 +109,7 @@ from app.ports.task_store import (
 from app.ports.trace import TracePort
 from app.ports.user_skills import RecordCall, RecordExclusion
 from app.runtime.document_qa import DocumentQAService
+from app.user_skills.proposal import private_strings, temporary_argument_redactions
 
 if TYPE_CHECKING:
     from agentscope.model import ChatModelBase
@@ -696,11 +697,17 @@ class ToolExecutor:
         service, scope = self._deps.user_skills, self._scope
         request = chat_read_request.get()
         if service is None or scope.im_source is not None or (
-            request is not None and (request.record_blocked or request.selected_memo is not None)
+            request is not None and request.record_blocked
         ):
             return
         data = outcome.envelope.data
         binding = self._binding
+        temporary = source_retention(binding.capability_id) == "temporary"
+        if temporary and binding.capability_id not in LOCAL_READS:
+            if request is not None:
+                for name in temporary_argument_redactions(arguments, ()):
+                    request.ephemeral_sensitive_values.update(private_strings(arguments[name]))
+            return
         reason: RecordExclusion | None = None
         if binding.capability_id.startswith(("zulip.", "emobile.")):
             reason = "im_source"
@@ -708,9 +715,15 @@ class ToolExecutor:
             reason = "cursor_paging"
         elif outcome.execution.status != "completed" or not isinstance(data, dict):
             reason = "query_failed"
+            if temporary and request is not None:
+                request.ephemeral_sensitive_values.update(private_strings(arguments))
+        record_data = (
+            {key: value for key, value in source_display_data(data).items() if key != "actions"}
+            if reason is None else {}
+        )
         call = RecordCall(
             current_turn_id(), binding.capability_id, binding.capability_type, binding.fingerprint,
-            arguments if reason is None else {}, data if reason is None and data else {},
+            arguments if reason is None else {}, record_data,
             reason_code=reason,
         )
         if request is not None:

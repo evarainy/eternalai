@@ -66,6 +66,7 @@ from app.user_skills.proposal import (
     redact_record_arguments,
     strip_private_sample,
     summarize,
+    temporary_argument_redactions,
 )
 from app.user_skills.rendering import MAX_DISPLAY_ROWS
 from app.user_skills.runner import (
@@ -80,7 +81,6 @@ from app.workflow.definition_run import DefinitionReferenceError, resolve_ref
 from app.workflow.models import DefinitionRunResult
 
 _LOGGER = logging.getLogger("uvicorn.error.user_skills")
-_PRIVATE_LOOKUP_ARGS = frozenset({"name", "names", "query", "keyword"})
 _RECORD_EXCLUSION_LABELS: dict[RecordExclusion, str] = {
     "cursor_paging": "续页查询",
     "not_query": "非只读查询",
@@ -312,22 +312,23 @@ class UserSkillService:
 
         earlier: list[RecordEntry] = []
         scrubbed: list[RecordEntry] = []
-        private_text: set[str] = set()
-        private_number = False
+        request = chat_read_request.get()
+        private_values = request.ephemeral_sensitive_values if request is not None else set()
+        private_number = has_personal_number(tuple(private_values))
         for record in records:
             if record.reason_code is not None:
                 scrubbed.append(record)
                 continue
             temporary = source_retention(record.capability_id) == "temporary"
             refs = infer_argument_refs(record, earlier)
-            redacted = {ref.arg for ref in refs} if temporary else set()
+            redacted = temporary_argument_redactions(record.arguments, refs) if temporary else set()
             for name, value in record.arguments.items():
                 personal = has_personal_number(value)
                 private_number |= personal
-                if personal or temporary and name in _PRIVATE_LOOKUP_ARGS:
+                if personal:
                     redacted.add(name)
                 if name in redacted and temporary:
-                    private_text.update(private_strings(value))
+                    private_values.update(private_strings(value))
             scrubbed.append(replace(
                 record, arg_refs=refs, redacted_args=tuple(sorted(redacted)),
                 data={} if temporary else record.data,
@@ -337,6 +338,7 @@ class UserSkillService:
 
         # Translate in-memory sequence numbers to the rows allocated by PostgreSQL.
         # A dropped source leaves the dependent argument available as a form field.
+        private_text = {norm(value) for value in private_values}
         seqs: dict[int, int] = {}
         for record in scrubbed:
             arguments, redacted_args = redact_record_arguments(
@@ -406,7 +408,7 @@ class UserSkillService:
 
     # ---------------------------------------------------------- proposal
     async def propose(
-        self, key: SessionKey, owner: UserSkillOwner, raw: Mapping[str, Any]
+        self, key: SessionKey, owner: UserSkillOwner, raw: Mapping[str, Any], *, message: str = "",
     ) -> dict[str, Any]:
         entries, dropped = await self.sessions.records(key)
         records = tuple(record for record in entries if record.reason_code is None)
@@ -416,7 +418,12 @@ class UserSkillService:
             )
         specs = await self._specs({record.capability_id for record in records})
         fingerprints = {cid: capability_fingerprint(spec) for cid, spec in specs.items()}
-        view, internal = build_proposal(records, raw, specs, fingerprints)
+        request = chat_read_request.get()
+        view, internal = build_proposal(
+            records, raw, specs, fingerprints,
+            message=(request.original_message or message) if request is not None else message,
+            private_values=request.ephemeral_sensitive_values if request is not None else (),
+        )
         exclusions = {
             (entry.capability_id, entry.reason_code)
             for entry in entries if entry.reason_code is not None
@@ -621,10 +628,13 @@ class UserSkillService:
             raise UserSkillFailure("renamed", 409, "功能名称已变化，请重新选择后再发送")
         definition = UserSkillDefinition.model_validate(current.payload.definition)
         clean = {name: value for name, value in inputs.items() if value not in (None, "")}
-        temporary = has_personal_number(clean) or any(
-            source_retention(step.capability_id) == "temporary" for step in definition.steps
+        request = chat_read_request.get()
+        temporary = (
+            (request is not None and request.temporary)
+            or has_personal_number(clean)
+            or any(source_retention(step.capability_id) == "temporary" for step in definition.steps)
         )
-        if temporary and (request := chat_read_request.get()) is not None:
+        if temporary and request is not None:
             request.temporary = True
         try:
             check_inputs(definition, clean)
@@ -646,7 +656,7 @@ class UserSkillService:
             )
             _LOGGER.info("user_skill.paused skill=%s reason=%s", current.skill_id, outcome.pause)
         result = dict(outcome.result)
-        result["exportable"] = await self._exportable(definition) and not temporary
+        result["exportable"] = not temporary and await self._exportable(definition)
         if temporary:
             result["temporary"] = True
             result.pop("input", None)
@@ -655,11 +665,14 @@ class UserSkillService:
             result["failed_target_system"] = outcome.failed_target_system
         may_keep = not temporary and not _has_credential(clean)
         takeover = may_keep and _takeover_allowed(outcome)
-        result["takeover_allowed"] = takeover
         if ctx.entry != "worker" and may_keep:
-            await self.sessions.put_run(key, outcome.run_id, _run_snapshot(
-                current, definition, clean, outcome, takeover
-            ))
+            snapshot = _run_snapshot(current, definition, clean, outcome, takeover)
+            if _has_credential(snapshot) or has_personal_number(snapshot):
+                takeover = False
+            else:
+                _bound_run_snapshot(snapshot)
+                await self.sessions.put_run(key, outcome.run_id, snapshot)
+        result["takeover_allowed"] = takeover
         return result, outcome.status == "failed", outcome.error_code
 
     async def export_refusal(
@@ -855,6 +868,14 @@ def _bounded(value: Any) -> Any:
     return value if len(text) <= _SNAPSHOT_TEXT else text[:_SNAPSHOT_TEXT] + "…"
 
 
+def _bound_run_snapshot(snapshot: dict[str, Any]) -> None:
+    for step in snapshot["failed_steps"]:
+        if "failed_item_arguments" in step:
+            step["failed_item_arguments"] = step["failed_item_arguments"][:_SNAPSHOT_ITEMS]
+        for call in step.get("failed_item_arguments", [step]):
+            call["arguments"] = {name: _bounded(value) for name, value in call["arguments"].items()}
+
+
 def _run_snapshot(
     current: UserSkillVersion,
     definition: UserSkillDefinition,
@@ -886,7 +907,7 @@ def _run_snapshot(
             values: dict[str, Any] = dict(step.static_arguments)
             for name, ref in getattr(step, "arguments", {}).items():
                 try:
-                    values[name] = _bounded(resolve_ref(ref, inputs, projected, item))
+                    values[name] = resolve_ref(ref, inputs, projected, item)
                 except DefinitionReferenceError:
                     values[name] = None
             return values
@@ -913,7 +934,7 @@ def _run_snapshot(
                 entry["failed_item_arguments"] = [
                     {"error_code": item.error_code,
                      "arguments": arguments(step_id, listed[item.index])}
-                    for item in failed_items[:_SNAPSHOT_ITEMS]
+                    for item in failed_items
                     if isinstance(listed, list) and item.index < len(listed)
                 ]
             failed_steps.append(entry)

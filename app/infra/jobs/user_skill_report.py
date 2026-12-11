@@ -28,6 +28,7 @@ from app.background_jobs import (
 )
 from app.chat_sources import (
     WorkerReadScope,
+    has_personal_number,
     source_retention,
     worker_exportable_local_capabilities,
     worker_read_request,
@@ -68,7 +69,12 @@ from app.ports.file_artifacts import XLSX_MEDIA_TYPE, ChunkWriter, FileArtifactE
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.user_skills import UserSkillOwner
 from app.user_skills.runner import RunContext, UserSkillRunner
-from app.user_skills.service import UserSkillFailure, UserSkillService, is_oa_export_query
+from app.user_skills.service import (
+    UserSkillFailure,
+    UserSkillService,
+    _has_credential,
+    is_oa_export_query,
+)
 from app.workflow.engine import WorkflowEngine
 
 USER_SKILL_REPORT_KIND = "report.user_skill_xlsx"
@@ -94,6 +100,8 @@ def user_skill_report_kind(
 ) -> JobKindSpec:
     async def admit(principal: Principal, session_id: str | None, params: BaseModel) -> str | None:
         assert isinstance(params, UserSkillReportParams)
+        if _has_credential(params.input) or has_personal_number(params.input):
+            return "background_job_params_invalid"
         if session_id is None:
             return "report_session_required"
         owner = UserSkillOwner(
@@ -247,6 +255,8 @@ class UserSkillReportHandler:
 
     async def _run(self, params: BaseModel, execution: JobExecution, started: float) -> JobOutcome:
         assert isinstance(params, UserSkillReportParams)
+        if _has_credential(params.input) or has_personal_number(params.input):
+            raise BackgroundJobError("background_job_params_invalid")
         owner, outputs, job_id = execution.owner, execution.outputs, execution.job_id
         if owner is None or job_id is None or owner.session_id is None:
             raise BackgroundJobError("report_session_required")
@@ -282,6 +292,8 @@ class UserSkillReportHandler:
             raise BackgroundJobError(
                 "user_skill_changed" if failure.status == 409 else "user_skill_unavailable"
             ) from None
+        if payload.get("temporary") or not payload.get("exportable", True):
+            raise BackgroundJobError("user_skill_export_unsupported")
         if payload.get("kind") != "result":
             raise BackgroundJobError("background_job_params_invalid")
         if (identity_error := worker_skill_identity_error(payload, code)) is not None:
