@@ -1,6 +1,6 @@
 """File artifact service: Principal-to-owner mapping over the store port.
 
-Chat inputs may also be read back for sheet filling: row 1 headers through the injected
+Chat inputs may also be read back for sheet filling: workbook headers through the injected
 isolated reader (never parsed in this process) and the verified bytes for the worker.
 Every read re-resolves the attachment for its owner and bound chat session first.
 """
@@ -11,9 +11,10 @@ import asyncio
 import dataclasses
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 from uuid import UUID
 
 from app.ports.auth import Principal
@@ -38,7 +39,10 @@ from app.ports.file_artifacts import (
 
 _LOGGER = logging.getLogger("uvicorn.error.file_artifacts")
 _READ_CHUNK = 1024 * 1024
-HeaderReader = Callable[[Path], WorkbookHeaders]
+
+
+class HeaderReader(Protocol):
+    def __call__(self, path: Path, /, *, multi_row: bool) -> WorkbookHeaders: ...
 
 
 def _owner(principal: Principal) -> FileArtifactOwner:
@@ -72,7 +76,11 @@ def _with_headers(
     return dataclasses.replace(
         descriptor,
         sheets=tuple(
-            dataclasses.replace(sheet, header=headers.headers.get(sheet.name))
+            dataclasses.replace(
+                sheet,
+                header=headers.headers.get(sheet.name),
+                header_row_end=headers.header_row_ends.get(sheet.name, 1),
+            )
             for sheet in descriptor.sheets
         ),
     )
@@ -123,8 +131,9 @@ class FileArtifactService:
         artifact_ids: Sequence[UUID],
         *,
         with_headers: bool = False,
+        multi_row_headers: bool = True,
     ) -> tuple[ChatAttachmentDescriptor, ...]:
-        """``with_headers`` adds row 1 of each sheet; a failed read leaves it unknown."""
+        """``with_headers`` adds sheet headers; a failed read leaves them unknown."""
 
         owner = _owner(principal)
         descriptors = await self._store.resolve_chat_attachments(
@@ -135,7 +144,9 @@ class FileArtifactService:
         enriched: list[ChatAttachmentDescriptor] = []
         for descriptor in descriptors:
             try:
-                headers = await self._read_headers(owner, descriptor.artifact_id)
+                headers = await self._read_headers(
+                    owner, descriptor.artifact_id, multi_row_headers=multi_row_headers
+                )
             except FileArtifactError as error:
                 _LOGGER.info("chat_attachment_headers result=%s", error.code)
                 enriched.append(descriptor)
@@ -143,13 +154,23 @@ class FileArtifactService:
             enriched.append(_with_headers(descriptor, headers))
         return tuple(enriched)
 
-    async def _read_headers(self, owner: FileArtifactOwner, artifact_id: UUID) -> WorkbookHeaders:
+    async def _read_headers(
+        self, owner: FileArtifactOwner, artifact_id: UUID, *, multi_row_headers: bool
+    ) -> WorkbookHeaders:
         assert self._header_reader is not None
         download = await self._store.open_download(owner, artifact_id)
         try:
-            return await asyncio.to_thread(self._header_reader, download.path)
+            headers = await asyncio.to_thread(
+                self._header_reader, download.path, multi_row=multi_row_headers
+            )
         finally:
             os.close(download.pin_fd)
+        if multi_row_headers:
+            _LOGGER.info(
+                "chat_attachment_headers result=ok multi_row_sheets=%d",
+                sum(end > 1 for end in headers.header_row_ends.values()),
+            )
+        return headers
 
     async def _resolve_one(
         self, owner: FileArtifactOwner, bound_session_id: str, artifact_id: UUID
@@ -170,7 +191,7 @@ class FileArtifactService:
             raise FileArtifactError("chat_upload_unreadable")
         descriptor = await self._resolve_one(owner, bound_session_id, artifact_id)
         metadata = await self._store.share_metadata(owner, artifact_id)
-        headers = await self._read_headers(owner, artifact_id)
+        headers = await self._read_headers(owner, artifact_id, multi_row_headers=True)
         return ChatInputInspection(
             descriptor=_with_headers(descriptor, headers),
             sha256=metadata.sha256.hex(),

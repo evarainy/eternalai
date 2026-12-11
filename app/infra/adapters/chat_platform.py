@@ -679,6 +679,7 @@ class PlatformChatReads:
             context["chat_read_session"],
             ids,
             with_headers=headers,
+            multi_row_headers=False,
         )
         return _listed(
             "当前会话获准附件",

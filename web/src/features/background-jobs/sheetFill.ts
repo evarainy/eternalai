@@ -129,7 +129,7 @@ export async function submitSheetFill(
 export function sheetFillRefusalText(code: string): string {
   switch (code) {
     case 'sheet_fill_source_changed':
-      return '上传的表格已变化或不属于本次对话，请重新上传后再填表。';
+      return '当前对话无法按原提案确认表格。原附件仍可用时请重新发起提案，无法使用时请重新上传。';
     case 'sheet_fill_document_forbidden':
       return '当前账号不能使用固定文档问答填表。';
     case 'sheet_fill_sheet_size_unknown':
@@ -241,7 +241,7 @@ export function sheetFillFailureText(code: string | null): string {
     case 'sheet_fill_dataset_too_large':
       return '填表展开数据体积超过上限，请减少目标行数或字段后重新填表。';
     case 'sheet_fill_append_nonempty':
-      return '目标数据行已有内容，不能按顺序追加填写，请改用按键匹配方式重新填表。';
+      return '目标填写行存在已有内容或合并单元格（例如示例行或合计行），请在对话中指定空白起始行，或改用按索引列回填（lookup）。';
     case 'oa_session_expired':
       return 'OA 登录已过期。' + REAUTHORIZE;
     case 'oa_unbound':

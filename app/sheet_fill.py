@@ -74,7 +74,6 @@ _DATASET_KEY_PREFIX = "sheet-fill-dataset:v1:"
 _DATASET_NONCE_BYTES = 12
 OA_MAX_ROWS = 2000
 DOCUMENT_MAX_QUESTIONS = 30
-HEADER_ROW = 1
 MAX_EXCEL_ROW = 1048576
 _COLUMN = re.compile(r"^[A-Z]{1,2}$")
 _HEADER_COLUMNS = 50
@@ -92,18 +91,21 @@ _INVALID_MESSAGES = {
         "或 dataset（本轮只读查询结果）。"
     ),
     "rows": (
-        "行范围需满足 2 ≤ first_row ≤ last_row ≤ 工作表行数（第 1 行是表头）；"
-        "若工作表只有第 1 行表头，请使用 source=dataset 且 mode=append 按行填入。"
+        "行范围需满足 header_row_end + 1 ≤ first_row ≤ last_row ≤ 工作表行数。"
+        "目标数据行范围全为空白时可用 source=dataset 且 mode=append 按行填入。"
     ),
-    "key_column": "key_column 必须是第 1 行表头非空的列字母。",
-    "fill_column": "fills 的列必须是第 1 行表头非空的列字母，互不重复且不能等于 key_column。",
+    "key_column": "key_column 必须是表头非空的列字母。",
+    "fill_column": "fills 的列必须是表头非空的列字母，互不重复且不能等于 key_column。",
     "field": "field 不在所选来源的可填字段内。",
-    "dataset_rows": "请缩小填写行范围。每表最多填写 2000 行，append 不能超过数据集行数。",
+    "dataset_rows": (
+        "行范围需满足 header_row_end < first_row ≤ last_row。"
+        "每表最多填写 2000 行，append 不能超过数据集行数。"
+    ),
     "dataset_keys": "lookup 必须指定 key_column 和 key_field，append 请省略这两项。",
     "attachment": "attachment_id 不是本轮附件。",
     "skipped": "skipped_sheets 只能列该附件里没有放进 mappings 的工作表名称，且不能重复。",
     "coverage": (
-        "untrusted_attachments 中还有行数大于 1 的工作表既不在 mappings 也不在 skipped_sheets："
+        "untrusted_attachments 中还有表头非空且行数大于 header_row_end 的工作表未处理。"
         "用匹配的数据来源放进 mappings，没有可用来源、没有可填列或用户明确说不填的"
         "列入 skipped_sheets，再重新调用。"
     ),
@@ -516,7 +518,8 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
                 "properties": {
                     "sheet": {"type": "string", "description": "工作表名称"},
                     "first_row": {
-                        "type": "integer", "minimum": 2, "description": "可省略，默认第 2 行",
+                        "type": "integer", "minimum": 2,
+                        "description": "表头之后的起始行，可省略，默认 header_row_end + 1",
                     },
                     "last_row": {
                         "type": "integer", "minimum": 2,
@@ -575,7 +578,7 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
             "items": {"type": "string"},
             "description": (
                 "缺少可用来源、没有可填写的列，或用户明确说不填的工作表名称。"
-                "行数大于 1 的工作表都必须出现在 mappings 或这里"
+                "表头非空且行数大于 header_row_end 的工作表都必须出现在 mappings 或这里"
             ),
         },
     },
@@ -643,13 +646,14 @@ def validate_plan(
             raise _invalid("source")
         if catalog is not None and len(item.fills) > MAX_LEGACY_FILLS:
             raise _invalid("fill_column")
-        first = HEADER_ROW + 1 if item.first_row is None else item.first_row
+        header_end = sheet.header_row_end
+        first = header_end + 1 if item.first_row is None else item.first_row
         max_row = sheet.max_row
         if mode == "append":
             assert ref is not None
             max_row = min(first + ref["dataset_rows"] - 1, MAX_EXCEL_ROW)
         last = max_row if item.last_row is None else item.last_row
-        if not HEADER_ROW + 1 <= first <= last <= max_row:
+        if not header_end + 1 <= first <= last <= max_row:
             raise _invalid("dataset_rows" if mode == "append" else "rows")
         rows = last - first + 1
         if mode is not None and rows > DATASET_MAX_ROWS:
@@ -715,13 +719,13 @@ def validate_plan(
 
 
 def _require_coverage(proposal: SheetFillProposal, inspection: ChatInputInspection) -> None:
-    """Every sheet whose recorded size (the row count the model sees) exceeds the header row
+    """Every sheet whose recorded size (the row count the model sees) exceeds the header end
     and whose header is not blank is either mapped or explicitly skipped. The recorded size
     may count formatted blank rows; such a sheet is simply listed in ``skipped_sheets``."""
 
     named = {item.sheet for item in proposal.mappings} | set(proposal.skipped_sheets)
     for sheet in inspection.descriptor.sheets:
-        has_rows = sheet.max_row is not None and sheet.max_row > HEADER_ROW
+        has_rows = sheet.max_row is not None and sheet.max_row > sheet.header_row_end
         has_header = sheet.header is not None and any(text.strip() for text in sheet.header)
         if has_rows and has_header and sheet.name not in named:
             raise _invalid("coverage")

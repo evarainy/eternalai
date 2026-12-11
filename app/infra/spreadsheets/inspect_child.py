@@ -10,6 +10,8 @@ ASCII JSON object to stdout: ``{"result": "ok", "sheets": [...]}`` or
 of every worksheet (first 50 columns, each text cut to 64 characters plus "…") and
 whether the package holds DrawingML, charts, pivots or media that an openpyxl round trip
 would drop: ``{"result": "ok", "headers": [{"name", "cells"}], "objects": bool}``.
+``python -I inspect_child.py --multi-headers <path>`` also detects merged headers and
+includes a ``header_row_end`` for each worksheet.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import posixpath
 import sys
 import zipfile
 from typing import Any
+from xml.etree.ElementTree import Element
 
 import defusedxml.ElementTree as SafeET  # type: ignore[import-untyped]
 
@@ -274,6 +277,7 @@ def _read_sheets(path: str) -> list[dict[str, object]]:
 
 HEADER_COLUMNS = 50
 HEADER_CELL_CHARACTERS = 64
+_HEADER_SCAN_ROWS = 10
 TRUNCATION_MARK = "…"
 # Parts an openpyxl load/save would drop or rewrite. Legacy VML drawings only carry cell
 # comments here (controls are refused at upload) and openpyxl rewrites those itself.
@@ -311,7 +315,148 @@ def _header_text(value: object) -> str:
     return text
 
 
-def read_headers(path: str) -> dict[str, object]:
+def _header_merges(sheet: Any) -> set[tuple[int, int, int, int]]:
+    from openpyxl.utils.cell import range_boundaries
+
+    # Ranges use (first row, first column, last row, last column). Keep an overflow
+    # row so the header scan can detect a merge it cannot follow within its window.
+    merges: set[tuple[int, int, int, int]] = set()
+    stack: list[Element] = []
+    with sheet._get_source() as source:
+        for event, element in SafeET.iterparse(source, events=("start", "end"), forbid_dtd=True):
+            if event == "start":
+                stack.append(element)
+                continue
+            stack.pop()
+            if (
+                element.tag == _SHEET_NS + "mergeCell"
+                and len(stack) == 2 and stack[-1].tag == _SHEET_NS + "mergeCells"
+            ):
+                col, row, last_col, last_row = range_boundaries(element.get("ref", ""))
+                if 1 <= row <= _HEADER_SCAN_ROWS and col <= HEADER_COLUMNS:
+                    merges.add((row, col, min(last_row, _HEADER_SCAN_ROWS + 1), last_col))
+            # Detach completed nodes so sheetData never retains a list of scanned rows.
+            if stack:
+                stack[-1].remove(element)
+            element.clear()
+    return merges
+
+
+def _header_start(
+    nonempty_columns: list[set[int]], merges: set[tuple[int, int, int, int]],
+) -> int:
+    nonempty = [(row, columns) for row, columns in enumerate(nonempty_columns) if columns]
+    start = 1
+    for (row, columns), (next_row, next_columns) in zip(nonempty[:2], nonempty[1:]):
+        horizontal = [
+            (col, last_col)
+            for first_row, col, last_row, last_col in merges
+            if first_row == row == last_row and col < last_col
+        ]
+        if len(horizontal) != 1:
+            break
+        first_col, last_col = horizontal[0]
+        if min(columns) < first_col or max(columns) > min(last_col, HEADER_COLUMNS):
+            break
+        if sum(first_col <= col <= last_col for col in next_columns) < 2:
+            break
+        start = next_row
+    return start
+
+
+def _has_grouped_header(
+    start: int, end: int, nonempty_columns: list[set[int]],
+    merges: set[tuple[int, int, int, int]],
+) -> bool:
+    by_anchor = {
+        (row, col): (last_row, last_col)
+        for row, col, last_row, last_col in merges
+        if start <= row <= end
+    }
+    unlocked: dict[int, list[tuple[int, int]]] = {start: [(1, HEADER_COLUMNS)]}
+    has_group = False
+    for row in range(start, end + 1):
+        allowed = unlocked.get(row, [])
+        for col in nonempty_columns[row]:
+            parent_rights = [right for left, right in allowed if left <= col <= right]
+            if len(parent_rights) != 1:
+                return False
+            merge = by_anchor.get((row, col))
+            if merge is None:
+                if row < end:
+                    return False
+                continue
+            last_row, last_col = merge
+            if last_col > parent_rights[0]:
+                return False
+            if last_row == end:
+                continue
+            if last_row >= end or col >= last_col:
+                return False
+            child_columns = range(col, last_col + 1)
+            next_row = last_row + 1
+            if sum(child in nonempty_columns[next_row] for child in child_columns) < 2:
+                return False
+            has_group = True
+            unlocked.setdefault(next_row, []).append((col, last_col))
+    return has_group
+
+
+def _multi_header(sheet: Any) -> tuple[list[str], int]:
+    merges = _header_merges(sheet)
+    raw = [[""] * (HEADER_COLUMNS + 1) for _ in range(_HEADER_SCAN_ROWS + 1)]
+    nonempty_columns: list[set[int]] = [set() for _ in raw]
+    # A stored dimension can omit populated cells to the right of the header window.
+    sheet.reset_dimensions()
+    rows = sheet.iter_rows(
+        min_row=1, max_row=_HEADER_SCAN_ROWS, min_col=1, values_only=True,
+    )
+    for index, row in enumerate(rows, start=1):
+        for col, value in enumerate(row, start=1):
+            text = cell_text(value)
+            if col <= HEADER_COLUMNS:
+                raw[index][col] = text
+            if text.strip():
+                nonempty_columns[index].add(col)
+
+    first_row = [_header_text(text) for text in raw[1][1:]]
+    start = end = _header_start(nonempty_columns, merges)
+    while True:
+        extended = end
+        for row, col, last_row, _ in merges:
+            if not start <= row <= end < last_row:
+                continue
+            if last_row > _HEADER_SCAN_ROWS:
+                return first_row, 1
+            # A blank merged anchor supplies no header text for the rows below.
+            if col in nonempty_columns[row]:
+                extended = max(extended, last_row)
+        if extended == end:
+            break
+        end = extended
+    if end == start or not _has_grouped_header(start, end, nonempty_columns, merges):
+        return first_row, 1
+
+    expanded = [row.copy() for row in raw]
+    for row, col, last_row, last_col in merges:
+        if start <= row <= end:
+            right = min(last_col, HEADER_COLUMNS)
+            values = [raw[row][col]] * (right - col + 1)
+            for index in range(row, min(last_row, end) + 1):
+                expanded[index][col:right + 1] = values
+
+    cells: list[str] = []
+    for col in range(1, HEADER_COLUMNS + 1):
+        parts: list[str] = []
+        for row in range(start, end + 1):
+            value = expanded[row][col]
+            if value.strip() and (not parts or parts[-1] != value):
+                parts.append(value)
+        cells.append(_header_text("/".join(parts)))
+    return cells, end
+
+
+def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, object]:
     from openpyxl import load_workbook
     from openpyxl.reader import excel
 
@@ -329,7 +474,11 @@ def read_headers(path: str) -> dict[str, object]:
                 for name in workbook.sheetnames[:MAX_SHEETS]:
                     sheet = workbook[name]
                     cells: list[str] = []
-                    if hasattr(sheet, "iter_rows"):
+                    header_end = 1
+                    if multi_row_headers:
+                        if hasattr(sheet, "_get_source"):
+                            cells, header_end = _multi_header(sheet)
+                    elif hasattr(sheet, "iter_rows"):
                         for row in sheet.iter_rows(
                             min_row=1, max_row=1, min_col=1, max_col=HEADER_COLUMNS,
                             values_only=True,
@@ -337,7 +486,10 @@ def read_headers(path: str) -> dict[str, object]:
                             cells = [_header_text(value) for value in row]
                     while cells and not cells[-1].strip():
                         cells.pop()
-                    headers.append({"name": name, "cells": cells})
+                    header: dict[str, object] = {"name": name, "cells": cells}
+                    if multi_row_headers:
+                        header["header_row_end"] = header_end
+                    headers.append(header)
             finally:
                 workbook.close()
         return {"result": "ok", "headers": headers, "objects": objects}
@@ -365,6 +517,8 @@ def inspect(path: str) -> dict[str, object]:
 def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--headers":
         result = read_headers(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "--multi-headers":
+        result = read_headers(sys.argv[2], multi_row_headers=True)
     elif len(sys.argv) == 2:
         result = inspect(sys.argv[1])
     else:
