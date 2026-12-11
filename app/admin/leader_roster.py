@@ -130,15 +130,20 @@ class AdminLeaderRosterService:
             self._fail("list", exc.code)
         fresh: FreshDirectoryView | None = None
         reason: str | None = None
+        directory_stale = False
         try:
             fresh = await self._fresh(tenant)
+            directory_stale = fresh.recheck()
+        except DirectoryAccessError as exc:
+            fresh = None
+            reason = exc.code
         except AdminLeaderRosterError as exc:
             # Roster rows stay visible without names so administrators can still revoke.
             reason = exc.code
         return LeaderRosterListResponse(
             items=[_entry_view(entry, fresh) for entry in entries],
             directory_unavailable_code=reason,
-            directory_stale=fresh.is_stale if fresh is not None else False,
+            directory_stale=directory_stale,
             directory_last_synced_at=fresh.view.last_success_at if fresh is not None else None,
         )
 

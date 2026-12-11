@@ -202,10 +202,7 @@ def create_app(
                     if d_form_execution_without_sync else browser_worker_supervisor is None
                 )
                 if (credential_polling_scheduler is not None
-                        or (
-                            not directory_sync_enabled
-                            and organization_directory_scheduler is not None
-                        )
+                        or (organization_directory_scheduler is not None) != directory_sync_enabled
                         or not worker_valid
                         or validate_workflows is None):
                     raise RuntimeError("browser_background_sync_installation_invalid")

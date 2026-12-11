@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -68,7 +68,6 @@ class FreshDirectoryView:
     departments: dict[str, OrganizationDepartment] = field(repr=False)
     memberships: dict[str, list[OrganizationUserMembership]] = field(repr=False)
     allow_stale: bool = False
-    is_stale: bool = False
 
     def recheck(self) -> bool:
         elapsed = self.monotonic() - self.started_at
@@ -117,7 +116,8 @@ async def read_fresh_directory_view(
         result = FreshDirectoryView(
             view, started, monotonic, max_age_s, departments, memberships, allow_stale=allow_stale
         )
-        return replace(result, is_stale=result.recheck())
+        result.recheck()
+        return result
     except OrganizationDirectoryReadError as exc:
         raise DirectoryAccessError(exc.code) from None
     except DirectoryAccessError:

@@ -17,8 +17,6 @@ export type DispatchOptionsResponse = GeneratedOptions & {
   can_dispatch_departments: boolean;
   can_dispatch_others: boolean;
   can_self_dispatch: boolean;
-  directory_stale?: boolean;
-  directory_last_synced_at?: string | null;
 };
 const record = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 128;

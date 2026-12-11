@@ -497,7 +497,7 @@ class MemoryWorkObjectStore:
             or not lifecycle_role_allowed(record, actor, command.operation)
         ):
             raise LifecycleStoreError("work_object_action_forbidden")
-        if actor.valid_until is not None and time.monotonic() > actor.valid_until:
+        if time.monotonic() > actor.valid_until:
             raise LifecycleStoreError("organization_directory_stale")
         previous = await self.get_lifecycle_event_for_scope(
             work_object_id,
