@@ -92,7 +92,7 @@ _INVALID_MESSAGES = {
     ),
     "rows": (
         "行范围需满足 header_row_end + 1 ≤ first_row ≤ last_row ≤ 工作表行数。"
-        "只有表头的空白样表可用 source=dataset 且 mode=append 按行填入。"
+        "目标数据行范围全为空白时可用 source=dataset 且 mode=append 按行填入。"
     ),
     "key_column": "key_column 必须是表头非空的列字母。",
     "fill_column": "fills 的列必须是表头非空的列字母，互不重复且不能等于 key_column。",

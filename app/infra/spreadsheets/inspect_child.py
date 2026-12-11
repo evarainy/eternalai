@@ -333,7 +333,7 @@ def _header_merges(sheet: Any) -> set[tuple[int, int, int, int]]:
                 and len(stack) == 2 and stack[-1].tag == _SHEET_NS + "mergeCells"
             ):
                 col, row, last_col, last_row = range_boundaries(element.get("ref", ""))
-                if 1 <= row <= _HEADER_SCAN_ROWS:
+                if 1 <= row <= _HEADER_SCAN_ROWS and col <= HEADER_COLUMNS:
                     merges.add((row, col, min(last_row, _HEADER_SCAN_ROWS + 1), last_col))
             # Detach completed nodes so sheetData never retains a list of scanned rows.
             if stack:
@@ -347,7 +347,7 @@ def _header_start(
 ) -> int:
     nonempty = [(row, columns) for row, columns in enumerate(nonempty_columns) if columns]
     start = 1
-    for (row, columns), (next_row, _) in zip(nonempty[:2], nonempty[1:]):
+    for (row, columns), (next_row, next_columns) in zip(nonempty[:2], nonempty[1:]):
         horizontal = [
             (col, last_col)
             for first_row, col, last_row, last_col in merges
@@ -358,6 +358,8 @@ def _header_start(
         first_col, last_col = horizontal[0]
         if min(columns) < first_col or max(columns) > min(last_col, HEADER_COLUMNS):
             break
+        if sum(first_col <= col <= last_col for col in next_columns) < 2:
+            break
         start = next_row
     return start
 
@@ -366,25 +368,35 @@ def _has_grouped_header(
     start: int, end: int, nonempty_columns: list[set[int]],
     merges: set[tuple[int, int, int, int]],
 ) -> bool:
-    has_vertical = has_group = False
-    covered: set[int] = set()
-    for row, col, last_row, last_col in merges:
-        if not start <= row < end or col not in nonempty_columns[row]:
-            continue
-        columns = range(col, last_col + 1)
-        if last_row == end:
-            has_vertical = True
-            if row == start:
-                covered.update(columns)
-        elif col < last_col and sum(
-            any(child in nonempty_columns[below] for below in range(last_row + 1, end + 1))
-            for child in columns
-        ) >= 2:
+    by_anchor = {
+        (row, col): (last_row, last_col)
+        for row, col, last_row, last_col in merges
+        if start <= row <= end and col <= HEADER_COLUMNS
+    }
+    unlocked: dict[int, set[int]] = {start: set(range(1, HEADER_COLUMNS + 1))}
+    has_group = False
+    for row in range(start, end + 1):
+        allowed = unlocked.get(row, set())
+        for col in nonempty_columns[row]:
+            if col not in allowed:
+                return False
+            merge = by_anchor.get((row, col))
+            if merge is None:
+                if row < end:
+                    return False
+                continue
+            last_row, last_col = merge
+            if last_row == end and last_col <= HEADER_COLUMNS:
+                continue
+            if last_row >= end or col >= last_col:
+                return False
+            child_columns = range(col, min(last_col, HEADER_COLUMNS) + 1)
+            next_row = last_row + 1
+            if sum(child in nonempty_columns[next_row] for child in child_columns) < 2:
+                return False
             has_group = True
-            covered.update(columns)
-    return has_vertical and has_group and all(
-        columns <= covered for columns in nonempty_columns[start:end + 1]
-    )
+            unlocked.setdefault(next_row, set()).update(child_columns)
+    return has_group
 
 
 def _multi_header(sheet: Any) -> tuple[list[str], int]:
