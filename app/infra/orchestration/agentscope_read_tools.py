@@ -1044,16 +1044,10 @@ class ToolExecutor:
             capability_id == "desk.list_memos" and current_request is not None
             and current_request.selected_memo is not None
         ):
-            source_data = (model_data or {}).get("data")
             model_data = {
                 key: value for key, value in (model_data or {}).items()
                 if key in {"coverage", "observed_at", "read_at", "stale", "total", "total_count"}
             }
-            if (
-                capability_id == "menjin.search_access" and isinstance(source_data, dict)
-                and source_data.get("partial") is True
-            ):
-                model_data["partial"] = True
             model_message = (
                 "来源已返回仅供本人临时浏览的结果，详情见来源分支。"
                 if execution.status == "completed" else "临时来源查询未完成，详情见来源分支。"

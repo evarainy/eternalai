@@ -284,8 +284,7 @@ export function MenjinAccessSummaryTable({
     });
   }, [rows, searchText, selectedPerson, stayingOnly]);
 
-  // 严守 temporary 边界：只读历史视图绝不渲染门禁汇总表及任何个人进出明细。
-  if (readOnly === true || branches.length === 0) return null;
+  if (branches.length === 0) return null;
 
   const successCount = people.filter((p) => p.status === 'ok' && p.returnedCount > 0).length;
   const emptyCount = people.filter((p) => p.status === 'ok' && p.returnedCount === 0).length;
@@ -348,7 +347,9 @@ export function MenjinAccessSummaryTable({
       <header className={styles.head}>
         <span className={styles.sourceTag}>智能门禁</span>
         <h4 className={styles.title}>{people.length > 1 ? '跨人进出汇总表' : '人员进出汇总表'}</h4>
-        <span className={styles.tempBadge}>仅当前展示（不落历史/重登副本）</span>
+        {branches.some((branch) => branch.retention === 'temporary') ? (
+          <span className={styles.tempBadge}>仅当前展示（不落历史/重登副本）</span>
+        ) : null}
       </header>
 
       <div className={styles.statsBar}>
@@ -374,7 +375,7 @@ export function MenjinAccessSummaryTable({
         <p className={styles.alertBox}>
           以下人员记录超过单页上限，当前仅汇总已返回页：
           {hasMorePeople.map((p) => p.name).join('、')}
-          （可展开下方原始分支翻页）。
+          {readOnly ? '。' : '（可展开下方原始分支翻页）。'}
         </p>
       ) : null}
 

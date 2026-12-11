@@ -2178,7 +2178,7 @@ function renderBranchData(
 ): ReactNode {
   const data = branch.data;
   if (data === null) return null;
-  if (readOnly && (branch.retention === 'temporary' || branch.capabilityId === 'menjin.search_access')) {
+  if (readOnly && branch.retention === 'temporary') {
     return null;
   }
   const unit =
@@ -2589,12 +2589,13 @@ export function MultiSourceResultCard({
     return null;
   };
 
-  const menjinAccessBranches = readOnly
-    ? []
-    : result.branches.filter((branch) => branch.capabilityId === 'menjin.search_access');
-  const showMenjinSummary = !readOnly && menjinAccessBranches.length > 0;
+  const isSummaryMenjinBranch = (branch: SourceBranchView): boolean =>
+    branch.capabilityId === 'menjin.search_access'
+    && (!readOnly || branch.retention !== 'temporary');
+  const menjinAccessBranches = result.branches.filter(isSummaryMenjinBranch);
+  const showMenjinSummary = menjinAccessBranches.length > 0;
   const nonMenjinBranches = showMenjinSummary
-    ? result.branches.filter((branch) => branch.capabilityId !== 'menjin.search_access')
+    ? result.branches.filter((branch) => !isSummaryMenjinBranch(branch))
     : result.branches;
 
   const renderBranchSection = (branch: SourceBranchView): ReactNode => {
@@ -2704,7 +2705,9 @@ export function MultiSourceResultCard({
               />
               <details className={styles.rawBranches}>
                 <summary className={styles.rawBranchesSummary}>
-                  查看各人原始分支与翻页（{menjinAccessBranches.length}）
+                  {readOnly
+                    ? `查看各人原始分支（${menjinAccessBranches.length}）`
+                    : `查看各人原始分支与翻页（${menjinAccessBranches.length}）`}
                 </summary>
                 <div className={styles.branchList}>
                   {menjinAccessBranches.map(renderBranchSection)}
