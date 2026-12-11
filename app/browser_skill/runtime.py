@@ -609,72 +609,77 @@ class BrowserReadWorker:
     async def _hold_handoff(self, checkpoint: _Checkpoint, record: HandoffRecord) -> RunSnapshot:
         """Hold one sealed handoff in this claim until a single terminal winner.
 
-        Only the worker finally block cleans up, and only after a terminal
-        result. Lost authority returns the still-active Run without holding it.
+        Revoke screen control when this claim stops holding the handoff.
+        Terminal resource cleanup remains with the worker's finally block.
         """
-        while True:
-            try:
-                checkpoint.run = await checkpoint.refresh(allow_cancel=True)
-                if checkpoint.run.verification == "verified":
-                    # A durable verified result already won; a later cancel
-                    # request cannot change it. Only the terminal write remains.
-                    checkpoint.run = await self._store.finalize(
-                        checkpoint.run,
-                        status="completed",
-                    )
-                    return checkpoint.run
-                if checkpoint.run.cancel_requested:
-                    return await self._cancel(checkpoint)
-                if await self._execution.hold_handoff(checkpoint.run, checkpoint) == "closed":
-                    checkpoint.run = await self._store.finalize_handoff(
-                        checkpoint.run,
-                        reason="window_closed",
-                    )
-                    return checkpoint.run
-                if checkpoint.run.phase == "verifying":
-                    check = await self._run_check(checkpoint)
+        try:
+            while True:
+                try:
                     checkpoint.run = await checkpoint.refresh(allow_cancel=True)
-                    if checkpoint.run.cancel_requested:
-                        return await self._cancel(checkpoint)
-                    if check.outcome == "verified":
-                        assert check.result is not None
-                        assert check.result_digest is not None
-                        assert check.evidence_digest is not None
-                        checkpoint.run = await self._store.persist_verified(
-                            checkpoint.run,
-                            result=check.result,
-                            result_digest=check.result_digest,
-                            evidence_digest=check.evidence_digest,
-                            reject_cancel=True,
-                        )
-                        self._execution.verified_persisted(checkpoint.run)
+                    if checkpoint.run.verification == "verified":
+                        # A durable verified result already won; a later cancel
+                        # request cannot change it. Only the terminal write remains.
                         checkpoint.run = await self._store.finalize(
                             checkpoint.run,
                             status="completed",
                         )
                         return checkpoint.run
-                    checkpoint.run = await self._store.settle_handoff_check(
-                        checkpoint.run,
-                        check.outcome,
-                    )
-                    continue
-                if datetime.now(UTC) >= record.deadline:
-                    checkpoint.run = await self._store.finalize_handoff(
-                        checkpoint.run,
-                        reason="deadline",
-                    )
-                    return checkpoint.run
-                await asyncio.sleep(HANDOFF_POLL_SECONDS)
-            except BrowserRunStoreError as error:
-                if error.code in _HANDOFF_REDECIDE:
-                    continue
-                if error.code == "browser_handoff_not_expired":
-                    # The local clock ran ahead of the database; wait one poll.
+                    if checkpoint.run.cancel_requested:
+                        return await self._cancel(checkpoint)
+                    if await self._execution.hold_handoff(checkpoint.run, checkpoint) == "closed":
+                        checkpoint.run = await self._store.finalize_handoff(
+                            checkpoint.run,
+                            reason="window_closed",
+                        )
+                        return checkpoint.run
+                    if checkpoint.run.phase == "verifying":
+                        check = await self._run_check(checkpoint)
+                        checkpoint.run = await checkpoint.refresh(allow_cancel=True)
+                        if checkpoint.run.cancel_requested:
+                            return await self._cancel(checkpoint)
+                        if check.outcome == "verified":
+                            assert check.result is not None
+                            assert check.result_digest is not None
+                            assert check.evidence_digest is not None
+                            checkpoint.run = await self._store.persist_verified(
+                                checkpoint.run,
+                                result=check.result,
+                                result_digest=check.result_digest,
+                                evidence_digest=check.evidence_digest,
+                                reject_cancel=True,
+                            )
+                            self._execution.verified_persisted(checkpoint.run)
+                            checkpoint.run = await self._store.finalize(
+                                checkpoint.run,
+                                status="completed",
+                            )
+                            return checkpoint.run
+                        checkpoint.run = await self._store.settle_handoff_check(
+                            checkpoint.run,
+                            check.outcome,
+                        )
+                        continue
+                    if datetime.now(UTC) >= record.deadline:
+                        checkpoint.run = await self._store.finalize_handoff(
+                            checkpoint.run,
+                            reason="deadline",
+                        )
+                        return checkpoint.run
                     await asyncio.sleep(HANDOFF_POLL_SECONDS)
-                    continue
-                raise
-            except (BrowserAuthorizationError, BrowserLeaseError):
-                return checkpoint.run
+                except BrowserRunStoreError as error:
+                    if error.code in _HANDOFF_REDECIDE:
+                        continue
+                    if error.code == "browser_handoff_not_expired":
+                        # The local clock ran ahead of the database; wait one poll.
+                        await asyncio.sleep(HANDOFF_POLL_SECONDS)
+                        continue
+                    raise
+                except (BrowserAuthorizationError, BrowserLeaseError):
+                    return checkpoint.run
+        finally:
+            close_handoff = getattr(self._execution, "close_handoff_screen", None)
+            if close_handoff is not None:
+                await close_handoff(checkpoint.run)
 
     async def _run_check(self, checkpoint: _Checkpoint) -> BrowserHandoffCheck:
         try:

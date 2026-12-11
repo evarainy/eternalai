@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from types import FrameType
-from typing import IO, TYPE_CHECKING, Literal, NoReturn, Protocol, TextIO, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Literal, Protocol, TextIO, TypedDict, cast
 
 
 class _WindowsProcedure(Protocol):
@@ -163,17 +163,26 @@ def emit(stage: int, status: str, seconds: float, code: str) -> None:
     os.write(1, (json.dumps(item) + "\n").encode())
 
 
-def guard_environment() -> None:
-    essential = {
-        k: os.environ[k]
-        for k in ("SystemRoot", "WINDIR", "COMSPEC", "PATH", "TEMP", "TMP")
-        if k in os.environ
-    }
-    os.environ.clear()
-    os.environ.update(essential)
-    os.environ.update(
+def _runtime_environment() -> dict[str, str]:
+    keys: tuple[str, ...]
+    if sys.platform == "linux":
+        keys = (
+            "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LD_LIBRARY_PATH", "FONTCONFIG_FILE",
+            "FONTCONFIG_PATH", "LANG", "LC_ALL", "TZ",
+        )
+    else:
+        keys = ("SystemRoot", "WINDIR", "COMSPEC", "PATH", "TEMP", "TMP")
+    environment = {key: os.environ[key] for key in keys if key in os.environ}
+    environment.update(
         PYTHON_DOTENV_DISABLED="1", OTEL_SDK_DISABLED="true", ANONYMIZED_TELEMETRY="false"
     )
+    return environment
+
+
+def guard_environment() -> None:
+    essential = _runtime_environment()
+    os.environ.clear()
+    os.environ.update(essential)
     logging.disable(logging.CRITICAL)
 
     class Sink:
@@ -190,18 +199,27 @@ def guard_environment() -> None:
     sys.stderr = cast(TextIO, Sink())
 
 
-async def worker(request_path: str, event_name: str, takeover_name: str = "") -> int:
+async def worker(
+    request_path: str, event_name: str, takeover_name: str = "", *, takeover_fd: int | None = None
+) -> int:
     # This file name is a local receipt destination; the request itself arrives
     # on stdin. Never persist parameters, bindings, names or exception details.
     guard_environment()
+    cancel = asyncio.Event()
+    takeover = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def stop(_signum: int, _frame: FrameType | None) -> None:
+        loop.call_soon_threadsafe(cancel.set)
+
+    for code in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(code, stop)
+
     if TYPE_CHECKING:
         from app.infra.browser.d_form_flow import Flow, Stop
     else:
         from d_form_flow import Flow, Stop
 
-    cancel = asyncio.Event()
-    takeover = asyncio.Event()
-    loop = asyncio.get_running_loop()
     watcher = None
     event_handle = None
     takeover_handle = None
@@ -232,12 +250,18 @@ async def worker(request_path: str, event_name: str, takeover_name: str = "") ->
 
         watcher = asyncio.create_task(watch())
 
-    def stop(_signum: int, _frame: FrameType | None) -> None:
-        loop.call_soon_threadsafe(cancel.set)
+    def read_takeover(fd: int) -> None:
+        data = os.read(fd, 1)
+        if data == b"T":
+            takeover.set()
+        if data in (b"T", b""):
+            loop.remove_reader(fd)
 
-    for code in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(code, stop)
     try:
+        if takeover_fd is not None:
+            os.set_inheritable(takeover_fd, False)
+            os.set_blocking(takeover_fd, False)
+            loop.add_reader(takeover_fd, read_takeover, takeover_fd)
         request = json.loads(sys.stdin.buffer.read())
         flow = Flow(request, emit, cancel, takeover)
         # Python worker sockets can only reach its task-owned loopback CDP or
@@ -275,6 +299,9 @@ async def worker(request_path: str, event_name: str, takeover_name: str = "") ->
         emit(1, "FAIL", 0, "PREP_FAILED")
         return 2
     finally:
+        if takeover_fd is not None:
+            loop.remove_reader(takeover_fd)
+            os.close(takeover_fd)
         if watcher:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
@@ -289,6 +316,8 @@ def supervisor(
     request_bytes: bytes,
     cancel_event_name: str | None = None,
     takeover_event_name: str | None = None,
+    *,
+    takeover_fd: int | None = None,
 ) -> int:
     receipt_path = Path(receipt_path)
     child: subprocess.Popen[bytes] | None = None
@@ -298,9 +327,14 @@ def supervisor(
     event_name = ""
     takeover_name = ""
     owned: dict[int, tuple[float, Path]] = {}
+    cancel_requested = False
+    worker_ready = False
+    cancel_forwarded = False
     cancelled_at: float | None = None
 
-    import psutil
+    def signal_cancel(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal cancel_requested
+        cancel_requested = True
 
     def remember() -> None:
         if child is None or child.poll() is not None:
@@ -341,25 +375,23 @@ def supervisor(
         return clean
 
     def request_cancel() -> bool:
-        if event_handle:
-            return bool(cast(_WindowsKernel, kernel).SetEvent(event_handle))
+        if kernel is not None and event_handle:
+            return bool(kernel.SetEvent(event_handle))
         if child is not None and child.poll() is None:
             child.send_signal(signal.SIGTERM)
         return True
 
-    def cancel_and_wait(deadline: float | None = None) -> bool:
+    def cancel_and_wait() -> bool:
         nonlocal cancelled_at
-        if cancelled_at is None:
-            cancelled_at = time.perf_counter()
-        if deadline is None:
-            deadline = cancelled_at + CANCEL_GRACE
         clean = True
         try:
             remember()
-            clean = request_cancel()
+            if cancelled_at is None:
+                cancelled_at = time.perf_counter()
+                clean = request_cancel()
+            deadline = cancelled_at + CANCEL_GRACE
             if child is not None:
-                until = deadline
-                while child.poll() is None and time.perf_counter() < until:
+                while child.poll() is None and time.perf_counter() < deadline:
                     remember()
                     time.sleep(0.1)
                 if child.poll() is None:
@@ -370,6 +402,11 @@ def supervisor(
         return reclaim() and clean
 
     try:
+        previous = {
+            code: signal.signal(code, signal_cancel) for code in (signal.SIGINT, signal.SIGTERM)
+        }
+        import psutil
+
         if sys.platform == "win32":
             import ctypes
 
@@ -387,27 +424,27 @@ def supervisor(
                     emit(1, "FAIL", 0, "CONFIG_FAILED")
                     return 2
 
-        def signal_cancel(_signum: int, _frame: FrameType | None) -> NoReturn:
-            raise KeyboardInterrupt()
-
-        previous = {
-            code: signal.signal(code, signal_cancel) for code in (signal.SIGINT, signal.SIGTERM)
-        }
-        child = subprocess.Popen(
-            [
-                sys.executable,
-                "-B",
-                str(Path(__file__).resolve()),
-                "--worker",
-                str(receipt_path),
-                event_name,
-                takeover_name,
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if sys.platform == "win32" else 0,
-        )
+        worker_args = [
+            sys.executable, "-B", str(Path(__file__).resolve()), "--worker", str(receipt_path),
+        ]
+        if takeover_fd is not None:
+            worker_args.extend(("--takeover-fd", str(takeover_fd)))
+        else:
+            worker_args.extend((event_name, takeover_name))
+        try:
+            child = subprocess.Popen(
+                worker_args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=(
+                    getattr(subprocess, "CREATE_NO_WINDOW") if sys.platform == "win32" else 0
+                ),
+                pass_fds=() if takeover_fd is None else (takeover_fd,),
+            )
+        finally:
+            if takeover_fd is not None:
+                os.close(takeover_fd)
         process = psutil.Process(child.pid)
         owned[child.pid] = (process.create_time(), Path(process.exe()).resolve())
         messages: queue.Queue[_StageMessage | None] = queue.Queue(maxsize=32)
@@ -433,19 +470,22 @@ def supervisor(
         start = time.perf_counter()
         while True:
             remember()
+            if cancel_requested:
+                if cancelled_at is None:
+                    cancelled_at = time.perf_counter()
+                if not cancel_forwarded and (kernel is not None or worker_ready):
+                    request_cancel()
+                    cancel_forwarded = True
             if (
-                event_handle
-                and cast(_WindowsKernel, kernel).WaitForSingleObject(event_handle, 0) == 0
-                and cancelled_at is None
+                cancelled_at is None
+                and kernel is not None
+                and event_handle
+                and kernel.WaitForSingleObject(event_handle, 0) == 0
             ):
                 cancelled_at = time.perf_counter()
-            if (
-                time.perf_counter() - start >= WALL_LIMIT
-                or cancelled_at is not None
-                and time.perf_counter() - cancelled_at >= CANCEL_GRACE
-            ):
-                deadline = cancelled_at + CANCEL_GRACE if cancelled_at is not None else None
-                clean = cancel_and_wait(deadline)
+            deadline = start + WALL_LIMIT if cancelled_at is None else cancelled_at + CANCEL_GRACE
+            if time.perf_counter() >= deadline:
+                clean = cancel_and_wait()
                 if not clean:
                     emit(7, "FAIL", 0, "CLEANUP_FAILED")
                 emit(
@@ -461,6 +501,8 @@ def supervisor(
                 continue
             if item is None:
                 break
+            if item["stage"] == 1 and item["status"] == "PASS":
+                worker_ready = True
             last = item
             emit(
                 stage=item["stage"],
@@ -479,45 +521,61 @@ def supervisor(
             else 2
         )
     except BaseException:
-        # Ctrl+C sets the local event and then reclaims only proven descendants.
-        deadline = cancelled_at + CANCEL_GRACE if cancelled_at is not None else None
-        clean = child is None or cancel_and_wait(deadline)
+        clean = child is None or cancel_and_wait()
         if not clean:
             emit(7, "FAIL", 0, "CLEANUP_FAILED")
         emit(8, "FAIL", 0, "CANCELLED" if clean else "CLEANUP_FAILED")
         return 2
     finally:
-        if event_handle:
-            kernel.CloseHandle(event_handle)
-        if takeover_handle:
-            kernel.CloseHandle(takeover_handle)
+        if kernel is not None:
+            if event_handle:
+                kernel.CloseHandle(event_handle)
+            if takeover_handle:
+                kernel.CloseHandle(takeover_handle)
         for code, handler in locals().get("previous", {}).items():
             signal.signal(code, handler)
 
 
 def main() -> int:
-    if len(sys.argv) == 5 and sys.argv[1] == "--worker":
-        return asyncio.run(worker(sys.argv[2], sys.argv[3], sys.argv[4]))
-    if len(sys.argv) == 3 and sys.argv[1] == "--cancel":
-        result = cancel_run(sys.argv[2])
+    args = sys.argv
+    takeover_fd = None
+    if (
+        sys.platform == "linux" and len(args) == 5
+        and args[1] in ("--receipt", "--worker") and args[3] == "--takeover-fd"
+    ):
+        try:
+            takeover_fd = int(args[4])
+        except ValueError:
+            takeover_fd = 0
+        if takeover_fd <= 2:
+            emit(1, "FAIL", 0, "CONFIG_FAILED")
+            return 2
+        if args[1] == "--worker":
+            return asyncio.run(worker(args[2], "", takeover_fd=takeover_fd))
+        args = args[:3]
+    if len(args) == 5 and args[1] == "--worker":
+        return asyncio.run(worker(args[2], args[3], args[4]))
+    if len(args) == 3 and args[1] == "--cancel":
+        result = cancel_run(args[2])
         emit(7, "PASS" if result else "FAIL", 0, "OK" if result else "CONFIG_FAILED")
         return 0 if result else 2
     if (
-        len(sys.argv) not in (3, 5, 7)
-        or sys.argv[1] != "--receipt"
-        or len(sys.argv) >= 5
-        and sys.argv[3] != "--cancel-event"
-        or len(sys.argv) == 7
-        and (sys.argv[5] != "--takeover-event" or not TAKEOVER_PATTERN.fullmatch(sys.argv[6]))
+        len(args) not in (3, 5, 7)
+        or args[1] != "--receipt"
+        or len(args) >= 5
+        and args[3] != "--cancel-event"
+        or len(args) == 7
+        and (args[5] != "--takeover-event" or not TAKEOVER_PATTERN.fullmatch(args[6]))
     ):
         emit(1, "FAIL", 0, "CONFIG_FAILED")
         return 2
     try:
         return supervisor(
-            Path(sys.argv[2]).resolve(),
+            Path(args[2]).resolve(),
             sys.stdin.buffer.read(),
-            sys.argv[4] if len(sys.argv) >= 5 else None,
-            sys.argv[6] if len(sys.argv) == 7 else None,
+            args[4] if len(args) >= 5 else None,
+            args[6] if len(args) == 7 else None,
+            takeover_fd=takeover_fd,
         )
     except BaseException:
         emit(1, "FAIL", 0, "PREP_FAILED")

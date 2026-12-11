@@ -13,6 +13,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -24,7 +25,13 @@ from uuid import uuid4
 
 from app.browser_skill.models import BrowserOwner
 from app.browser_skill.publication_contracts import BrowserPublicationManifest, canonical_json
-from app.infra.browser.d_form_cli import CODES, cancel_run, request_takeover, validate
+from app.infra.browser.d_form_cli import (
+    CODES,
+    _runtime_environment,
+    cancel_run,
+    request_takeover,
+    validate,
+)
 from app.infra.browser.d_form_manifest import FIELDS
 from app.infra.browser.d_form_owned_browser import (
     OwnedDFormBrowser,
@@ -111,6 +118,7 @@ class DFormOptions:
     chromium_sha256: str | None = field(default=None, repr=False)
     owned_runs_root: Path | None = field(default=None, repr=False)
     login_contract: OwnedOALoginContract | None = field(default=None, repr=False)
+    chromium_sandbox: bool = True
 
 
 @dataclass(slots=True, repr=False)
@@ -138,6 +146,7 @@ class _State:
     input_sent: bool = False
     cleanup_failure_logged: bool = False
     cancelled: bool = False
+    cancel_signal_sent: bool = False
     stopped: bool = False
     cleanup_proven: bool = False
     released: bool = False
@@ -150,12 +159,19 @@ class _State:
     initial_outcome: BrowserReadOutcome | None = None
     # Ordinary handoff only: a verified read-only business readback.
     readback: BrowserHandoffCheck | None = None
-    # Set synchronously only after the takeover event was really signalled.
+    takeover_write_fd: int | None = None
+    # Set synchronously only after the takeover request was delivered.
     takeover_requested: bool = False
     # The worker holds a sealed handoff (set by hold_handoff, never by the screen).
     handoff_open: bool = False
     # Set before the first stop/cleanup step; the screen never reattaches after it.
     screen_closed: bool = False
+
+    def close_takeover_pipe(self) -> None:
+        fd = self.takeover_write_fd
+        self.takeover_write_fd = None
+        if fd is not None:
+            os.close(fd)
 
 
 class DFormRuntime:
@@ -172,6 +188,7 @@ class DFormRuntime:
         self.manifest_digest = owned_provider_digest(
             manifest.digest,
             options.chromium_sha256,
+            chromium_sandbox=options.chromium_sandbox,
         )
         self._states: dict[str, _State] = {}
         self._leases: BrowserLeaseStorePort | None = None
@@ -190,6 +207,11 @@ class DFormRuntime:
         state.screen_closed = True
         if self._screen_closer is not None:
             await self._screen_closer(state.run.run_id)
+
+    async def close_handoff_screen(self, run: RunSnapshot) -> None:
+        if (state := self._states.get(run.run_id)) is not None:
+            state.handoff_open = False
+            await self._close_screen(state)
 
     def screen_target(self, run_id: str) -> DFormScreenTarget | None:
         """Current phase of this process's live owned browser; None once ending."""
@@ -220,8 +242,7 @@ class DFormRuntime:
     def request_takeover(self, run_id: str) -> bool:
         """Ask the running fill worker to stop at its next action boundary.
 
-        False when there is no running ordinary fill or the supervisor has not
-        created the event yet; nothing is recorded then.
+        True once a running ordinary fill was signalled.
         """
         state = self._states.get(run_id)
         if (
@@ -231,8 +252,20 @@ class DFormRuntime:
             or state.cancelled
             or state.process is None
             or state.process.returncode is not None
-            or not request_takeover(state.takeover_event_name)
         ):
+            return False
+        if sys.platform == "linux":
+            fd = state.takeover_write_fd
+            state.takeover_write_fd = None
+            if fd is None:
+                return False
+            try:
+                os.write(fd, b"T")
+            except OSError:
+                return False
+            finally:
+                os.close(fd)
+        elif not request_takeover(state.takeover_event_name):
             return False
         state.takeover_requested = True
         log_d_form_stage("takeover", "started", "OK", state.began)
@@ -371,12 +404,14 @@ class DFormRuntime:
         state.cancelled = True
         if state.process is None or state.process.returncode is not None:
             return
-        if os.name == "nt":
+        if sys.platform == "win32":
             cancel_run(state.event_name)
-        else:
+        elif not state.cancel_signal_sent:
+            state.cancel_signal_sent = True
             state.process.send_signal(signal.SIGINT)
 
     async def _stop(self, state: _State) -> None:
+        state.close_takeover_pipe()
         # The remote screen stops taking input and detaches before any stop proof.
         await self._close_screen(state)
         if state.process is not None and state.process.stdin is not None and not state.input_sent:
@@ -645,6 +680,7 @@ class DFormRuntime:
                 root=self.options.owned_runs_root,
                 origin=self.manifest.site.source.origin,
                 contract=self.options.login_contract,
+                chromium_sandbox=self.options.chromium_sandbox,
             )
 
             async def fence() -> None:
@@ -689,33 +725,42 @@ class DFormRuntime:
                 "local_gate": False,
             }
             payload = canonical_json(request).encode("utf-8")
-            env = {
-                key: os.environ[key]
-                for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATH", "TEMP", "TMP")
-                if key in os.environ
-            }
-            env.update(
-                PYTHON_DOTENV_DISABLED="1", OTEL_SDK_DISABLED="true", ANONYMIZED_TELEMETRY="false"
-            )
             current_stage = "fill"
             log_d_form_stage(current_stage, "started", "OK", began)
-            state.process = await asyncio.create_subprocess_exec(
+            cli_args = [
                 str(self.options.python),
                 "-B",
                 str(Path(__file__).with_name("d_form_cli.py")),
                 "--receipt",
                 str(state.receipt_path),
-                "--cancel-event",
-                state.event_name,
-                "--takeover-event",
-                state.takeover_event_name,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                env=env,
-                limit=2048,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW"),
-            )
+            ]
+            takeover_read_fd = None
+            if sys.platform == "linux":
+                takeover_read_fd, state.takeover_write_fd = os.pipe()
+                cli_args.extend(("--takeover-fd", str(takeover_read_fd)))
+            else:
+                cli_args.extend((
+                    "--cancel-event", state.event_name,
+                    "--takeover-event", state.takeover_event_name,
+                ))
+            try:
+                state.process = await asyncio.create_subprocess_exec(
+                    *cli_args,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=_runtime_environment(),
+                    limit=2048,
+                    creationflags=(
+                        getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+                    ),
+                    pass_fds=() if takeover_read_fd is None else (takeover_read_fd,),
+                )
+            finally:
+                if takeover_read_fd is not None:
+                    os.close(takeover_read_fd)
+                    if state.process is None:
+                        state.close_takeover_pipe()
             root = psutil.Process(state.process.pid)
             state.owned[root.pid] = (root.create_time(), Path(root.exe()).resolve())
             output = asyncio.create_task(self._output(state))
@@ -874,6 +919,7 @@ class DFormRuntime:
                 dispatch_failure_code="invalid_response",
             )
         finally:
+            state.close_takeover_pipe()
             if state.process is not None and state.process.stdin is not None:
                 state.process.stdin.close()
             if output is not None and not output.done():
@@ -1005,13 +1051,23 @@ class DFormRuntime:
         handoff then continues to its deadline.
         """
         state = self._state(run)
-        async with state.fence_lock:
-            await self._renew_login_claim(state, run)
+        try:
+            async with state.fence_lock:
+                await self._renew_login_claim(state, run)
+        except (Exception, asyncio.CancelledError):
+            state.handoff_open = False
+            await self._close_screen(state)
+            raise
         if state.owned_browser is None or state.owned_browser.job is None:
             raise BrowserReadExecutionError("stale")
         # Reached only after the worker sealed this handoff and saw no cancel request.
+        polled = state.owned_browser.job.poll()
+        if polled is not None:
+            state.handoff_open = False
+            await self._close_screen(state)
+            return "closed"
         state.handoff_open = True
-        return "open" if state.owned_browser.job.poll() is None else "closed"
+        return "open"
 
     async def check_handoff(
         self, run: RunSnapshot, checkpoint: BrowserWorkerCheckpoint
@@ -1042,6 +1098,7 @@ class DFormRuntime:
         async with state.cleanup_lock:
             if state.run.admission != run.admission:
                 raise BrowserReadExecutionError("stale")
+            state.close_takeover_pipe()
             await self._close_screen(state)
             if (
                 run.status in {"completed", "failed", "cancelled"}

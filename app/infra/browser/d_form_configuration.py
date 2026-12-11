@@ -207,6 +207,7 @@ class DFormTaskConfiguration(LocalConfiguration):
     receipts_root: Path = Field(repr=False)
     chromium: Path | None = Field(default=None, repr=False)
     chromium_sha256: Digest | None = Field(default=None, repr=False)
+    chromium_sandbox: bool = True
     owned_runs_root: Path | None = Field(default=None, repr=False)
     login_controls: DFormLoginControls | None = Field(default=None, repr=False)
     binding: BindingSelector | None = None

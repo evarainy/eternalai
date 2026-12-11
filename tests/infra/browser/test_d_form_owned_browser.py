@@ -298,11 +298,11 @@ def test_browser_start_failure_releases_only_when_no_driver_start_was_attempted(
 ):
     from playwright.async_api import Error as PlaywrightError
 
-    from app.infra.browser import d_windows_query
+    from app.infra.browser import d_form_owned_browser
 
     caplog.set_level(logging.INFO, logger="uvicorn.error.d_form")
     driver = SimpleNamespace(start=AsyncMock(side_effect=PlaywrightError("synthetic-start-text")))
-    monkeypatch.setattr(d_windows_query, "_OwnedWindowsJob", _SyntheticJob)
+    monkeypatch.setattr(d_form_owned_browser, "_create_owned_job", _SyntheticJob)
     monkeypatch.setattr("playwright.async_api.async_playwright", lambda: driver)
 
     async def exercise():
