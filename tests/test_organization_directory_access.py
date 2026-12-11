@@ -59,3 +59,7 @@ def test_query_elapsed_time_is_counted_and_view_is_never_refetched() -> None:
         view.recheck()
     assert error.value.code == "organization_directory_stale"
     assert directory.calls == 1
+    soft_view = asyncio.run(
+        read_fresh_directory_view(directory, max_age_s=172798, allow_stale=True)
+    )
+    assert soft_view.is_stale is True

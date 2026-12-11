@@ -17,11 +17,14 @@ describe('lifecycle transport', () => {
     const event = { event_id: '12345678-1234-1234-1234-123456789abc', work_object_id: 'internal-one',
       operation: 'accept', from_status: 'assigned', to_status: 'in_progress', result_version: 2,
       occurred_at: '2026-09-20T01:00:00.000001Z', text: null, actor_role: 'assignee' };
-    const fetcher = vi.fn().mockResolvedValueOnce(new JsonResponse(JSON.stringify(view), { headers: { ETag: etag } }))
+    const lastSyncedAt = '2026-12-08T08:00:00Z';
+    const fetcher = vi.fn().mockResolvedValueOnce(new JsonResponse(JSON.stringify(view), {
+      headers: { ETag: etag, 'X-Organization-Directory-Stale': 'true', 'X-Organization-Directory-Last-Synced-At': lastSyncedAt },
+    }))
       .mockResolvedValueOnce(new JsonResponse(JSON.stringify({ event, replayed: false })));
     vi.stubGlobal('fetch', fetcher);
     const signal = new AbortController().signal;
-    expect(await readLifecycle('internal-one', signal)).toEqual({ view, etag });
+    expect(await readLifecycle('internal-one', signal)).toEqual({ view, etag, directoryStale: true, directoryLastSyncedAt: lastSyncedAt });
     expect(fetcher.mock.calls[0]).toEqual(['/api/v1/work-objects/internal-one/lifecycle', {
       method: 'GET', headers: {}, body: undefined, signal,
     }]);

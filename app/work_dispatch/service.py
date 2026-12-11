@@ -96,6 +96,7 @@ class WorkDispatchService:
                 self._organization_directory,
                 max_age_s=self._directory_max_age_s,
                 monotonic=self._monotonic,
+                allow_stale=True,
             )
         except DirectoryAccessError as exc:
             raise WorkDispatchError(exc.code) from None
@@ -111,9 +112,9 @@ class WorkDispatchService:
             raise WorkDispatchError("leader_roster_unavailable") from None
 
     @staticmethod
-    def _recheck(fresh: FreshDirectoryView) -> None:
+    def _recheck(fresh: FreshDirectoryView) -> bool:
         try:
-            fresh.recheck()
+            return fresh.recheck()
         except DirectoryAccessError as exc:
             raise WorkDispatchError(exc.code) from None
 
@@ -135,15 +136,6 @@ class WorkDispatchService:
             members = fresh.memberships.get(subject.directory_user_id or "", [])
             if len(members) == 1 and members[0].department_id in fresh.departments:
                 member = members[0]
-        remaining = (
-            None
-            if fresh is None
-            else fresh.max_age_s
-            - max(
-                (fresh.view.observed_at - fresh.view.source_fetched_at).total_seconds(),
-                (fresh.view.observed_at - fresh.view.last_success_at).total_seconds(),
-            )
-        )
         heads = (
             [
                 candidate
@@ -169,33 +161,31 @@ class WorkDispatchService:
                 else frozenset()
             ),
             directory_snapshot_version=None if fresh is None else fresh.view.snapshot_version,
-            valid_until=None
-            if fresh is None or remaining is None
-            else fresh.started_at + remaining,
+            valid_until=None,
         )
 
     async def _read_scope(
         self, subject: DispatchSubject
-    ) -> tuple[AuthorizedWorkObjectScope, str | None]:
+    ) -> tuple[AuthorizedWorkObjectScope, str | None, FreshDirectoryView | None]:
         if self._organization_directory is None or subject.tenant_id != "default":
-            return self._scope(subject), None
+            return self._scope(subject), None, None
         try:
             fresh = await self._fresh(subject)
         except WorkDispatchError as exc:
             if exc.code in {"organization_directory_missing", "organization_directory_stale"}:
-                return self._scope(subject), exc.code
+                return self._scope(subject), exc.code, None
             raise
         scope = self._scope(subject, fresh)
         try:
             self._member(subject, fresh)
         except WorkDispatchError as exc:
             if exc.code in {"directory_membership_missing", "directory_membership_ambiguous"}:
-                return scope, exc.code
+                return scope, exc.code, fresh
             raise
-        return scope, None
+        return scope, None, fresh
 
     async def build_scope_for_subject(self, subject: DispatchSubject) -> AuthorizedWorkObjectScope:
-        scope, _ = await self._read_scope(subject)
+        scope, _, _ = await self._read_scope(subject)
         return scope
 
     async def build_scope(self, principal: Principal) -> AuthorizedWorkObjectScope:
@@ -346,7 +336,6 @@ class WorkDispatchService:
             authorization_summary={"department_id": scope.principal_department_id},
             created_at=now,
         )
-        assert scope.valid_until is not None
         return PreparedDispatch(
             subject,
             scope,
@@ -579,7 +568,7 @@ class WorkDispatchService:
                 f"{fresh.view.snapshot_version}:{offset + limit}:{kind}".encode()
             ).decode()
         )
-        self._recheck(fresh)
+        is_stale = self._recheck(fresh)
         return DispatchOptionsView(
             kind=kind,
             items=page,
@@ -589,12 +578,19 @@ class WorkDispatchService:
             snapshot_version=fresh.view.snapshot_version,
             can_dispatch_departments=is_department_head(actor) or leader,
             can_dispatch_others=is_department_head(actor) or leader,
+            directory_stale=is_stale,
+            directory_last_synced_at=fresh.view.last_success_at,
         )
 
     async def get_lifecycle_for_principal(
-        self, work_object_id: str, principal: Principal
+        self,
+        work_object_id: str,
+        principal: Principal,
+        *,
+        on_directory_state: Callable[[bool, datetime | None], None] | None = None,
     ) -> LifecycleView:
-        scope, reason = await self._read_scope(self.subject(principal))
+        subject = self.subject(principal)
+        scope, reason, fresh = await self._read_scope(subject)
         try:
             view = await self._store.get_dispatch_lifecycle(work_object_id, scope)
         except WorkDispatchError as exc:
@@ -605,10 +601,10 @@ class WorkDispatchService:
             )
             reason = exc.code
             view = await self._store.get_dispatch_lifecycle(
-                work_object_id, self._scope(self.subject(principal))
+                work_object_id, self._scope(subject)
             )
         if reason is not None and not view.frozen:
-            return view.model_copy(
+            view = view.model_copy(
                 update={
                     "available_commands": [],
                     "unavailable_reason": reason,
@@ -618,6 +614,11 @@ class WorkDispatchService:
                     ],
                 }
             )
+        if on_directory_state is not None:
+            if fresh is not None and self._recheck(fresh):
+                on_directory_state(True, fresh.view.last_success_at)
+            else:
+                on_directory_state(False, None)
         return view
 
     async def command_lifecycle_for_principal(

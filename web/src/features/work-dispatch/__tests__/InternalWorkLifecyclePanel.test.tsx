@@ -24,18 +24,21 @@ function view(state: string, version: number) {
       assignee_directory_user_id: 'u1', accepted_at: null, submitted_at: null, submitted_result: null, reviewed_at: null, review_result: null, review_reason: null,
       available_commands: state === 'assigned' ? ['accept'] : state === 'in_progress' ? ['feedback', 'submit'] : [] }], available_commands: [], unavailable_reason: null };
 }
-function readFixture(url: string, state: string, version: number, events: object[] = []) {
+function readFixture(url: string, state: string, version: number, events: object[] = [], stale = false) {
   if (url.includes('/remarks/history')) return new JsonResponse(JSON.stringify({ items: [], next_cursor: null }));
   if (url.endsWith('/remarks')) return new JsonResponse(JSON.stringify({ work_object_id: 'internal-one', text: '', version: 0, updated_by: null, updated_at: null, editable: true }), { headers: { ETag: remarkEtag } });
   if (url.endsWith('/attachments')) return new JsonResponse('[]');
   if (url.includes('/events')) return new JsonResponse(JSON.stringify({ items: events, next_after_version: null }));
-  return new JsonResponse(JSON.stringify(view(state, version)), { headers: { ETag: etag } });
+  return new JsonResponse(JSON.stringify(view(state, version)), { headers: {
+    ETag: etag,
+    ...(stale ? { 'X-Organization-Directory-Stale': 'true', 'X-Organization-Directory-Last-Synced-At': moment } : {}),
+  } });
 }
 function AuthenticatedLifecycle() {
   const status = useAuthStore((value) => value.status);
   return <><AuthenticationEffects />{status === 'authenticated' ? <InternalWorkLifecyclePanel workObjectId="internal-one" /> : <p>合成已退出</p>}</>;
 }
-function harness(initial = 'assigned', strict = false, authentication = false) {
+function harness(initial = 'assigned', strict = false, authentication = false, stale = false) {
   let state = initial; let version = initial === 'assigned' ? 1 : 2;
   const events: object[] = []; const writes: RequestInit[] = [];
   const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
@@ -49,7 +52,7 @@ function harness(initial = 'assigned', strict = false, authentication = false) {
         occurred_at: moment, text: body.text ?? null, handling_relation_id: relation, relation_from_status: state, relation_to_status: 'in_progress', payload: null };
       state = event.to_status; events.push(event); return new JsonResponse(JSON.stringify({ event, replayed: false }));
     }
-    return readFixture(url, state, version, events);
+    return readFixture(url, state, version, events, stale);
   });
   vi.stubGlobal('fetch', fetcher);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
@@ -65,7 +68,9 @@ it('does not show the discarded StrictMode read as a network error', async () =>
   harness('assigned', true); await screen.findByRole('button', { name: /^接\s*单$/ }); expect(screen.queryByText('网络请求失败。')).toBeNull();
 });
 it('shows_commands_and_posts_exact_feedback_and_completion', async () => {
-  const { writes } = harness();
+  const { writes } = harness('assigned', false, false, true);
+  expect(await screen.findByText('组织目录同步提醒')).toBeVisible();
+  expect(screen.getByText(/上次同步/)).toHaveTextContent(new Date(moment).toLocaleString());
   fireEvent.click(await screen.findByRole('button', { name: /^接\s*单$/ })); fireEvent.click(screen.getByRole('button', { name: '确认接单' }));
   await sendFeedback('合成进展'); await screen.findByText('合成进展', { selector: 'p' });
   fireEvent.click(screen.getByRole('button', { name: '提交结果' })); fireEvent.change(screen.getByRole('textbox', { name: contentLabel }), { target: { value: '合成办结说明' } });
@@ -77,6 +82,7 @@ it('shows_commands_and_posts_exact_feedback_and_completion', async () => {
   ]);
   expect(screen.queryByRole('textbox', { name: contentLabel })).toBeNull(); expect(screen.queryByRole('button', { name: '提交结果' })).toBeNull();
   expect(screen.getByText(`办结时间：${moment}`)).toBeTruthy();
+  expect(screen.getAllByText('组织目录同步提醒')).toHaveLength(1);
   for (const request of writes) expect(request.headers).toMatchObject({ 'If-Match': etag, 'X-EternalAI-CSRF': '1' });
 });
 it('keeps_uncertain_request_and_never_retries_with_new_key', async () => {

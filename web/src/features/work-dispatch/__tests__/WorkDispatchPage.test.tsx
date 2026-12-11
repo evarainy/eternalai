@@ -391,12 +391,17 @@ it('C1 selects_names_after_department and omits undefined parameters', async () 
   expect(posts()).toHaveLength(0);
 });
 it('C2 keeps_same_name_targets_distinct and deduplicates exact tuples', async () => {
+  const lastSyncedAt = '2026-12-08T08:00:00Z';
   vi.mocked(fetch).mockImplementation((url, init) => String(url).includes('kind=user')
-    ? Promise.resolve(response(options([person, { ...person, directory_user_id: 'u2' }], 'user')))
+    ? Promise.resolve(response(options([person, { ...person, directory_user_id: 'u2' }], 'user', {
+      directory_stale: true, directory_last_synced_at: lastSyncedAt,
+    })))
     : directoryFetch(String(url), init));
   await ready();
   fireEvent.click(screen.getByRole('button', { name: '查看 办公室 人员' }));
   for (const id of ['u1', 'u2', 'u1']) fireEvent.click(await screen.findByRole('button', { name: `选择 同名（办公室，目录编号 ${id}）` }));
+  expect(screen.getByText(/组织目录超过刷新周期/)).toHaveTextContent(new Date(lastSyncedAt).toLocaleString());
+  expect(screen.getByRole('button', { name: '发布' })).toBeEnabled();
   publish(); await screen.findByRole('status', { name: '交办状态' });
   expect(JSON.parse(String(posts()[0]![1]!.body)).targets).toEqual([
     { kind: 'department', department_id: 'd1' },
@@ -437,9 +442,9 @@ it('C4 reloads_snapshot_and_rejects_late_pages', async () => {
 });
 it('C5 blocks_new_publish_on_directory_failure without automatic retry', async () => {
   await ready();
-  vi.mocked(fetch).mockResolvedValue(response({ detail: { code: 'organization_directory_stale', message: 'synthetic' } }, 503));
+  vi.mocked(fetch).mockResolvedValue(response({ detail: { code: 'organization_directory_unavailable', message: 'synthetic' } }, 503));
   fireEvent.click(screen.getByRole('button', { name: '重新读取' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent('目录已过期');
+  expect(await screen.findByRole('alert')).toHaveTextContent('部门和人员目录暂时不可用');
   expect(screen.getByLabelText('标题')).toHaveValue('合成交办');
   expect(screen.getByRole('button', { name: '发布' })).toBeDisabled();
   expect(vi.mocked(fetch)).toHaveBeenCalledTimes(3); expect(posts()).toHaveLength(0);

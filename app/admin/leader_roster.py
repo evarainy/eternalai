@@ -67,6 +67,8 @@ class LeaderRosterListResponse(BaseModel):
 
     items: list[LeaderRosterEntryView]
     directory_unavailable_code: str | None
+    directory_stale: bool = False
+    directory_last_synced_at: datetime | None = None
 
 
 class LeaderRosterCandidateView(BaseModel):
@@ -136,6 +138,8 @@ class AdminLeaderRosterService:
         return LeaderRosterListResponse(
             items=[_entry_view(entry, fresh) for entry in entries],
             directory_unavailable_code=reason,
+            directory_stale=fresh.is_stale if fresh is not None else False,
+            directory_last_synced_at=fresh.view.last_success_at if fresh is not None else None,
         )
 
     async def list_candidates(
@@ -253,6 +257,7 @@ class AdminLeaderRosterService:
                 self._directory,
                 max_age_s=self._directory_max_age_s,
                 monotonic=self._monotonic,
+                allow_stale=True,
             )
         except DirectoryAccessError as exc:
             raise AdminLeaderRosterError(exc.code) from None

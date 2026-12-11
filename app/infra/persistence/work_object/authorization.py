@@ -9,12 +9,16 @@ from app.ports.work_object_scope import AuthorizedWorkObjectScope
 
 
 def scope_parameters(scope: AuthorizedWorkObjectScope) -> dict[str, object]:
-    fresh = scope.valid_until is not None and time.monotonic() <= scope.valid_until
+    verified = (
+        scope.directory_snapshot_version is not None
+        and scope.directory_snapshot_version > 0
+        and (scope.valid_until is None or time.monotonic() <= scope.valid_until)
+    )
     return {
         "principal_tenant_id": scope.principal_tenant_id,
         "principal_ai_user_id": scope.principal_ai_user_id,
         "principal_directory_user_id": scope.principal_directory_user_id,
-        "responsible_department_ids": sorted(scope.responsible_department_ids) if fresh else [],
+        "responsible_department_ids": sorted(scope.responsible_department_ids) if verified else [],
     }
 
 

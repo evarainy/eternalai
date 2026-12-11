@@ -570,7 +570,11 @@ describe('FastAPI-derived Orval clients', () => {
       expect(Object.keys(operation.responses!)).toEqual(['200', '401', '403', '404', '409', '412', '413', '422', '428', '503']);
       for (const response of Object.values(operation.responses!)) expect(response).toMatchObject({ headers: { 'Cache-Control': { schema: { const: 'no-store' } } } });
     }
-    expect(document.paths[base]!.get!.responses!['200']).toMatchObject({ headers: { ETag: { schema: { pattern: '"wolc-[0-9a-f]{64}"' } } } });
+    expect(document.paths[base]!.get!.responses!['200']).toMatchObject({ headers: {
+      ETag: { schema: { pattern: '"wolc-[0-9a-f]{64}"' } },
+      'X-Organization-Directory-Stale': { schema: { type: 'string', const: 'true' } },
+      'X-Organization-Directory-Last-Synced-At': { schema: { type: 'string', format: 'date-time' } },
+    } });
     expect(document.paths['/api/v1/work-objects']!.get!.parameters).toContainEqual(expect.objectContaining({ name: 'completion', in: 'query' }));
     expect(document.paths['/api/v1/work-objects']!.get!.responses!['422']).toEqual({
       description: 'Invalid completion uses WorkObjectError without input echo and with Cache-Control: no-store. Other query validation retains HTTPValidationError.',

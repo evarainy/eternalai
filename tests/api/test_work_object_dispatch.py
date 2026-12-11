@@ -290,7 +290,7 @@ def expire_directory(db):
     )
 
 
-def test_stale_directory_blocks_creation_but_preserves_authorized_receipt_read(dispatch_db):
+def test_stale_directory_allows_creation_and_authorized_receipt_read(dispatch_db):
     db = dispatch_db
     key = str(uuid4())
     assert_created(db, db.post(key=key))
@@ -298,11 +298,11 @@ def test_stale_directory_blocks_creation_but_preserves_authorized_receipt_read(d
     expire_directory(db)
     replay = db.post(key=key)
     assert replay.status_code == 200 and replay.json()["replayed"] is True
-    assert_error(db.post(), 503, "organization_directory_stale")
-    assert db.counts() == (1, 1)
+    assert_created(db, db.post())
+    assert db.counts() == (2, 2)
 
 
-def test_expiry_during_request_blocks_publication(dispatch_db, monkeypatch):
+def test_directory_aging_during_request_allows_publication(dispatch_db, monkeypatch):
     import time
     from types import SimpleNamespace
 
@@ -321,8 +321,8 @@ def test_expiry_during_request_blocks_publication(dispatch_db, monkeypatch):
         ticks[0] += 172801.0
 
     monkeypatch.setattr(db.trace, "record_event", slow_audit)
-    assert_error(db.post(), 503, "organization_directory_stale")
-    assert db.counts() == (0, 0)
+    assert_created(db, db.post())
+    assert db.counts() == (1, 1)
 
 
 def test_request_uses_one_directory_generation_for_all_targets(dispatch_db, monkeypatch):
@@ -1350,7 +1350,7 @@ def test_allowlisted_actor_success_and_policy_revoked_replay(dispatch_db, monkey
     "case,status,code",
     [
         ("missing", 503, "organization_directory_missing"),
-        ("stale", 503, "organization_directory_stale"),
+        ("stale", 201, None),
         ("bad-metadata", 503, "organization_directory_unavailable"),
         ("membership-missing", 403, "directory_membership_missing"),
         ("ambiguous", 403, "directory_membership_ambiguous"),
@@ -1392,16 +1392,22 @@ def test_freshness_and_identity_guards_precede_allowlist(
             pytest.fail("nondefault identity read the shared directory")
 
         monkeypatch.setattr(db.directory, "read_view", forbidden)
-    assert_error(db.post(body), status, code)
+    if case == "stale":
+        assert_created(db, db.post(body))
+    else:
+        assert_error(db.post(body), status, code)
     replay = db.post(body, key=key)
     if case in {"bad-metadata", "other-tenant"}:
         assert_error(replay, status, code)
     else:
         assert replay.status_code == 200 and replay.json()["replayed"] is True
-    assert db.counts() == (1, 1)
+    assert db.counts() == ((2, 2) if case == "stale" else (1, 1))
     get = db.client.get("/api/v1/work-objects/dispatch-options?kind=user&department_id=office-b")
-    assert_error(
-        get,
-        403 if case == "other-tenant" else status,
-        "directory_scope_denied" if case == "other-tenant" else code,
-    )
+    if case == "stale":
+        assert_error(get, 403, "cross_department_dispatch_denied")
+    else:
+        assert_error(
+            get,
+            403 if case == "other-tenant" else status,
+            "directory_scope_denied" if case == "other-tenant" else code,
+        )

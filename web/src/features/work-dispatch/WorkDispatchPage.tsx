@@ -458,6 +458,10 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
               <Icon name="plus" size={15} />{selected.length === 0 ? '选择对象' : '添加'}
             </button>
           </div>
+          {page?.directory_stale ? <p className={styles.hint} role="status">
+            组织目录超过刷新周期，当前沿用本地目录继续办理；如近期有人员变动请核对。
+            {page.directory_last_synced_at ? `上次同步：${new Date(page.directory_last_synced_at).toLocaleString()}。` : ''}
+          </p> : null}
           {pickerOpen ? <div className={styles.picker}>
             <div className={styles.pickerBar}>
               <div aria-label="目录范围" className="wb-seg" role="group">

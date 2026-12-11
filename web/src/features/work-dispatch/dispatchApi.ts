@@ -17,6 +17,8 @@ export type DispatchOptionsResponse = GeneratedOptions & {
   can_dispatch_departments: boolean;
   can_dispatch_others: boolean;
   can_self_dispatch: boolean;
+  directory_stale?: boolean;
+  directory_last_synced_at?: string | null;
 };
 const record = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 128;
@@ -25,6 +27,9 @@ export function validOptions(value: unknown, scope: OptionScope, limit: number):
   if (!record(value) || value.kind !== scope.kind || !Array.isArray(value.items) || value.items.length > limit
     || !Number.isInteger(value.snapshot_version) || (value.snapshot_version as number) < 1
     || !Number.isInteger(value.unselectable_count) || (value.unselectable_count as number) < 0
+    || (value.directory_stale !== undefined && typeof value.directory_stale !== 'boolean')
+    || (value.directory_last_synced_at !== undefined && value.directory_last_synced_at !== null
+      && typeof value.directory_last_synced_at !== 'string')
     || !(value.next_cursor === null || (typeof value.next_cursor === 'string' && value.next_cursor.length > 0 && value.next_cursor.length <= 2048))
     || value.has_more !== (value.next_cursor !== null)) return false;
   return value.items.every((item: unknown) => record(item) && item.kind === scope.kind

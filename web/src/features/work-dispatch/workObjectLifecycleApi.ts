@@ -56,7 +56,12 @@ export async function readLifecycle(id: string, signal?: AbortSignal) {
   const result = await requestWorkDispatch<LifecycleView>({ url: `${path(id)}/lifecycle`, method: 'GET', signal });
   if (result.data.work_object_id !== id || !Number.isInteger(result.data.version) || !Array.isArray(result.data.relations)
     || !Array.isArray(result.data.available_commands)) throw invalidLifecycle();
-  return { view: result.data, etag: needEtag(result.etag) };
+  return {
+    view: result.data,
+    etag: needEtag(result.etag),
+    directoryStale: result.headers.get('X-Organization-Directory-Stale') === 'true',
+    directoryLastSyncedAt: result.headers.get('X-Organization-Directory-Last-Synced-At'),
+  };
 }
 export async function readLifecycleEvents(id: string, afterVersion = 0) {
   return (await requestWorkDispatch<LifecycleEventsPage>({ url: `${path(id)}/lifecycle/events`, method: 'GET', params: { after_version: afterVersion, limit: 50 } })).data;

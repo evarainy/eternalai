@@ -381,6 +381,23 @@
             "title": "Can Self Dispatch",
             "type": "boolean"
           },
+          "directory_last_synced_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Directory Last Synced At"
+          },
+          "directory_stale": {
+            "default": false,
+            "title": "Directory Stale",
+            "type": "boolean"
+          },
           "has_more": {
             "title": "Has More",
             "type": "boolean"
@@ -6429,6 +6446,18 @@
               "ETag": {
                 "schema": {
                   "pattern": "\"wolc-[0-9a-f]{64}\"",
+                  "type": "string"
+                }
+              },
+              "X-Organization-Directory-Last-Synced-At": {
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Organization-Directory-Stale": {
+                "schema": {
+                  "const": "true",
                   "type": "string"
                 }
               }

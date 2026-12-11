@@ -497,7 +497,7 @@ class MemoryWorkObjectStore:
             or not lifecycle_role_allowed(record, actor, command.operation)
         ):
             raise LifecycleStoreError("work_object_action_forbidden")
-        if time.monotonic() > actor.valid_until:
+        if actor.valid_until is not None and time.monotonic() > actor.valid_until:
             raise LifecycleStoreError("organization_directory_stale")
         previous = await self.get_lifecycle_event_for_scope(
             work_object_id,
@@ -705,16 +705,17 @@ def test_sync_keeps_unfiltered_completion_contract(dispatch_db, monkeypatch):
     completed = db.client.get("/api/v1/work-objects?completion=completed")
     assert completed.status_code == 200 and calls[-1] == "completed"
     assert [item["work_object_id"] for item in completed.json()["items"]] == [ids[1]]
-    # A view expiring during projection must preserve the filter on its self-scope retry.
-    monkeypatch.setattr(db.service, "_monotonic", lambda: float("inf"))
+    from tests.api.test_work_object_dispatch import expire_directory
+
+    expire_directory(db)
     for completion, expected in (("active", {ids[0]}), ("completed", {ids[1]})):
         calls.clear()
-        fallback = db.client.get("/api/v1/work-objects", params={"completion": completion})
-        assert fallback.status_code == 200
-        assert calls == [completion, completion]
+        stale = db.client.get("/api/v1/work-objects", params={"completion": completion})
+        assert stale.status_code == 200
+        assert calls == [completion]
         assert {
             item["work_object_id"]
-            for item in fallback.json()["items"]
+            for item in stale.json()["items"]
             if item["state_authority"] == "internal"
         } == expected
 
@@ -1787,7 +1788,7 @@ def test_department_and_initiator_scope_reaches_real_store(dispatch_db) -> None:
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_missing_and_stale_directory_preserve_self_reads(dispatch_db, monkeypatch, missing):
+def test_directory_missing_preserves_self_reads_and_stale_keeps_head_scope(dispatch_db, missing):
     from tests.api.test_work_object_dispatch import assert_created, expire_directory, request_body
 
     db = dispatch_db
@@ -1809,12 +1810,15 @@ def test_missing_and_stale_directory_preserve_self_reads(dispatch_db, monkeypatc
         )
     else:
         expire_directory(db)
+    visible = {own} if missing else {own, departmental}
     for suffix in ("", "?q=Synthetic"):
         response = db.client.get("/api/v1/work-objects" + suffix)
         assert response.status_code == 200
-        assert [item["work_object_id"] for item in response.json()["items"]] == [own]
+        assert {item["work_object_id"] for item in response.json()["items"]} == visible
     assert db.client.get("/api/v1/work-objects/" + own).status_code == 200
-    assert db.client.get("/api/v1/work-objects/" + departmental).status_code == 404
+    assert db.client.get("/api/v1/work-objects/" + departmental).status_code == (
+        404 if missing else 200
+    )
     from tests.auth_fakes import TEST_CSRF_HEADERS
 
     db.service._gateway = RecordingGateway(_success_result())
@@ -1822,10 +1826,12 @@ def test_missing_and_stale_directory_preserve_self_reads(dispatch_db, monkeypatc
     assert synced.status_code == 200
     assert any(item["source_ref"] == "oa-todo-1" for item in synced.json()["items"])
     assert own in {item["work_object_id"] for item in synced.json()["items"]}
-    assert departmental not in {item["work_object_id"] for item in synced.json()["items"]}
+    assert (departmental in {item["work_object_id"] for item in synced.json()["items"]}) is (
+        not missing
+    )
 
 
-def test_expiry_before_read_response_requeries_self_scope(dispatch_db, monkeypatch):
+def test_directory_aging_before_read_response_preserves_head_scope(dispatch_db, monkeypatch):
     from tests.api.test_work_object_dispatch import assert_created, request_body
 
     db = dispatch_db
@@ -1850,12 +1856,13 @@ def test_expiry_before_read_response_requeries_self_scope(dispatch_db, monkeypat
     monkeypatch.setattr(db.store, "list_with_oa_sync_for_scope", delayed)
     response = db.client.get("/api/v1/work-objects?q=Synthetic")
     assert response.status_code == 200
-    assert [item["work_object_id"] for item in response.json()["items"]] == [own]
-    assert [scope.responsible_department_ids for scope, _ in calls] == [
-        frozenset({"office-a"}), frozenset()
-    ]
-    assert all(scope.principal_directory_user_id == "sender" for scope, _ in calls)
-    assert calls[0][1] == calls[1][1]
+    assert {item["work_object_id"] for item in response.json()["items"]} == {
+        own, result.json()["items"][0]["work_object_id"]
+    }
+    [(scope, filters)] = calls
+    assert scope.responsible_department_ids == frozenset({"office-a"})
+    assert scope.principal_directory_user_id == "sender"
+    assert filters["search_term"] == "synthetic"
     original_get = db.store.get_for_scope
     detail_calls = []
 
@@ -1868,12 +1875,12 @@ def test_expiry_before_read_response_requeries_self_scope(dispatch_db, monkeypat
     monkeypatch.setattr(db.store, "get_for_scope", delayed_get)
     ticks[0] = initial_tick
     assert db.client.get("/api/v1/work-objects/" + own).status_code == 200
-    assert detail_calls == [frozenset({"office-a"}), frozenset()]
+    assert detail_calls == [frozenset({"office-a"})]
     ticks[0] = initial_tick
     detail_calls.clear()
     departmental = result.json()["items"][0]["work_object_id"]
-    assert db.client.get("/api/v1/work-objects/" + departmental).status_code == 404
-    assert detail_calls == [frozenset({"office-a"}), frozenset()]
+    assert db.client.get("/api/v1/work-objects/" + departmental).status_code == 200
+    assert detail_calls == [frozenset({"office-a"})]
 
 
 def test_memory_store_keeps_two_personal_dispatches_and_oa_upserts_distinct(

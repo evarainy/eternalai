@@ -232,6 +232,8 @@ function LifecyclePanel({ id, token, refreshSignal, onAccessLost, onChanged }: {
   const changing = busy || pending !== null;
   return <section className={styles.panel} aria-label="事项办理">
     <div className={styles.toolbar}><h3>{view ? lifecycleStatusLabels[view.status] : '读取办理状态'}</h3><Button disabled={busy || remarkBusy} onClick={() => void refresh()}>重新读取办理</Button></div>
+    {snapshot?.directoryStale ? <Alert type="warning" title="组织目录同步提醒"
+      description={`组织目录超过刷新周期，当前沿用本地目录继续办理；如近期有人员变动请核对。${snapshot.directoryLastSyncedAt ? `上次同步：${new Date(snapshot.directoryLastSyncedAt).toLocaleString()}。` : ''}`} /> : null}
     {notice ? <Alert title={notice} type="info" /> : null}
     {view?.frozen ? <Alert type="info" title={view.status === 'completed' ? '事项已正式办结，业务内容与附件冻结；有权用户仍可编辑备注。' : '事项已撤回，停止业务流转；有权用户仍可编辑备注。'} /> : null}
     {view?.completed_at ? <p>办结时间：{view.completed_at}</p> : null}
