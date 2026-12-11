@@ -371,14 +371,15 @@ def _has_grouped_header(
     by_anchor = {
         (row, col): (last_row, last_col)
         for row, col, last_row, last_col in merges
-        if start <= row <= end and col <= HEADER_COLUMNS
+        if start <= row <= end
     }
-    unlocked: dict[int, set[int]] = {start: set(range(1, HEADER_COLUMNS + 1))}
+    unlocked: dict[int, list[tuple[int, int]]] = {start: [(1, HEADER_COLUMNS)]}
     has_group = False
     for row in range(start, end + 1):
-        allowed = unlocked.get(row, set())
+        allowed = unlocked.get(row, [])
         for col in nonempty_columns[row]:
-            if col not in allowed:
+            parent_rights = [right for left, right in allowed if left <= col <= right]
+            if len(parent_rights) != 1:
                 return False
             merge = by_anchor.get((row, col))
             if merge is None:
@@ -386,16 +387,18 @@ def _has_grouped_header(
                     return False
                 continue
             last_row, last_col = merge
-            if last_row == end and last_col <= HEADER_COLUMNS:
+            if last_col > parent_rights[0]:
+                return False
+            if last_row == end:
                 continue
             if last_row >= end or col >= last_col:
                 return False
-            child_columns = range(col, min(last_col, HEADER_COLUMNS) + 1)
+            child_columns = range(col, last_col + 1)
             next_row = last_row + 1
             if sum(child in nonempty_columns[next_row] for child in child_columns) < 2:
                 return False
             has_group = True
-            unlocked.setdefault(next_row, set()).update(child_columns)
+            unlocked.setdefault(next_row, []).append((col, last_col))
     return has_group
 
 
@@ -436,7 +439,7 @@ def _multi_header(sheet: Any) -> tuple[list[str], int]:
 
     expanded = [row.copy() for row in raw]
     for row, col, last_row, last_col in merges:
-        if start <= row <= end and col <= HEADER_COLUMNS:
+        if start <= row <= end:
             right = min(last_col, HEADER_COLUMNS)
             values = [raw[row][col]] * (right - col + 1)
             for index in range(row, min(last_row, end) + 1):
