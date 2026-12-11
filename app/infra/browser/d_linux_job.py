@@ -169,6 +169,7 @@ class _OwnedLinuxJob:
         self._root_exit_code: int | None = None
         self._drain_reported = False
         self._drained = False
+        self._stdout_eof = False
         self._status_buf = bytearray()
 
     def _check_closing(self) -> None:
@@ -244,6 +245,7 @@ class _OwnedLinuxJob:
         assert self._anchor is not None and self._anchor.stdout is not None
         pipe = self._anchor.stdout
         if pipe.closed:
+            self._stdout_eof = True
             raise EOFError
         line, separator, rest = self._status_buf.partition(b"\n")
         if not separator:
@@ -253,6 +255,7 @@ class _OwnedLinuxJob:
                 return None
             data = os.read(pipe.fileno(), 4096)
             if not data:
+                self._stdout_eof = True
                 raise EOFError
             self._status_buf.extend(data)
             line, separator, rest = self._status_buf.partition(b"\n")
@@ -340,8 +343,20 @@ class _OwnedLinuxJob:
                             anchor.stdin.close()
                 # If waiting for exit timed out, the previous call already read the proof.
                 if not self._drain_reported:
-                    self._wait_event("drained", deadline)
+                    try:
+                        self._wait_event("drained", deadline)
+                    except BrowserReadExecutionError:
+                        if self._stdout_eof or anchor.poll() is not None:
+                            if anchor.poll() is None:
+                                with suppress(subprocess.TimeoutExpired):
+                                    anchor.wait(
+                                        timeout=min(0.5, max(0.0, deadline - time.monotonic()))
+                                    )
+                            if anchor.poll() is not None:
+                                self._close_pipes()
+                        raise
                 if anchor.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
+                    self._close_pipes()
                     raise BrowserReadExecutionError("denied")
                 self._drained = True
                 anchor.stdout.close()

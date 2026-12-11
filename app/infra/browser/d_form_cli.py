@@ -205,14 +205,21 @@ async def worker(
     # This file name is a local receipt destination; the request itself arrives
     # on stdin. Never persist parameters, bindings, names or exception details.
     guard_environment()
+    cancel = asyncio.Event()
+    takeover = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def stop(_signum: int, _frame: FrameType | None) -> None:
+        loop.call_soon_threadsafe(cancel.set)
+
+    for code in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(code, stop)
+
     if TYPE_CHECKING:
         from app.infra.browser.d_form_flow import Flow, Stop
     else:
         from d_form_flow import Flow, Stop
 
-    cancel = asyncio.Event()
-    takeover = asyncio.Event()
-    loop = asyncio.get_running_loop()
     watcher = None
     event_handle = None
     takeover_handle = None
@@ -243,9 +250,6 @@ async def worker(
 
         watcher = asyncio.create_task(watch())
 
-    def stop(_signum: int, _frame: FrameType | None) -> None:
-        loop.call_soon_threadsafe(cancel.set)
-
     def read_takeover(fd: int) -> None:
         data = os.read(fd, 1)
         if data == b"T":
@@ -253,8 +257,6 @@ async def worker(
         if data in (b"T", b""):
             loop.remove_reader(fd)
 
-    for code in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(code, stop)
     try:
         if takeover_fd is not None:
             os.set_inheritable(takeover_fd, False)
@@ -326,9 +328,13 @@ def supervisor(
     takeover_name = ""
     owned: dict[int, tuple[float, Path]] = {}
     cancel_requested = False
+    worker_ready = False
+    cancel_forwarded = False
     cancelled_at: float | None = None
 
-    import psutil
+    def signal_cancel(_signum: int, _frame: FrameType | None) -> None:
+        nonlocal cancel_requested
+        cancel_requested = True
 
     def remember() -> None:
         if child is None or child.poll() is not None:
@@ -396,6 +402,11 @@ def supervisor(
         return reclaim() and clean
 
     try:
+        previous = {
+            code: signal.signal(code, signal_cancel) for code in (signal.SIGINT, signal.SIGTERM)
+        }
+        import psutil
+
         if sys.platform == "win32":
             import ctypes
 
@@ -413,13 +424,6 @@ def supervisor(
                     emit(1, "FAIL", 0, "CONFIG_FAILED")
                     return 2
 
-        def signal_cancel(_signum: int, _frame: FrameType | None) -> None:
-            nonlocal cancel_requested
-            cancel_requested = True
-
-        previous = {
-            code: signal.signal(code, signal_cancel) for code in (signal.SIGINT, signal.SIGTERM)
-        }
         worker_args = [
             sys.executable, "-B", str(Path(__file__).resolve()), "--worker", str(receipt_path),
         ]
@@ -466,9 +470,12 @@ def supervisor(
         start = time.perf_counter()
         while True:
             remember()
-            if cancel_requested and cancelled_at is None:
-                cancelled_at = time.perf_counter()
-                request_cancel()
+            if cancel_requested:
+                if cancelled_at is None:
+                    cancelled_at = time.perf_counter()
+                if not cancel_forwarded and (kernel is not None or worker_ready):
+                    request_cancel()
+                    cancel_forwarded = True
             if (
                 cancelled_at is None
                 and kernel is not None
@@ -494,6 +501,8 @@ def supervisor(
                 continue
             if item is None:
                 break
+            if item["stage"] == 1 and item["status"] == "PASS":
+                worker_ready = True
             last = item
             emit(
                 stage=item["stage"],

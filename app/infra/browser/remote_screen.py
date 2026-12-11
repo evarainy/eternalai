@@ -809,17 +809,19 @@ class DFormRemoteScreen:
         screen = self._screens.get(run_id)
         if screen is None:
             return
+        first_close = not screen.closed
         screen.closed = True
         screen.controller = None
         screen._drain()
         screen.frame = None
-        viewers = list(screen.viewers.values())
-        for viewer in viewers:
-            viewer.messages.clear()
-        screen.broadcast({"type": "closing"})
-        for viewer in viewers:
-            viewer.closed = True
-            viewer.wake.set()
+        if first_close:
+            viewers = list(screen.viewers.values())
+            for viewer in viewers:
+                viewer.messages.clear()
+            screen.broadcast({"type": "closing"})
+            for viewer in viewers:
+                viewer.closed = True
+                viewer.wake.set()
         try:
             async with screen.lock:
                 await screen.detach()

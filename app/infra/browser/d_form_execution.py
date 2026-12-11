@@ -1061,12 +1061,7 @@ class DFormRuntime:
         if state.owned_browser is None or state.owned_browser.job is None:
             raise BrowserReadExecutionError("stale")
         # Reached only after the worker sealed this handoff and saw no cancel request.
-        try:
-            polled = state.owned_browser.job.poll()
-        except BrowserReadExecutionError:
-            state.handoff_open = False
-            await self._close_screen(state)
-            raise
+        polled = state.owned_browser.job.poll()
         if polled is not None:
             state.handoff_open = False
             await self._close_screen(state)
