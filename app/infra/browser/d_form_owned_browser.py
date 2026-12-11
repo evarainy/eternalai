@@ -670,7 +670,12 @@ class OwnedDFormBrowser:
                     ("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                     ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "runtime"),
                 )
-                launch_args = ["--headless=new", "--disable-gpu", "--window-size=1280,800"]
+                launch_args = [
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--window-size=1280,800",
+                    "--disable-field-trial-config",
+                ]
                 if self.chromium_sandbox is False:
                     launch_args.append("--no-sandbox")
             else:
