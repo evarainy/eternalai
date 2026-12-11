@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import ipaddress
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -12,7 +14,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
+from typing import Any, Literal, NotRequired, Protocol, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit
 
 from playwright.async_api import (
@@ -32,6 +34,9 @@ from playwright.async_api import (
 )
 from playwright.async_api import Error as PWError
 from playwright.async_api import TimeoutError as PWTimeout
+
+if sys.platform == "linux":
+    import fcntl
 
 FIELDS = ("报修类别", "故障位置", "故障描述")
 MODES = {"READ_REPORTER", "FILL_STOP"}
@@ -547,7 +552,7 @@ class Flow:
         self.http_route: Callable[[Route], Awaitable[None]] | None = None
         self.ws_route: Callable[[WebSocketRoute], Awaitable[None]] | None = None
         self.handlers: list[tuple[BrowserContext | Page, str, Callable[..., object]]] = []
-        self.mutex = None
+        self.mutex: tuple[Any, Any] | tuple[Literal["flock"], int] | None = None
         self.observe_depth = 0
         self.helper_cleanup_failed = False
         self.egress_recorded = False
@@ -782,7 +787,7 @@ class Flow:
     async def connect(self) -> None:
         b = self.binding
         # Other CDP clients (the remote screen viewer) may stay attached. A
-        # process-local named lease prevents two new workers racing attachment.
+        # native mutex prevents two new workers racing attachment.
         if sys.platform == "win32":
             import ctypes
             import hashlib
@@ -795,6 +800,16 @@ class Flow:
             )
             self.mutex = (kernel, kernel.CreateMutexW(None, False, name))
             need(self.mutex[1] and ctypes.get_last_error() != 183, "SESSION_BUSY")
+        elif sys.platform == "linux":
+            fd = os.open(Path(b.profile) / ".eai-d-form.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                os.close(fd)
+                if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    need(False, "SESSION_BUSY")
+                raise
+            self.mutex = ("flock", fd)
         self.pw = await async_playwright().start()
         # Exact browser endpoint written by this Chromium: no HTTP discovery, so a
         # host HTTP proxy never sits between the driver and the loopback port.
@@ -1334,12 +1349,21 @@ class Flow:
                 await asyncio.wait_for(self.pw.stop(), 10)
             except BaseException:
                 clean = False
-        if self.mutex:
+        mutex = self.mutex
+        self.mutex = None
+        if mutex is not None:
             try:
-                kernel, handle = self.mutex
-                kernel.CloseHandle.argtypes = [__import__("ctypes").c_void_p]
-                if handle:
-                    need(kernel.CloseHandle(handle), "CLEANUP_FAILED")
+                if sys.platform == "linux":
+                    _, fd = mutex
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+                elif sys.platform == "win32":
+                    kernel, handle = cast(tuple[Any, Any], mutex)
+                    kernel.CloseHandle.argtypes = [__import__("ctypes").c_void_p]
+                    if handle:
+                        need(kernel.CloseHandle(handle), "CLEANUP_FAILED")
             except BaseException:
                 clean = False
         return clean

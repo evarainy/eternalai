@@ -256,9 +256,12 @@ services/decision/*
 !app/infra/browser/d_form_cli.py
 !app/infra/browser/d_form_configuration.py
 !app/infra/browser/d_form_execution.py
+!app/infra/browser/d_form_flow.py
 !app/infra/browser/d_form_installation.py
 !app/infra/browser/d_form_manifest.py
 !app/infra/browser/d_form_owned_browser.py
+!app/infra/browser/d_linux_job.py
+!app/infra/browser/d_portal_flow.py
 !app/infra/browser/deployment_manifest.py
 !app/infra/browser/dom_snapshot.js
 !app/infra/browser/fixed_synthetic_seed.py

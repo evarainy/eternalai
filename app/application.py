@@ -192,9 +192,7 @@ def create_app(
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
         credential_started = organization_started = browser_started = series_started = False
         try:
-            if d_form_execution_without_sync and (
-                not background_sync_disabled_receipt or directory_sync_enabled
-            ):
+            if d_form_execution_without_sync and not background_sync_disabled_receipt:
                 raise RuntimeError("browser_d_form_execution_without_sync_invalid")
             if background_sync_disabled_receipt:
                 worker_valid = (
@@ -525,7 +523,7 @@ def create_production_app(
         else organization_directory_sync_enabled
     )
     if d_form_execution_without_sync and (
-        background_sync_enabled or directory_sync_enabled or settings is None
+        background_sync_enabled or settings is None
         or browser_vertical is not None or browser_installation is None
         or type(production_components) is not ProductionComponents
     ):

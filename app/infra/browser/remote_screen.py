@@ -252,7 +252,7 @@ class _RunScreen:
         )
 
     def _on_cast_frame(self, session: Any, params: Mapping[str, Any]) -> None:
-        if session is not self.cast_session:
+        if self.closed or session is not self.cast_session:
             return
         metadata = params.get("metadata") or {}
         self.on_frame(
@@ -809,17 +809,20 @@ class DFormRemoteScreen:
         screen = self._screens.get(run_id)
         if screen is None:
             return
+        screen.closed = True
+        screen.controller = None
+        screen._drain()
+        screen.frame = None
+        screen.broadcast({"type": "closing"})
+        for viewer in screen.viewers.values():
+            viewer.closed = True
+            viewer.wake.set()
         try:
             async with screen.lock:
-                screen.closed = True
-                screen.broadcast({"type": "closing"})
                 await screen.detach()
         except Exception:
             _log("close", "failed", "error", len(screen.viewers))
         finally:
-            for viewer in list(screen.viewers.values()):
-                viewer.closed = True
-                viewer.wake.set()
             # Kept until proven stopped, so the runtime's next close can still prove it.
             if (
                 screen.playwright is None

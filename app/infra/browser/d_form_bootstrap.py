@@ -145,9 +145,13 @@ def _log_cleanup_failure(step: str, error: Exception, began: float) -> None:
         pass  # A diagnostic failure must not replace the cleanup exception.
 
 
-def pool_manifest_digest(origin: str, chromium_sha256: str) -> bytes:
+def pool_manifest_digest(
+    origin: str, chromium_sha256: str, *, chromium_sandbox: bool = True
+) -> bytes:
     manifest = build_fill_stop_manifest(origin=origin)
-    return owned_provider_digest(manifest.digest, chromium_sha256)
+    return owned_provider_digest(
+        manifest.digest, chromium_sha256, chromium_sandbox=chromium_sandbox
+    )
 
 
 def check_configuration(loaded: LoadedDFormConfiguration) -> tuple[DFormReadinessCode, ...]:
@@ -166,6 +170,7 @@ def check_configuration(loaded: LoadedDFormConfiguration) -> tuple[DFormReadines
         != pool_manifest_digest(
             config.origin,
             config.chromium_sha256,
+            chromium_sandbox=config.chromium_sandbox,
         ).hex()
     ):
         raise DFormConfigurationError("d_form_pool_mismatch")
@@ -938,6 +943,7 @@ async def open_installation(
                 pool.provider_key,
                 chromium=config.chromium,
                 chromium_sha256=config.chromium_sha256,
+                chromium_sandbox=config.chromium_sandbox,
                 owned_runs_root=config.owned_runs_root,
                 login_contract=_login_contract(loaded),
             ),

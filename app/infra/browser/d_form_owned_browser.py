@@ -1,4 +1,4 @@
-"""One Run-owned Windows Job and normal OA login; no IO at import.
+"""One Run-owned browser and normal OA login; no IO at import.
 
 The host supplies the run fence and navigation contract. No attached-browser
 fallback, cookie restoration, tracing, retry, model call, save or business submission.
@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from uuid import uuid4
 
 from app.browser_skill.site_rules import canonical_origin
 from app.infra.browser.d_form_cli import CODES
+from app.infra.browser.d_linux_job import _OwnedLinuxJob, _verify_root
 from app.infra.browser.oa_browser_login import RunBoundOACredentialVault
 from app.ports.browser_read_execution import BrowserReadExecutionError
 from app.ports.credential_binding import PasswordBindingCredential
@@ -442,23 +444,42 @@ class OwnedOALoginContract:
         object.__setattr__(self, "stops", MappingProxyType(dict(self.stops)))
 
 
-def owned_provider_digest(publication: str, chromium_sha256: str) -> bytes:
+def owned_provider_digest(
+    publication: str, chromium_sha256: str, *, chromium_sandbox: bool = True
+) -> bytes:
     from app.browser_skill.publication_contracts import canonical_json
 
-    return hashlib.sha256(
-        canonical_json(
-            {
-                "mode": "FILL_STOP",
-                "publication_digest": publication,
-                "wall_seconds": 1800,
-                "model_requests": 0,
-                "browser_lifecycle": "owned_job_fill_stop_retained_v1",
-                "chromium_sha256": chromium_sha256,
-                "cleanup": "attachment_exit_and_exact_job_empty_before_release",
-                "backend_exit": "kill_on_job_close_unsubmitted_fields_may_be_lost",
-            }
-        ).encode()
-    ).digest()
+    payload: dict[str, object] = {
+        "mode": "FILL_STOP",
+        "publication_digest": publication,
+        "wall_seconds": 1800,
+        "model_requests": 0,
+        "browser_lifecycle": "owned_job_fill_stop_retained_v1",
+        "chromium_sha256": chromium_sha256,
+        "cleanup": "attachment_exit_and_exact_job_empty_before_release",
+        "backend_exit": "kill_on_job_close_unsubmitted_fields_may_be_lost",
+    }
+    if sys.platform == "linux":
+        payload.update(
+            browser_lifecycle="owned_linux_subreaper_fill_stop_retained_v1",
+            cleanup="attachment_exit_and_exact_subreaper_empty_before_release",
+            backend_exit="kill_on_anchor_eof_unsubmitted_fields_may_be_lost",
+        )
+        if chromium_sandbox is False:
+            payload["chromium_sandbox"] = False
+    elif sys.platform != "win32":
+        raise ValueError("browser_owned_platform_unsupported")
+    return hashlib.sha256(canonical_json(payload).encode()).digest()
+
+
+def _create_owned_job() -> Any:
+    if sys.platform == "win32":
+        from app.infra.browser.d_windows_query import _OwnedWindowsJob
+
+        return _OwnedWindowsJob()
+    if sys.platform == "linux":
+        return _OwnedLinuxJob()
+    raise BrowserReadExecutionError("unsupported")
 
 
 def validate_owned_paths(chromium: Path, root: Path, digest: str, receipts: Path) -> None:
@@ -483,8 +504,8 @@ def validate_owned_paths(chromium: Path, root: Path, digest: str, receipts: Path
 class OwnedDFormBrowser:
     """Registered in runtime state before the first resource-creating await.
 
-    Native handles remain alive after FILL_STOP. Only explicit cleanup may
-    terminate them; backend exit has the approved KILL_ON_JOB_CLOSE behavior.
+    Native ownership survives FILL_STOP. Explicit cleanup or backend exit
+    terminates the browser through its Windows Job or Linux subreaper.
     """
 
     def __init__(
@@ -494,9 +515,11 @@ class OwnedDFormBrowser:
         root: Path,
         origin: str,
         contract: OwnedOALoginContract,
+        chromium_sandbox: bool = True,
     ) -> None:
         self.chromium, self.root = chromium, root
         self.origin, self.contract = canonical_origin(origin), contract
+        self.chromium_sandbox = chromium_sandbox
         self.job: Any = None
         self.playwright: Any = None
         self.browser: Any = None
@@ -621,35 +644,61 @@ class OwnedDFormBrowser:
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
         from playwright.async_api import async_playwright
 
-        from app.infra.browser.d_windows_query import _OwnedWindowsJob
-
         self._stage("browser_start")
         await fence()
         step = "dirs"
+        linux = sys.platform == "linux"
         try:
             folder = self.root / ("run-" + uuid4().hex)
-            folder.mkdir()
+            mode = 0o700 if linux else 0o777
+            folder.mkdir(mode=mode)
             # Before any other mkdir or await: a partial start can still be reclaimed.
             self.created_dir = folder
+            if linux:
+                os.chmod(folder, 0o700)
             profile = folder / "profile"
-            profile.mkdir()
-            environment = {
-                k: os.environ[k] for k in ("SystemRoot", "WINDIR", "COMSPEC") if k in os.environ
-            }
-            for key, name in (
-                ("TEMP", "temp"),
-                ("TMP", "temp"),
-                ("LOCALAPPDATA", "local"),
-                ("APPDATA", "app"),
-            ):
+            profile.mkdir(mode=mode)
+            inherited: tuple[str, ...]
+            private_dirs: tuple[tuple[str, str], ...]
+            if linux:
+                inherited = (
+                    "PATH", "LD_LIBRARY_PATH", "FONTCONFIG_FILE", "FONTCONFIG_PATH",
+                    "LANG", "LC_ALL", "TZ",
+                )
+                private_dirs = (
+                    ("TMPDIR", "temp"), ("TEMP", "temp"), ("TMP", "temp"),
+                    ("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                    ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "runtime"),
+                )
+                launch_args = ["--headless=new", "--disable-gpu", "--window-size=1280,800"]
+                if self.chromium_sandbox is False:
+                    launch_args.append("--no-sandbox")
+            else:
+                inherited = ("SystemRoot", "WINDIR", "COMSPEC")
+                private_dirs = (
+                    ("TEMP", "temp"), ("TMP", "temp"),
+                    ("LOCALAPPDATA", "local"), ("APPDATA", "app"),
+                )
+                # Keep an occluded Windows window painting for remote screen and input.
+                launch_args = [
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-renderer-backgrounding",
+                    "--disable-features=CalculateNativeWinOcclusion",
+                    "--start-maximized",
+                ]
+            environment = {key: os.environ[key] for key in inherited if key in os.environ}
+            for key, name in private_dirs:
                 destination = folder / name
-                destination.mkdir(exist_ok=True)
+                destination.mkdir(mode=mode, exist_ok=True)
                 environment[key] = str(destination)
             step = "job_create"
-            self.job = _OwnedWindowsJob()  # Save handle owner before native operations/awaits.
-            self.job.create_job()
+            job = self.job = _create_owned_job()  # Publish ownership before native operations.
+            if linux:
+                await asyncio.to_thread(job.create_job)
+            else:
+                job.create_job()
             step = "job_root"
-            self.job.create_root(
+            job.create_root(
                 self.chromium,
                 [
                     str(self.chromium),
@@ -664,23 +713,20 @@ class OwnedDFormBrowser:
                     "--disable-extensions",
                     "--disable-breakpad",
                     "--disable-crash-reporter",
-                    # Keep rendering when another window covers this one (Playwright's own
-                    # launch defaults): an occluded window turns hidden and stops painting,
-                    # which froze the remote screen and its mouse input (2026-11-06 probe).
-                    "--disable-backgrounding-occluded-windows",
-                    "--disable-renderer-backgrounding",
-                    "--disable-features=CalculateNativeWinOcclusion",
-                    "--start-maximized",
+                    *launch_args,
                     "about:blank",
                 ],
                 environment,
                 folder,
-                visible=True,
+                visible=not linux,
             )
             step = "job_bind"
-            self.job.bind_root()
+            job.bind_root()
             step = "job_resume"
-            self.job.resume()
+            if linux:
+                await asyncio.to_thread(job.resume)
+            else:
+                job.resume()
             step = "port_file"
             # Chromium writes "<port>\n<browser path>" once its CDP endpoint is listening.
             deadline = time.monotonic() + 25
@@ -865,12 +911,19 @@ class OwnedDFormBrowser:
 
         self._stage("credential")
         await asyncio.wait_for(vault.consume_login(consume), 45)
-        process = psutil.Process(self.job.pid)
+        if linux:
+            executable = self.chromium.resolve()
+            pid = self.job.pid
+            root_created = _verify_root(pid, self.job._root_starttime, executable)
+        else:
+            process = psutil.Process(self.job.pid)
+            pid, root_created = process.pid, process.create_time()
+            executable = self.chromium.resolve()
         site = urlsplit(self.origin)
         self.native = {
-            "pid": process.pid,
-            "created": process.create_time(),
-            "executable": str(self.chromium.resolve()),
+            "pid": pid,
+            "created": root_created,
+            "executable": str(executable),
             "profile": str(profile),
             "profile_root": str(folder),
             "port": self.port,
@@ -1057,11 +1110,21 @@ class OwnedDFormBrowser:
     async def close_owned(self) -> None:
         """Caller must independently authorize this exact Run's cleanup first."""
         await self.stop_automation()
-        if self.job is not None:
-            # Terminate the whole private Job and wait for it to empty.
-            self.job.stop_and_wait(time.monotonic() + 10)
-            self.closed_job_identity = {"job": self.job.job_ref}
-            if not self.job.close_handles():
+        job = self.job
+        if job is not None:
+            deadline = time.monotonic() + 10
+            try:
+                if sys.platform == "linux":
+                    await asyncio.to_thread(job.stop_and_wait, deadline)
+                else:
+                    job.stop_and_wait(deadline)
+                self.closed_job_identity = {"job": job.job_ref}
+            finally:
+                handles_closed = (
+                    await asyncio.to_thread(job.close_handles)
+                    if sys.platform == "linux" else job.close_handles()
+                )
+            if not handles_closed:
                 self._stage("cleanup_owned", "failed", "JOB_HANDLE_CLOSE_FAILED")
                 raise BrowserReadExecutionError("denied")
         self.owned_resource_cleanup_proven = True
