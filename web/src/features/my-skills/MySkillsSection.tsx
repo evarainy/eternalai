@@ -3,7 +3,7 @@
  * 停用、启用只在可用与停用之间切换；已暂停且依赖的查询还在的功能可「重新生成」：
  * 步骤、列和检查不变，按新的查询合同试运行一次，确认后保存为新版本。 */
 
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { Alert, Button, Input, Popconfirm, Space, Tag, Typography } from 'antd';
 import { ApiError } from '../../api/mutator';
 import {
@@ -12,7 +12,6 @@ import {
 } from '../../api/userSkills';
 import type { UserSkillPayload } from '../../contracts/userSkill';
 import { useAIDockStore } from '../../stores/aiDockStore';
-import { ReportJobCard } from '../background-jobs/ReportJobCard';
 import { FormFields, UserSkillCard } from './UserSkillCard';
 import { STATE_TAG } from './skillState';
 import { useMySkills, useRefreshMySkills } from './useMySkills';
@@ -24,7 +23,12 @@ function errorText(error: unknown): string {
   return error instanceof ApiError && error.message ? error.message : '操作没有成功，请稍后再试。';
 }
 
-function RunPanel({ item }: { item: SkillListItem }) {
+type RenderExportJob = (jobId: string, onDismiss: () => void) => ReactNode;
+
+function RunPanel({ item, renderExportJob }: {
+  item: SkillListItem;
+  renderExportJob?: RenderExportJob;
+}) {
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -63,13 +67,13 @@ function RunPanel({ item }: { item: SkillListItem }) {
             key={runCount}
             payload={payload}
             sessionId={sessionId}
-            onExportAccepted={setExportJobId}
+            onExportAccepted={renderExportJob ? setExportJobId : undefined}
           />
         </div>
       ) : null}
-      {exportJobId !== null ? (
+      {exportJobId !== null && renderExportJob ? (
         <div className={styles.panel}>
-          <ReportJobCard key={exportJobId} jobId={exportJobId} onDismiss={() => setExportJobId(null)} />
+          {renderExportJob(exportJobId, () => setExportJobId(null))}
         </div>
       ) : null}
     </div>
@@ -173,7 +177,7 @@ function RenameField({ item, onDone }: { item: SkillListItem; onDone: (renamed: 
 
 type Panel = { skillId: string; kind: 'run' | 'regenerate' | 'rename' } | null;
 
-export function MySkillsSection() {
+export function MySkillsSection({ renderExportJob }: { renderExportJob?: RenderExportJob }) {
   const refresh = useRefreshMySkills();
   const [busy, setBusy] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel>(null);
@@ -253,7 +257,11 @@ export function MySkillsSection() {
               </Popconfirm>
             </Space>
             {isOpen(item, 'run') && item.state === 'usable' ? (
-              <RunPanel key={`${item.skill_id}/${item.current_version}`} item={item} />
+              <RunPanel
+                key={`${item.skill_id}/${item.current_version}`}
+                item={item}
+                renderExportJob={renderExportJob}
+              />
             ) : null}
             {isOpen(item, 'regenerate') && item.can_regenerate ? (
               <RegeneratePanel key={`${item.skill_id}/${item.current_version}`} item={item}

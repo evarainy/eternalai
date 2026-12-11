@@ -411,16 +411,13 @@ class UserSkillService:
         self, key: SessionKey, owner: UserSkillOwner, raw: Mapping[str, Any], *, message: str = "",
     ) -> dict[str, Any]:
         entries, dropped = await self.sessions.records(key)
-        records = tuple(record for record in entries if record.reason_code is None)
-        if not records:
-            raise ProposalRejected(
-                "no_record", "这次会话还没有可以保存的查询，请先完成一次查询"
-            )
-        specs = await self._specs({record.capability_id for record in records})
+        specs = await self._specs({
+            record.capability_id for record in entries if record.reason_code is None
+        })
         fingerprints = {cid: capability_fingerprint(spec) for cid, spec in specs.items()}
         request = chat_read_request.get()
         view, internal = build_proposal(
-            records, raw, specs, fingerprints,
+            entries, raw, specs, fingerprints,
             message=(request.original_message or message) if request is not None else message,
             private_values=request.ephemeral_sensitive_values if request is not None else (),
         )
@@ -451,7 +448,8 @@ class UserSkillService:
         await self.sessions.put_proposal(key, view["proposal_id"], internal)
         _LOGGER.info(
             "user_skill.proposal records=%d steps=%d bindings=%d tables=%d checks=%d",
-            len(records), len(view["steps"]), len(view["bindings"]),
+            sum(record.reason_code is None for record in entries),
+            len(view["steps"]), len(view["bindings"]),
             len(view["column_options"]), len(view["check_offers"]),
         )
         return view
@@ -639,7 +637,10 @@ class UserSkillService:
         try:
             check_inputs(definition, clean)
         except InputInvalid as invalid:
-            form = needs_input(current, definition, clean, invalid.missing)
+            form = needs_input(
+                current, definition, clean, (*invalid.missing, *invalid.invalid),
+                notice_label=invalid.notice_label,
+            )
             if temporary:
                 form["temporary"] = True
             return form, False, None
@@ -770,8 +771,10 @@ def needs_input(
     definition: UserSkillDefinition,
     prefill: Mapping[str, Any],
     missing: Sequence[str],
+    *,
+    notice_label: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "kind": "needs_input",
         "skill_id": current.skill_id,
         "version": current.current_version,
@@ -780,6 +783,9 @@ def needs_input(
         "missing": list(missing) or [param.name for param in definition.params
                                      if param.required and param.name not in prefill],
     }
+    if notice_label is not None:
+        payload["notice_label"] = notice_label
+    return payload
 
 
 def _target(raw: Any) -> dict[str, Any] | None:

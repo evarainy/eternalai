@@ -19,6 +19,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.chat_sources import has_personal_number
 from app.ports.user_skills import (
     RecordArgRef,
     RecordEntry,
@@ -33,6 +34,7 @@ from app.ports.user_skills import (
     UserSkillVersion,
     UserSkillVersionPayload,
 )
+from app.user_skills.service import _has_credential
 
 _LOGGER = logging.getLogger("uvicorn.error.user_skills")
 _HEAD_COLUMNS = (
@@ -886,6 +888,9 @@ class PostgreSQLUserSkillSessionStore:
                 ).one_or_none()
                 if row is None:
                     return False
+                payload = _json(row[0])
+                if _has_credential(payload) or has_personal_number(payload):
+                    return False
                 await session.execute(
                     text(
                         "INSERT INTO public.user_skill_session_items (tenant_id, owner_user_id, "
@@ -894,7 +899,7 @@ class PostgreSQLUserSkillSessionStore:
                         "(tenant_id, owner_user_id, session_id, kind, item_id) DO UPDATE SET "
                         "payload = EXCLUDED.payload"
                     ),
-                    {**params, "payload": json.dumps(_json(row[0]), ensure_ascii=False)},
+                    {**params, "payload": json.dumps(payload, ensure_ascii=False)},
                 )
                 await session.execute(
                     text(
@@ -916,8 +921,8 @@ class PostgreSQLUserSkillSessionStore:
 
         Lock order as in ``claim_takeover``: session head, then the flow head
         (``FOR SHARE``); a clock reading after both decides the session is live.
-        A deleted flow or an expired session consumes the slot (None); a storage
-        fault rolls back and keeps it.
+        A restricted payload, deleted flow or expired session consumes the slot
+        (None); a storage fault rolls back and keeps it.
         """
 
         try:
@@ -950,6 +955,8 @@ class PostgreSQLUserSkillSessionStore:
                 if row is None:
                     return None
                 context = dict(_json(row[0]))
+                if _has_credential(context) or has_personal_number(context):
+                    return None
                 flow = (
                     await session.execute(
                         text(

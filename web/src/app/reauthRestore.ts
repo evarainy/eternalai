@@ -250,7 +250,8 @@ export function canPersistVerifiedNormalDraft(dock: {
 
 function isTemporaryUserSkill(entry: ProjectedResponse): boolean {
   const skill = entry.userSkill;
-  return (skill?.kind === 'result' || skill?.kind === 'needs_input') && skill.temporary === true;
+  return (skill?.kind === 'result' || skill?.kind === 'needs_input' || skill?.kind === 'choice')
+    && skill.temporary === true;
 }
 
 function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedResponse | null {

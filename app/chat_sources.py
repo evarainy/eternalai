@@ -89,11 +89,13 @@ _IM_CONTENT_REQUEST = re.compile(
     r"(?:群|频道|私聊|Zulip|E[- ]?Mobile).{0,36}(?:消息|会话历史|聊天记录)",
     re.IGNORECASE,
 )
-_TIJIAN_LOOKUP = re.compile(r"(?<!\d)(?:\d{17}[\dXx]|1[3-9]\d{9})(?!\d)")
+_PERSONAL_NUMBER = re.compile(
+    r"(?<!\d)(?:\d{17}[\dXx]|\d{15}|(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4})(?!\d)"
+)
 _HISTORY_BUSINESS_LABEL = r"批次号|单号|流水号|订单号|工单号"
 _HISTORY_NUMBER = re.compile(
     rf"(?P<business_label>(?:{_HISTORY_BUSINESS_LABEL})(?:\s*(?:[:：]|为|是))?\s*)?"
-    rf"(?P<number>{_TIJIAN_LOOKUP.pattern})"
+    rf"(?P<number>{_PERSONAL_NUMBER.pattern})"
 )
 _HISTORY_BUSINESS_NUMBER_KEYS = frozenset(_HISTORY_BUSINESS_LABEL.split("|")) | {
     "batchNo", "batch_no", "orderNo", "order_no", "serialNo", "serial_no",
@@ -605,9 +607,17 @@ def source_display_data(value: Any) -> Any:
     return value
 
 
+def _personal_number_key(number: str) -> str:
+    normalized = re.sub(r"[\s+-]", "", number).upper()
+    return normalized[-11:] if len(normalized) == 13 else normalized
+
+
 def _mask_personal_number(number: str) -> str:
-    if len(number) == 11:
-        return mask_phone(number)
+    normalized = _personal_number_key(number)
+    if len(normalized) == 11:
+        return mask_phone(normalized)
+    if len(normalized) == 15:
+        return f"{normalized[:6]}*****{normalized[-4:]}"
     try:
         date(int(number[6:10]), int(number[10:12]), int(number[12:14]))
     except ValueError:
@@ -627,7 +637,7 @@ def has_personal_number(value: Any) -> bool:
         )
     if isinstance(value, (list, tuple)):
         return any(has_personal_number(item) for item in value)
-    return isinstance(value, (str, int)) and _TIJIAN_LOOKUP.search(str(value)) is not None
+    return isinstance(value, (str, int)) and _PERSONAL_NUMBER.search(str(value)) is not None
 
 
 def mask_personal_numbers(value: str) -> str:
@@ -637,7 +647,7 @@ def mask_personal_numbers(value: str) -> str:
         # Inputs matching the lookup pattern are sensitive even with an invalid checksum.
         return masked if masked != number else f"{number[:6]}********{number[-4:]}"
 
-    return _TIJIAN_LOOKUP.sub(mask, value)
+    return _PERSONAL_NUMBER.sub(mask, value)
 
 
 def _redact_history_number(match: re.Match[str]) -> str:
@@ -651,8 +661,9 @@ def _redact_history_value(
 ) -> Any:
     if isinstance(value, str):
         if legacy_redactions is not None:
-            return _TIJIAN_LOOKUP.sub(
-                lambda match: legacy_redactions.get(match[0].upper(), match[0]), value,
+            return _PERSONAL_NUMBER.sub(
+                lambda match: legacy_redactions.get(_personal_number_key(match[0]), match[0]),
+                value,
             )
         return _HISTORY_NUMBER.sub(_redact_history_number, value)
     if isinstance(value, dict):
@@ -662,16 +673,14 @@ def _redact_history_value(
         }
     if isinstance(value, list):
         return [_redact_history_value(item, legacy_redactions) for item in value]
-    if (
-        legacy_redactions is None
-        and type(value) is int
-        and key not in _HISTORY_BUSINESS_NUMBER_KEYS
-        and (13_000_000_000 <= value <= 19_999_999_999 or 10**17 <= value < 10**18)
-    ):
+    if type(value) is int and key not in _HISTORY_BUSINESS_NUMBER_KEYS:
         number = str(value)
-        redacted = _mask_personal_number(number)
-        if redacted != number:
-            return redacted
+        if _PERSONAL_NUMBER.fullmatch(number) is not None:
+            if legacy_redactions is not None:
+                return legacy_redactions.get(_personal_number_key(number), value)
+            redacted = _mask_personal_number(number)
+            if redacted != number:
+                return redacted
     return value
 
 
@@ -728,12 +737,13 @@ def history_projection(
             )
         ):
             redactions = {
-                number.upper(): mask_phone(number) if len(number) == 11
-                else f"{number[:6]}********{number[-4:]}"
-                for number in _TIJIAN_LOOKUP.findall(message)
+                _personal_number_key(number): mask_personal_numbers(number)
+                for number in _PERSONAL_NUMBER.findall(message)
             }
+        if redactions:
+            summary = _redact_history_value(summary, redactions)
         return "受限来源查询", result.model_copy(update={
-            "message": _redact_history_value(summary, redactions) if redactions else summary,
+            "message": summary,
             "fallback_text": summary,
             "data": _redact_history_value(data, redactions) if redactions else data,
             "trace_summary": None,

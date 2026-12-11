@@ -574,23 +574,29 @@ class CapabilityGateway:
                 and identity_result_matches_request
                 and capability_id in {"oa.list_pending_workflows", "oa.list_system_messages"}
                 and self._oa_read_preparation is not None
-                and await self._oa_read_preparation(request_context.tenant_id, ai_user_id)
             ):
-                identity_result = await self._identity_mapping.resolve_execution_identity(
-                    ai_user_id=ai_user_id,
-                    target_system=capability_spec.target_system,
-                    execution_identity=capability_spec.execution_identity,
-                    request_context=request_context,
-                    **(
-                        {"service_config_id": service_config_id}
-                        if service_config_id is not None
-                        else {}
-                    ),
-                )
-                identity_result_matches_request = (
-                    identity_result.target_system == capability_spec.target_system
-                    and identity_result.execution_identity == capability_spec.execution_identity
-                )
+                if request is not None and not await request.active():
+                    _record_chat_stage(trace_id, "oa_result", "blocked", reason="policy_denied",
+                                       capability_id=capability_id)
+                    return ExecutionResult(
+                        status="denied", error_code="policy_denied", trace_id=trace_id
+                    )
+                if await self._oa_read_preparation(request_context.tenant_id, ai_user_id):
+                    identity_result = await self._identity_mapping.resolve_execution_identity(
+                        ai_user_id=ai_user_id,
+                        target_system=capability_spec.target_system,
+                        execution_identity=capability_spec.execution_identity,
+                        request_context=request_context,
+                        **(
+                            {"service_config_id": service_config_id}
+                            if service_config_id is not None
+                            else {}
+                        ),
+                    )
+                    identity_result_matches_request = (
+                        identity_result.target_system == capability_spec.target_system
+                        and identity_result.execution_identity == capability_spec.execution_identity
+                    )
             if identity_result.bind_status != "active" or not identity_result_matches_request:
                 bind_status = (
                     identity_result.bind_status
@@ -896,7 +902,6 @@ class CapabilityGateway:
             execution_context["mock_error_mode"] = arguments["mock_error_mode"]
 
         if request is not None and not await request.active():
-            request.invalidated = True
             if oa_read:
                 _record_chat_stage(trace_id, "oa_result", "blocked", reason="policy_denied",
                                    capability_id=capability_id)
@@ -907,7 +912,6 @@ class CapabilityGateway:
             execution_context,
         )
         if request is not None and not await request.active():
-            request.invalidated = True
             adapter_result = AdapterResult(status="permission_denied", error_code="policy_denied")
         if adapter_result.status == "accepted" and (
             browser_invocation is None

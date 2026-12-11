@@ -143,9 +143,16 @@ class RunOutcome:
 class InputInvalid(ValueError):
     """Inputs do not satisfy the compiled parameter schema."""
 
-    def __init__(self, missing: Sequence[str]) -> None:
+    def __init__(
+        self,
+        missing: Sequence[str],
+        invalid: Sequence[str] = (),
+        notice_label: str | None = None,
+    ) -> None:
         super().__init__("user skill input invalid")
         self.missing = tuple(missing)
+        self.invalid = tuple(invalid)
+        self.notice_label = notice_label
 
 
 def check_inputs(definition: UserSkillDefinition, inputs: Mapping[str, Any]) -> None:
@@ -157,7 +164,22 @@ def check_inputs(definition: UserSkillDefinition, inputs: Mapping[str, Any]) -> 
         return
     required = set(schema["required"])
     missing = sorted(name for name in required if inputs.get(name) in (None, ""))
-    raise InputInvalid(missing)
+    invalid = sorted({
+        name for error in errors
+        if error.path and isinstance(name := error.path[0], str) and name not in missing
+    })
+    notice_label = None
+    if invalid or any(not error.path and error.validator != "required" for error in errors):
+        notice_label = "请检查填写项格式或数量范围"
+        fields = [schema["properties"][name] for name in invalid]
+        details = [
+            f"{field['description']}需填写 {field['minItems']}–{field['maxItems']} 项"
+            if "minItems" in field and "maxItems" in field else field["description"]
+            for field in fields
+        ]
+        if details:
+            notice_label += f"（{'、'.join(details)}）"
+    raise InputInvalid(missing, invalid, notice_label)
 
 
 class UserSkillRunner:

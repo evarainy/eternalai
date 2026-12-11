@@ -576,6 +576,15 @@ def build_proposal(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return (card view, internal snapshot). Raises ``ProposalRejected``."""
 
+    protected = any(
+        source_retention(record.capability_id) == "temporary" or record.redacted_args
+        for record in records
+    )
+    records = tuple(record for record in records if record.reason_code is None)
+    if not records:
+        raise ProposalRejected(
+            "no_record", "这次会话还没有可以保存的查询，请先完成一次查询"
+        )
     try:
         model = ModelProposal.model_validate(raw)
     except ValidationError as error:
@@ -585,6 +594,8 @@ def build_proposal(
         raise ProposalRejected(
             "proposal_invalid", f"提案格式不对：{where}", "schema"
         ) from None
+    sample_records, private_terms = _proposal_samples(records, private_values)
+    protected = protected or any(record.redacted_args for record in sample_records.values())
     by_seq = {record.seq: record for record in records}
     used: set[int] = set()
     steps: list[_Step] = []
@@ -614,7 +625,7 @@ def build_proposal(
         if spec is None or recorded != {fingerprints.get(capability_id)}:
             raise ProposalRejected("capability_changed", "依赖的查询已经变化，请重新查询一次再保存")
         used.update(item.record_seqs)
-        label = spec.name if source_retention(capability_id) == "temporary" else item.label
+        label = spec.name[:LABEL_MAX] if protected else item.label
         steps.append(_Step(capability_id, recorded.pop(), label, tuple(item.record_seqs)))
     exempt: set[str] = set()
     for spec in specs.values():
@@ -622,13 +633,7 @@ def build_proposal(
     contract_text = "".join(_contract_text(spec) for spec in specs.values())
     # A value that is also the contract's own wording (e.g. a source named like the
     # query) is a general term, not something this run found.
-    sample_records, private_terms = _proposal_samples(records, private_values)
     samples = {s for s in sample_values(sample_records.values(), exempt) if s not in contract_text}
-    protected = any(
-        source_retention(sample_records[seq].capability_id) == "temporary"
-        or sample_records[seq].redacted_args
-        for seq in used
-    )
     rejected_text = samples
     if protected:
         rejected_text = samples | private_terms | {
@@ -637,7 +642,8 @@ def build_proposal(
     field_labels = {(f.step, tuple(f.path)): f.label for f in model.field_labels}
     check_texts(
         [model.name, model.purpose, model.rules,
-         *(s.label for s in steps if source_retention(s.capability_id) != "temporary"),
+         *(item.label for item, step in zip(model.steps, steps, strict=True)
+           if source_retention(step.capability_id) != "temporary"),
          *(t.title for t in model.tables), *(c.label for t in model.tables for c in t.columns),
          *field_labels.values()],
         rejected_text,
@@ -683,8 +689,8 @@ def build_proposal(
             binding_id = f"b{len(internal_bindings) + 1}"
             pref = preferences.get((index, arg))
             referenced = any(ref.arg == arg for entry in group for ref in entry.arg_refs)
-            arg_label = _input_label(spec, arg)
-            if not redacted and not referenced and pref and pref.label:
+            arg_label = _input_label(spec, arg, protected=protected)
+            if not protected and not redacted and not referenced and pref and pref.label:
                 check_texts([pref.label], rejected_text)
                 arg_label = pref.label
             if schema is not None:
@@ -802,6 +808,17 @@ def build_proposal(
         for c_index, column in enumerate(table.columns):
             columns_view.append({"column_id": f"{table_id}.c{c_index + 1}",
                                  "table_id": table_id, "label": column.label})
+    draft = {"name": model.name, "purpose": model.purpose, "rules": model.rules}
+    if protected:
+        selected_specs = [specs[cid] for cid in dict.fromkeys(s.capability_id for s in steps)]
+        joined_names = "与".join(spec.name for spec in selected_specs)
+        draft = {
+            "name": joined_names[:NAME_MAX],
+            "purpose": "。".join(
+                spec.short_description or spec.name for spec in selected_specs
+            )[:PURPOSE_MAX],
+            "rules": f"按填写条件依次执行{joined_names}，展示各项查询返回的结果。"[:RULES_MAX],
+        }
     proposal_id = str(uuid4())
     view = {
         "kind": "proposal",
@@ -817,7 +834,7 @@ def build_proposal(
              "step_label": steps[t["step"]].label}
             for t in tables_internal if _checkable(t)
         ],
-        "draft": {"name": model.name, "purpose": model.purpose, "rules": model.rules},
+        "draft": draft,
         "update_targets": [],
         "rejections": [
             {"code": "record_omitted", "label": f"提案未包含第 {record.seq} 条查询"}
@@ -919,15 +936,16 @@ def _proposal_samples(
     return samples, terms
 
 
-def _input_label(spec: CapabilitySpec, arg: str) -> str:
+def _input_label(spec: CapabilitySpec, arg: str, *, protected: bool) -> str:
     properties = spec.input_schema.get("properties")
     prop = properties.get(arg) if isinstance(properties, Mapping) else None
     if isinstance(prop, Mapping):
         for key in ("title", "description"):
             if isinstance(prop.get(key), str) and 0 < len(prop[key]) <= LABEL_MAX:
                 return str(prop[key])
+    fallback = arg[:LABEL_MAX] if protected else "查询条件"
     return {"name": "姓名", "names": "姓名列表", "query": "搜索词",
-            "keyword": "关键词"}.get(arg, "查询条件")
+            "keyword": "关键词"}.get(arg, fallback)
 
 
 def _system_label(spec: CapabilitySpec) -> str:

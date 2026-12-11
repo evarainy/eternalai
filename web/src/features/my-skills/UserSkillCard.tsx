@@ -256,6 +256,7 @@ function NeedsInputView({ payload, sessionId, onResult }: {
   const run = async () => {
     if (sessionId === null) return;
     setBusy(true);
+    setNotice('');
     try {
       const response = await runSkill(sessionId, payload.skill_id, payload.version, values);
       onResult(response.user_skill);
@@ -265,6 +266,7 @@ function NeedsInputView({ payload, sessionId, onResult }: {
       setBusy(false);
     }
   };
+  const alertText = notice || payload.notice_label;
   return (
     <Card aria-label="补充查询内容" size="small">
       <Title level={5} style={{ marginTop: 0 }}>「{payload.name}」需要填写</Title>
@@ -272,7 +274,7 @@ function NeedsInputView({ payload, sessionId, onResult }: {
         onChange={(name, value) => setValues((old) => ({ ...old, [name]: value }))} />
       <Button type="primary" style={{ marginTop: 8 }} loading={busy}
         disabled={sessionId === null} onClick={() => void run()}>开始查询</Button>
-      {notice ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={notice} /> : null}
+      {alertText ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={alertText} /> : null}
     </Card>
   );
 }

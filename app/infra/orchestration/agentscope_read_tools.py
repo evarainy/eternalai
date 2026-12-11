@@ -708,15 +708,16 @@ class ToolExecutor:
                 for name in temporary_argument_redactions(arguments, ()):
                     request.ephemeral_sensitive_values.update(private_strings(arguments[name]))
             return
+        failed = outcome.execution.status != "completed" or not isinstance(data, dict)
+        if temporary and failed and request is not None:
+            request.ephemeral_sensitive_values.update(private_strings(arguments))
         reason: RecordExclusion | None = None
         if binding.capability_id.startswith(("zulip.", "emobile.")):
             reason = "im_source"
         elif "cursor" in arguments:
             reason = "cursor_paging"
-        elif outcome.execution.status != "completed" or not isinstance(data, dict):
+        elif failed:
             reason = "query_failed"
-            if temporary and request is not None:
-                request.ephemeral_sensitive_values.update(private_strings(arguments))
         record_data = (
             {key: value for key, value in source_display_data(data).items() if key != "actions"}
             if reason is None else {}
