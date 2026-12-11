@@ -42,8 +42,15 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | `P3-EMOBILE-BROWSER-INTEROP-001` | 机会 | A（高风险） | 内网试点已确认 HTTP＋WS，验证文字收发及指定旧群发言人。后续由统一会话接续。 |
 | `P3-EMOBILE-UNIFIED-CHAT-001` | 机会 | A（高风险） | 已在试点验证原消息页文字收发、回复、插槽开关、部分头像及历史分页。首次联系和更早的历史留存仍缺证据。 |
 | `P3-EMOBILE-BROWSER-MEDIA-001` | 机会 | A（高风险） | 已接认证取件，内网试点验证了获准群图片。双向媒体实收及组合发送、重试待验收。 |
-| `P3-HOME-CARDS-001` | 机会 | A（高风险） | 已完成首页 20 卡、4 套岗位预设（OA、综合业务、U8 预算、持久化备忘录、智能门禁 3 卡）接入与精修，经 `5173` 测试环境实测验收通过（正式库 `desk_memos` 建表升级与门禁明细角色收口登记为欠债） |
-| `P3-CHAT-DATA-001` | 机会 | A（高风险） | 前后端已整合，`5173` 普通中文对话可用数据集实测完成 **58/58**（20/20 首页卡可调用、支持跨系统并行查询），并补齐纯 HTTP 内网与浏览器技能兼容及嵌套围栏过度防御删减；业务 MCP 9 项按授权本期免测，PR 待审核合并。 |
+| `P3-HOME-CARDS-001` | 机会 | A（高风险） | 已完成：2026-12-08 合并（PR #326），经 `5173` 实测验收通过（正式库 `desk_memos` 建表升级与门禁明细角色收口登记为欠债） |
+| `P3-CHAT-DATA-001` | 机会 | A（高风险） | 已完成：2026-12-09 合并（PR #327），`5173` 普通中文对话可用数据集实测完成 **58/58**，补齐纯 HTTP 内网与浏览器技能兼容；业务 MCP 9 项按授权本期免测 |
+| `P3-COMMAND-MENJIN-001` | 机会 | A（高风险） | 已完成：2026-12-10 合并（PR #328），接入指挥中心 7 项只读能力与首页双卡、优化智能门禁 50 人并发批查与临时态汇总表，经 `5173` 实测通过 |
+| `P3-TIJIAN-001` | 机会 | B（普通） | 已完成：2026-12-10 合并（PR #329），接入职工体检只读数据、首页卡片与 4 项对话问数能力及历史隐私脱敏，经 `5173` 实测通过 |
+| `P3-ERP-PRODUCTION-001` | 机会 | A（普通） | 已完成：2026-12-11 合并（PR #331），接入 ERP 生产管理看板双卡、全屏大屏、头像代理、9 项对话问数能力及统一 Chat 底部操作栏与动效美化，经 `5173` 实测通过 |
+| `P3-SHEET-FILL-GENERAL-001` | 机会 | B（普通） | 已完成：2026-12-11 合并（PR #333），放开通用只读数据源自动填表（`dataset` `append`/`lookup`）并经 `5173` 线上 Worker 与真机浏览器联调实测通过 |
+| `P3-CHAT-TO-DISPATCH-001` | 机会 | B（高风险严谨度验收） | 已完成：2026-12-11 合并（PR #330），实现 Chat 统一操作栏（含活会话门禁 50 人汇总）与 `ReportJobCard` 一键带 Excel 转交办/督办令草稿并经 `5173` 联调实测通过 |
+| `P3-AI-SCHEDULED-CHECK-001` | 机会 | A（高风险） | 已完成：2026-12-11 合并（PR #332），实现 AI 定时巡检与主动提醒并完成 `5173` 迁移、新 Worker 上线与手工/定时巡检真机实测（正式库迁移与 Zulip 单聊/外部源实景补验登记为欠债） |
+| `P3-CHAT-COMPOSER-FIX-001` | 机会 | C（普通） | 已完成：2026-12-11 合并（PR #334），发送与切会话自动收起附件栏并加大对话底部留白防遮挡，经 `5173` 真实浏览器零遮挡复验通过 |
 | `P3-KNOWLEDGE-SPACE-001` | 机会 | A（预判） | 待开棒：先出方案（个人/部门两级、权限、文档入库），开棒前与雨爷确认范围 |
 | `P2-WORK-DISPATCH-LEADER-ROSTER-001` | 机会 | B（高风险） | 名单管理功能已完成：2026-10-26 合并（只在专用测试库建表）；现场名单与唯一负责人资料、真实目录联动验收（P2 PLAN X01 行）、负责人岗位代码集合迁表（P2 PLAN 同名行）、真实库升级（另行确认）仍未完成 |
 | `P2-ORGDIR-OA-SOURCE-001` | 机会 | B（高风险） | 限定单位的真实 OA 只读取数与隔离库首次入库已验证；全单位覆盖复核、生产定时同步与实际派发验收仍待完成 |
@@ -146,3 +153,35 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | 业务 MCP 发布与连接 | 5173 有一个持久配置和七个活动读登记，现役进程未恢复 MCP 服务（9 项 `mcp.*` 本期按授权免测）。六个写外层和内叶未发布，且各自缺批准输出合同和所需恢复或确认条件 | 无 | MCP 服务恢复且固定读配置批准后验读；六写按公司专项签收后逐项决定 | 九项读同账号通路验证通过；六写分别验证可发现、预览、确认和独立授权的执行 | [固定读档案](../../app/infra/adapters/business_mcp/fixed_read_profile.py)、[公司确认台账](../dev/mcp_company_questions.md) |
 | 未覆盖的独立脚本及旧端内容 | 无可定位的独立脚本发布项与真实执行器。E-Mobile 仅有有界正文页匹配、通知原卡和获许可导航 | 无 | 获准的脚本发布清单或旧端正式接口具备时 | 逐项登记真实执行器和授权合同，验证旧端实际返回及页边界 | [旧 IM 连接器](../../scripts/emobile/connector.mjs) |
 | HTTPS 工作台 + HTTP 老系统混合域名真机复测 | 本地 `5173` 为纯 HTTP 环境，无本地 TLS 反向代理；混合协议退出与 `im_mixed_content_blocked` 已通过静态评审与隔离单测，待具备 TLS 反代环境实测 | 无 | 具备 HTTPS 工作台反代 + HTTP 老系统试点环境时 | 在真实 HTTPS 工作台下验证退出解阻提示、跨页重登恢复及内网 HTTP 链接打开 | [logout.ts](../../web/src/app/logout.ts)、[hostBridge.ts](../../web/src/features/messages/hostBridge.ts)、[identity.ts](../../web/src/app/identity.ts) |
+
+### 指挥中心接入与智能门禁 50 人批查 `P3-COMMAND-MENJIN-001`（2026-12-10，PR #328）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 正式/试点库 `20261210_003000` 迁移与全量 desk capability 同步 | 本棒新增迁移扩展 `capabilities.ck_capabilities_target_system` 允许 `'zhzx'`，且 `SourceAction.kind` 新增 `'bind_zhzx'` 变更共享 `SourceReadView` 输出契约；目前仅在 `5173` 测试库完成升级与全量对齐 | 无 | 后续试点/生产部署窗口 | 目标库完成 `20261210_003000` 迁移并同步全部 desk capability（漂移数为 0），实测 1 次既有 desk 与 1 次指挥中心查询通过 | PR #328 验证结果；迁移脚本 [20261210_003000_zhzx_read_target.py](../../alembic/versions/20261210_003000_zhzx_read_target.py) |
+| 指挥中心上游非空「在册 / 实际在押」真实数值复验 | 真实验收时上游测试库日报的在册与实际在押字段均为 `null`（当前按原口径降级展示「暂无数据」） | 指挥中心上游测试数据填充 | 上游补录真实押犯动态数据后 | 上游返回非空数值后，核对首页双卡与对话一周在押人数汇总去重合计与在押占比一致 | PR #328 验证结果 |
+
+### 职工体检接入 `P3-TIJIAN-001`（2026-12-10，PR #329）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 正式/试点库 4 项 `tijian.*` 能力激活与体检配置 | 本棒仅在本地 `5173` 试点库激活 4 项 `tijian.*` 只读能力并注入 `TIJIAN_AI_TOKEN` / `TIJIAN_BASE_URL` | 无 | 后续试点/生产部署窗口 | 目标库激活 4 项 `tijian.*` 且配置体检只读接口后完成工作台卡片与对话问数冒烟 | PR #329 验证结果；[desk_tijian.py](../../app/infra/adapters/tijian/desk_tijian.py) |
+
+### ERP 生产管理只读接入 `P3-ERP-PRODUCTION-001`（2026-12-11，PR #331）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 正式/试点库 9 项 `erp.*` 能力登记与只读 MySQL / 头像代理配置 | 本棒无 DB schema 迁移，目前仅在 `5173` 试点库登记全部 9 项 `erp.*` capability 并配置只读 MySQL 与头像代理 | 无 | 后续试点/生产部署窗口 | 目标库登记 9 项 `erp.*` 并配置 ERP 只读源后，实测 1 次看板与 1 次 Chat ERP 问数通过 | PR #331 验证结果；[reader.py](../../app/infra/adapters/erp/reader.py) |
+
+### AI 回复与导出 Excel 一键转交办 `P3-CHAT-TO-DISPATCH-001`（2026-12-11，PR #330）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| `from-artifact` 端点纳入 OpenAPI 生成客户端（可选） | 本棒沿用 `uploadWorkAttachment` 手写客户端风格调用 `POST /api/v1/work-objects/attachments/from-artifact`，未改动 `web/openapi/work-objects.openapi.json`；`5173` 端到端实测已通过 | 无 | 后续独立 OpenAPI 同步批次 | 同步生成客户端并维持 `test:openapi` 通过，或裁定继续与 `uploadWorkAttachment` 保持手写 | PR #330 验证结果；[dispatchApi.ts](../../web/src/features/work-dispatch/dispatchApi.ts) |
+
+### AI 定时巡检与主动提醒 `P3-AI-SCHEDULED-CHECK-001`（2026-12-11，PR #332）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 正式/试点库 `20261211_010000` 迁移与运行时角色授权 | `5173` 私有库已于 2026-12-11 完成 `20261211_010000` 建表与应用角色 `SELECT/INSERT/UPDATE/DELETE` 授权，并实测通过交办进度手工/定时巡检、站内确认与跨账号 404 隔离；正式库尚未执行迁移 | 正式库部署窗口与迁移专项授权 | 后续正式环境部署批次 | 正式库完成 `20261211_010000` 迁移、角色授权与 Worker 升级并完成 1 次巡检冒烟 | 迁移脚本 [20261211_010000_ai_scheduled_tasks.py](../../alembic/versions/20261211_010000_ai_scheduled_tasks.py)；PR #332 与 `5173` 联调实测 |
+| 真实 Zulip 1 对 1 单聊、指挥中心与 OA 技能巡检实景补验 | `5173` 联调实测采用 `work_dispatch_progress` + 仅站内提醒（不向同事误发 IM）；授权 Zulip 单聊固定脱敏文本、指挥中心值班巡检与 OA「我的功能」后台巡检尚未在真实绑定账号下全量点验 | 获准真实单聊收件测试账号与对应外部系统绑定 | 后续巡检实景补验批次 | 在授权测试账号间实测 1 次 Zulip 单聊提醒、1 次指挥中心巡检与 1 次 OA 只读技能巡检通过 | PR #332 本地端到端验证 S0–S8 与 `5173` 交办巡检实测 |
