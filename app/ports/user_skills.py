@@ -59,6 +59,29 @@ class UserSkillVersion(BaseModel):
     payload: UserSkillVersionPayload
 
 
+RecordExclusion = Literal[
+    "cursor_paging", "not_query", "query_failed", "credential_marker", "im_source",
+]
+
+
+@dataclass(frozen=True)
+class RecordArgRef:
+    arg: str
+    source_seq: int
+    path: tuple[str | int, ...]
+
+
+@dataclass(frozen=True)
+class RecordCall:
+    turn_id: str
+    capability_id: str
+    capability_type: str
+    fingerprint: str
+    arguments: dict[str, Any]
+    data: dict[str, Any]
+    reason_code: RecordExclusion | None = None
+
+
 @dataclass(frozen=True)
 class RecordEntry:
     """One completed read call of this session (exposed data only)."""
@@ -69,6 +92,9 @@ class RecordEntry:
     capability_fingerprint: str
     arguments: dict[str, Any]
     data: dict[str, Any]
+    arg_refs: tuple[RecordArgRef, ...] = ()
+    redacted_args: tuple[str, ...] = ()
+    reason_code: RecordExclusion | None = None
 
 
 @dataclass(frozen=True)
@@ -155,7 +181,10 @@ class UserSkillSessionStorePort(Protocol):
         capability_fingerprint: str,
         arguments: dict[str, Any],
         data: dict[str, Any],
-    ) -> bool: ...
+        arg_refs: tuple[RecordArgRef, ...] = (),
+        redacted_args: tuple[str, ...] = (),
+        reason_code: RecordExclusion | None = None,
+    ) -> int | None: ...
 
     async def records(self, key: SessionKey) -> tuple[tuple[RecordEntry, ...], int]: ...
 
@@ -181,7 +210,10 @@ class UserSkillSessionStorePort(Protocol):
 
 
 __all__ = (
+    "RecordArgRef",
+    "RecordCall",
     "RecordEntry",
+    "RecordExclusion",
     "SessionKey",
     "TrialSnapshot",
     "UserSkillError",

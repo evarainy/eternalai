@@ -16,12 +16,19 @@ const LazyAccountBindingsPage = lazy(() => import('../features/apps/AccountBindi
 const LazyAppsPage = lazy(() => Promise.all([
   import('../features/apps/AppsPage'),
   import('../features/my-skills/MySkillsSection'),
-]).then(([apps, mySkills]) => ({
+  import('../features/background-jobs/ReportJobCard'),
+]).then(([apps, mySkills, reportJob]) => ({
   default: function AppsWithMySkills() {
     return (
       <apps.default
         actions={<Link className="wb-btn wb-btn-quiet" to="/ai-schedules">AI 定时巡检</Link>}
-        extra={<mySkills.MySkillsSection />}
+        extra={(
+          <mySkills.MySkillsSection
+            renderExportJob={(jobId, onDismiss) => (
+              <reportJob.ReportJobCard key={jobId} jobId={jobId} onDismiss={onDismiss} />
+            )}
+          />
+        )}
       />
     );
   },

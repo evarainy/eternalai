@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import asdict
 from datetime import datetime
 from time import monotonic
 from typing import Any
@@ -18,8 +19,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.chat_sources import has_personal_number
 from app.ports.user_skills import (
+    RecordArgRef,
     RecordEntry,
+    RecordExclusion,
     SessionKey,
     TrialSnapshot,
     UserSkillError,
@@ -30,6 +34,7 @@ from app.ports.user_skills import (
     UserSkillVersion,
     UserSkillVersionPayload,
 )
+from app.user_skills.service import _has_credential
 
 _LOGGER = logging.getLogger("uvicorn.error.user_skills")
 _HEAD_COLUMNS = (
@@ -643,17 +648,24 @@ class PostgreSQLUserSkillSessionStore:
         capability_fingerprint: str,
         arguments: dict[str, Any],
         data: dict[str, Any],
-    ) -> bool:
+        arg_refs: tuple[RecordArgRef, ...] = (),
+        redacted_args: tuple[str, ...] = (),
+        reason_code: RecordExclusion | None = None,
+    ) -> int | None:
         body = json.dumps(
-            {
+            {"capability_id": capability_id, "reason_code": reason_code}
+            if reason_code is not None else {
                 "turn_id": turn_id,
                 "capability_id": capability_id,
                 "capability_fingerprint": capability_fingerprint,
                 "arguments": arguments,
                 "data": data,
+                "arg_refs": [asdict(ref) for ref in arg_refs],
+                "redacted_args": redacted_args,
             },
             ensure_ascii=False,
         )
+        seq = None
         oversized = len(body.encode("utf-8")) > MAX_RECORD_BYTES
         try:
             async with self._sessions() as session, session.begin():
@@ -670,16 +682,16 @@ class PostgreSQLUserSkillSessionStore:
                         _key(key),
                     )
                 else:
-                    await self._insert_record(session, key, body)
+                    seq = await self._insert_record(session, key, body)
                 # Both branches end with the same expired-row cleanup.
                 await self._drop_expired_items(session, key)
                 await _sweep(session)
         except SQLAlchemyError as exc:
             _LOGGER.info("user_skill.session_store op=record error=%s", type(exc).__name__)
             raise UserSkillError(type(exc).__name__) from None
-        return not oversized
+        return seq
 
-    async def _insert_record(self, session: AsyncSession, key: SessionKey, body: str) -> None:
+    async def _insert_record(self, session: AsyncSession, key: SessionKey, body: str) -> int:
         """Allocate the next seq, insert the record and keep only the newest records."""
 
         seq = (
@@ -715,6 +727,7 @@ class PostgreSQLUserSkillSessionStore:
             ),
             {**_key(key), "oldest": seq - MAX_RECORDS},
         )
+        return int(seq)
 
     async def records(self, key: SessionKey) -> tuple[tuple[RecordEntry, ...], int]:
         try:
@@ -741,11 +754,17 @@ class PostgreSQLUserSkillSessionStore:
             entries.append(
                 RecordEntry(
                     int(seq),
-                    body["turn_id"],
+                    body.get("turn_id", ""),
                     body["capability_id"],
-                    body["capability_fingerprint"],
-                    body["arguments"],
-                    body["data"],
+                    body.get("capability_fingerprint", ""),
+                    body.get("arguments", {}),
+                    body.get("data", {}),
+                    tuple(
+                        RecordArgRef(ref["arg"], ref["source_seq"], tuple(ref["path"]))
+                        for ref in body.get("arg_refs", ())
+                    ),
+                    tuple(body.get("redacted_args", ())),
+                    body.get("reason_code"),
                 )
             )
         return tuple(entries), dropped
@@ -762,7 +781,8 @@ class PostgreSQLUserSkillSessionStore:
                                 "AND s.owner_user_id=i.owner_user_id AND "
                                 "s.session_id=i.session_id WHERE i.tenant_id=:tenant AND "
                                 "i.owner_user_id=:owner AND i.session_id=:session AND "
-                                "i.kind='record' AND s.expires_at > now())"
+                                "i.kind='record' AND NOT (i.payload ? 'reason_code') "
+                                "AND s.expires_at > now())"
                             ),
                             _key(key),
                         )
@@ -868,6 +888,9 @@ class PostgreSQLUserSkillSessionStore:
                 ).one_or_none()
                 if row is None:
                     return False
+                payload = _json(row[0])
+                if _has_credential(payload) or has_personal_number(payload):
+                    return False
                 await session.execute(
                     text(
                         "INSERT INTO public.user_skill_session_items (tenant_id, owner_user_id, "
@@ -876,7 +899,7 @@ class PostgreSQLUserSkillSessionStore:
                         "(tenant_id, owner_user_id, session_id, kind, item_id) DO UPDATE SET "
                         "payload = EXCLUDED.payload"
                     ),
-                    {**params, "payload": json.dumps(_json(row[0]), ensure_ascii=False)},
+                    {**params, "payload": json.dumps(payload, ensure_ascii=False)},
                 )
                 await session.execute(
                     text(
@@ -898,8 +921,8 @@ class PostgreSQLUserSkillSessionStore:
 
         Lock order as in ``claim_takeover``: session head, then the flow head
         (``FOR SHARE``); a clock reading after both decides the session is live.
-        A deleted flow or an expired session consumes the slot (None); a storage
-        fault rolls back and keeps it.
+        A restricted payload, deleted flow or expired session consumes the slot
+        (None); a storage fault rolls back and keeps it.
         """
 
         try:
@@ -932,6 +955,8 @@ class PostgreSQLUserSkillSessionStore:
                 if row is None:
                     return None
                 context = dict(_json(row[0]))
+                if _has_credential(context) or has_personal_number(context):
+                    return None
                 flow = (
                     await session.execute(
                         text(

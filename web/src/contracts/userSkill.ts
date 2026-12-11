@@ -56,10 +56,13 @@ export interface UserSkillNeedsInput {
   name: string;
   form: UserSkillForm;
   missing: string[];
+  notice_label?: string;
+  temporary?: boolean;
 }
 export interface UserSkillChoice {
   kind: 'choice';
   options: { skill_id: string; version: number; name: string; purpose: string }[];
+  temporary?: boolean;
 }
 export interface UserSkillTable {
   table_id: string;
@@ -86,6 +89,7 @@ export interface UserSkillResult {
   takeover_allowed?: boolean;
   /** 未通过用户自己设的结果检查（不是系统故障）。 */
   check_failed?: boolean;
+  temporary?: boolean;
   trial_id?: string;
 }
 
@@ -153,6 +157,7 @@ function isResult(value: Record<string, unknown>): boolean {
     && optional(value.input, isRecord) && optional(value.reason_label, isString)
     && optional(value.notice_label, isString) && optional(value.exportable, isBool)
     && optional(value.takeover_allowed, isBool) && optional(value.check_failed, isBool)
+    && optional(value.temporary, isBool)
     && listOf(value.tables, isTable);
 }
 
@@ -165,10 +170,13 @@ export function parseUserSkillPayload(value: unknown): UserSkillPayload | null {
     case 'needs_input':
       return isString(value.skill_id) && isNumber(value.version) && isString(value.name)
         && isForm(value.form) && Array.isArray(value.missing)
+        && optional(value.notice_label, isString)
+        && optional(value.temporary, isBool)
         ? (value as unknown as UserSkillNeedsInput) : null;
     case 'choice':
       return listOf(value.options, (item) => isString(item.skill_id) && isNumber(item.version)
         && isString(item.name) && isString(item.purpose))
+        && optional(value.temporary, isBool)
         ? (value as unknown as UserSkillChoice) : null;
     case 'result':
       return isResult(value) ? (value as unknown as UserSkillResult) : null;

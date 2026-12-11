@@ -1769,6 +1769,10 @@ class WorkerSettings:
     credential_encryption_key: bytes | None = field(default=None, repr=False)
     zhzx_base_url: str = "http://34.74.11.41:40110"
     zhzx_timeout_seconds: float = 15.0
+    source_tenant_id: str = ""
+    menjin: MenjinSettings | None = field(default=None, repr=False)
+    erp: ErpSettings | None = field(default=None, repr=False)
+    tijian: TijianSettings | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, environment: Mapping[str, str] | None = None) -> WorkerSettings:
@@ -1802,6 +1806,10 @@ class WorkerSettings:
                 source, "ZHZX_BASE_URL", default="http://34.74.11.41:40110",
             ),
             zhzx_timeout_seconds=_positive_float(source, "ZHZX_TIMEOUT_SECONDS", 15.0),
+            source_tenant_id=source.get("OA_TENANT_ID", ""),
+            menjin=MenjinSettings.from_env(source),
+            erp=ErpSettings.from_env(source),
+            tijian=TijianSettings.from_env(source),
         )
 
 
@@ -1843,6 +1851,31 @@ WORKER_ENVIRONMENT_KEYS: tuple[str, ...] = (
     "OA_CREDENTIAL_TTL_S",
     "ZHZX_BASE_URL",
     "ZHZX_TIMEOUT_SECONDS",
+    "menjin_service_ip",
+    "MENJIN_SERVICE_IP",
+    "menjin_service_user",
+    "MENJIN_SERVICE_USER",
+    "menjin_service_psd",
+    "MENJIN_SERVICE_PSD",
+    "MENJIN_SERVICE_PSD_MD5",
+    "MENJIN_TLS_CERT_SHA256",
+    "MENJIN_TLS_CA_FILE",
+    "MENJIN_TIMEOUT_S",
+    "erp_user",
+    "ERP_USER",
+    "erp_psw",
+    "ERP_PSW",
+    "erp_host",
+    "ERP_DB_HOST",
+    "ERP_DB_PORT",
+    "ERP_DB_NAME",
+    "ERP_IMAGE_BASE_URL",
+    "ERP_TIMEOUT_S",
+    "tijian_AiToken",
+    "TIJIAN_AI_TOKEN",
+    "tijian_base_url",
+    "TIJIAN_BASE_URL",
+    "TIJIAN_TIMEOUT_S",
     # Sheet fill document sources: the fixed document and its Q&A model, nothing else.
     "FIXED_DOCUMENT_PATH",
     "FIXED_DOCUMENT_MAX_BYTES",

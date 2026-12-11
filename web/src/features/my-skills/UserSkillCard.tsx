@@ -94,6 +94,33 @@ export function FormFields({ form, values, onChange }: {
             <InputNumber value={typeof value === 'number' ? value : null}
               onChange={(next) => onChange(name, next ?? undefined)} />
           );
+        } else if (schema.type === 'array') {
+          const minItems = typeof schema.minItems === 'number' ? schema.minItems : undefined;
+          const maxItems = typeof schema.maxItems === 'number' ? schema.maxItems : undefined;
+          const limitHint = minItems !== undefined && minItems > 1 && maxItems !== undefined
+            ? `，需填 ${minItems} 至 ${maxItems} 项`
+            : maxItems !== undefined
+              ? `，最多 ${maxItems} 项`
+              : minItems !== undefined && minItems >= 1
+                ? `，至少 ${minItems} 项`
+                : '';
+          const arrayValue = Array.isArray(value)
+            ? value.filter((item): item is string => typeof item === 'string')
+            : [];
+          field = (
+            <Select<string[]>
+              mode="tags"
+              style={{ width: '100%' }}
+              value={arrayValue}
+              placeholder={`输入后回车，可填多个${limitHint}`}
+              notFoundContent={null}
+              tokenSeparators={[',', '，', '\n', ' ']}
+              onChange={(next) => {
+                const cleaned = next.map((item) => item.trim()).filter((item) => item.length > 0);
+                onChange(name, Array.from(new Set(cleaned)));
+              }}
+            />
+          );
         } else {
           field = (
             <Input value={typeof value === 'string' ? value : ''}
@@ -203,7 +230,11 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
           </Button>
         ) : null}
         {result.skill_id !== null && !result.exportable && result.status !== 'failed' ? (
-          <Text type="secondary">这个功能暂不支持导出 Excel。</Text>
+          <Text type="secondary">
+            {result.temporary === true
+              ? '含临时敏感明细，暂不支持导出 Excel。'
+              : '这个功能暂不支持导出 Excel。'}
+          </Text>
         ) : null}
         {onAsk && result.takeover_allowed ? (
           <Button onClick={() => void takeover()} disabled={sessionId === null}>让 AI 接手</Button>
@@ -225,15 +256,23 @@ function NeedsInputView({ payload, sessionId, onResult }: {
   const run = async () => {
     if (sessionId === null) return;
     setBusy(true);
+    setNotice('');
     try {
       const response = await runSkill(sessionId, payload.skill_id, payload.version, values);
-      onResult(response.user_skill);
+      const next = response.user_skill;
+      if (next.kind === 'needs_input' && !next.notice_label) {
+        setNotice('请先填写完整必填项后再查询。');
+        onResult({ ...next, notice_label: '请先填写完整必填项后再查询。' });
+      } else {
+        onResult(next);
+      }
     } catch (error) {
       setNotice(errorText(error));
     } finally {
       setBusy(false);
     }
   };
+  const alertText = notice || payload.notice_label;
   return (
     <Card aria-label="补充查询内容" size="small">
       <Title level={5} style={{ marginTop: 0 }}>「{payload.name}」需要填写</Title>
@@ -241,7 +280,7 @@ function NeedsInputView({ payload, sessionId, onResult }: {
         onChange={(name, value) => setValues((old) => ({ ...old, [name]: value }))} />
       <Button type="primary" style={{ marginTop: 8 }} loading={busy}
         disabled={sessionId === null} onClick={() => void run()}>开始查询</Button>
-      {notice ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={notice} /> : null}
+      {alertText ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={alertText} /> : null}
     </Card>
   );
 }

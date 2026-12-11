@@ -8,6 +8,7 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from app.chat_sources import has_personal_number
 from app.ports.ai_schedules import (
     AIScheduleError,
     AIScheduleOptionsResponse,
@@ -54,10 +55,13 @@ class AIScheduleService:
     ) -> AIScheduleView:
         if schedule_id is not None:
             await self._store.require_schedule(principal, schedule_id)
-        if any(_contains_credential(value, self._credential_marker) for value in (
-            request.name, request.target_config, request.im_recipient_ai_user_id,
-        )):
-            raise AIScheduleError("ai_schedule_request_invalid", 422, "巡检规则不能包含凭据信息。")
+        if any(
+            _contains_credential(value, self._credential_marker) or has_personal_number(value)
+            for value in (request.name, request.target_config, request.im_recipient_ai_user_id)
+        ):
+            raise AIScheduleError(
+                "ai_schedule_request_invalid", 422, "巡检规则不能包含凭据、手机号或身份证号。",
+            )
         if request.target_type == "user_skill":
             target = UserSkillTarget.model_validate(request.target_config)
             refusal = (
@@ -69,7 +73,7 @@ class AIScheduleService:
             if refusal == "user_skill_input_invalid":
                 raise AIScheduleError(refusal, 422, "请按当前功能参数要求重新填写后再保存。")
             if refusal is not None:
-                raise AIScheduleError(refusal, 409, "请选择本人当前可用的 OA 只读功能。")
+                raise AIScheduleError(refusal, 409, "请选择本人当前可用的只读功能。")
         return await self._store.write(principal, request, schedule_id)
 
     async def list_schedules(self, principal: Principal) -> list[AIScheduleView]:

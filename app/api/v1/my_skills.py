@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any, Literal, NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -18,7 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from app.api.v1.csrf import PrincipalDependency
 from app.api.v1.runtime import _bind_session
-from app.ports.auth import Principal
+from app.chat_sources import ChatReadRequest, chat_read_request
+from app.ports.auth import Principal, SessionRevocationStorePort, authenticated_session
 from app.ports.user_skills import UserSkillError, UserSkillOwner
 from app.user_skills.runner import RunContext
 from app.user_skills.service import UserSkillFailure, UserSkillService
@@ -158,6 +160,7 @@ def make_router(
     require_principal: PrincipalDependency,
     *,
     session_binder: Callable[[Principal, str], str] | None = None,
+    session_revocations: SessionRevocationStorePort | None = None,
 ) -> APIRouter:
     router = APIRouter()
     errors: dict[int | str, dict[str, Any]] = {
@@ -179,6 +182,29 @@ def make_router(
         )
         return (principal.org_ctx.tenant_id, principal.ai_user_id, bound)
 
+    @asynccontextmanager
+    async def read_request(principal: Principal, session_id: str) -> AsyncIterator[None]:
+        if session_revocations is None:
+            yield
+            return
+        login = authenticated_session.get()
+        if login is None or login.principal != principal:
+            raise HTTPException(401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE)
+        scope = ChatReadRequest(login, session_id, session_revocations)
+        token = chat_read_request.set(scope)
+        try:
+            if not await scope.active():
+                raise HTTPException(401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE)
+            try:
+                yield
+            finally:
+                if not await scope.active():
+                    raise HTTPException(
+                        401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE,
+                    ) from None
+        finally:
+            chat_read_request.reset(token)
+
     async def guarded(call: Any) -> Any:
         try:
             return await call
@@ -197,11 +223,12 @@ def make_router(
     ) -> TrialResponse:
         key = bind(principal, body.session_id)
         raw = body.model_dump(mode="json", exclude={"session_id"})
-        outcome = await guarded(
-            configured().trial(
-                key, _owner(principal), _context(principal, key[2], "trial"), proposal_id, raw
+        async with read_request(principal, key[2]):
+            outcome = await guarded(
+                configured().trial(
+                    key, _owner(principal), _context(principal, key[2], "trial"), proposal_id, raw
+                )
             )
-        )
         response.headers.update(_NO_STORE)
         return TrialResponse(**outcome)
 
@@ -274,12 +301,13 @@ def make_router(
         principal: Principal = Depends(require_principal),
     ) -> TrialResponse:
         key = bind(principal, body.session_id)
-        outcome = await guarded(
-            configured().regenerate(
-                key, _owner(principal), _context(principal, key[2], "trial"), skill_id,
-                body.expected_current_version, body.input,
+        async with read_request(principal, key[2]):
+            outcome = await guarded(
+                configured().regenerate(
+                    key, _owner(principal), _context(principal, key[2], "trial"), skill_id,
+                    body.expected_current_version, body.input,
+                )
             )
-        )
         response.headers.update(_NO_STORE)
         return TrialResponse(**outcome)
 
@@ -291,16 +319,17 @@ def make_router(
         principal: Principal = Depends(require_principal),
     ) -> RunResponse:
         key = bind(principal, body.session_id)
-        payload, _failed, _code = await guarded(
-            configured().run_saved(
-                key,
-                _owner(principal),
-                _context(principal, key[2], "run"),
-                skill_id,
-                body.version,
-                body.input,
+        async with read_request(principal, key[2]):
+            payload, _failed, _code = await guarded(
+                configured().run_saved(
+                    key,
+                    _owner(principal),
+                    _context(principal, key[2], "run"),
+                    skill_id,
+                    body.version,
+                    body.input,
+                )
             )
-        )
         response.headers.update(_NO_STORE)
         return RunResponse(user_skill=payload)
 

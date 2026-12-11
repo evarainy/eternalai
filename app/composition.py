@@ -42,7 +42,7 @@ from app.background_jobs import (
     build_oa_session_probe,
     oa_pending_report_kind,
 )
-from app.chat_sources import SourceCoverage, SourceReadView
+from app.chat_sources import SourceCoverage, SourceReadView, worker_exportable_local_capabilities
 from app.config import (
     MCP_TLS_CA_OAUTH_ENDPOINTS,
     ProductionSettings,
@@ -355,6 +355,8 @@ def build_user_skill_service(
     engine: WorkflowEngine,
     projector: AgentOrchestrationAdapter,
     evaluator: TerminalEvaluator,
+    exportable_local_capabilities: frozenset[str],
+    oa_export_enabled: bool,
 ) -> UserSkillService | None:
     """Personal saved flows; one instance shared by chat and the HTTP API."""
 
@@ -385,6 +387,8 @@ def build_user_skill_service(
         ),
         registry=capability_registry,
         read_workflow_leaves=read_leaves,
+        exportable_local_capabilities=exportable_local_capabilities,
+        oa_export_enabled=oa_export_enabled,
     )
 
 
@@ -1360,8 +1364,33 @@ def build_production_components(
         )
         if file_artifacts is not None else None
     )
+    desk_menjin = (
+        DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
+    )
+    desk_erp: DeskErpReaderPort | None = (
+        DeskErpReader(settings=settings.erp) if settings.erp is not None else None
+    )
+    desk_zhzx = DeskZhzxReader(
+        base_url=settings.zhzx_base_url, timeout_seconds=settings.zhzx_timeout_seconds,
+        binding_store=credential_store, password_reader=credential_store,
+    )
+    desk_tijian = (
+        DeskTijianReader(settings=settings.tijian) if settings.tijian is not None else None
+    )
+    desk_memo_store = PostgreSQLDeskMemoStore(session_factory)
+    exportable_local = worker_exportable_local_capabilities({
+        source for source, reader in {
+            "zhzx": desk_zhzx, "menjin": desk_menjin, "erp": desk_erp, "tijian": desk_tijian,
+            "desk": desk_memo_store,
+        }.items() if reader is not None
+    })
+    oa_export_enabled = settings.oa_read_adapter_mode != "mock"
     user_skills: UserSkillService | None = None
     if settings.runtime_engine == "agentscope":
+        logging.getLogger(__name__).info(
+            "user_skill.sources entry=web exportable_local_count=%d oa_export_enabled=%s",
+            len(exportable_local), oa_export_enabled,
+        )
         user_skills = build_user_skill_service(
             session_factory=session_factory,
             capability_registry=capability_registry,
@@ -1381,6 +1410,8 @@ def build_production_components(
                 confirmation_barrier=True,
             ),
             evaluator=terminal_evaluator,
+            exportable_local_capabilities=exportable_local,
+            oa_export_enabled=oa_export_enabled,
         )
     job_kinds = {
         **build_job_kinds(settings.background_self_check_max_hold_seconds),
@@ -1595,19 +1626,6 @@ def build_production_components(
         )
         desk_zhyw = DeskZhywReader(entry=zhyw_entry, timeout_seconds=settings.oa_timeout_seconds)
 
-    desk_menjin = (
-        DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
-    )
-    desk_erp: DeskErpReaderPort | None = (
-        DeskErpReader(settings=settings.erp) if settings.erp is not None else None
-    )
-    desk_zhzx = DeskZhzxReader(
-        base_url=settings.zhzx_base_url, timeout_seconds=settings.zhzx_timeout_seconds,
-        binding_store=credential_store, password_reader=credential_store,
-    )
-    desk_tijian = (
-        DeskTijianReader(settings=settings.tijian) if settings.tijian is not None else None
-    )
     chat_redis = (
         make_entry_redis(settings.redis_url) if settings.runtime_engine == "agentscope" else None
     )
@@ -1747,7 +1765,6 @@ def build_production_components(
         u8_session_lifecycle=u8_session_store,
         zhzx_session=desk_zhzx,
     )
-    desk_memo_store = PostgreSQLDeskMemoStore(session_factory)
 
     async def read_applications(principal: Principal) -> SourceReadView:
         oa, u8, zhyw = await asyncio.gather(

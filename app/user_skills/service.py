@@ -11,11 +11,13 @@ import json
 import logging
 import unicodedata
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from dataclasses import replace
+from typing import AbstractSet, Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
+from app.chat_sources import LOCAL_READS, chat_read_request, has_personal_number, source_retention
 from app.infra.sdui.credential_markers import has_credential_marker
 from app.knowledge.capability_selection import (
     ToolDefinitionRejected,
@@ -32,6 +34,9 @@ from app.ports.capability_registry import (
     CapabilitySpec,
 )
 from app.ports.user_skills import (
+    RecordCall,
+    RecordEntry,
+    RecordExclusion,
     SessionKey,
     TrialSnapshot,
     UserSkillError,
@@ -55,8 +60,13 @@ from app.user_skills.proposal import (
     TrialChoices,
     build_proposal,
     compile_trial,
+    infer_argument_refs,
+    private_strings,
     rebase_definition,
+    redact_record_arguments,
+    strip_private_sample,
     summarize,
+    temporary_argument_redactions,
 )
 from app.user_skills.rendering import MAX_DISPLAY_ROWS
 from app.user_skills.runner import (
@@ -71,6 +81,13 @@ from app.workflow.definition_run import DefinitionReferenceError, resolve_ref
 from app.workflow.models import DefinitionRunResult
 
 _LOGGER = logging.getLogger("uvicorn.error.user_skills")
+_RECORD_EXCLUSION_LABELS: dict[RecordExclusion, str] = {
+    "cursor_paging": "续页查询",
+    "not_query": "非只读查询",
+    "query_failed": "未完成的查询",
+    "credential_marker": "包含凭据的查询",
+    "im_source": "即时通讯来源查询",
+}
 MAX_CHOICE_OPTIONS = 5
 TAKEOVER_ERRORS = frozenset(
     {
@@ -161,8 +178,12 @@ class UserSkillService:
         runner: UserSkillRunner,
         registry: CapabilityRegistryPort,
         read_workflow_leaves: Mapping[str, Sequence[tuple[str, str, Mapping[str, Any]]]],
+        exportable_local_capabilities: AbstractSet[str] = frozenset(),
+        oa_export_enabled: bool = True,
     ) -> None:
         self._read_workflow_leaves = dict(read_workflow_leaves)
+        self._exportable_local_capabilities = frozenset(exportable_local_capabilities)
+        self._oa_export_enabled = oa_export_enabled
         self._store = store
         self.sessions = sessions
         self._runner = runner
@@ -204,9 +225,29 @@ class UserSkillService:
     async def _exportable(self, definition: UserSkillDefinition) -> bool:
         for step in definition.steps:
             spec = await self._registry.get(step.capability_id)
-            if spec is None or spec.target_system != "oa":
+            if (
+                spec is None or spec.status != "active" or spec.type != "query"
+                or source_retention(spec.capability_id) != "normal"
+                or not (
+                    spec.capability_id in self._exportable_local_capabilities
+                    or self._oa_export_enabled and is_oa_export_query(spec)
+                )
+            ):
                 return False
         return True
+
+    async def requires_oa_binding(
+        self, owner: UserSkillOwner, skill_id: str, version: int,
+    ) -> bool:
+        current = await self.current(owner, skill_id)
+        if current is None or current.state != "usable" or current.current_version != version:
+            raise UserSkillFailure("conflict", 409, "功能状态已变化，请重新选择")
+        definition = UserSkillDefinition.model_validate(current.payload.definition)
+        for step in definition.steps:
+            spec = await self._registry.get(step.capability_id)
+            if spec is not None and is_oa_export_query(spec):
+                return True
+        return False
 
     async def set_enabled(
         self,
@@ -263,51 +304,97 @@ class UserSkillService:
         _LOGGER.info("user_skill.deleted skill=%s", canonical)
 
     # ------------------------------------------------------------ record
-    async def record_call(
-        self,
-        key: SessionKey,
-        *,
-        turn_id: str,
-        capability_id: str,
-        capability_type: str,
-        fingerprint: str,
-        arguments: Mapping[str, Any],
-        data: Mapping[str, Any],
-    ) -> None:
-        """Record one completed read call (exposed data only) for a later save.
+    async def record_calls(self, key: SessionKey, calls: Sequence[RecordCall]) -> None:
+        """Compare results from one turn in memory before persisting any samples."""
+        records: list[RecordEntry] = []
+        for call in calls:
+            records.extend(await self._record_entries(call, len(records) + 1))
 
-        A code-owned read workflow is recorded as its query leaves; any other
-        workflow, action or mock call is not recordable.
-        """
-
-        if _has_credential(arguments):
-            _LOGGER.info("user_skill.record skipped=credential_marker")
-            return
-        if capability_type == "query":
-            await self.sessions.record(
-                key, turn_id=turn_id, capability_id=capability_id,
-                capability_fingerprint=fingerprint, arguments=dict(arguments), data=dict(data),
-            )
-            return
-        leaves = self._read_workflow_leaves.get(capability_id)
-        if capability_type != "workflow" or leaves is None:
-            return
-        for step_id, leaf_id, static_arguments in leaves:
-            part = data.get(step_id)
-            spec = await self._registry.get(leaf_id)
-            if not isinstance(part, Mapping) or spec is None or spec.type != "query":
+        earlier: list[RecordEntry] = []
+        scrubbed: list[RecordEntry] = []
+        request = chat_read_request.get()
+        private_values = request.ephemeral_sensitive_values if request is not None else set()
+        private_number = has_personal_number(tuple(private_values))
+        for record in records:
+            if record.reason_code is not None:
+                scrubbed.append(record)
                 continue
-            await self.sessions.record(
-                key, turn_id=turn_id, capability_id=leaf_id,
-                capability_fingerprint=capability_fingerprint(spec),
-                arguments=dict(static_arguments), data=dict(part),
+            temporary = source_retention(record.capability_id) == "temporary"
+            refs = infer_argument_refs(record, earlier)
+            redacted = temporary_argument_redactions(record.arguments, refs) if temporary else set()
+            for name, value in record.arguments.items():
+                personal = has_personal_number(value)
+                private_number |= personal
+                if personal:
+                    redacted.add(name)
+                if name in redacted and temporary:
+                    private_values.update(private_strings(value))
+            scrubbed.append(replace(
+                record, arg_refs=refs, redacted_args=tuple(sorted(redacted)),
+                data={} if temporary else record.data,
+            ))
+            if not temporary:
+                earlier.append(record)
+
+        # Translate in-memory sequence numbers to the rows allocated by PostgreSQL.
+        # A dropped source leaves the dependent argument available as a form field.
+        private_text = {norm(value) for value in private_values}
+        seqs: dict[int, int] = {}
+        for record in scrubbed:
+            arguments, redacted_args = redact_record_arguments(
+                record, private_text, private_number,
             )
+            data = strip_private_sample(record.data, private_text, private_number)
+            seq = await self.sessions.record(
+                key, turn_id=record.turn_id, capability_id=record.capability_id,
+                capability_fingerprint=record.capability_fingerprint,
+                arguments=arguments, data=data,
+                arg_refs=tuple(
+                    replace(ref, source_seq=seqs[ref.source_seq])
+                    for ref in record.arg_refs if ref.source_seq in seqs
+                ),
+                redacted_args=redacted_args, reason_code=record.reason_code,
+            )
+            if seq is not None:
+                seqs[record.seq] = seq
+        if records:
+            _LOGGER.info(
+                "user_skill.record total=%d stored=%d excluded=%d",
+                len(records), len(seqs), sum(r.reason_code is not None for r in records),
+            )
+
+    async def _record_entries(self, call: RecordCall, seq: int) -> Sequence[RecordEntry]:
+        reason = call.reason_code
+        if reason is None and _has_credential(call.arguments):
+            reason = "credential_marker"
+        if reason is None and call.capability_type == "query":
+            return [RecordEntry(
+                seq, call.turn_id, call.capability_id, call.fingerprint, call.arguments, call.data,
+            )]
+        leaves = self._read_workflow_leaves.get(call.capability_id)
+        if reason is not None or call.capability_type != "workflow" or leaves is None:
+            return [RecordEntry(
+                seq, call.turn_id, call.capability_id, "", {}, {},
+                reason_code=reason or "not_query",
+            )]
+
+        records: list[RecordEntry] = []
+        for step_id, leaf_id, static_arguments in leaves:
+            part = call.data.get(step_id)
+            spec = await self._registry.get(leaf_id)
+            if isinstance(part, Mapping) and spec is not None and spec.type == "query":
+                records.append(RecordEntry(
+                    seq + len(records), call.turn_id, leaf_id, capability_fingerprint(spec),
+                    dict(static_arguments), dict(part),
+                ))
+        return records
 
     async def has_records(self, key: SessionKey) -> bool:
         return await self.sessions.has_records(key)
 
     async def summary(self, key: SessionKey, user_texts: Sequence[str]) -> dict[str, Any]:
-        records, _ = await self.sessions.records(key)
+        entries, _ = await self.sessions.records(key)
+        records = tuple(record for record in entries if record.reason_code is None)
         specs = await self._specs({record.capability_id for record in records})
         return summarize(records, specs, user_texts)
 
@@ -321,16 +408,33 @@ class UserSkillService:
 
     # ---------------------------------------------------------- proposal
     async def propose(
-        self, key: SessionKey, owner: UserSkillOwner, raw: Mapping[str, Any]
+        self, key: SessionKey, owner: UserSkillOwner, raw: Mapping[str, Any], *, message: str = "",
     ) -> dict[str, Any]:
-        records, dropped = await self.sessions.records(key)
-        if not records:
-            raise ProposalRejected(
-                "no_record", "这次会话还没有可以保存的查询，请先完成一次查询"
-            )
-        specs = await self._specs({record.capability_id for record in records})
+        entries, dropped = await self.sessions.records(key)
+        specs = await self._specs({
+            record.capability_id for record in entries if record.reason_code is None
+        })
         fingerprints = {cid: capability_fingerprint(spec) for cid, spec in specs.items()}
-        view, internal = build_proposal(records, raw, specs, fingerprints)
+        request = chat_read_request.get()
+        view, internal = build_proposal(
+            entries, raw, specs, fingerprints,
+            message=(request.original_message or message) if request is not None else message,
+            private_values=request.ephemeral_sensitive_values if request is not None else (),
+        )
+        exclusions = {
+            (entry.capability_id, entry.reason_code)
+            for entry in entries if entry.reason_code is not None
+        }
+        if exclusions:
+            names = await self._specs({capability_id for capability_id, _ in exclusions})
+            view["rejections"].extend(
+                {
+                    "code": reason,
+                    "label": f"未录入「{names[cid].name if cid in names else cid}」"
+                             f"（{_RECORD_EXCLUSION_LABELS[reason]}）",
+                }
+                for cid, reason in sorted(exclusions)
+            )
         heads = await self._store.list_for_owner(owner)
         view["update_targets"] = [
             {"skill_id": head.skill_id, "name": head.display_name,
@@ -344,7 +448,8 @@ class UserSkillService:
         await self.sessions.put_proposal(key, view["proposal_id"], internal)
         _LOGGER.info(
             "user_skill.proposal records=%d steps=%d bindings=%d tables=%d checks=%d",
-            len(records), len(view["steps"]), len(view["bindings"]),
+            sum(record.reason_code is None for record in entries),
+            len(view["steps"]), len(view["bindings"]),
             len(view["column_options"]), len(view["check_offers"]),
         )
         return view
@@ -521,10 +626,24 @@ class UserSkillService:
             raise UserSkillFailure("renamed", 409, "功能名称已变化，请重新选择后再发送")
         definition = UserSkillDefinition.model_validate(current.payload.definition)
         clean = {name: value for name, value in inputs.items() if value not in (None, "")}
+        request = chat_read_request.get()
+        temporary = (
+            (request is not None and request.temporary)
+            or has_personal_number(clean)
+            or any(source_retention(step.capability_id) == "temporary" for step in definition.steps)
+        )
+        if temporary and request is not None:
+            request.temporary = True
         try:
             check_inputs(definition, clean)
         except InputInvalid as invalid:
-            return needs_input(current, definition, clean, invalid.missing), False, None
+            form = needs_input(
+                current, definition, clean, (*invalid.missing, *invalid.invalid),
+                notice_label=invalid.notice_label,
+            )
+            if temporary:
+                form["temporary"] = True
+            return form, False, None
         target = RunTarget(
             workflow_id=workflow_id(current.skill_id), version_label=str(version),
             name=current.display_name, purpose=current.payload.purpose,
@@ -538,15 +657,23 @@ class UserSkillService:
             )
             _LOGGER.info("user_skill.paused skill=%s reason=%s", current.skill_id, outcome.pause)
         result = dict(outcome.result)
-        result["exportable"] = await self._exportable(definition)
-        # Inputs that look like credentials are never kept for a takeover.
-        takeover = _takeover_allowed(outcome) and not _has_credential(clean)
+        result["exportable"] = not temporary and await self._exportable(definition)
+        if temporary:
+            result["temporary"] = True
+            result.pop("input", None)
+        if ctx.entry == "worker" and outcome.failed_capability_id is not None:
+            result["failed_capability_id"] = outcome.failed_capability_id
+            result["failed_target_system"] = outcome.failed_target_system
+        may_keep = not temporary and not _has_credential(clean)
+        takeover = may_keep and _takeover_allowed(outcome)
+        if ctx.entry != "worker" and may_keep:
+            snapshot = _run_snapshot(current, definition, clean, outcome, takeover)
+            if _has_credential(snapshot) or has_personal_number(snapshot):
+                takeover = False
+            else:
+                _bound_run_snapshot(snapshot)
+                await self.sessions.put_run(key, outcome.run_id, snapshot)
         result["takeover_allowed"] = takeover
-        if ctx.entry != "worker" and not _has_credential(clean):
-            # An export has no chat to hand a failure over to.
-            await self.sessions.put_run(key, outcome.run_id, _run_snapshot(
-                current, definition, clean, outcome, takeover
-            ))
         return result, outcome.status == "failed", outcome.error_code
 
     async def export_refusal(
@@ -606,6 +733,12 @@ _SAVE_FAILURES: dict[str, tuple[str, int, str]] = {
 }
 
 
+def is_oa_export_query(spec: CapabilitySpec) -> bool:
+    return spec.capability_id in {"oa.list_pending_workflows", "oa.list_system_messages"} or (
+        spec.target_system == "oa" and spec.capability_id not in LOCAL_READS
+    )
+
+
 def _has_credential(value: Any) -> bool:
     if isinstance(value, str):
         return has_credential_marker(value)
@@ -638,8 +771,10 @@ def needs_input(
     definition: UserSkillDefinition,
     prefill: Mapping[str, Any],
     missing: Sequence[str],
+    *,
+    notice_label: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "kind": "needs_input",
         "skill_id": current.skill_id,
         "version": current.current_version,
@@ -648,6 +783,9 @@ def needs_input(
         "missing": list(missing) or [param.name for param in definition.params
                                      if param.required and param.name not in prefill],
     }
+    if notice_label is not None:
+        payload["notice_label"] = notice_label
+    return payload
 
 
 def _target(raw: Any) -> dict[str, Any] | None:
@@ -736,6 +874,14 @@ def _bounded(value: Any) -> Any:
     return value if len(text) <= _SNAPSHOT_TEXT else text[:_SNAPSHOT_TEXT] + "…"
 
 
+def _bound_run_snapshot(snapshot: dict[str, Any]) -> None:
+    for step in snapshot["failed_steps"]:
+        if "failed_item_arguments" in step:
+            step["failed_item_arguments"] = step["failed_item_arguments"][:_SNAPSHOT_ITEMS]
+        for call in step.get("failed_item_arguments", [step]):
+            call["arguments"] = {name: _bounded(value) for name, value in call["arguments"].items()}
+
+
 def _run_snapshot(
     current: UserSkillVersion,
     definition: UserSkillDefinition,
@@ -767,7 +913,7 @@ def _run_snapshot(
             values: dict[str, Any] = dict(step.static_arguments)
             for name, ref in getattr(step, "arguments", {}).items():
                 try:
-                    values[name] = _bounded(resolve_ref(ref, inputs, projected, item))
+                    values[name] = resolve_ref(ref, inputs, projected, item)
                 except DefinitionReferenceError:
                     values[name] = None
             return values
@@ -794,7 +940,7 @@ def _run_snapshot(
                 entry["failed_item_arguments"] = [
                     {"error_code": item.error_code,
                      "arguments": arguments(step_id, listed[item.index])}
-                    for item in failed_items[:_SNAPSHOT_ITEMS]
+                    for item in failed_items
                     if isinstance(listed, list) and item.index < len(listed)
                 ]
             failed_steps.append(entry)

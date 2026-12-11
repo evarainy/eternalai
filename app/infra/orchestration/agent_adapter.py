@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 from pydantic import ValidationError
 
+from app.chat_sources import LOCAL_READ_OUTPUT_SCHEMAS, SourceReadView, effective_output_schema
 from app.contracts.sdui.models import ConfirmCardPayload
 from app.evaluator.overview import required_postcondition_rule
 from app.infra.adapters.business_mcp.fixed_query_contracts import record_fixed_query_failure
@@ -114,8 +115,16 @@ class AgentOrchestrationAdapter:
         """
 
         self._assert_approved_capability(capability)
-        projection = ProjectionContractSnapshot.from_capability(capability)
-        data = self._project_completed_data(capability.capability_id, execution, projection)
+        if capability.capability_id in LOCAL_READ_OUTPUT_SCHEMAS:
+            view = SourceReadView.model_validate(execution.data)
+            data = project_response_data(
+                view.model_dump(mode="json"), effective_output_schema(capability),
+            )
+            if data is None or "data" not in data:
+                raise ApprovedResponseProjectionError("unsupported_value")
+        else:
+            projection = ProjectionContractSnapshot.from_capability(capability)
+            data = self._project_completed_data(capability.capability_id, execution, projection)
         sanitized = sanitize_response_data(data or {})
         if not isinstance(sanitized, dict):
             raise ApprovedResponseProjectionError("unsupported_value")

@@ -35,6 +35,12 @@ function userSkillExportFailureText(code: string | null): string {
       return '没有找到这个功能。';
     case 'user_skill_run_failed':
       return '导出时重新查询没有成功，请稍后再试。';
+    case 'zhzx_credential_invalid':
+      return '指挥中心凭据已失效，请重新绑定后再试。';
+    case 'credential_invalid':
+      return '业务系统凭据已失效，请重新绑定后再试。';
+    case 'needs_binding_scope':
+      return '请核对本次查询范围、条件或业务绑定范围后再试。';
     default:
       return reportFailureText(code);
   }

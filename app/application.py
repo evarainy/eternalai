@@ -401,6 +401,7 @@ def create_app(
             chat_progress=chat_progress,
             chat_continuations=chat_continuations,
             desk_memos=desk_memos,
+            user_skills=user_skills,
         ),
         prefix="/api/v1/runtime",
     )
@@ -464,7 +465,10 @@ def create_app(
         prefix="/api/v1/preferences",
     )
     application.include_router(
-        make_my_skills_router(user_skills, csrf_protected_principal, session_binder=session_binder),
+        make_my_skills_router(
+            user_skills, csrf_protected_principal, session_binder=session_binder,
+            session_revocations=session_revocations,
+        ),
         prefix="/api/v1/my-skills",
     )
     application.include_router(

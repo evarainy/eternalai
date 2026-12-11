@@ -12,7 +12,12 @@ from uuid import UUID
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 
-from app.chat_sources import LOCAL_READS, chat_read_request
+from app.chat_sources import (
+    LOCAL_READS,
+    WORKER_EXPORTABLE_LOCAL_CAPABILITIES,
+    chat_read_request,
+    worker_read_request,
+)
 from app.mcp.connections import McpExecutionContextFactory
 from app.mcp.diagnostics import record_mcp_event
 from app.mcp.models import McpFailure, ServiceConfig
@@ -170,6 +175,7 @@ class CapabilityGateway:
         mcp_profiles: Mapping[str, ServiceConfig] | None = None,
         mcp_scope_allowed: Callable[[str, str, str, str, str], bool] | None = None,
         oa_read_preparation: Callable[[str, str], Awaitable[bool]] | None = None,
+        allow_worker_local_reads: bool = False,
     ) -> None:
         if not tenant_id.strip():
             raise ValueError("source_profile_configuration_invalid")
@@ -178,6 +184,7 @@ class CapabilityGateway:
         self._mcp_profiles = dict(mcp_profiles or {})
         self._mcp_scope_allowed = mcp_scope_allowed
         self._oa_read_preparation = oa_read_preparation
+        self._allow_worker_local_reads = allow_worker_local_reads
         self._adapter = adapter
         self._adapters = adapters
         self._capability_registry = capability_registry
@@ -211,8 +218,10 @@ class CapabilityGateway:
             or self._policy_guard is None
             or self._trace_port is None
             or self._human_gate_port is None
-            or adapters is None
-            or adapters.get("oa") is None
+            or not (
+                (adapters is not None and adapters.get("oa") is not None)
+                or (self._allow_worker_local_reads and self._local_reads is not None)
+            )
         ):
             raise RuntimeError(
                 "Production CapabilityGateway wiring is incomplete"
@@ -249,6 +258,7 @@ class CapabilityGateway:
         local_read = LOCAL_READS.get(capability_id)
         local_adapter = self._local_reads if local_read is not None else None
         request = chat_read_request.get()
+        worker_scope = None
         if local_read is not None:
             if (
                 local_adapter is None
@@ -264,19 +274,29 @@ class CapabilityGateway:
                 return ExecutionResult(
                     status="failed", error_code="capability_candidate_stale", trace_id=trace_id,
                 )
-            if (
-                request is None
-                or request_context.channel != "web"
-                or request.session_id != session_id
-                or request.login.principal.ai_user_id != ai_user_id
-                or request.login.principal.org_ctx.tenant_id != request_context.tenant_id
-                or not await request.active()
-            ):
-                if request is not None:
+            if request is not None:
+                if (
+                    request_context.channel != "web"
+                    or request.session_id != session_id
+                    or request.login.principal.ai_user_id != ai_user_id
+                    or request.login.principal.org_ctx.tenant_id != request_context.tenant_id
+                ):
                     request.invalidated = True
-                return ExecutionResult(
-                    status="denied", error_code="policy_denied", trace_id=trace_id
-                )
+                    return ExecutionResult(
+                        status="denied", error_code="policy_denied", trace_id=trace_id
+                    )
+            else:
+                worker_scope = worker_read_request.get() if self._allow_worker_local_reads else None
+                if (
+                    worker_scope is None or local_read.retention != "normal"
+                    or capability_id not in WORKER_EXPORTABLE_LOCAL_CAPABILITIES
+                    or worker_scope.session_id != session_id
+                    or worker_scope.principal.ai_user_id != ai_user_id
+                    or worker_scope.principal.org_ctx.tenant_id != request_context.tenant_id
+                ):
+                    return ExecutionResult(
+                        status="denied", error_code="policy_denied", trace_id=trace_id
+                    )
         browser_invocation: BrowserGatewayInvocation | None = None
         browser_adapter: AdapterPort | None = None
         if (
@@ -554,23 +574,29 @@ class CapabilityGateway:
                 and identity_result_matches_request
                 and capability_id in {"oa.list_pending_workflows", "oa.list_system_messages"}
                 and self._oa_read_preparation is not None
-                and await self._oa_read_preparation(request_context.tenant_id, ai_user_id)
             ):
-                identity_result = await self._identity_mapping.resolve_execution_identity(
-                    ai_user_id=ai_user_id,
-                    target_system=capability_spec.target_system,
-                    execution_identity=capability_spec.execution_identity,
-                    request_context=request_context,
-                    **(
-                        {"service_config_id": service_config_id}
-                        if service_config_id is not None
-                        else {}
-                    ),
-                )
-                identity_result_matches_request = (
-                    identity_result.target_system == capability_spec.target_system
-                    and identity_result.execution_identity == capability_spec.execution_identity
-                )
+                if request is not None and not await request.active():
+                    _record_chat_stage(trace_id, "oa_result", "blocked", reason="policy_denied",
+                                       capability_id=capability_id)
+                    return ExecutionResult(
+                        status="denied", error_code="policy_denied", trace_id=trace_id
+                    )
+                if await self._oa_read_preparation(request_context.tenant_id, ai_user_id):
+                    identity_result = await self._identity_mapping.resolve_execution_identity(
+                        ai_user_id=ai_user_id,
+                        target_system=capability_spec.target_system,
+                        execution_identity=capability_spec.execution_identity,
+                        request_context=request_context,
+                        **(
+                            {"service_config_id": service_config_id}
+                            if service_config_id is not None
+                            else {}
+                        ),
+                    )
+                    identity_result_matches_request = (
+                        identity_result.target_system == capability_spec.target_system
+                        and identity_result.execution_identity == capability_spec.execution_identity
+                    )
             if identity_result.bind_status != "active" or not identity_result_matches_request:
                 bind_status = (
                     identity_result.bind_status
@@ -864,15 +890,28 @@ class CapabilityGateway:
                     and request.selected_memo is not None):
                 execution_context["chat_read_memo"] = request.selected_memo
             execution_context["trace_id"] = trace_id
+        elif worker_scope is not None:
+            execution_context.update(
+                chat_read_principal=worker_scope.principal,
+                chat_read_cache=worker_scope.snapshots,
+                chat_read_started_at=worker_scope.started_at,
+                chat_read_session=worker_scope.session_id,
+                trace_id=trace_id,
+            )
         if "mock_error_mode" in arguments:
             execution_context["mock_error_mode"] = arguments["mock_error_mode"]
 
+        if request is not None and not await request.active():
+            if oa_read:
+                _record_chat_stage(trace_id, "oa_result", "blocked", reason="policy_denied",
+                                   capability_id=capability_id)
+            return ExecutionResult(status="denied", error_code="policy_denied", trace_id=trace_id)
         adapter_result = await selected_adapter.execute(
             capability_id,
             arguments,
             execution_context,
         )
-        if local_read is not None and request is not None and not await request.active():
+        if request is not None and not await request.active():
             adapter_result = AdapterResult(status="permission_denied", error_code="policy_denied")
         if adapter_result.status == "accepted" and (
             browser_invocation is None
@@ -886,7 +925,8 @@ class CapabilityGateway:
             )
 
         result = ExecutionResult(
-            status=_map_adapter_status(adapter_result),
+            status="denied" if request is not None and request.invalidated
+            else _map_adapter_status(adapter_result),
             data=adapter_result.data,
             error_code=adapter_result.error_code,
             trace_id=trace_id,
@@ -959,7 +999,13 @@ class CapabilityGateway:
             self._browser_dispatch is not None
             and capability_id == self._browser_dispatch[0].capability_id
         )
-        code: ErrorCode = "adapter_payload_invalid" if browser else "adapter_error"
+        code: ErrorCode
+        if browser:
+            code = "adapter_payload_invalid"
+        elif capability_id in LOCAL_READS:
+            code = "invalid_arguments"
+        else:
+            code = "adapter_error"
         if capability_id in _CHAT_STAGE_CAPABILITIES:
             _record_chat_stage(trace_id, "oa_result", "blocked", reason=code,
                                capability_id=capability_id)

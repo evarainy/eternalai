@@ -11,6 +11,7 @@ ErrorCode: TypeAlias = Literal[
     "confirm_required",
     "adapter_timeout",
     "capability_not_found",
+    "invalid_arguments",
     "adapter_error",
     "adapter_payload_invalid",
     "adapter_missing_required_field",
