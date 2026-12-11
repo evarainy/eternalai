@@ -41,7 +41,6 @@ const PAGE_CARDS = new Set<DeskChatContextCardId>([
 ]);
 const SENSITIVE_DESK_CARDS = new Set<DeskChatContextCardId>([
   'zhyw_search',
-  'mj_search',
   'notices',
 ]);
 /**

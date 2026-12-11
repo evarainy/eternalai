@@ -10,7 +10,6 @@ from app.chat_sources import (
     BudgetOverrunScope,
     asks_private_messages,
 )
-from app.infra.orchestration.agentscope_runtime.menjin_goals import asks_access_records
 
 _FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "规章制度", "制度", "规范", "手册", "条款")
 _MATERIAL_SELECTOR = r"这份|这本|该份|该|上述|前述|所选|本"
@@ -80,8 +79,7 @@ def is_restricted_original(message: str) -> bool:
     """Only explicit original sources can protect a turn before native discovery."""
     text = "".join(message.casefold().split())
     return (
-        asks_access_records(message)
-        or asks_private_messages(message)
+        asks_private_messages(message)
         or (
             _ZHYW_PERSON_LIST.search(message) is not None
             and any(

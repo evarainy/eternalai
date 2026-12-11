@@ -558,7 +558,7 @@ def make_router(
             ):
                 progress = chat_progress.session(login, session_id, body.client_request_id)
             restricted_card = body.desk_context is not None and (
-                body.desk_context.card_id in {"zhyw_search", "mj_search"}
+                body.desk_context.card_id == "zhyw_search"
             )
             read_scope = ChatReadRequest(
                 login, session_id, session_revocations, card_context=body.desk_context,
