@@ -119,7 +119,7 @@ def _run_child(arguments: list[str], timeout: float) -> bytes:
 
 
 def read_workbook_headers(
-    path: Path, timeout: float = INSPECTION_TIMEOUT_SECONDS, *, multi_row_headers: bool = False
+    path: Path, timeout: float = INSPECTION_TIMEOUT_SECONDS, *, multi_row: bool = False
 ) -> WorkbookHeaders:
     """Read headers of an already inspected upload; blocks, run it in a thread.
 
@@ -128,20 +128,8 @@ def read_workbook_headers(
     and ``FileArtifactError("chat_upload_inspection_timeout")`` on timeout.
     """
 
-    if multi_row_headers:
-        return read_workbook_multi_headers(path, timeout)
-    return _read_headers(path, timeout, multi_row_headers=False)
-
-
-def read_workbook_multi_headers(
-    path: Path, timeout: float = INSPECTION_TIMEOUT_SECONDS
-) -> WorkbookHeaders:
-    return _read_headers(path, timeout, multi_row_headers=True)
-
-
-def _read_headers(path: Path, timeout: float, *, multi_row_headers: bool) -> WorkbookHeaders:
-    mode = "--multi-headers" if multi_row_headers else "--headers"
-    item_keys = {"name", "cells", "header_row_end"} if multi_row_headers else {"name", "cells"}
+    mode = "--multi-headers" if multi_row else "--headers"
+    item_keys = {"name", "cells", "header_row_end"} if multi_row else {"name", "cells"}
     try:
         stdout = _run_child([mode, str(path)], timeout)
         if len(stdout) > _MAX_HEADER_OUTPUT_BYTES:
@@ -175,7 +163,7 @@ def _read_headers(path: Path, timeout: float, *, multi_row_headers: bool) -> Wor
             ):
                 raise ValueError
             headers[name] = tuple(cells)
-            if multi_row_headers:
+            if multi_row:
                 end = item["header_row_end"]
                 if type(end) is not int or not 1 <= end <= _HEADER_SCAN_ROWS:
                     raise ValueError
@@ -187,6 +175,12 @@ def _read_headers(path: Path, timeout: float, *, multi_row_headers: bool) -> Wor
     return WorkbookHeaders(
         headers=headers, unsupported_objects=output["objects"], header_row_ends=header_row_ends
     )
+
+
+def read_workbook_multi_headers(
+    path: Path, timeout: float = INSPECTION_TIMEOUT_SECONDS
+) -> WorkbookHeaders:
+    return read_workbook_headers(path, timeout=timeout, multi_row=True)
 
 
 __all__ = (

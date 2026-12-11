@@ -42,7 +42,7 @@ _READ_CHUNK = 1024 * 1024
 
 
 class HeaderReader(Protocol):
-    def __call__(self, path: Path, /, *, multi_row_headers: bool) -> WorkbookHeaders: ...
+    def __call__(self, path: Path, /, *, multi_row: bool) -> WorkbookHeaders: ...
 
 
 def _owner(principal: Principal) -> FileArtifactOwner:
@@ -161,7 +161,7 @@ class FileArtifactService:
         download = await self._store.open_download(owner, artifact_id)
         try:
             headers = await asyncio.to_thread(
-                self._header_reader, download.path, multi_row_headers=multi_row_headers
+                self._header_reader, download.path, multi_row=multi_row_headers
             )
         finally:
             os.close(download.pin_fd)

@@ -129,7 +129,7 @@ export async function submitSheetFill(
 export function sheetFillRefusalText(code: string): string {
   switch (code) {
     case 'sheet_fill_source_changed':
-      return '表格内容或表头识别已变化，请用原附件重新发起填表提案（若附件已过期请重新上传）。';
+      return '当前对话无法按原提案确认表格。原附件仍可用时请重新发起提案，无法使用时请重新上传。';
     case 'sheet_fill_document_forbidden':
       return '当前账号不能使用固定文档问答填表。';
     case 'sheet_fill_sheet_size_unknown':

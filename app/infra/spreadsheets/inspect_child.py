@@ -333,7 +333,7 @@ def _header_merges(sheet: Any) -> set[tuple[int, int, int, int]]:
                 and len(stack) == 2 and stack[-1].tag == _SHEET_NS + "mergeCells"
             ):
                 col, row, last_col, last_row = range_boundaries(element.get("ref", ""))
-                if 1 <= row <= _HEADER_SCAN_ROWS and 1 <= col <= HEADER_COLUMNS:
+                if 1 <= row <= _HEADER_SCAN_ROWS:
                     merges.add((row, col, min(last_row, _HEADER_SCAN_ROWS + 1), last_col))
             # Detach completed nodes so sheetData never retains a list of scanned rows.
             if stack:
@@ -342,14 +342,12 @@ def _header_merges(sheet: Any) -> set[tuple[int, int, int, int]]:
     return merges
 
 
-def _header_start(raw: list[list[str]], merges: set[tuple[int, int, int, int]]) -> int:
-    nonempty = []
-    for row in range(1, _HEADER_SCAN_ROWS + 1):
-        columns = [col for col in range(1, HEADER_COLUMNS + 1) if raw[row][col].strip()]
-        if columns:
-            nonempty.append((row, columns))
+def _header_start(
+    nonempty_columns: list[set[int]], merges: set[tuple[int, int, int, int]],
+) -> int:
+    nonempty = [(row, columns) for row, columns in enumerate(nonempty_columns) if columns]
     start = 1
-    for (row, columns), (next_row, next_columns) in zip(nonempty[:2], nonempty[1:]):
+    for (row, columns), (next_row, _) in zip(nonempty[:2], nonempty[1:]):
         horizontal = [
             (col, last_col)
             for first_row, col, last_row, last_col in merges
@@ -358,26 +356,56 @@ def _header_start(raw: list[list[str]], merges: set[tuple[int, int, int, int]]) 
         if len(horizontal) != 1:
             break
         first_col, last_col = horizontal[0]
-        if (
-            not first_col <= columns[0] <= columns[-1] <= last_col
-            or sum(first_col <= col <= last_col for col in next_columns) < 2
-        ):
+        if min(columns) < first_col or max(columns) > min(last_col, HEADER_COLUMNS):
             break
         start = next_row
     return start
 
 
+def _has_grouped_header(
+    start: int, end: int, nonempty_columns: list[set[int]],
+    merges: set[tuple[int, int, int, int]],
+) -> bool:
+    has_vertical = has_group = False
+    covered: set[int] = set()
+    for row, col, last_row, last_col in merges:
+        if not start <= row < end or col not in nonempty_columns[row]:
+            continue
+        columns = range(col, last_col + 1)
+        if last_row == end:
+            has_vertical = True
+            if row == start:
+                covered.update(columns)
+        elif col < last_col and sum(
+            any(child in nonempty_columns[below] for below in range(last_row + 1, end + 1))
+            for child in columns
+        ) >= 2:
+            has_group = True
+            covered.update(columns)
+    return has_vertical and has_group and all(
+        columns <= covered for columns in nonempty_columns[start:end + 1]
+    )
+
+
 def _multi_header(sheet: Any) -> tuple[list[str], int]:
     merges = _header_merges(sheet)
     raw = [[""] * (HEADER_COLUMNS + 1) for _ in range(_HEADER_SCAN_ROWS + 1)]
+    nonempty_columns: list[set[int]] = [set() for _ in raw]
+    # A stored dimension can omit populated cells to the right of the header window.
+    sheet.reset_dimensions()
     rows = sheet.iter_rows(
-        min_row=1, max_row=_HEADER_SCAN_ROWS, min_col=1, max_col=HEADER_COLUMNS, values_only=True,
+        min_row=1, max_row=_HEADER_SCAN_ROWS, min_col=1, values_only=True,
     )
     for index, row in enumerate(rows, start=1):
-        raw[index][1:] = [cell_text(value) for value in row]
+        for col, value in enumerate(row, start=1):
+            text = cell_text(value)
+            if col <= HEADER_COLUMNS:
+                raw[index][col] = text
+            if text.strip():
+                nonempty_columns[index].add(col)
 
     first_row = [_header_text(text) for text in raw[1][1:]]
-    start = end = _header_start(raw, merges)
+    start = end = _header_start(nonempty_columns, merges)
     while True:
         extended = end
         for row, col, last_row, _ in merges:
@@ -386,17 +414,17 @@ def _multi_header(sheet: Any) -> tuple[list[str], int]:
             if last_row > _HEADER_SCAN_ROWS:
                 return first_row, 1
             # A blank merged anchor supplies no header text for the rows below.
-            if raw[row][col].strip():
+            if col in nonempty_columns[row]:
                 extended = max(extended, last_row)
         if extended == end:
             break
         end = extended
-    if end == 1:
+    if end == start or not _has_grouped_header(start, end, nonempty_columns, merges):
         return first_row, 1
 
     expanded = [row.copy() for row in raw]
     for row, col, last_row, last_col in merges:
-        if start <= row <= end:
+        if start <= row <= end and col <= HEADER_COLUMNS:
             right = min(last_col, HEADER_COLUMNS)
             values = [raw[row][col]] * (right - col + 1)
             for index in range(row, min(last_row, end) + 1):
@@ -433,7 +461,7 @@ def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, obj
                     cells: list[str] = []
                     header_end = 1
                     if multi_row_headers:
-                        if hasattr(sheet, "iter_rows") and hasattr(sheet, "_get_source"):
+                        if hasattr(sheet, "_get_source"):
                             cells, header_end = _multi_header(sheet)
                     elif hasattr(sheet, "iter_rows"):
                         for row in sheet.iter_rows(
