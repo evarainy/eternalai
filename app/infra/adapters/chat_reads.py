@@ -719,15 +719,13 @@ class DeskChatReadAdapter:
                     return "needs_binding_scope", SourceReadView(summary="一次最多查 50 人。")
                 if not names:
                     return "needs_binding_scope", SourceReadView(summary="请指定要查询的人员姓名。")
-                if len(names) == 1:
-                    single_query_name = names[0]
             elif isinstance(arguments.get("name"), str) and arguments["name"].strip():
                 single_query_name = arguments["name"].strip()
         gate_id, gate_name = arguments.get("gate_id"), arguments.get("gate_name")
         all_gates = arguments.get("all_gates") is True
         gates = await self._menjin.list_gates(principal)
         if gates.status != "ok":
-            if operation == "search_access" and (single_query_name is not None or len(names) > 1):
+            if operation == "search_access" and (single_query_name is not None or names):
                 early_scope: dict[str, Any] = {"kind": "approved_pilot"}
                 if single_query_name is not None:
                     early_scope["query_name"] = single_query_name
@@ -836,7 +834,7 @@ class DeskChatReadAdapter:
         page, page_size = arguments.get("page", 1), arguments.get("page_size", 20)
         scope["range"] = search_range
         reader = self._menjin
-        if len(names) > 1:
+        if names:
             concurrency = asyncio.Semaphore(8)
 
             async def read_person(name: str) -> MenjinAccessSearchResult:
@@ -862,17 +860,16 @@ class DeskChatReadAdapter:
                 for task, result in zip(tasks, settled, strict=True)
             ]
             return self._menjin_batch(names, results, gate_name, scope, page, page_size)
-        requested_name = names[0] if names else arguments.get("name", "").strip()
-        if not requested_name:
+        if single_query_name is None:
             return "needs_binding_scope", SourceReadView(summary="请指定要查询的人员姓名。")
         access = await reader.search_access(
-            principal, name=requested_name, gate_id=gate_id, search_range=search_range,
+            principal, name=single_query_name, gate_id=gate_id, search_range=search_range,
             page=page, page_size=page_size,
         )
         period_name = {"today": "今日", "7d": "近七天", "month": "本月"}[search_range]
         return self._menjin_access_view(
-            access, requested_name, gate_name, page, f"{gate_scope}{period_name}人员进出记录",
-            {**scope, "query_name": requested_name},
+            access, single_query_name, gate_name, page, f"{gate_scope}{period_name}人员进出记录",
+            {**scope, "query_name": single_query_name},
         )
 
     def _menjin_batch(

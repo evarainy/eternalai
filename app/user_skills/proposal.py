@@ -237,6 +237,12 @@ def summarize(
         spec = specs.get(record.capability_id)
         if spec is not None and record.capability_id in LOCAL_READ_OUTPUT_SCHEMAS:
             output, lists = _schema_outputs(effective_output_schema(spec), record.data, ("data",))
+            if record.capability_id == "menjin.search_access":
+                # Only names queries have person summaries. A valid empty details page
+                # still supplies the columns for future runs of a single-name query.
+                lists = [table for table in lists if table["length"]] or [
+                    table for table in lists if table["path"] == ["data", "items"]
+                ]
         else:
             output = [
                 {"path": list(path), "type": _type_name(value)}

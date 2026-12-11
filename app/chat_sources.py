@@ -1222,7 +1222,6 @@ LOCAL_READS = {
                 "names": {"type": "array", "items": _NAME_ARGUMENT, "minItems": 1, "maxItems": 50},
                 "range": {"type": "string", "enum": ["today", "7d", "month"]},
             },
-            retention="temporary",
         ),
         _read(
             "zhzx.get_situation",
@@ -1700,7 +1699,7 @@ WORKER_EXPORTABLE_LOCAL_CAPABILITIES: frozenset[str] = frozenset({
     "erp.list_line_progress", "erp.list_line_products", "erp.search_stage_targets",
     "erp.get_duty", "erp.get_staff_counts",
     "tijian.list_events", "tijian.get_event", "tijian.get_stats",
-    "menjin.list_gates", "menjin.get_stats", "menjin.get_in_prison",
+    "menjin.list_gates", "menjin.get_stats", "menjin.get_in_prison", "menjin.search_access",
     "desk.list_memos",
 })
 
