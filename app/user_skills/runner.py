@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator, FormatChecker
 
+from app.chat_sources import LOCAL_READS, WORKER_EXPORTABLE_LOCAL_CAPABILITIES, source_retention
 from app.knowledge.capability_selection import capability_fingerprint
 from app.ports.capability_gateway import ErrorCode, ExecutionResult
 from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
@@ -121,6 +122,7 @@ class Admission:
     leaves: tuple[CapabilitySpec, ...] = ()
     error_code: ErrorCode | None = None
     pause: PauseReason | None = None
+    failed_capability_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,8 @@ class RunOutcome:
     error_code: ErrorCode | None = None
     pause: PauseReason | None = None
     run_result: DefinitionRunResult | None = None
+    failed_capability_id: str | None = None
+    failed_target_system: str | None = None
 
 
 class InputInvalid(ValueError):
@@ -187,17 +191,33 @@ class UserSkillRunner:
         leaves: list[CapabilitySpec] = []
         for step in definition.steps:
             spec = await self._registry.get(step.capability_id)
+            local = step.capability_id in LOCAL_READS
+            if ctx.entry == "worker" and local and (
+                step.capability_id not in WORKER_EXPORTABLE_LOCAL_CAPABILITIES
+                or source_retention(step.capability_id) != "normal"
+            ):
+                return Admission(
+                    error_code="capability_not_found", pause="capability_unavailable",
+                    failed_capability_id=step.capability_id,
+                )
             if (
                 spec is None
                 or spec.status != "active"
                 or spec.type != "query"
-                or spec.execution_identity != "user_delegated"
+                or (
+                    spec.execution_identity != "user_delegated"
+                    and not (local and spec.execution_identity == "system_scope")
+                )
                 or spec.capability_id.startswith(BROWSER_PREFIX)
             ):
-                return Admission(error_code="capability_not_found", pause="capability_unavailable")
+                return Admission(
+                    error_code="capability_not_found", pause="capability_unavailable",
+                    failed_capability_id=step.capability_id,
+                )
             if capability_fingerprint(spec) != step.capability_fingerprint:
                 return Admission(
-                    error_code="capability_candidate_stale", pause="capability_changed"
+                    error_code="capability_candidate_stale", pause="capability_changed",
+                    failed_capability_id=step.capability_id,
                 )
             verdict = await self._policy.preview_capability(
                 ai_user_id=ctx.ai_user_id,
@@ -205,7 +225,9 @@ class UserSkillRunner:
                 request_context=request_context.model_copy(deep=True),
             )
             if verdict != "defer":
-                return Admission(error_code="policy_denied")
+                return Admission(
+                    error_code="policy_denied", failed_capability_id=step.capability_id,
+                )
             leaves.append(spec)
         return Admission(leaves=tuple(leaves))
 
@@ -237,6 +259,7 @@ class UserSkillRunner:
                 ),
                 error_code=admission.error_code,
                 pause=admission.pause,
+                failed_capability_id=admission.failed_capability_id,
             )
         task_id, trace_id = str(uuid4()), str(uuid4())
         workflow = self._workflow_spec(target, admission.leaves)
@@ -331,8 +354,24 @@ class UserSkillRunner:
         assert run_result is not None
         status = result["status"]
         self._log(ctx, target, status, error_code, started, run_result)
+        failed_step = next((
+            leaf for step, leaf in zip(
+                reversed(target.definition.steps), reversed(admission.leaves), strict=True,
+            )
+            if (outcome := run_result.steps.get(step.step_id)) is not None
+            and error_code is not None
+            and (outcome.error_code == error_code
+                 or any(item.error_code == error_code for item in outcome.items or ()))
+        ), None)
+        if failed_step is None and run_result.failed_assertion is not None:
+            failed_step = next((
+                leaf for step, leaf in zip(target.definition.steps, admission.leaves, strict=True)
+                if step.step_id == run_result.failed_assertion[0]
+            ), None)
         return RunOutcome(
-            run_id, task_id, status, result, error_code=error_code, run_result=run_result
+            run_id, task_id, status, result, error_code=error_code, run_result=run_result,
+            failed_capability_id=failed_step.capability_id if failed_step is not None else None,
+            failed_target_system=failed_step.target_system if failed_step is not None else None,
         )
 
     def _request_context(

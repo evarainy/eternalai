@@ -1,29 +1,40 @@
-"""Adapt existing personal OA reads, ZHZX and the configured Zulip sender."""
+"""Run personal read flows and ZHZX checks with the claimed schedule owner."""
 
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, get_args
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai_schedules.executor import AIScheduleExecutor
 from app.config import WorkerSettings
-from app.credential_polling import OASessionKeeper, prepare_active_oa_read
+from app.credential_polling import OASessionKeeper
+from app.infra.auth.postgresql import PostgreSQLPrincipalRoleReader
+from app.infra.identity.postgresql import PostgreSQLOAIdentityMapping
+from app.infra.jobs.user_skill_report import (
+    WORKER_RUN_SECONDS,
+    worker_skill_identity_error,
+    worker_skill_oa_refusal,
+    worker_skill_scope,
+)
 from app.infra.persistence.ai_schedules import PostgreSQLAIScheduleStore
 from app.ports.ai_schedules import CheckResult, ClaimedRun, UserSkillOption, UserSkillTarget
 from app.ports.auth import Principal
 from app.ports.communication import CommunicationDeliveryPort
+from app.ports.desk_zhzx import DeskZhzxReaderPort
 from app.ports.error_codes import ErrorCode
+from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.user_skills import UserSkillOwner
 
 if TYPE_CHECKING:
-    from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader
     from app.user_skills.service import UserSkillService
 
-_IDENTITY_STOPS = {
-    "identity_expired", "identity_revoked", "identity_unbound", "needs_binding_scope",
+_CREDENTIAL_LABELS = {
+    "oa_session_expired": "请重新绑定本人 OA 账号。",
+    "oa_unavailable": "暂时无法核验本人 OA 绑定。",
+    "zhzx_credential_invalid": "请重新绑定本人指挥中心账号。",
+    "credential_invalid": "请重新绑定本人在该来源的账号。",
 }
 _SKILL_ERROR_CODES = frozenset(get_args(ErrorCode))
 
@@ -66,17 +77,17 @@ class AIScheduleSkillOptions:
         return None
 
 
-def _credential_invalid() -> CheckResult:
-    return CheckResult("credential_invalid", "请重新绑定本人 OA 账号。", "credential_invalid")
-
-
 class _WorkerSkillRunner:
-    def __init__(self, service: UserSkillService, session_keeper: OASessionKeeper | None) -> None:
+    def __init__(
+        self, service: UserSkillService, session_keeper: OASessionKeeper | None,
+        identity_mapping: IdentityMappingPort, role_reader: PostgreSQLPrincipalRoleReader,
+    ) -> None:
         self._service = service
         self._keeper = session_keeper
+        self._identity_mapping = identity_mapping
+        self._role_reader = role_reader
 
     async def run_skill(self, run: ClaimedRun, target: UserSkillTarget) -> CheckResult:
-        from app.infra.jobs.user_skill_report import WORKER_RUN_SECONDS
         from app.user_skills.runner import RunContext
         from app.user_skills.service import UserSkillFailure
 
@@ -86,39 +97,39 @@ class _WorkerSkillRunner:
         )
         if refusal is not None:
             return CheckResult("failed", "本人功能已变更或不可用。", refusal)
-        if self._keeper is not None:
-            observed = await self._keeper.observe(
-                tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id,
-            )
-            if (
-                observed is not None
-                and observed.binding_state == "active"
-                and observed.session_expires_at is not None
-                and observed.session_expires_at <= datetime.now(UTC)
-            ):
-                prepared = await prepare_active_oa_read(
-                    self._keeper, tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id,
-                    trigger="local_expiry",
-                )
-                if prepared in ("rejected", "captcha_required", "browser_bound", "suspended"):
-                    return _credential_invalid()
         session_id = f"ai-schedule:{run.run_id}"
-        ctx = RunContext(
-            tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id,
-            session_id=session_id, channel="web", entry="worker",
-            deadline=asyncio.get_running_loop().time() + WORKER_RUN_SECONDS,
-            job_id=str(run.run_id),
-        )
         try:
-            payload, failed, code = await self._service.run_saved(
-                (owner.tenant_id, owner.ai_user_id, session_id), owner, ctx,
-                str(target.skill_id), target.skill_version, target.input, max_rows=0,
-            )
+            async with worker_skill_scope(owner, session_id, self._role_reader) as principal:
+                if await self._service.requires_oa_binding(
+                    owner, str(target.skill_id), target.skill_version,
+                ):
+                    refusal = await worker_skill_oa_refusal(
+                        principal, self._identity_mapping, self._keeper,
+                    )
+                    if refusal is not None:
+                        return CheckResult(
+                            "credential_invalid", _CREDENTIAL_LABELS[refusal], refusal,
+                        )
+                ctx = RunContext(
+                    tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id,
+                    session_id=session_id, channel="web", entry="worker",
+                    deadline=asyncio.get_running_loop().time() + WORKER_RUN_SECONDS,
+                    roles=principal.roles, job_id=str(run.run_id),
+                )
+                payload, failed, code = await self._service.run_saved(
+                    (owner.tenant_id, owner.ai_user_id, session_id), owner, ctx,
+                    str(target.skill_id), target.skill_version, target.input, max_rows=0,
+                )
         except UserSkillFailure as error:
             code = "user_skill_changed" if error.status == 409 else "user_skill_unavailable"
             return CheckResult("failed", "本人功能已变更或不可用。", code)
-        if code in _IDENTITY_STOPS:
-            return _credential_invalid()
+        identity_error = worker_skill_identity_error(payload, code)
+        if identity_error == "needs_binding_scope":
+            return CheckResult("failed", "请选择本人绑定的查询范围。", identity_error)
+        if identity_error is not None:
+            return CheckResult(
+                "credential_invalid", _CREDENTIAL_LABELS[identity_error], identity_error,
+            )
         if payload.get("kind") != "result":
             return CheckResult("failed", "巡检功能需要补充输入。", "needs_input")
         if payload.get("check_failed"):
@@ -134,27 +145,19 @@ class _WorkerSkillRunner:
 def build_worker_ai_schedules(
     settings: WorkerSettings, sessions: async_sessionmaker[AsyncSession], *,
     session_keeper: OASessionKeeper | None, sender: CommunicationDeliveryPort | None,
-    user_skill_service: UserSkillService | None,
-) -> tuple[AIScheduleExecutor, DeskZhzxReader | None]:
+    user_skill_service: UserSkillService | None, zhzx: DeskZhzxReaderPort | None,
+) -> AIScheduleExecutor:
     im = settings.im_delivery if sender is not None else None
     store = PostgreSQLAIScheduleStore(sessions, im)
     skills = (
-        _WorkerSkillRunner(user_skill_service, session_keeper)
+        _WorkerSkillRunner(
+            user_skill_service, session_keeper,
+            PostgreSQLOAIdentityMapping(session_factory=sessions),
+            PostgreSQLPrincipalRoleReader(session_factory=sessions),
+        )
         if user_skill_service is not None else None
     )
-    reader = None
-    if settings.credential_encryption_key is not None:
-        from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader
-        from app.infra.auth.postgresql import PostgreSQLCredentialStore
-
-        credentials = PostgreSQLCredentialStore(
-            session_factory=sessions, encryption_key=settings.credential_encryption_key,
-        )
-        reader = DeskZhzxReader(
-            base_url=settings.zhzx_base_url, timeout_seconds=settings.zhzx_timeout_seconds,
-            binding_store=credentials, password_reader=credentials,
-        )
     return AIScheduleExecutor(
-        store, zhzx=reader, skills=skills, sender=sender,
+        store, zhzx=zhzx, skills=skills, sender=sender,
         sender_bot_id=im.sender_bot_id if im is not None else None,
-    ), reader
+    )

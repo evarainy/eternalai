@@ -399,8 +399,8 @@ class DeskChatReadAdapter:
         menjin: DeskMenjinReaderPort | None,
         u8: DeskU8ReaderPort | None,
         memos: DeskMemoStorePort,
-        work: ReadWork,
-        applications: ReadPersonal,
+        work: ReadWork | None = None,
+        applications: ReadPersonal | None = None,
         additional: dict[str, AdditionalRead] | None = None,
         zhzx: DeskZhzxReaderPort | None = None,
         tijian: DeskTijianReaderPort | None = None,
@@ -490,6 +490,8 @@ class DeskChatReadAdapter:
                 budget = await cache["u8.budget"]
             return _u8_view(budget, arguments)
         if source == "work":
+            if self._work is None:
+                return "not_configured", None
             try:
                 view = await self._work(
                     principal, operation, context["chat_read_started_at"], arguments.get("cursor"),
@@ -501,6 +503,8 @@ class DeskChatReadAdapter:
             return "ok", view
         if source == "desk":
             if operation == "list_applications":
+                if self._applications is None:
+                    return "not_configured", None
                 return "ok", await self._applications(principal)
             return "ok", await self._memo_view(principal, arguments, context.get("chat_read_memo"))
         return "not_configured", None

@@ -94,6 +94,33 @@ export function FormFields({ form, values, onChange }: {
             <InputNumber value={typeof value === 'number' ? value : null}
               onChange={(next) => onChange(name, next ?? undefined)} />
           );
+        } else if (schema.type === 'array') {
+          const minItems = typeof schema.minItems === 'number' ? schema.minItems : undefined;
+          const maxItems = typeof schema.maxItems === 'number' ? schema.maxItems : undefined;
+          const limitHint = minItems !== undefined && minItems > 1 && maxItems !== undefined
+            ? `，需填 ${minItems} 至 ${maxItems} 项`
+            : maxItems !== undefined
+              ? `，最多 ${maxItems} 项`
+              : minItems !== undefined && minItems >= 1
+                ? `，至少 ${minItems} 项`
+                : '';
+          const arrayValue = Array.isArray(value)
+            ? value.filter((item): item is string => typeof item === 'string')
+            : [];
+          field = (
+            <Select<string[]>
+              mode="tags"
+              style={{ width: '100%' }}
+              value={arrayValue}
+              placeholder={`输入后回车，可填多个${limitHint}`}
+              notFoundContent={null}
+              tokenSeparators={[',', '，', '\n', ' ']}
+              onChange={(next) => {
+                const cleaned = next.map((item) => item.trim()).filter((item) => item.length > 0);
+                onChange(name, Array.from(new Set(cleaned)));
+              }}
+            />
+          );
         } else {
           field = (
             <Input value={typeof value === 'string' ? value : ''}
@@ -203,7 +230,11 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
           </Button>
         ) : null}
         {result.skill_id !== null && !result.exportable && result.status !== 'failed' ? (
-          <Text type="secondary">这个功能暂不支持导出 Excel。</Text>
+          <Text type="secondary">
+            {result.temporary === true
+              ? '含临时敏感明细，暂不支持导出 Excel。'
+              : '这个功能暂不支持导出 Excel。'}
+          </Text>
         ) : null}
         {onAsk && result.takeover_allowed ? (
           <Button onClick={() => void takeover()} disabled={sessionId === null}>让 AI 接手</Button>

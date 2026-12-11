@@ -248,8 +248,14 @@ export function canPersistVerifiedNormalDraft(dock: {
   return dock.pendingDeskContext === null || isPersistableNormalDeskContext(dock.pendingDeskContext);
 }
 
+function isTemporaryUserSkill(entry: ProjectedResponse): boolean {
+  const skill = entry.userSkill;
+  return (skill?.kind === 'result' || skill?.kind === 'needs_input') && skill.temporary === true;
+}
+
 function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedResponse | null {
   if (entry.ephemeralTurn === true) return null;
+  if (isTemporaryUserSkill(entry)) return null;
   if (entry.multiSource !== undefined) {
     const safeMulti = sanitizeMultiSourceForPersistence(entry.temporaryTurn === true
       ? { ...entry.multiSource, retention: 'temporary' }
@@ -298,7 +304,7 @@ function sanitizeTranscriptForReauth(transcript: TranscriptEntry[]): TranscriptE
         continue;
       }
       i += 1;
-      if (entry.ephemeralTurn === true || next.ephemeralTurn === true) {
+      if (entry.ephemeralTurn === true || next.ephemeralTurn === true || isTemporaryUserSkill(next)) {
         continue;
       }
       if (entry.temporaryTurn === true) {

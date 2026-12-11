@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
+from app.chat_sources import mask_personal_numbers
 from app.ports.capability_gateway import ErrorCode
 from app.user_skills.definition import ListRows
 from app.workflow.definition_run import DefinitionReferenceError, resolve_ref
@@ -75,6 +76,11 @@ def _cell(value: Any) -> str:
     if isinstance(value, (int, float, str)):
         return str(value)
     return ""
+
+
+def _input_display(value: Any) -> str:
+    display = "、".join(_cell(item) for item in value) if isinstance(value, list) else _cell(value)
+    return mask_personal_numbers(display)
 
 
 def _value(path: tuple[str | int, ...], source: Any) -> Any:
@@ -142,7 +148,7 @@ def render_result(
         "version": target.version,
         "name": target.name,
         "inputs": [
-            {"label": labels[name], "value": _cell(value)}
+            {"label": labels[name], "value": _input_display(value)}
             for name, value in inputs.items()
             if name in labels
         ],

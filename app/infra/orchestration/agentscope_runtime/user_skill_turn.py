@@ -26,6 +26,7 @@ from agentscope.permission import (
 from agentscope.state import AgentState
 from agentscope.tool import ToolBase, ToolChunk
 
+from app.chat_sources import chat_read_request
 from app.infra.llm.agentscope_chat import halt_tool_use
 from app.infra.orchestration.agentscope_read_tools import ReadToolScope
 from app.infra.orchestration.agentscope_runtime.catalog import UserSkillTool
@@ -172,8 +173,16 @@ async def handle_user_skill_response(
         )
     except UserSkillFailure as failure:
         payload = _failure_card(skill.name, skill.skill_id, skill.version, failure)
-        return UserSkillSettled(payload, True, _trace_code(failure.code))
-    return UserSkillSettled(payload, failed, code)
+        return UserSkillSettled(_mark_temporary(payload), True, _trace_code(failure.code))
+    return UserSkillSettled(_mark_temporary(payload), failed, code)
+
+
+def _mark_temporary(payload: dict[str, Any]) -> dict[str, Any]:
+    # run_saved marks the verified version before input checks or execution.
+    request = chat_read_request.get()
+    if request is not None and request.temporary:
+        payload["temporary"] = True
+    return payload
 
 
 def _trace_code(card_code: str) -> str:
@@ -229,8 +238,9 @@ async def run_explicit_user_skill(
                 raise missing from None
             _LOGGER.info("user_skill.explicit result=%s", failure.code)
             return UserSkillSettled(
-                _failure_card(current.display_name, current.skill_id,
-                              current.current_version, failure),
+                _mark_temporary(_failure_card(
+                    current.display_name, current.skill_id, current.current_version, failure,
+                )),
                 True, _trace_code(failure.code),
             )
     except UserSkillFailure as failure:
@@ -244,7 +254,7 @@ async def run_explicit_user_skill(
                                 "internal_error")
     _LOGGER.info("user_skill.explicit result=%s",
                  "needs_input" if payload.get("kind") == "needs_input" else "ran")
-    return UserSkillSettled(payload, failed, code)
+    return UserSkillSettled(_mark_temporary(payload), failed, code)
 
 
 class _UserSkillToolBase(ToolBase):

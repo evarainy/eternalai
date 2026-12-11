@@ -107,6 +107,7 @@ from app.ports.task_store import (
     TaskStorePort,
 )
 from app.ports.trace import TracePort
+from app.ports.user_skills import RecordCall, RecordExclusion
 from app.runtime.document_qa import DocumentQAService
 
 if TYPE_CHECKING:
@@ -694,43 +695,32 @@ class ToolExecutor:
 
         service, scope = self._deps.user_skills, self._scope
         request = chat_read_request.get()
-        data = outcome.envelope.data
-        if (
-            service is None
-            or scope.im_source is not None
-            or (request is not None and (request.selected_memo is not None or request.temporary))
-            or "cursor" in arguments
-            or source_retention(self._binding.capability_id) == "temporary"
-            or (
-                self._binding.capability_id in LOCAL_READS
-                and LOCAL_READS[self._binding.capability_id].spec.execution_identity
-                != "user_delegated"
-            )
-            or outcome.execution.status != "completed"
-            or not isinstance(data, dict)
+        if service is None or scope.im_source is not None or (
+            request is not None and (request.record_blocked or request.selected_memo is not None)
         ):
             return
-        turn_id = current_turn_id()
-
-        async def record() -> None:
-            try:
-                await service.record_call(
-                    (scope.tenant_id, scope.ai_user_id, scope.session_id),
-                    turn_id=turn_id,
-                    capability_id=self._binding.capability_id,
-                    capability_type=self._binding.capability_type,
-                    fingerprint=self._binding.fingerprint,
-                    arguments=arguments,
-                    data=data,
-                )
-            except Exception as exc:
-                # Recording is an aid for saving; a failure never changes the read result.
-                _TOOL_LOGGER.info("user_skill.record_failed error=%s", type(exc).__name__)
-
-        if request is None:
-            await record()
+        data = outcome.envelope.data
+        binding = self._binding
+        reason: RecordExclusion | None = None
+        if binding.capability_id.startswith(("zulip.", "emobile.")):
+            reason = "im_source"
+        elif "cursor" in arguments:
+            reason = "cursor_paging"
+        elif outcome.execution.status != "completed" or not isinstance(data, dict):
+            reason = "query_failed"
+        call = RecordCall(
+            current_turn_id(), binding.capability_id, binding.capability_type, binding.fingerprint,
+            arguments if reason is None else {}, data if reason is None and data else {},
+            reason_code=reason,
+        )
+        if request is not None:
+            request.pending_skill_records.append(call)
         else:
-            request.pending_skill_records.append(record)
+            try:
+                await service.record_calls((scope.tenant_id, scope.ai_user_id, scope.session_id),
+                                           [call])
+            except Exception as exc:
+                _TOOL_LOGGER.info("user_skill.record_failed error=%s", type(exc).__name__)
 
     def _record(
         self,

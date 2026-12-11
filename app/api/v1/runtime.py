@@ -67,6 +67,7 @@ from app.ports.runtime import (
 from app.ports.task_store import DFormCollectionError
 from app.ports.user_skills import UserSkillOwner
 from app.user_skills.definition import NAME_MAX
+from app.user_skills.service import UserSkillService
 
 _HISTORY_LOG = logging.getLogger("uvicorn.error.chat_history")
 _PRIVATE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -345,6 +346,7 @@ def make_router(
     chat_progress: ChatProgressStorePort | None = None,
     chat_continuations: SourceContinuationPort | None = None,
     desk_memos: DeskMemoStorePort | None = None,
+    user_skills: UserSkillService | None = None,
 ) -> APIRouter:
     router = APIRouter()
     handle_router = APIRouter(route_class=_PrivateHandleRoute)
@@ -555,11 +557,13 @@ def make_router(
                 and _PROGRESS_ID.fullmatch(body.client_request_id) is not None
             ):
                 progress = chat_progress.session(login, session_id, body.client_request_id)
+            restricted_card = body.desk_context is not None and (
+                body.desk_context.card_id in {"zhyw_search", "mj_search"}
+            )
             read_scope = ChatReadRequest(
                 login, session_id, session_revocations, card_context=body.desk_context,
                 progress=progress, continuations=chat_continuations,
-                temporary=body.desk_context is not None and
-                body.desk_context.card_id in {"zhyw_search", "mj_search"},
+                temporary=restricted_card, record_blocked=restricted_card,
             )
         read_scope_token = chat_read_request.set(read_scope)
         try:
@@ -580,6 +584,7 @@ def make_router(
                     raise HTTPException(404, {"code": "desk_memo_not_found"})
                 read_scope.selected_memo = selected
                 read_scope.temporary = True
+                read_scope.record_blocked = True
             action_ref = body.source_action_ref
             page_notice = None
             text_page = (
@@ -591,6 +596,7 @@ def make_router(
                     raise HTTPException(503, {"code": "source_reference_unavailable"})
                 if not await read_scope.active():
                     raise HTTPException(401, {"code": "chat_session_invalid"})
+                read_scope.record_blocked = True
                 choices = await chat_continuations.available_pages(read_scope.login, session_id)
                 if len(choices) == 1:
                     action_ref = choices[0]
@@ -602,6 +608,7 @@ def make_router(
                     raise HTTPException(503, {"code": "source_reference_unavailable"})
                 if not await read_scope.active():
                     raise HTTPException(401, {"code": "chat_session_invalid"})
+                read_scope.record_blocked = True
                 read_scope.continuation_reference = action_ref
             if body.source_refs:
                 if im_context is None:
@@ -642,11 +649,17 @@ def make_router(
                 if progress is not None:
                     await progress.emit("finished", status=result.status)
                 if (
-                    read_scope is not None and read_scope.pending_skill_records
-                    and not read_scope.temporary and await read_scope.active()
+                    user_skills is not None and read_scope is not None
+                    and read_scope.pending_skill_records and not read_scope.record_blocked
+                    and await read_scope.active()
                 ):
-                    for record in read_scope.pending_skill_records:
-                        await record()
+                    try:
+                        await user_skills.record_calls(
+                            (principal.org_ctx.tenant_id, principal.ai_user_id, session_id),
+                            read_scope.pending_skill_records,
+                        )
+                    except Exception as exc:
+                        _HISTORY_LOG.info("user_skill.record_failed error=%s", type(exc).__name__)
             if body.source_refs:
                 assert im_context is not None
                 await im_context.revalidate(principal, session_id, tuple(body.source_refs))

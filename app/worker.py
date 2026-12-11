@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from contextlib import AsyncExitStack
 from datetime import datetime
 from functools import partial
 
@@ -26,6 +27,11 @@ from app.config import WorkerSettings
 from app.db.session import make_async_engine, make_async_session_factory
 from app.dependency_checks import build_readonly_checks
 from app.event_loop import make_event_loop
+from app.infra.adapters.erp.reader import DeskErpReader
+from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
+from app.infra.adapters.tijian.desk_tijian import DeskTijianReader
+from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader
+from app.infra.auth.postgresql import PostgreSQLCredentialStore
 from app.infra.communication.composition import build_im_delivery, build_personal_agents
 from app.infra.jobs.execution import BackgroundJobRunner
 from app.infra.jobs.ledger import PostgreSQLBackgroundJobLedger
@@ -42,6 +48,7 @@ from app.infra.jobs.procrastinate_app import (
 from app.infra.jobs.queue_sql import GENERAL_QUEUE, MAINTENANCE_QUEUE
 from app.infra.organization_directory.postgresql import PostgreSQLOrganizationDirectory
 from app.infra.organization_directory.sync_state import PostgreSQLOrganizationDirectorySync
+from app.infra.persistence.desk_memos import PostgreSQLDeskMemoStore
 from app.infra.persistence.file_artifacts import build_file_artifact_service
 from app.organization_directory_sync import OrganizationDirectorySyncService
 from app.ports.organization_directory import (
@@ -69,16 +76,17 @@ async def _no_source_reader(
 
 async def run_worker(settings: WorkerSettings) -> None:
     database_url = psycopg_database_url(settings.database_url)
-    engine = make_async_engine(database_url)
-    sessions = make_async_session_factory(engine)
-    delivery_client = None
-    zhzx_reader = None
-    sheet_fill_dataset_store = None
+    resources = AsyncExitStack()
     try:
+        engine = make_async_engine(database_url)
+        resources.push_async_callback(engine.dispose)
+        sessions = make_async_session_factory(engine)
         file_artifacts = build_file_artifact_service(settings.file_artifacts, sessions)
         delivery_service, delivery_client = build_im_delivery(
             settings.im_delivery, sessions, settings.personal_agents, files=file_artifacts,
         )
+        if delivery_client is not None:
+            resources.push_async_callback(delivery_client.aclose)
         personal_runtime = None
         if settings.personal_agents is not None:
             from app.infra.llm.agentscope_chat import build_chat_model
@@ -122,16 +130,42 @@ async def run_worker(settings: WorkerSettings) -> None:
                 settings.oa_report, sessions, session_keeper=oa_session_keeper
             )
             kinds[report.name] = report
+
+        zhzx = None
+        if settings.credential_encryption_key is not None:
+            credentials = PostgreSQLCredentialStore(
+                session_factory=sessions, encryption_key=settings.credential_encryption_key,
+            )
+            zhzx = DeskZhzxReader(
+                base_url=settings.zhzx_base_url, timeout_seconds=settings.zhzx_timeout_seconds,
+                binding_store=credentials, password_reader=credentials,
+            )
+            resources.push_async_callback(zhzx.close)
+        menjin = None
+        if settings.menjin is not None:
+            menjin = DeskMenjinReader(settings=settings.menjin)
+            resources.push_async_callback(menjin.close)
+        erp = None
+        if settings.erp is not None:
+            erp = DeskErpReader(settings=settings.erp)
+            resources.push_async_callback(erp.close)
+        tijian = None
+        if settings.tijian is not None:
+            tijian = DeskTijianReader(settings=settings.tijian)
+            resources.push_async_callback(tijian.close)
+        memos = PostgreSQLDeskMemoStore(sessions)
+
+        if settings.source_tenant_id:
             from app.infra.jobs.user_skill_report import (
                 build_worker_user_skill_report_kind,
                 build_worker_user_skill_service,
             )
 
-            worker_user_skills = build_worker_user_skill_service(settings.oa_report, sessions)
+            worker_user_skills = build_worker_user_skill_service(
+                settings, sessions, zhzx=zhzx, menjin=menjin, erp=erp, tijian=tijian, memos=memos,
+            )
             export = build_worker_user_skill_report_kind(
-                settings.oa_report,
-                service=worker_user_skills,
-                session_keeper=oa_session_keeper,
+                settings, sessions, service=worker_user_skills, session_keeper=oa_session_keeper,
             )
             kinds[export.name] = export
         if file_artifacts is not None:
@@ -143,6 +177,7 @@ async def run_worker(settings: WorkerSettings) -> None:
             sheet_fill_dataset_store = RedisSheetFillDatasetStore(
                 make_entry_redis(settings.redis_url), settings.file_artifacts.mac_key,
             )
+            resources.push_async_callback(sheet_fill_dataset_store.aclose)
             sheet_fill = build_worker_sheet_fill_kind(
                 file_artifacts, sessions,
                 oa_report=settings.oa_report, document_qa=settings.document_qa,
@@ -152,9 +187,9 @@ async def run_worker(settings: WorkerSettings) -> None:
             kinds[sheet_fill.name] = sheet_fill
         from app.infra.jobs.ai_schedules import build_worker_ai_schedules
 
-        ai_schedules, zhzx_reader = build_worker_ai_schedules(
+        ai_schedules = build_worker_ai_schedules(
             settings, sessions, session_keeper=oa_session_keeper,
-            user_skill_service=worker_user_skills,
+            user_skill_service=worker_user_skills, zhzx=zhzx,
             sender=delivery_service.sender if delivery_service is not None else None,
         )
         runner = BackgroundJobRunner(
@@ -192,19 +227,7 @@ async def run_worker(settings: WorkerSettings) -> None:
                 },
             )
     finally:
-        try:
-            try:
-                if zhzx_reader is not None:
-                    await zhzx_reader.close()
-            finally:
-                if delivery_client is not None:
-                    await delivery_client.aclose()
-        finally:
-            try:
-                if sheet_fill_dataset_store is not None:
-                    await sheet_fill_dataset_store.aclose()
-            finally:
-                await engine.dispose()
+        await resources.aclose()
         _LOGGER.info("background_worker_stopped")
 
 

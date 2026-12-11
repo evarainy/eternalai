@@ -12,8 +12,8 @@ from __future__ import annotations
 import itertools
 import json
 import unicodedata
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
@@ -21,7 +21,15 @@ from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from app.chat_sources import (
+    LOCAL_READ_OUTPUT_SCHEMAS,
+    LOCAL_READS,
+    effective_output_schema,
+    has_personal_number,
+    source_retention,
+)
 from app.ports.capability_registry import CapabilitySpec
+from app.ports.user_skills import RecordArgRef
 from app.user_skills.definition import (
     FORMAT,
     HARD_MAX_ITEMS,
@@ -42,7 +50,7 @@ from app.user_skills.session_store import RecordEntry
 
 Path = tuple[str | int, ...]
 _SCHEMA_KEYS = ("type", "format", "minLength", "maxLength", "pattern", "minimum", "maximum",
-                "enum")
+                "enum", "items", "minItems", "maxItems")
 MAX_LIST_ITEMS = 50
 COMPLETENESS_FIELD = "is_complete"
 
@@ -134,6 +142,41 @@ def list_paths(value: Any, prefix: Path = ()) -> Iterator[tuple[Path, list[Any]]
         yield prefix, value
 
 
+
+def _replay_paths(value: Any, prefix: Path = ()) -> Iterator[tuple[Path, Any]]:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from _replay_paths(item, (*prefix, str(key)))
+    elif _scalar(value) or isinstance(value, list) and value and all(map(_scalar, value)):
+        yield prefix, value
+
+
+def _same_replay_value(source: Any, argument: Any) -> bool:
+    if isinstance(source, list) and isinstance(argument, list):
+        if not argument or not all(map(_scalar, argument)):
+            return False
+        original = [(type(item), item) for item in source]
+        supplied = [(type(item), item) for item in argument]
+        return original == supplied or len(set(original)) == len(original) == len(supplied) and (
+            set(original) == set(supplied)
+        )
+    return type(source) is type(argument) and source == argument
+
+
+def infer_argument_refs(
+    record: RecordEntry, earlier: Sequence[RecordEntry],
+) -> tuple[RecordArgRef, ...]:
+    temporary = source_retention(record.capability_id) == "temporary"
+    return tuple(
+        RecordArgRef(arg, source.seq, path)
+        for arg, value in record.arguments.items()
+        if not has_personal_number(value) and (temporary or isinstance(value, list))
+        for source in earlier
+        for path, sample in _replay_paths(source.data)
+        if _same_replay_value(sample, value)
+    )
+
+
 def get_path(value: Any, path: Sequence[str | int]) -> Any:
     for segment in path:
         if isinstance(segment, int) and isinstance(value, list) and 0 <= segment < len(value):
@@ -185,14 +228,25 @@ def summarize(
         for path, values in list_paths(record.data):
             fields = sorted({".".join(map(str, p)) for v in values for p, _ in scalar_paths(v)})
             lists.append({"path": list(path), "length": len(values), "item_fields": fields[:40]})
+        if spec is not None and record.capability_id in LOCAL_READ_OUTPUT_SCHEMAS:
+            output, lists = _schema_outputs(effective_output_schema(spec), record.data, ("data",))
+        arguments = [
+            {"name": name, "type": _type_name(value)} for name, value in record.arguments.items()
+        ]
+        if spec is not None:
+            for name in record.redacted_args:
+                kind = (_arg_schema(spec, name) or {}).get("type", "string")
+                arguments.append({"name": name, "type": "list" if kind == "array" else kind})
+        for ref in record.arg_refs:
+            hints.append(
+                f"第{record.seq}条的入参 {ref.arg} 来自第{ref.source_seq}条的整个字段 "
+                f"{'.'.join(map(str, ref.path))}"
+            )
         items.append(
             {
                 "seq": record.seq,
                 "query": spec.name if spec is not None else "unknown",
-                "arguments": [
-                    {"name": name, "type": _type_name(value)}
-                    for name, value in record.arguments.items()
-                ],
+                "arguments": arguments,
                 "output_fields": output[:60],
                 "output_lists": lists[:10],
             }
@@ -227,8 +281,8 @@ def summarize(
         # First, so a cut summary keeps it: one step per distinct query, in order
         # (the same query repeated = one per-item step).
         "suggested_steps": list(groups.values()),
-        "records": items,
         "hints": sorted(set(hints))[:80],
+        "records": items,
     }
 
 
@@ -312,7 +366,7 @@ def _contract_text(spec: CapabilitySpec) -> str:
     return "|".join(_norm(part) for part in parts)
 
 
-def sample_values(records: Sequence[RecordEntry], exempt: set[str]) -> set[str]:
+def sample_values(records: Iterable[RecordEntry], exempt: set[str]) -> set[str]:
     values: set[str] = set()
 
     def collect(node: Any) -> None:
@@ -338,7 +392,7 @@ def sample_values(records: Sequence[RecordEntry], exempt: set[str]) -> set[str]:
 def check_texts(texts: Sequence[str], samples: set[str]) -> None:
     for text in texts:
         normalized = _norm(text)
-        if any(sample in normalized for sample in samples):
+        if has_personal_number(text) or any(sample in normalized for sample in samples):
             raise ProposalRejected(
                 "sample_value_in_text", "名称、说明或标题里出现了本次查询的具体内容，请改成一般说法"
             )
@@ -384,6 +438,42 @@ def schema_at(root: Mapping[str, Any], path: Sequence[str | int]) -> list[Mappin
                     following += _branches(root, properties[segment])
         nodes = following
     return nodes
+
+
+
+def _output_paths(
+    root: Mapping[str, Any], path: Path = (),
+) -> Iterator[tuple[Path, Mapping[str, Any]]]:
+    for node in schema_at(root, path):
+        if node.get("type") == "object":
+            for name in node.get("properties", {}):
+                yield from _output_paths(root, (*path, name))
+        elif node.get("type") not in {None, "null"}:
+            yield path, node
+
+
+def _schema_outputs(
+    root: Mapping[str, Any], sample: Mapping[str, Any], prefix: Path = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    fields = []
+    lists = []
+    for path, node in _output_paths(root, prefix):
+        kind = node["type"]
+        if kind == "array":
+            item_root = _list_items(root, path)
+            if item_root is not None and item_root.get("type") == "object":
+                value = get_path(sample, path)
+                lists.append({
+                    "path": list(path), "length": len(value) if isinstance(value, list) else None,
+                    "item_fields": [
+                        ".".join(map(str, field)) for field, _ in _output_paths(item_root)
+                        if _displayable(item_root, field)
+                    ][:40],
+                })
+                continue
+            kind = "list"
+        fields.append({"path": list(path), "type": "number" if kind == "integer" else kind})
+    return fields, lists
 
 
 def _has_type(nodes: Sequence[Mapping[str, Any]], kind: str) -> bool:
@@ -497,7 +587,8 @@ def build_proposal(
     contract_text = "".join(_contract_text(spec) for spec in specs.values())
     # A value that is also the contract's own wording (e.g. a source named like the
     # query) is a general term, not something this run found.
-    samples = {s for s in sample_values(records, exempt) if s not in contract_text}
+    sample_records = _proposal_samples(records)
+    samples = {s for s in sample_values(sample_records.values(), exempt) if s not in contract_text}
     field_labels = {(f.step, tuple(f.path)): f.label for f in model.field_labels}
     check_texts(
         [model.name, model.purpose, model.rules, *(s.label for s in steps),
@@ -511,15 +602,15 @@ def build_proposal(
         label = field_labels.get((step, path))
         if label:
             return label
-        node: Any = spec.output_schema
-        for segment in path:
-            if not isinstance(node, Mapping):
-                break
-            if node.get("type") == "array":
-                node = node.get("items")
-            properties = node.get("properties") if isinstance(node, Mapping) else None
-            node = properties.get(segment) if isinstance(properties, Mapping) else None
-        if isinstance(node, Mapping):
+        root = effective_output_schema(spec)
+        nodes = schema_at(root, path)
+        if not nodes:
+            for length in range(1, len(path)):
+                items = _list_items(root, path[:length])
+                if items is not None:
+                    nodes = schema_at(items, path[length:])
+                    break
+        for node in nodes:
             for key in ("title", "description"):
                 if isinstance(node.get(key), str) and 0 < len(node[key]) <= LABEL_MAX:
                     return str(node[key])
@@ -532,11 +623,14 @@ def build_proposal(
     offers: list[dict[str, Any]] = []
     for index, step in enumerate(steps):
         spec = specs[step.capability_id]
-        group = [by_seq[seq] for seq in step.seqs]
-        names = sorted({name for entry in group for name in entry.arguments})
+        group = [sample_records[seq] for seq in step.seqs]
+        names = sorted({
+            name for entry in group for name in (*entry.arguments, *entry.redacted_args)
+        })
         step_loop_candidates = False
         for arg in names:
             values = [entry.arguments.get(arg) for entry in group]
+            redacted = any(arg in entry.redacted_args for entry in group)
             candidates: list[Candidate] = []
             schema = _arg_schema(spec, arg)
             binding_id = f"b{len(internal_bindings) + 1}"
@@ -544,7 +638,8 @@ def build_proposal(
             arg_label = (pref.label if pref and pref.label else None) or _input_label(spec, arg)
             if schema is not None:
                 candidates.append(Candidate(f"{binding_id}.param", "param", "每次填写", schema))
-            if len({json.dumps(v, sort_keys=True, default=str) for v in values}) == 1:
+            distinct = {json.dumps(v, sort_keys=True, default=str) for v in values}
+            if not redacted and len(distinct) == 1:
                 kind = _fixed_kind(spec, arg, values[0])
                 if kind == "fixed":
                     candidates.append(Candidate(f"{binding_id}.fixed", "fixed", "固定不变",
@@ -555,19 +650,28 @@ def build_proposal(
             for earlier in range(index):
                 if len(steps[earlier].seqs) != 1:
                     continue
-                source = by_seq[steps[earlier].seqs[0]].data
-                source_schema = specs[steps[earlier].capability_id].output_schema
+                source_seq = steps[earlier].seqs[0]
+                source = sample_records[source_seq].data
+                source_schema = effective_output_schema(specs[steps[earlier].capability_id])
                 if len(group) == 1:
-                    for path, scalar in scalar_paths(source):
-                        if scalar == values[0] and _exposed(source_schema, path):
-                            source_label = (
-                                f"来自「{steps[earlier].label}」结果的"
-                                f"「{field_label(earlier, path)}」"
-                            )
+                    paths = {
+                        ref.path for ref in group[0].arg_refs
+                        if ref.arg == arg and ref.source_seq == source_seq
+                    }
+                    if not redacted:
+                        paths.update(
+                            path for path, value in scalar_paths(source) if value == values[0]
+                        )
+                    for path in sorted(paths, key=str):
+                        if _exposed(source_schema, path):
+                            label = field_label(earlier, path)
                             candidates.append(Candidate(
                                 f"{binding_id}.s{earlier}.{len(candidates)}", "step_output",
-                                source_label, step=earlier, path=path,
+                                f"来自「{steps[earlier].label}」结果的「{label}」",
+                                step=earlier, path=path,
                             ))
+                if redacted:
+                    continue
                 for list_path, elements in list_paths(source):
                     item_schema = _list_items(source_schema, list_path)
                     if item_schema is None:
@@ -585,7 +689,9 @@ def build_proposal(
                             step_loop_candidates = True
             if not candidates:
                 raise ProposalRejected("binding_unresolvable", f"「{arg_label}」无法确定怎么填写")
-            prefill = _prefill(candidates, pref, len(group))
+            prefill = candidates[0] if redacted and len(candidates) == 1 else _prefill(
+                candidates, pref, len(group),
+            )
             bindings.append({
                 "binding_id": binding_id,
                 "step_index": index,
@@ -603,7 +709,7 @@ def build_proposal(
                                     "schema": param.schema, "required": True})
             internal_bindings.append({
                 "binding_id": binding_id, "step": index, "arg": arg, "label": arg_label,
-                "values": values,
+                "values": values if any(c.kind == "loop_item" for c in candidates) else [],
                 "candidates": [c.__dict__ for c in candidates],
             })
         if step_loop_candidates:
@@ -643,18 +749,78 @@ def build_proposal(
         ],
         "draft": {"name": model.name, "purpose": model.purpose, "rules": model.rules},
         "update_targets": [],
-        "rejections": [],
+        "rejections": [
+            {"code": "record_omitted", "label": f"提案未包含第 {record.seq} 条查询"}
+            for record in records if record.seq not in used
+        ],
     }
     internal = {
         "proposal_id": proposal_id,
-        "steps": [{**s.__dict__, "output_schema": specs[s.capability_id].output_schema,
-                   "data": by_seq[s.seqs[0]].data if len(s.seqs) == 1 else None}
-                  for s in steps],
+        "steps": [
+            {**s.__dict__, "output_schema": effective_output_schema(specs[s.capability_id]),
+             "data": sample_records[s.seqs[0]].data if len(s.seqs) == 1 else None}
+            for s in steps
+        ],
         "bindings": internal_bindings,
         "tables": tables_internal,
         "samples": sorted(samples),
     }
     return view, internal
+
+
+def private_strings(value: Any) -> set[str]:
+    if isinstance(value, str) and value:
+        return {value}
+    if isinstance(value, list):
+        return {item for item in value if isinstance(item, str) and item}
+    return set()
+
+
+def strip_private_sample(value: Any, terms: set[str], personal_numbers: bool) -> Any:
+    if not terms and not personal_numbers:
+        return value
+    if isinstance(value, dict):
+        return {key: strip_private_sample(item, terms, personal_numbers)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [strip_private_sample(item, terms, personal_numbers) for item in value]
+    if personal_numbers and has_personal_number(value):
+        return None
+    if isinstance(value, str) and any(term in value for term in terms):
+        return None
+    return value
+
+
+def redact_record_arguments(
+    record: RecordEntry, terms: set[str], personal_numbers: bool,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    redacted = set(record.redacted_args)
+    arguments = {}
+    for arg, value in record.arguments.items():
+        if arg in redacted or strip_private_sample(value, terms, personal_numbers) != value:
+            redacted.add(arg)
+        else:
+            arguments[arg] = value
+    return arguments, tuple(sorted(redacted))
+
+
+def _proposal_samples(records: Sequence[RecordEntry]) -> dict[int, RecordEntry]:
+    by_seq = {record.seq: record for record in records}
+    terms: set[str] = set()
+    for record in records:
+        for ref in record.arg_refs:
+            if ref.arg in record.redacted_args and (source := by_seq.get(ref.source_seq)):
+                terms.update(private_strings(get_path(source.data, ref.path)))
+    samples = {}
+    for record in records:
+        personal_number = any(map(has_personal_number, record.arguments.values()))
+        arguments, redacted = redact_record_arguments(record, terms, personal_number)
+        temporary = source_retention(record.capability_id) == "temporary"
+        data = {} if temporary else strip_private_sample(record.data, terms, personal_number)
+        samples[record.seq] = replace(
+            record, arguments=arguments, data=data, redacted_args=redacted,
+        )
+    return samples
 
 
 def _input_label(spec: CapabilitySpec, arg: str) -> str:
@@ -664,12 +830,18 @@ def _input_label(spec: CapabilitySpec, arg: str) -> str:
         for key in ("title", "description"):
             if isinstance(prop.get(key), str) and 0 < len(prop[key]) <= LABEL_MAX:
                 return str(prop[key])
-    return "查询条件"
+    return {"name": "姓名", "names": "姓名列表", "query": "搜索词",
+            "keyword": "关键词"}.get(arg, "查询条件")
 
 
 def _system_label(spec: CapabilitySpec) -> str:
-    return {"oa": "OA", "u8": "财务系统", "hikvision_ivms": "安防系统",
-            "business_platform": "业务平台"}.get(spec.target_system or "", "业务系统")
+    local = LOCAL_READS.get(spec.capability_id)
+    source = local.source if local is not None else spec.target_system
+    return {
+        "oa": "OA", "u8": "财务系统", "hikvision_ivms": "安防系统", "zhzx": "指挥中心",
+        "zhyw": "综合业务", "menjin": "智能门禁", "erp": "ERP", "tijian": "职工体检",
+        "desk": "案头", "work": "工作事项", "business_platform": "业务平台",
+    }.get(source or "", "业务系统")
 
 
 def _prefill(
@@ -715,7 +887,7 @@ def _distinct_items(values: Sequence[Any], pool: Sequence[Any]) -> bool:
 def _check_table(table: ModelTable, spec: CapabilitySpec, sample: Any) -> None:
     """Every column path must be exposed by the leaf; list tables need a real list."""
 
-    root = spec.output_schema
+    root = effective_output_schema(spec)
     sources = {column.source for column in table.columns}
 
     def invalid(reason: str) -> ProposalRejected:
@@ -735,7 +907,10 @@ def _check_table(table: ModelTable, spec: CapabilitySpec, sample: Any) -> None:
         if not table.list_path:
             raise invalid("no_list_path")
         items = _list_items(root, table.list_path)
-        if items is None or not isinstance(get_path(sample, table.list_path), list):
+        if items is None or (
+            spec.capability_id not in LOCAL_READ_OUTPUT_SCHEMAS
+            and not isinstance(get_path(sample, table.list_path), list)
+        ):
             raise invalid("list_path")
         if not all(_displayable(items, column.path) for column in table.columns):
             raise invalid("row_column")
@@ -749,16 +924,12 @@ def _check_table(table: ModelTable, spec: CapabilitySpec, sample: Any) -> None:
 def _list_fields_hint(root: Mapping[str, Any]) -> str:
     """Field names (never values) of the top-level lists a leaf exposes."""
 
-    hints = []
-    for node in _branches(root, root):
-        properties = node.get("properties")
-        if not isinstance(properties, Mapping):
-            continue
-        for name in properties:
-            items = _list_items(root, [name])
-            fields = items.get("properties") if items is not None else None
-            if isinstance(fields, Mapping):
-                hints.append(f"list_path [\"{name}\"]，列 {'、'.join(map(str, fields))}")
+    _, lists = _schema_outputs(root, {})
+    hints = [
+        f'list_path {json.dumps(item["path"], ensure_ascii=False)}，列 '
+        + "、".join(item["item_fields"])
+        for item in lists
+    ]
     return "；".join(hints) or "无"
 
 
@@ -1151,6 +1322,31 @@ def _values_fit(
     )
 
 
+
+def _scalar_arrays_fit(
+    sources: Sequence[Mapping[str, Any]] | None, targets: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Check the shape of dynamic arrays; the gateway validates bounds at each run."""
+    if not sources:
+        return False
+
+    def kinds(node: Mapping[str, Any]) -> set[str]:
+        item = node.get("items")
+        if node.get("type") != "array" or not isinstance(item, Mapping):
+            return set()
+        declared = _node_kinds(item)
+        return declared if declared <= _SCALAR_TYPES else set()
+
+    accepted = [kinds(target) for target in targets]
+    for kinds_set in accepted:
+        if "number" in kinds_set:
+            kinds_set.add("integer")
+    return all(
+        bool(source_kinds := kinds(source)) and any(source_kinds <= target for target in accepted)
+        for source in sources
+    )
+
+
 def _plain(root: Mapping[str, Any], node: Any) -> Mapping[str, Any] | None:
     """``node`` with local references followed, or None when a reference has company.
 
@@ -1242,7 +1438,7 @@ def rebase_definition(
     steps = {step.step_id: step for step in definition.steps}
 
     def output(step_id: str) -> Mapping[str, Any]:
-        return specs[steps[step_id].capability_id].output_schema
+        return effective_output_schema(specs[steps[step_id].capability_id])
 
     for step in definition.steps:
         spec = specs.get(step.capability_id)
@@ -1274,10 +1470,9 @@ def rebase_definition(
             elif isinstance(source, FixedArg):
                 fits = _fixed_fits(spec, arg, source.value)
             elif isinstance(source, StepOutputRef):
-                fits = _values_fit(
-                    _strict_nodes(output(source.step_id), source.path),
-                    targets,
-                    source_checked=False,
+                nodes = _strict_nodes(output(source.step_id), source.path)
+                fits = _values_fit(nodes, targets, source_checked=False) or _scalar_arrays_fit(
+                    nodes, targets,
                 )
             else:
                 assert isinstance(source, LoopItemRef)
@@ -1318,6 +1513,7 @@ __all__ = (
     "build_proposal",
     "check_texts",
     "compile_trial",
+    "infer_argument_refs",
     "model_proposal_schema",
     "rebase_definition",
     "summarize",

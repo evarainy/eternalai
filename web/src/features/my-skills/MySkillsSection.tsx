@@ -12,6 +12,7 @@ import {
 } from '../../api/userSkills';
 import type { UserSkillPayload } from '../../contracts/userSkill';
 import { useAIDockStore } from '../../stores/aiDockStore';
+import { ReportJobCard } from '../background-jobs/ReportJobCard';
 import { FormFields, UserSkillCard } from './UserSkillCard';
 import { STATE_TAG } from './skillState';
 import { useMySkills, useRefreshMySkills } from './useMySkills';
@@ -30,6 +31,7 @@ function RunPanel({ item }: { item: SkillListItem }) {
   const [payload, setPayload] = useState<UserSkillPayload | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [runCount, setRunCount] = useState(0);
+  const [exportJobId, setExportJobId] = useState<string | null>(null);
   const hasFields = Object.keys(item.form.schema.properties ?? {}).length > 0;
   const run = async () => {
     setBusy(true);
@@ -57,10 +59,17 @@ function RunPanel({ item }: { item: SkillListItem }) {
       {notice ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={notice} /> : null}
       {payload !== null ? (
         <div className={styles.panel}>
-          <UserSkillCard key={runCount} payload={payload} sessionId={sessionId} />
-          {payload.kind === 'result' && payload.exportable ? (
-            <Text type="secondary">导出 Excel 请在 AI 助手里使用这个功能。</Text>
-          ) : null}
+          <UserSkillCard
+            key={runCount}
+            payload={payload}
+            sessionId={sessionId}
+            onExportAccepted={setExportJobId}
+          />
+        </div>
+      ) : null}
+      {exportJobId !== null ? (
+        <div className={styles.panel}>
+          <ReportJobCard key={exportJobId} jobId={exportJobId} onDismiss={() => setExportJobId(null)} />
         </div>
       ) : null}
     </div>

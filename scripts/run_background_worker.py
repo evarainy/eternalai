@@ -6,8 +6,8 @@ Each ``WorkerSettings`` key is taken from the process environment first, then fr
 repository root ``.env`` (same precedence and worktree resolution as
 ``scripts/check_dev_environment.py``); ``.env`` is opened only when a key is missing.
 Only those keys, explicitly configured personal-Bot credential references and
-``SYSTEMROOT``/``PATH`` reach the worker. Reader and model settings are forwarded
-only when personal Bots are configured. Only database host, port and name are printed.
+``SYSTEMROOT``/``PATH`` reach the worker. The allowlist includes settings for the
+worker's read-only sources. Only database host, port and name are printed.
 """
 
 from __future__ import annotations

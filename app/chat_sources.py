@@ -4,29 +4,70 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from typing import Any, Literal, Protocol, Self, get_args
+from typing import AbstractSet, Any, Literal, Protocol, Self, get_args
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.ports.auth import (
     AuthenticatedSessionContext,
+    Principal,
     SessionRevocationStoreError,
     SessionRevocationStorePort,
     authenticated_session,
 )
 from app.ports.capability_registry import CapabilitySpec, CapabilityTargetSystem
-from app.ports.desk import ZhywMetricKey
-from app.ports.desk_erp import ERP_DATE_PATTERN
+from app.ports.desk import (
+    OAPendingDocumentItem,
+    U8BudgetMonthItem,
+    U8BudgetRow,
+    U8BudgetSummary,
+    U8BudgetTotalRow,
+    ZhywInmateSummary,
+    ZhywMetricKey,
+    ZhywSummaryCounts,
+    ZhywTodoItem,
+)
+from app.ports.desk_erp import (
+    ERP_DATE_PATTERN,
+    ErpDailyProgressResult,
+    ErpDutyResult,
+    ErpLineProductsResult,
+    ErpLineProgressResult,
+    ErpOutputTotalResult,
+    ErpPeriodResult,
+    ErpStaffCountsResult,
+    ErpStageSearchResult,
+    ErpTaskProgressResult,
+)
 from app.ports.desk_memos import DeskMemoItem
-from app.ports.desk_tijian import mask_phone
-from app.ports.desk_zhzx import ZHZX_DATE_PATTERN
+from app.ports.desk_menjin import (
+    MenjinAccessRecordItem,
+    MenjinGateItem,
+    MenjinInPrisonResult,
+    MenjinStatsResult,
+)
+from app.ports.desk_tijian import (
+    TijianAgeGroupItem,
+    TijianBreakdownItem,
+    TijianDailyItem,
+    TijianDepartmentCount,
+    TijianEventItem,
+    TijianGenderStats,
+    TijianInstitutionItem,
+    TijianStatsInstitutionItem,
+    TijianTotals,
+    mask_phone,
+)
+from app.ports.desk_zhzx import ZHZX_DATE_PATTERN, ZhzxCustodyDayItem, ZhzxSituationResult
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
 from app.ports.response_projection_contract import canonical_schema_digest
+from app.ports.user_skills import RecordCall
+from app.ports.work_object import DeskOARecentWork, OASyncStatusView
 
 U8_BUDGET_VIEW_FIELDS = {
     "summary": "summary",
@@ -327,6 +368,7 @@ class ChatReadRequest:
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     snapshots: dict[str, asyncio.Task[Any]] = field(default_factory=dict, repr=False)
     temporary: bool = False
+    record_blocked: bool = False
     discovering: bool = False
     used_tijian: bool = False
     invalidated: bool = False
@@ -335,9 +377,7 @@ class ChatReadRequest:
     continuation_reference: str | None = field(default=None, repr=False)
     consumed_continuation_reference: str | None = field(default=None, repr=False)
     original_message: str = field(default="", repr=False)
-    pending_skill_records: list[Callable[[], Awaitable[None]]] = field(
-        default_factory=list, repr=False,
-    )
+    pending_skill_records: list[RecordCall] = field(default_factory=list, repr=False)
 
     async def issue_continuation(
         self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,
@@ -383,6 +423,22 @@ class ChatReadRequest:
 chat_read_request: ContextVar[ChatReadRequest | None] = ContextVar(
     "chat_read_request", default=None
 )
+
+
+@dataclass(slots=True)
+class WorkerReadScope:
+    """Principal and read cache for one claimed background execution."""
+
+    principal: Principal
+    session_id: str
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    snapshots: dict[str, asyncio.Task[Any]] = field(default_factory=dict, repr=False)
+
+
+worker_read_request: ContextVar[WorkerReadScope | None] = ContextVar(
+    "worker_read_request", default=None
+)
+
 
 MENJIN_FLOW_CATEGORIES = ("人员", "车辆", "物品")
 SOURCE_OBSERVED_TIME_LABEL = "数据时点"
@@ -561,6 +617,24 @@ def _mask_personal_number(number: str) -> str:
     if number[-1].upper() != _ID_CHECK_DIGITS[checksum % 11]:
         return number
     return f"{number[:6]}********{number[-4:]}"
+
+
+def has_personal_number(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return any(has_personal_number(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(has_personal_number(item) for item in value)
+    return isinstance(value, (str, int)) and _TIJIAN_LOOKUP.search(str(value)) is not None
+
+
+def mask_personal_numbers(value: str) -> str:
+    def mask(match: re.Match[str]) -> str:
+        number = match[0]
+        masked = _mask_personal_number(number)
+        # Inputs matching the lookup pattern are sensitive even with an invalid checksum.
+        return masked if masked != number else f"{number[:6]}********{number[-4:]}"
+
+    return _TIJIAN_LOOKUP.sub(mask, value)
 
 
 def _redact_history_number(match: re.Match[str]) -> str:
@@ -1315,6 +1389,311 @@ LOCAL_READS = {
         *INTEGRATION_READS,
     )
 }
+
+
+# The registered capability schemas stay pinned to the existing gateway contract.
+# These are the fields emitted by the source adapters and the work desk reader.
+_STRING = {"type": "string"}
+_INTEGER = {"type": "integer"}
+_NUMBER = {"type": "number"}
+_BOOLEAN = {"type": "boolean"}
+
+
+def _object_schema(optional: tuple[str, ...] = (), /, **properties: Any) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": [key for key in properties if key not in optional],
+        "additionalProperties": False,
+    }
+
+
+def _array_schema(items: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "array", "items": items}
+
+
+def _nullable_schema(value: dict[str, Any]) -> dict[str, Any]:
+    return {"anyOf": [value, {"type": "null"}]}
+
+
+def _model_schema(
+    model: type[BaseModel], *, include: frozenset[str] | None = None,
+    exclude: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    schema = model.model_json_schema(mode="serialization")
+    properties = schema["properties"]
+    names = (properties.keys() if include is None else include) - exclude
+    schema["properties"] = {key: value for key, value in properties.items() if key in names}
+    # The adapters serialize these model fields including their defaults.
+    schema["required"] = list(schema["properties"])
+    schema["additionalProperties"] = False
+    for definition in schema.get("$defs", {}).values():
+        if definition.get("type") == "object":
+            definition["required"] = list(definition["properties"])
+            definition["additionalProperties"] = False
+    return schema
+
+
+def _items_schema(item: dict[str, Any]) -> dict[str, Any]:
+    return _object_schema(items=_array_schema(item))
+
+
+_ERP_VIEW_FIELDS = frozenset({"status", "dept", "synced_at", "message", "business_date"})
+_MENJIN_VIEW_FIELDS = frozenset({"status", "message", "synced_at", "gate_id"})
+_ZHZX_SITUATION_SCHEMA = _model_schema(
+    ZhzxSituationResult, exclude=frozenset({"status", "synced_at", "portal_url"}),
+)
+_ZHZX_SITUATION_SCHEMA["properties"]["unit_leader_names"] = {
+    **_array_schema(_STRING), "title": "各单位主班领导",
+}
+_ZHZX_SITUATION_SCHEMA["required"].append("unit_leader_names")
+_ZHZX_DAILY_ROW = _object_schema(
+    ("prison", "unit", "row_level", "period", "在册", "实际在押",
+              "duty_leader", "duty_police", "reserve_police"),
+    date=_STRING, prison=_nullable_schema(_STRING), unit=_nullable_schema(_STRING),
+    row_level=_nullable_schema(_STRING), period=_nullable_schema(_STRING),
+    在册=_nullable_schema(_INTEGER), 实际在押=_nullable_schema(_INTEGER),
+    duty_leader=_nullable_schema(_STRING), duty_police=_nullable_schema(_STRING),
+    reserve_police=_nullable_schema(_STRING),
+)
+_ZHZX_ROSTER_ROW = _object_schema(
+    ("commander", "leaders", "officers"),
+    date=_STRING, commander=_nullable_schema(_STRING), leaders=_array_schema(_STRING),
+    officers=_array_schema(_STRING),
+)
+_MENJIN_ACCESS_ITEM = _model_schema(
+    MenjinAccessRecordItem,
+    include=frozenset({
+        "name", "type_label", "org_name", "in_time", "in_gate", "out_time", "out_gate", "staying",
+        "duration_minutes", "person_num",
+    }),
+)
+_ZHYW_PEOPLE = _items_schema(_model_schema(
+    ZhywInmateSummary,
+    include=frozenset({"xm", "bh", "jq_name", "zf_zt1_label", "zf_zt2_label", "release_date"}),
+))
+_TIJIAN_EVENT_FIELDS = {
+    "id": _INTEGER, "title": _STRING, "status": _STRING, "status_label": _STRING,
+    "phase": _nullable_schema(_STRING), "phase_label": _STRING,
+    "start_at": _STRING, "end_at": _STRING,
+}
+_TIJIAN_EVENT_COUNTS = _model_schema(
+    TijianEventItem,
+    include=frozenset({
+        "institution_count", "quota_total", "registration_count", "remaining_total",
+    }),
+)["properties"]
+_TIJIAN_EVENT = _object_schema(**_TIJIAN_EVENT_FIELDS)
+_TIJIAN_TOTALS = {"registrations": _INTEGER, "quota": _INTEGER, "remaining": _INTEGER}
+_WORK_ROW = {
+    "id": _STRING, "title": _STRING, "due_at": _nullable_schema(_STRING),
+    "source": _STRING, "handling_action": _STRING,
+}
+_WORK_DUE = _array_schema(_object_schema(**_WORK_ROW))
+
+_ERP_READ_MODELS: dict[str, type[BaseModel]] = {
+    "erp.get_period": ErpPeriodResult,
+    "erp.get_task_progress": ErpTaskProgressResult,
+    "erp.get_output_total": ErpOutputTotalResult,
+    "erp.list_daily_progress": ErpDailyProgressResult,
+    "erp.list_line_progress": ErpLineProgressResult,
+    "erp.list_line_products": ErpLineProductsResult,
+    "erp.search_stage_targets": ErpStageSearchResult,
+    "erp.get_duty": ErpDutyResult,
+    "erp.get_staff_counts": ErpStaffCountsResult,
+}
+
+_LOCAL_READ_DATA_SCHEMAS = {
+    "zhzx.get_situation": _ZHZX_SITUATION_SCHEMA,
+    "zhzx.list_daily_reports": _object_schema(
+        items=_array_schema(_ZHZX_DAILY_ROW),
+        daily_totals=_array_schema(_model_schema(ZhzxCustodyDayItem)),
+        message=_nullable_schema(_STRING),
+    ),
+    "zhzx.get_duty_roster": _items_schema(
+        _object_schema(("prison",), prison=_STRING, rows=_array_schema(_ZHZX_ROSTER_ROW)),
+    ),
+    "zhzx.list_duty_logs": _items_schema(_object_schema(
+        ("date", "duty_leader", "duty_police"),
+        date=_STRING, duty_leader=_nullable_schema(_STRING), duty_police=_nullable_schema(_STRING),
+    )),
+    "zhzx.list_supervision": _items_schema(_object_schema(
+        ("date", "unit", "status", "approval_status", "problem"),
+        date=_STRING, unit=_STRING, status=_STRING, approval_status=_STRING, problem=_STRING,
+    )),
+    "zhzx.list_hazards": _items_schema(_object_schema(
+        ("year", "responsible_unit", "problem", "measure", "deadline", "is_closed"),
+        year=_INTEGER, responsible_unit=_STRING, problem=_STRING, measure=_STRING,
+        deadline=_STRING, is_closed=_STRING,
+    )),
+    "zhzx.list_reports": _items_schema(_object_schema(
+        ("date", "report_type", "status"),
+        date=_STRING, report_type=_STRING, status=_STRING,
+    )),
+    "menjin.list_gates": _items_schema(_model_schema(MenjinGateItem)),
+    "menjin.get_stats": _model_schema(MenjinStatsResult, exclude=_MENJIN_VIEW_FIELDS),
+    "menjin.get_in_prison": _model_schema(MenjinInPrisonResult, exclude=_MENJIN_VIEW_FIELDS),
+    "menjin.search_access": _object_schema(
+        ("batch", "partial", "query_names", "person_summaries"),
+        items=_array_schema(_MENJIN_ACCESS_ITEM), batch=_BOOLEAN, partial=_BOOLEAN,
+        query_names=_array_schema(_STRING),
+        person_summaries=_array_schema(_object_schema(
+            name=_STRING, status=_STRING, returned_count=_INTEGER, total=_nullable_schema(_INTEGER),
+            page=_nullable_schema(_INTEGER), page_size=_nullable_schema(_INTEGER),
+            total_pages=_nullable_schema(_INTEGER), has_more=_BOOLEAN,
+            error_code=_nullable_schema(_STRING),
+        )),
+    ),
+    **{
+        capability_id: _model_schema(model, exclude=_ERP_VIEW_FIELDS)
+        for capability_id, model in _ERP_READ_MODELS.items()
+    },
+    "tijian.list_events": _object_schema(
+        tijian_kind=_STRING, items=_array_schema(_object_schema(
+            **_TIJIAN_EVENT_FIELDS, description=_STRING, **_TIJIAN_EVENT_COUNTS,
+        )),
+    ),
+    "tijian.get_event": _object_schema(
+        ("totals",),
+        tijian_kind=_STRING,
+        event=_nullable_schema(_object_schema(**_TIJIAN_EVENT_FIELDS, description=_STRING)),
+        totals=_object_schema(**_TIJIAN_TOTALS),
+        institutions=_array_schema(_model_schema(TijianInstitutionItem)),
+    ),
+    "tijian.get_stats": _object_schema(
+        ("totals", "institutions", "departments", "gender", "age_groups",
+                  "daily", "breakdown"),
+        tijian_kind=_STRING, event=_nullable_schema(_TIJIAN_EVENT),
+        totals=_object_schema(**_model_schema(TijianTotals)["properties"], rate_pct=_NUMBER),
+        institutions=_array_schema(_model_schema(TijianStatsInstitutionItem)),
+        departments=_array_schema(_model_schema(TijianDepartmentCount)),
+        gender=_nullable_schema(_model_schema(TijianGenderStats)),
+        age_groups=_array_schema(_model_schema(TijianAgeGroupItem)),
+        daily=_array_schema(_model_schema(TijianDailyItem)),
+        breakdown=_array_schema(_model_schema(TijianBreakdownItem)),
+    ),
+    "tijian.list_registrations": _object_schema(
+        tijian_kind=_STRING, event=_nullable_schema(_TIJIAN_EVENT),
+        items=_array_schema(_object_schema(
+            id=_INTEGER, name=_STRING, gender=_STRING, age=_INTEGER,
+            department_name=_STRING, institution_name=_STRING, id_card_masked=_STRING,
+            phone_masked=_STRING, source=_STRING, created_at=_STRING,
+        )),
+    ),
+    "oa.list_pending_documents": _items_schema(_model_schema(
+        OAPendingDocumentItem, include=frozenset({"title", "drafter", "drafted_at"}),
+    )),
+    "desk.list_memos": _items_schema(_model_schema(
+        DeskMemoItem, include=frozenset({"content", "tag", "done", "created_at", "updated_at"}),
+    )),
+    "work.list_assigned": _object_schema(
+        due=_object_schema(overdue=_WORK_DUE, today=_WORK_DUE, tomorrow=_WORK_DUE),
+        week=_array_schema(_object_schema(date=_STRING, count=_INTEGER)),
+        without_due=_INTEGER,
+        handling=_array_schema(_object_schema(action=_STRING, label=_STRING, count=_INTEGER)),
+        oa_sync=_model_schema(OASyncStatusView),
+        oa_total=_nullable_schema(_INTEGER),
+        oa_recent=_array_schema(_model_schema(DeskOARecentWork)),
+    ),
+    "work.list_sent": _object_schema(
+        items=_array_schema(_object_schema(
+            **_WORK_ROW, completed=_INTEGER, assigned=_INTEGER, status=_STRING, is_overdue=_BOOLEAN,
+        )),
+        active=_INTEGER, overdue=_INTEGER, due_today=_INTEGER,
+    ),
+    "work.list_completed": _object_schema(
+        items=_array_schema(_object_schema(**_WORK_ROW, completed_at=_nullable_schema(_STRING))),
+        completed=_INTEGER, with_due=_INTEGER, on_time=_INTEGER,
+    ),
+    "work.list_series": _items_schema(_object_schema(
+        series_id=_STRING, enabled=_BOOLEAN, next_due_at=_nullable_schema(_STRING),
+        timezone=_STRING, title=_STRING,
+    )),
+    "u8.get_budget": _object_schema(
+        ("summary", "months", "total_row", "items", "order_by", "descending"),
+        fiscal_year=_STRING, schemes=_array_schema(_STRING),
+        summary=_model_schema(U8BudgetSummary),
+        months=_array_schema(_model_schema(U8BudgetMonthItem)),
+        total_row=_model_schema(U8BudgetTotalRow), items=_array_schema(_model_schema(U8BudgetRow)),
+        order_by=_nullable_schema(_STRING), descending=_nullable_schema(_BOOLEAN),
+    ),
+    "zhyw.get_summary": _object_schema(
+        counts={**_model_schema(ZhywSummaryCounts), "required": []},
+        metric_labels=_object_schema(
+            tuple(ZHYW_METRIC_LABELS), **dict.fromkeys(ZHYW_METRIC_LABELS, _STRING),
+        ),
+    ),
+    "zhyw.list_todos": _items_schema(_model_schema(
+        ZhywTodoItem, include=frozenset({
+            "proc_inst_name", "proc_def_name", "create_time", "start_dept_name",
+        }),
+    )),
+    "zhyw.search_inmates": _ZHYW_PEOPLE,
+    "zhyw.drilldown": _ZHYW_PEOPLE,
+}
+
+_SOURCE_SCOPE_FIELDS = {
+    "erp": {"dept": _STRING, "business_date": _STRING},
+    "menjin": {
+        "gate_id": _nullable_schema(_STRING), "gate_name": _nullable_schema(_STRING),
+        "all_gates": _BOOLEAN, "period": _STRING, "aggregation": _STRING,
+        "person_flow_unit": _STRING,
+        "range": _STRING, "query_name": _STRING, "query_names": _array_schema(_STRING),
+        "batch": _BOOLEAN,
+    },
+    "tijian": {"label": _STRING},
+    "work": {
+        "business_date": _STRING, "window_days": _INTEGER, "source": _STRING,
+        "from": _STRING, "to": _STRING,
+    },
+    "u8": {"unit": _STRING},
+    "zhyw": {"unit": _STRING, "label": _nullable_schema(_STRING), "metric_key": _STRING},
+}
+
+
+def _source_output_schema(capability_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    declaration = LOCAL_READS[capability_id]
+    root = SourceReadView.model_json_schema()
+    root["$defs"].update(data.get("$defs", {}))
+    root["properties"]["data"] = {key: value for key, value in data.items() if key != "$defs"}
+    root["required"].append("data")
+    scope = _SOURCE_SCOPE_FIELDS.get(declaration.source, {})
+    if declaration.source == "zhzx":
+        scope = {"date": _STRING, "year": _INTEGER, "month": _INTEGER,
+                 **declaration.spec.input_schema["properties"]}
+    root["properties"]["scope"] = _object_schema(tuple(scope), kind=_STRING, **scope)
+    return root
+
+
+LOCAL_READ_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
+    capability_id: _source_output_schema(capability_id, data)
+    for capability_id, data in _LOCAL_READ_DATA_SCHEMAS.items()
+}
+
+
+def effective_output_schema(spec: CapabilitySpec) -> dict[str, Any]:
+    return LOCAL_READ_OUTPUT_SCHEMAS.get(spec.capability_id, spec.output_schema)
+
+
+WORKER_EXPORTABLE_LOCAL_CAPABILITIES: frozenset[str] = frozenset({
+    "zhzx.get_situation", "zhzx.list_daily_reports", "zhzx.get_duty_roster",
+    "zhzx.list_duty_logs", "zhzx.list_supervision", "zhzx.list_hazards", "zhzx.list_reports",
+    "erp.get_period", "erp.get_task_progress", "erp.get_output_total", "erp.list_daily_progress",
+    "erp.list_line_progress", "erp.list_line_products", "erp.search_stage_targets",
+    "erp.get_duty", "erp.get_staff_counts",
+    "tijian.list_events", "tijian.get_event", "tijian.get_stats",
+    "menjin.list_gates", "menjin.get_stats", "menjin.get_in_prison",
+    "desk.list_memos",
+})
+
+
+def worker_exportable_local_capabilities(configured_sources: AbstractSet[str]) -> frozenset[str]:
+    return frozenset(
+        capability_id for capability_id in WORKER_EXPORTABLE_LOCAL_CAPABILITIES
+        if LOCAL_READS[capability_id].source in configured_sources
+        and source_retention(capability_id) == "normal"
+    )
+
 
 COMPOSITE_READ_SOURCES = {
     "oa.list_pending_workflows": "oa",

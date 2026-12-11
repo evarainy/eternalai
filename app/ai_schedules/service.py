@@ -69,7 +69,7 @@ class AIScheduleService:
             if refusal == "user_skill_input_invalid":
                 raise AIScheduleError(refusal, 422, "请按当前功能参数要求重新填写后再保存。")
             if refusal is not None:
-                raise AIScheduleError(refusal, 409, "请选择本人当前可用的 OA 只读功能。")
+                raise AIScheduleError(refusal, 409, "请选择本人当前可用的只读功能。")
         return await self._store.write(principal, request, schedule_id)
 
     async def list_schedules(self, principal: Principal) -> list[AIScheduleView]:
