@@ -552,7 +552,7 @@ class Flow:
         self.http_route: Callable[[Route], Awaitable[None]] | None = None
         self.ws_route: Callable[[WebSocketRoute], Awaitable[None]] | None = None
         self.handlers: list[tuple[BrowserContext | Page, str, Callable[..., object]]] = []
-        self.mutex: tuple[Any, Any] | tuple[Literal["flock"], int] | None = None
+        self.mutex: tuple[Any, Any] | None = None
         self.observe_depth = 0
         self.helper_cleanup_failed = False
         self.egress_recorded = False
@@ -1360,7 +1360,7 @@ class Flow:
                     finally:
                         os.close(fd)
                 elif sys.platform == "win32":
-                    kernel, handle = cast(tuple[Any, Any], mutex)
+                    kernel, handle = mutex
                     kernel.CloseHandle.argtypes = [__import__("ctypes").c_void_p]
                     if handle:
                         need(kernel.CloseHandle(handle), "CLEANUP_FAILED")

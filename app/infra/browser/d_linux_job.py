@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import select
 import signal
@@ -131,8 +132,10 @@ if sys.platform == "linux":
                     "root_starttime": _proc_stat(root.pid)[2],
                     "chromium_pgid": root.pid,
                 })
+                poller = select.poll()
+                poller.register(control, select.POLLIN)
                 while True:
-                    if select.select([control], [], [], 0.05)[0]:
+                    if poller.poll(50):
                         line = control.readline()
                         if not line or json.loads(line)["cmd"] == "stop":
                             break
@@ -159,14 +162,12 @@ class _OwnedLinuxJob:
         self._lock = threading.Lock()
         self._closing = False
         self._anchor: subprocess.Popen[bytes] | None = None
-        self._anchor_pid: int | None = None
         self._launch: tuple[Path, list[str], Mapping[str, str], Path] | None = None
         self.pid = 0
         self._root_starttime: int | None = None
-        self.root_created: float | None = None
-        self.root_executable: Path | None = None
         self.resumed = False
         self._root_exit_code: int | None = None
+        self._drain_reported = False
         self._drained = False
         self._status_buf = bytearray()
 
@@ -177,15 +178,21 @@ class _OwnedLinuxJob:
     def create_job(self) -> None:
         with self._lock:
             self._check_closing()
+            anchor_env = {
+                key: os.environ[key]
+                for key in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LD_LIBRARY_PATH",
+                            "LANG", "LC_ALL", "TZ")
+                if key in os.environ
+            }
             self._anchor = subprocess.Popen(
                 [sys.executable, "-B", str(Path(__file__).resolve()), "--anchor"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
+                env=anchor_env,
             )
-            ready = self._wait_event("ready", time.monotonic() + 5, starting=True)
-            self._anchor_pid = ready["anchor_pid"]
+            self._wait_event("ready", time.monotonic() + 5, starting=True)
 
     def create_root(
         self,
@@ -226,21 +233,23 @@ class _OwnedLinuxJob:
                 raise BrowserReadExecutionError("denied") from None
             started = self._wait_event("started", time.monotonic() + 10, starting=True)
             pid, starttime = started["root_pid"], started["root_starttime"]
-            resolved = executable.resolve()
-            created = _verify_root(pid, starttime, resolved)
+            _verify_root(pid, starttime, executable.resolve())
             self._check_closing()
             self.pid, self._root_starttime = pid, starttime
-            self.root_created, self.root_executable = created, resolved
             self.resumed = True
 
     def _read_event(self, timeout: float) -> _AnchorStatus | None:
+        if sys.platform != "linux":
+            raise BrowserReadExecutionError("denied")
         assert self._anchor is not None and self._anchor.stdout is not None
         pipe = self._anchor.stdout
         if pipe.closed:
             raise EOFError
         line, separator, rest = self._status_buf.partition(b"\n")
         if not separator:
-            if not select.select([pipe], [], [], timeout)[0]:
+            poller = select.poll()
+            poller.register(pipe, select.POLLIN)
+            if not poller.poll(math.ceil(timeout * 1000)):
                 return None
             data = os.read(pipe.fileno(), 4096)
             if not data:
@@ -253,6 +262,8 @@ class _OwnedLinuxJob:
         message = cast(_AnchorStatus, json.loads(line))
         if message["event"] == "root_exited":
             self._root_exit_code = message["code"]
+        elif message["event"] == "drained":
+            self._drain_reported = True
         return message
 
     def _wait_event(
@@ -317,28 +328,32 @@ class _OwnedLinuxJob:
             if anchor is None:
                 self._drained = True
                 return
-            assert anchor.stdin is not None
+            assert anchor.stdin is not None and anchor.stdout is not None
             try:
-                try:
-                    if not anchor.stdin.closed:
+                if not anchor.stdin.closed:
+                    try:
                         with suppress(BrokenPipeError):
                             anchor.stdin.write(b'{"cmd":"stop"}\n')
                             anchor.stdin.flush()
+                    finally:
                         with suppress(BrokenPipeError):
                             anchor.stdin.close()
+                # If waiting for exit timed out, the previous call already read the proof.
+                if not self._drain_reported:
                     self._wait_event("drained", deadline)
-                    if anchor.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
-                        raise BrowserReadExecutionError("denied")
-                finally:
-                    self._close_pipes()
+                if anchor.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
+                    raise BrowserReadExecutionError("denied")
+                self._drained = True
+                anchor.stdout.close()
             except (OSError, subprocess.TimeoutExpired):
                 raise BrowserReadExecutionError("denied") from None
-            self._drained = True
 
     def close_handles(self) -> bool:
         with self._lock:
-            self._close_pipes()
-            return self._drained and (self._anchor is None or self._anchor.poll() is not None)
+            exited = self._anchor is None or self._anchor.poll() is not None
+            if self._drained:
+                self._close_pipes()
+            return self._drained and exited
 
 
 if __name__ == "__main__" and sys.platform == "linux" and sys.argv[1:] == ["--anchor"]:

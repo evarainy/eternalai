@@ -208,6 +208,11 @@ class DFormRuntime:
         if self._screen_closer is not None:
             await self._screen_closer(state.run.run_id)
 
+    async def close_handoff_screen(self, run: RunSnapshot) -> None:
+        if (state := self._states.get(run.run_id)) is not None:
+            state.handoff_open = False
+            await self._close_screen(state)
+
     def screen_target(self, run_id: str) -> DFormScreenTarget | None:
         """Current phase of this process's live owned browser; None once ending."""
         state = self._states.get(run_id)

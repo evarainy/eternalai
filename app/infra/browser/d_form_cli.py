@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from types import FrameType
-from typing import IO, TYPE_CHECKING, Literal, NoReturn, Protocol, TextIO, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Literal, Protocol, TextIO, TypedDict, cast
 
 
 class _WindowsProcedure(Protocol):
@@ -325,6 +325,7 @@ def supervisor(
     event_name = ""
     takeover_name = ""
     owned: dict[int, tuple[float, Path]] = {}
+    cancel_requested = False
     cancelled_at: float | None = None
 
     import psutil
@@ -374,19 +375,17 @@ def supervisor(
             child.send_signal(signal.SIGTERM)
         return True
 
-    def cancel_and_wait(deadline: float | None = None) -> bool:
+    def cancel_and_wait() -> bool:
         nonlocal cancelled_at
-        if cancelled_at is None:
-            cancelled_at = time.perf_counter()
-        if deadline is None:
-            deadline = cancelled_at + CANCEL_GRACE
         clean = True
         try:
             remember()
-            clean = request_cancel()
+            if cancelled_at is None:
+                cancelled_at = time.perf_counter()
+                clean = request_cancel()
+            deadline = cancelled_at + CANCEL_GRACE
             if child is not None:
-                until = deadline
-                while child.poll() is None and time.perf_counter() < until:
+                while child.poll() is None and time.perf_counter() < deadline:
                     remember()
                     time.sleep(0.1)
                 if child.poll() is None:
@@ -414,8 +413,9 @@ def supervisor(
                     emit(1, "FAIL", 0, "CONFIG_FAILED")
                     return 2
 
-        def signal_cancel(_signum: int, _frame: FrameType | None) -> NoReturn:
-            raise KeyboardInterrupt()
+        def signal_cancel(_signum: int, _frame: FrameType | None) -> None:
+            nonlocal cancel_requested
+            cancel_requested = True
 
         previous = {
             code: signal.signal(code, signal_cancel) for code in (signal.SIGINT, signal.SIGTERM)
@@ -466,20 +466,19 @@ def supervisor(
         start = time.perf_counter()
         while True:
             remember()
+            if cancel_requested and cancelled_at is None:
+                cancelled_at = time.perf_counter()
+                request_cancel()
             if (
-                kernel is not None
+                cancelled_at is None
+                and kernel is not None
                 and event_handle
                 and kernel.WaitForSingleObject(event_handle, 0) == 0
-                and cancelled_at is None
             ):
                 cancelled_at = time.perf_counter()
-            if (
-                time.perf_counter() - start >= WALL_LIMIT
-                or cancelled_at is not None
-                and time.perf_counter() - cancelled_at >= CANCEL_GRACE
-            ):
-                deadline = cancelled_at + CANCEL_GRACE if cancelled_at is not None else None
-                clean = cancel_and_wait(deadline)
+            deadline = start + WALL_LIMIT if cancelled_at is None else cancelled_at + CANCEL_GRACE
+            if time.perf_counter() >= deadline:
+                clean = cancel_and_wait()
                 if not clean:
                     emit(7, "FAIL", 0, "CLEANUP_FAILED")
                 emit(
@@ -513,9 +512,7 @@ def supervisor(
             else 2
         )
     except BaseException:
-        # Ctrl+C sets the local event and then reclaims only proven descendants.
-        deadline = cancelled_at + CANCEL_GRACE if cancelled_at is not None else None
-        clean = child is None or cancel_and_wait(deadline)
+        clean = child is None or cancel_and_wait()
         if not clean:
             emit(7, "FAIL", 0, "CLEANUP_FAILED")
         emit(8, "FAIL", 0, "CANCELLED" if clean else "CLEANUP_FAILED")

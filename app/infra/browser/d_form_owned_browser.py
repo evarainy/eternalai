@@ -1113,17 +1113,15 @@ class OwnedDFormBrowser:
         job = self.job
         if job is not None:
             deadline = time.monotonic() + 10
-            try:
-                if sys.platform == "linux":
-                    await asyncio.to_thread(job.stop_and_wait, deadline)
-                else:
-                    job.stop_and_wait(deadline)
-                self.closed_job_identity = {"job": job.job_ref}
-            finally:
-                handles_closed = (
-                    await asyncio.to_thread(job.close_handles)
-                    if sys.platform == "linux" else job.close_handles()
-                )
+            if sys.platform == "linux":
+                await asyncio.to_thread(job.stop_and_wait, deadline)
+            else:
+                job.stop_and_wait(deadline)
+            self.closed_job_identity = {"job": job.job_ref}
+            handles_closed = (
+                await asyncio.to_thread(job.close_handles)
+                if sys.platform == "linux" else job.close_handles()
+            )
             if not handles_closed:
                 self._stage("cleanup_owned", "failed", "JOB_HANDLE_CLOSE_FAILED")
                 raise BrowserReadExecutionError("denied")

@@ -813,8 +813,11 @@ class DFormRemoteScreen:
         screen.controller = None
         screen._drain()
         screen.frame = None
+        viewers = list(screen.viewers.values())
+        for viewer in viewers:
+            viewer.messages.clear()
         screen.broadcast({"type": "closing"})
-        for viewer in screen.viewers.values():
+        for viewer in viewers:
             viewer.closed = True
             viewer.wake.set()
         try:

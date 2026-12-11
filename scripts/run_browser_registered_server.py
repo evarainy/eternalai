@@ -107,7 +107,7 @@ async def _serve(
     d_form_execution_without_sync: bool = False,
 ) -> None:
     if d_form_execution_without_sync and (
-        background_sync_enabled or organization_directory_sync_enabled or role != "api"
+        background_sync_enabled or role != "api"
         or host != "127.0.0.1" or settings is None or factory is not open_installation
     ):
         raise _DFormExecutionWithoutSyncError
@@ -277,7 +277,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.disable_background_sync and args.role != "api":
             raise _BackgroundSyncInstallationError
         if args.enable_organization_directory_sync and (
-            not args.disable_background_sync or args.role != "api"
+            not (args.disable_background_sync or args.d_form_execution_without_sync)
+            or args.role != "api"
         ):
             raise _BackgroundSyncInstallationError
         if args.d_form_execution_without_sync and (
