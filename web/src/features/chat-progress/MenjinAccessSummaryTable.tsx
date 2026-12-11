@@ -269,11 +269,7 @@ export function MenjinAccessSummaryTable({
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
   }, []);
 
-  const visibleBranches = useMemo(
-    () => (readOnly ? branches.filter((branch) => branch.retention !== 'temporary') : branches),
-    [branches, readOnly],
-  );
-  const { people, rows } = useMemo(() => extractSummaryData(visibleBranches), [visibleBranches]);
+  const { people, rows } = useMemo(() => extractSummaryData(branches), [branches]);
 
   const filteredRows = useMemo(() => {
     const needle = searchText.trim().toLowerCase();
@@ -288,8 +284,7 @@ export function MenjinAccessSummaryTable({
     });
   }, [rows, searchText, selectedPerson, stayingOnly]);
 
-  // 严守 temporary 边界：只读历史视图不渲染 temporary 门禁分支的汇总表及任何个人进出明细。
-  if (visibleBranches.length === 0) return null;
+  if (branches.length === 0) return null;
 
   const successCount = people.filter((p) => p.status === 'ok' && p.returnedCount > 0).length;
   const emptyCount = people.filter((p) => p.status === 'ok' && p.returnedCount === 0).length;
@@ -352,7 +347,7 @@ export function MenjinAccessSummaryTable({
       <header className={styles.head}>
         <span className={styles.sourceTag}>智能门禁</span>
         <h4 className={styles.title}>{people.length > 1 ? '跨人进出汇总表' : '人员进出汇总表'}</h4>
-        {visibleBranches.some((branch) => branch.retention === 'temporary') ? (
+        {branches.some((branch) => branch.retention === 'temporary') ? (
           <span className={styles.tempBadge}>仅当前展示（不落历史/重登副本）</span>
         ) : null}
       </header>

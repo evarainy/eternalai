@@ -31,6 +31,9 @@ export interface UserSkillFormProperty {
   maximum?: number;
   minLength?: number;
   maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  items?: UserSkillFormProperty;
   pattern?: string;
   format?: string;
 }

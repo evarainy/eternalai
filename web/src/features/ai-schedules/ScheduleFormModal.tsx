@@ -79,6 +79,17 @@ function isIsoDate(text: string): boolean {
   );
 }
 
+function arrayLimitHint(prop: UserSkillFormProperty): string {
+  const minItems = typeof prop.minItems === 'number' ? prop.minItems : undefined;
+  const maxItems = typeof prop.maxItems === 'number' ? prop.maxItems : undefined;
+  if (minItems !== undefined && minItems > 1 && maxItems !== undefined) {
+    return `，需填 ${minItems} 至 ${maxItems} 项`;
+  }
+  if (maxItems !== undefined) return `，最多 ${maxItems} 项`;
+  if (minItems !== undefined && minItems >= 1) return `，至少 ${minItems} 项`;
+  return '';
+}
+
 function isSkillValueValid(value: unknown, prop: UserSkillFormProperty): boolean {
   if (Array.isArray(prop.enum) && !prop.enum.some((choice) => Object.is(choice, value))) {
     return false;
@@ -90,6 +101,17 @@ function isSkillValueValid(value: unknown, prop: UserSkillFormProperty): boolean
     if (typeof prop.minimum === 'number' && value < prop.minimum) return false;
     if (typeof prop.maximum === 'number' && value > prop.maximum) return false;
     return true;
+  }
+  if (prop.type === 'array') {
+    if (!Array.isArray(value)) return false;
+    if (typeof prop.minItems === 'number' && value.length < prop.minItems) return false;
+    if (typeof prop.maxItems === 'number' && value.length > prop.maxItems) return false;
+    const itemSchema = prop.items;
+    return value.every((item) =>
+      itemSchema !== undefined
+        ? isSkillValueValid(item, itemSchema)
+        : typeof item === 'string' && item.trim().length > 0,
+    );
   }
   if (prop.type === 'string' || prop.type === undefined) {
     if (typeof value !== 'string') return false;
@@ -132,7 +154,8 @@ function SkillInputFields({
         const hasValue =
           current !== undefined &&
           current !== null &&
-          !(typeof current === 'string' && current.trim() === '');
+          !(typeof current === 'string' && current.trim() === '') &&
+          !(Array.isArray(current) && current.length === 0);
         const normalizedCurrent = typeof current === 'string' ? current.trim() : current;
         const staleInvalid = hasValue && !isSkillValueValid(normalizedCurrent, prop);
         const choices = Array.isArray(prop.enum) ? prop.enum : null;
@@ -178,6 +201,28 @@ function SkillInputFields({
                 status={staleInvalid ? 'error' : undefined}
                 style={{ width: '100%' }}
                 value={typeof current === 'number' ? current : undefined}
+              />
+            ) : prop.type === 'array' ? (
+              <Select<string[]>
+                disabled={disabled}
+                id={`ai-sched-skill-${key}`}
+                mode="tags"
+                notFoundContent={null}
+                onChange={(next) => {
+                  const cleaned = Array.from(
+                    new Set(next.map((item) => item.trim()).filter((item) => item.length > 0)),
+                  );
+                  onChange(key, cleaned.length > 0 ? cleaned : undefined);
+                }}
+                placeholder={prop.description ?? `输入后回车，可填多个${arrayLimitHint(prop)}`}
+                status={staleInvalid ? 'error' : undefined}
+                style={{ width: '100%' }}
+                tokenSeparators={[',', '，', '、', '\n', ' ']}
+                value={
+                  Array.isArray(current)
+                    ? current.filter((item): item is string => typeof item === 'string')
+                    : []
+                }
               />
             ) : (
               <Input
@@ -344,7 +389,8 @@ export function ScheduleFormModal({
         const missing =
           val === undefined ||
           val === null ||
-          (typeof val === 'string' && val.trim() === '');
+          (typeof val === 'string' && val.trim() === '') ||
+          (Array.isArray(val) && val.length === 0);
         if (missing) {
           if (requiredKeys.includes(propKey)) {
             const label = selectedSkill.form.labels[propKey] ?? propKey;
