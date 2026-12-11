@@ -1393,6 +1393,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       setDraft('');
       setPendingDeskContext(null);
       useAIDockStore.getState().setDraftAttachments([]);
+      setAttachmentsToggled(false);
       mention.reset();
       setMentionNotice('');
     }
@@ -1447,6 +1448,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     setBrowserStorageError(false);
     setBrowserOptIn(false);
     setPendingDeskContext(null);
+    setAttachmentsToggled(false);
     mention.reset();
     setMentionNotice('');
     setShowScrollBottom(false);
