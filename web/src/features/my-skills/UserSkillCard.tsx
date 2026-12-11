@@ -259,7 +259,13 @@ function NeedsInputView({ payload, sessionId, onResult }: {
     setNotice('');
     try {
       const response = await runSkill(sessionId, payload.skill_id, payload.version, values);
-      onResult(response.user_skill);
+      const next = response.user_skill;
+      if (next.kind === 'needs_input' && !next.notice_label) {
+        setNotice('请先填写完整必填项后再查询。');
+        onResult({ ...next, notice_label: '请先填写完整必填项后再查询。' });
+      } else {
+        onResult(next);
+      }
     } catch (error) {
       setNotice(errorText(error));
     } finally {

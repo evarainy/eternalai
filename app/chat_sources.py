@@ -90,7 +90,7 @@ _IM_CONTENT_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _PERSONAL_NUMBER = re.compile(
-    r"(?<!\d)(?:\d{17}[\dXx]|\d{15}|(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4})(?!\d)"
+    r"(?<!\d)(?:\d{17}[\dXx]|\d{15}|(?:\+?86[\s-]?)?1[3-9](?:[\s-]?\d){9})(?!\d)"
 )
 _HISTORY_BUSINESS_LABEL = r"批次号|单号|流水号|订单号|工单号"
 _HISTORY_NUMBER = re.compile(
