@@ -14,8 +14,8 @@ by the parent.
   memory, reopens the result read-only and verifies every written cell (value and string
   type) and every non-blank target cell (value and type unchanged).
 
-Blank means ``value is None or value == ""``; cells inside a merged range other than its
-top-left cell are never blank. Results are closed codes only, never cell text.
+Writable blank cells have ``value is None or value == ""`` and are outside merged ranges.
+Results are closed codes only, never cell text.
 """
 
 from __future__ import annotations
@@ -85,7 +85,9 @@ def _is_merged(cell: Any) -> bool:
     return isinstance(cell, MergedCell)
 
 
-def _blank(cell: Any) -> bool:
+def _blank(cell: Any, *, merge_anchor: bool = False) -> bool:
+    if merge_anchor:
+        return False
     if cell is None:
         return True
     if _is_merged(cell):
@@ -145,6 +147,7 @@ def _mappings(command: dict[str, Any], workbook: Any) -> list[dict[str, Any]]:
                 "last": last,
                 "key": _column_index(key_column) if key_column is not None else None,
                 "columns": [_column_index(column) for column in item["columns"]],
+                "merge_anchors": {(r.min_row, r.min_col) for r in sheet.merged_cells.ranges},
             }
         )
     return mappings
@@ -155,9 +158,12 @@ def extract(command: dict[str, Any], content: bytes) -> dict[str, Any]:
     result: list[dict[str, Any]] = []
     for mapping in _mappings(command, workbook):
         sheet = mapping["sheet"]
+        merge_anchors = mapping["merge_anchors"]
         if mapping["key"] is None:
-            for (row_index, _column), cell in sheet._cells.items():
-                if mapping["first"] <= row_index <= mapping["last"] and not _blank(cell):
+            for (row_index, column), cell in sheet._cells.items():
+                if mapping["first"] <= row_index <= mapping["last"] and not _blank(
+                    cell, merge_anchor=(row_index, column) in merge_anchors
+                ):
                     raise Refused("append_nonempty")
         rows: list[dict[str, Any]] = []
         for row in range(mapping["first"], mapping["last"] + 1):
@@ -169,7 +175,12 @@ def extract(command: dict[str, Any], content: bytes) -> dict[str, Any]:
                     "row": row,
                     "key": key[:MAX_KEY_CHARACTERS],
                     "key_too_long": key_too_long,
-                    "blank": [_blank(_peek(sheet, row, column)) for column in mapping["columns"]],
+                    "blank": [
+                        _blank(
+                            _peek(sheet, row, column), merge_anchor=(row, column) in merge_anchors
+                        )
+                        for column in mapping["columns"]
+                    ],
                 }
             )
         result.append({"sheet": mapping["name"], "rows": rows})
@@ -245,7 +256,9 @@ def fill(command: dict[str, Any], content: bytes) -> tuple[dict[str, Any], bytes
         if not text or len(text) > MAX_CELL_CHARACTERS:
             raise Refused("invalid")
         sheet = target["sheet"]
-        if not _blank(_peek(sheet, row, column)):
+        if not _blank(
+            _peek(sheet, row, column), merge_anchor=(row, column) in target["merge_anchors"]
+        ):
             skipped.append(index)
             continue
         cell = sheet.cell(row=row, column=column)

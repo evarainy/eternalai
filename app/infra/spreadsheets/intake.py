@@ -24,6 +24,7 @@ _MAX_SHEETS = 64
 _MAX_SHEET_NAME = 31
 _MAX_INSPECTION_BYTES = 6 * 1024
 _MAX_HEADER_OUTPUT_BYTES = 2 * 1024 * 1024
+_HEADER_SCAN_ROWS = 10
 _HEADER_COLUMNS = 50
 _HEADER_CELL_CHARACTERS = 65  # 64 plus the truncation mark
 _REJECTIONS = frozenset(
@@ -118,16 +119,31 @@ def _run_child(arguments: list[str], timeout: float) -> bytes:
 
 
 def read_workbook_headers(
-    path: Path, timeout: float = INSPECTION_TIMEOUT_SECONDS
+    path: Path, timeout: float = INSPECTION_TIMEOUT_SECONDS, *, multi_row_headers: bool = False
 ) -> WorkbookHeaders:
-    """Row 1 of every sheet of an already inspected upload; blocks, run it in a thread.
+    """Read headers of an already inspected upload; blocks, run it in a thread.
 
+    Defaults to row 1. The multi-row mode also returns the last row of each header.
     Raises ``FileArtifactError("chat_upload_unreadable")`` for any malformed child result
     and ``FileArtifactError("chat_upload_inspection_timeout")`` on timeout.
     """
 
+    if multi_row_headers:
+        return read_workbook_multi_headers(path, timeout)
+    return _read_headers(path, timeout, multi_row_headers=False)
+
+
+def read_workbook_multi_headers(
+    path: Path, timeout: float = INSPECTION_TIMEOUT_SECONDS
+) -> WorkbookHeaders:
+    return _read_headers(path, timeout, multi_row_headers=True)
+
+
+def _read_headers(path: Path, timeout: float, *, multi_row_headers: bool) -> WorkbookHeaders:
+    mode = "--multi-headers" if multi_row_headers else "--headers"
+    item_keys = {"name", "cells", "header_row_end"} if multi_row_headers else {"name", "cells"}
     try:
-        stdout = _run_child(["--headers", str(path)], timeout)
+        stdout = _run_child([mode, str(path)], timeout)
         if len(stdout) > _MAX_HEADER_OUTPUT_BYTES:
             raise ValueError
         output = json.loads(stdout)
@@ -141,8 +157,9 @@ def read_workbook_headers(
         ):
             raise ValueError
         headers: dict[str, tuple[str, ...]] = {}
+        header_row_ends: dict[str, int] = {}
         for item in output["headers"]:
-            if not isinstance(item, dict) or set(item) != {"name", "cells"}:
+            if not isinstance(item, dict) or set(item) != item_keys:
                 raise ValueError
             name, cells = item["name"], item["cells"]
             if (
@@ -158,11 +175,21 @@ def read_workbook_headers(
             ):
                 raise ValueError
             headers[name] = tuple(cells)
+            if multi_row_headers:
+                end = item["header_row_end"]
+                if type(end) is not int or not 1 <= end <= _HEADER_SCAN_ROWS:
+                    raise ValueError
+                header_row_ends[name] = end
     except subprocess.TimeoutExpired:
         raise FileArtifactError("chat_upload_inspection_timeout") from None
     except (ValueError, TypeError):
         raise FileArtifactError("chat_upload_unreadable") from None
-    return WorkbookHeaders(headers=headers, unsupported_objects=output["objects"])
+    return WorkbookHeaders(
+        headers=headers, unsupported_objects=output["objects"], header_row_ends=header_row_ends
+    )
 
 
-__all__ = ("INSPECTION_TIMEOUT_SECONDS", "inspect_workbook", "read_workbook_headers")
+__all__ = (
+    "INSPECTION_TIMEOUT_SECONDS", "inspect_workbook", "read_workbook_headers",
+    "read_workbook_multi_headers",
+)
