@@ -1117,12 +1117,21 @@ def _match_notice_targets(
     elif scope == "all_departments":
         expression = (extracted.all_departments_expression or "").strip(SEARCH_WHITESPACE)
         normalized = normalize_search_value(expression).replace(" ", "")
+        normalized_text = normalize_search_value(text).replace(" ", "")
+        has_all_phrase = normalized in _ALL_DEPARTMENTS or any(
+            phrase in normalized for phrase in _ALL_DEPARTMENTS
+        )
+        has_unparsed_exclusion = (
+            not extracted.excluded_departments
+            and any(marker in normalized for marker in ("除", "不含", "不包括"))
+        )
         if not can_dispatch:
             issues.append(_target_issue("department", expression or "各部门", "unauthorized"))
             scope = "none"
         elif (
-            normalized not in _ALL_DEPARTMENTS
-            or normalized not in normalize_search_value(text).replace(" ", "")
+            not has_all_phrase
+            or normalized not in normalized_text
+            or has_unparsed_exclusion
         ):
             issues.append({
                 **_target_issue("department", expression or "各部门", "unmatched"),

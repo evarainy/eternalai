@@ -61,9 +61,9 @@ due_expression：必须从原文逐字摘录完整截止时间，保留相邻限
 - 原文指定了具体承办部门或具体承办人员（如「请A、B于……办理」「请张三、办公室李四完成」）时，
   target_scope 必须为 explicit，承办部门写入 target_departments，承办人员写入 target_users，
   all_departments_expression 填 null。
-- 仅原文明确面向全单位各部门共同承办（如「请各部门……」「请各单位……」）时，
-  target_scope 为 all_departments，原文范围词写入 all_departments_expression，
-  target_departments 为 []。
+- 仅原文明确面向全单位各部门共同承办（如「请各部门……」「请除X外的各部门……」「请各单位……」）时，
+  target_scope 为 all_departments，原文范围词（如「各部门」）写入 all_departments_expression，
+  被排除的部门写入 excluded_departments，target_departments 为 []。
 - 原文既未指定承办部门或人员、也非全单位各部门时，target_scope 才为 none。
 - 报送/提交目的地（如「报送办公室」中的办公室）只写入 destination_departments，
   不要重复写入 target_departments。
