@@ -731,11 +731,14 @@ class ProposeSheetFill(_ControlTool):
         "用 mode=lookup 按已有索引列回填，指定 key_column 和结果中的 key_field。"
         "填写字段用实际结果字段名。结果有多个数据集或多次查询时，用 capability_id、dataset_path、"
         "call_index 指定来源。"
+        "若明细需整理后再填，用 transform 的 group_by + aggregations 分组求和、计数或取极值。"
+        "pivot 将字段值转成列，可同时用 aggregations 生成合计列。sort_by 按字段排序，可单独使用。"
+        "fills 和 key_field 引用整理后的字段，透视列用实际列名。由系统计算，模型不得心算。"
         "逐个处理表头非空且行数大于 header_row_end 的工作表，缺少可用来源、没有可填列"
         "或用户明确说不填的列入 skipped_sheets。"
         "每个工作表最多一个映射，fills 的列必须是表头非空的空白待填列。"
-        "first_row 默认 header_row_end + 1，last_row 默认工作表末行。"
-        "指定的目标行范围全为空白时可以用 append，last_row 默认按数据集行数计算。"
+        "first_row 默认 header_row_end + 1。非 append 的 last_row 默认工作表末行。"
+        "指定的目标行范围全为空白时可以用 append，省略 last_row 则按整理后的数据行数自动对齐。"
         "表头后有示例行时，可将 first_row 指定为下方的空白起始行。"
         "按已有姓名/科室/单号等索引键回填时，用 lookup 并提供 key_column 和 key_field。"
         "系统校验通过后会给用户一张确认卡，用户确认后才在后台填写，只填空白格；"
@@ -812,10 +815,11 @@ class ProposeSheetFill(_ControlTool):
             return self._rejected(rejected.code, rejected.message)
         _REPORT_LOGGER.info(
             "sheet_fill stage=proposed job=- rows=%s filled=- marked=- elapsed_ms=- code=ok"
-            " sheets=%s skipped=%s",
+            " sheets=%s skipped=%s transformed=%s",
             sum(mapping.last_row - mapping.first_row + 1 for mapping in plan.mappings),
             len(plan.mappings),
             len(plan.skipped_sheets),
+            sum(mapping.transform is not None for mapping in proposal.mappings),
         )
         ledger.terminal = SheetFillProposed(plan.model_dump(mode="json"))
         halt_tool_use(_agent_state, "turn_terminal")
