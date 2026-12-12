@@ -64,6 +64,7 @@ export function SkillRunPanel({
     setBusy(true);
     onBusyChange?.(true);
     setNotice('');
+    setPayload(null);
     setExportJob(null);
     try {
       const session = useAIDockStore.getState().ensureSession();
@@ -71,17 +72,6 @@ export function SkillRunPanel({
       if (!mountedRef.current || runSeqRef.current !== seq) return;
       if (response.user_skill.kind === 'needs_input') {
         setActiveForm(response.user_skill.form);
-        const prefill = response.user_skill.form.prefill;
-        if (prefill) {
-          setValues((old) => {
-            const next = { ...old };
-            for (const [key, value] of Object.entries(prefill)) {
-              if (next[key] === undefined || next[key] === '') next[key] = value;
-            }
-            return next;
-          });
-        }
-        setPayload(null);
         setNotice(needsInputNotice(response.user_skill));
         return;
       }
@@ -128,9 +118,6 @@ export function SkillRunPanel({
         开始查询
       </Button>
       {notice ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={notice} /> : null}
-      {identityPending && (payload !== null || activeExportJobId !== null) ? (
-        <Alert style={{ marginTop: 8 }} type="info" showIcon title="正在核对登录身份…" />
-      ) : null}
       <div hidden={identityPending}>
         {payload !== null ? (
           <div className={styles.panel}>
@@ -139,11 +126,10 @@ export function SkillRunPanel({
               payload={payload}
               sessionId={sessionId}
               onExportAccepted={renderExportJob ? handleExportAccepted(activeRunSeq) : undefined}
-              onRunError={onRunError}
             />
           </div>
         ) : null}
-        {activeExportJobId !== null && renderExportJob ? (
+        {!identityPending && activeExportJobId !== null && renderExportJob ? (
           <div className={styles.panel}>
             {renderExportJob(activeExportJobId, () => {
               setExportJob((current) => (current?.seq === activeRunSeq ? null : current));

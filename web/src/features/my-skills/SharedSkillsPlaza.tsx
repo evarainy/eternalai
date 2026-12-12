@@ -329,6 +329,7 @@ export function SharedSkillsPlaza({ renderExportJob }: { renderExportJob?: Rende
                     <Space size={6} wrap>
                       {item.is_owner ? (
                         <Popconfirm
+                          open={identityPending ? false : undefined}
                           title={`取消分享「${item.name}」？`}
                           description="取消后将从功能广场移除，本人仍可在「我的功能」中保留使用。"
                           okText="取消分享"

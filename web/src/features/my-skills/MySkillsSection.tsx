@@ -284,6 +284,7 @@ export function MySkillsSection({ renderExportJob }: { renderExportJob?: RenderE
                       ) : null}
                       {isPublished ? (
                         <Popconfirm
+                          open={identityPending ? false : undefined}
                           title={`取消分享「${item.name}」？`}
                           description="取消后将从功能广场移除，本人仍可在「我的功能」中保留使用。"
                           okText="取消分享"
@@ -311,6 +312,7 @@ export function MySkillsSection({ renderExportJob }: { renderExportJob?: RenderE
                         改名
                       </Button>
                       <Popconfirm
+                        open={identityPending ? false : undefined}
                         title={`删除「${item.name}」？`}
                         description={isPublished
                           ? '删除后将同时从功能广场下架，历史版本会留档。'

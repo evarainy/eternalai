@@ -38,8 +38,6 @@ interface CardProps {
   onExportAccepted?: (jobId: string) => void;
   /** 把一句话填进输入框，由用户自己发出。 */
   onAsk?: (text: string) => void;
-  /** 补参提交失败时通知上层保留提示。 */
-  onRunError?: (error: unknown) => void;
 }
 
 export function UserSkillCard(props: CardProps) {
@@ -61,14 +59,7 @@ export function UserSkillCard(props: CardProps) {
     case 'proposal':
       return <ProposalView proposal={current} sessionId={props.sessionId} />;
     case 'needs_input':
-      return (
-        <NeedsInputView
-          payload={current}
-          sessionId={props.sessionId}
-          onResult={next}
-          onRunError={props.onRunError}
-        />
-      );
+      return <NeedsInputView payload={current} sessionId={props.sessionId} onResult={next} />;
     case 'choice':
       return <ChoiceView payload={current} sessionId={props.sessionId} onResult={next} />;
     default:
@@ -281,10 +272,9 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
 }
 
 // ---------------------------------------------------------------- needs input
-function NeedsInputView({ payload, sessionId, onResult, onRunError }: {
+function NeedsInputView({ payload, sessionId, onResult }: {
   payload: UserSkillNeedsInput; sessionId: string | null;
   onResult: (payload: UserSkillPayload) => void;
-  onRunError?: (error: unknown) => void;
 }) {
   const identityPending = useIdentityPending() !== null;
   const [values, setValues] = useState<Record<string, unknown>>(payload.form.prefill ?? {});
@@ -310,7 +300,6 @@ function NeedsInputView({ payload, sessionId, onResult, onRunError }: {
       }
     } catch (error) {
       setNotice(skillErrorText(error));
-      onRunError?.(error);
       if (payload.skill_source === 'shared') refreshSharedSkills();
       else refreshMySkills();
     } finally {
