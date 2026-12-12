@@ -281,14 +281,9 @@ export function AppShell() {
   const railFootRef = useRef<HTMLDivElement | null>(null);
   const customizeRetryTokenRef = useRef(0);
 
-  useEffect(() => {
-    if (openPanel !== 'user') {
-      customizeRetryTokenRef.current += 1;
-    }
-    return () => {
-      customizeRetryTokenRef.current += 1;
-    };
-  }, [openPanel, location.pathname, authGeneration]);
+  useEffect(() => () => {
+    customizeRetryTokenRef.current += 1;
+  }, [openPanel, location.key, authGeneration]);
 
   const identity = useCurrentIdentity();
   const [avatarBroken, setAvatarBroken] = useState(false);

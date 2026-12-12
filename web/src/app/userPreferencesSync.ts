@@ -27,15 +27,24 @@ const SAVE_DELAY_MS = 600;
  * 两个 store 带浏览器本地缓存，加载时就会读存储；启动入口（`main.tsx`）在首屏前不读任何存储，
  * 所以等到第一次登录才加载它们。应用本身（`App.tsx`）早已静态引入，这里拿到的是同一份模块。
  */
-type Stores = [typeof import('../stores/appearanceStore'), typeof import('../features/desk/homeLayout')];
-let stores: Promise<Stores> | undefined;
-function loadStores(): Promise<Stores> {
-  stores ??= Promise.all([import('../stores/appearanceStore'), import('../features/desk/homeLayout')])
-    .catch((error: unknown) => {
-      stores = undefined;
-      throw error;
-    });
-  return stores;
+type SyncDependencies = [
+  typeof import('../stores/appearanceStore'),
+  typeof import('../features/desk/homeLayout'),
+  typeof import('./sessionKeepalive'),
+];
+type Stores = [SyncDependencies[0], SyncDependencies[1]];
+
+let deps: Promise<SyncDependencies> | undefined;
+function loadDependencies(): Promise<SyncDependencies> {
+  deps ??= Promise.all([
+    import('../stores/appearanceStore'),
+    import('../features/desk/homeLayout'),
+    import('./sessionKeepalive'),
+  ]).catch((error: unknown) => {
+    deps = undefined;
+    throw error;
+  });
+  return deps;
 }
 
 function snapshot([appearance, layout]: Stores): UserPreferencesDocument {
@@ -96,7 +105,7 @@ function startSession(generation: number): () => void {
     }
   };
   let offInitialAppearance: (() => void) | undefined = subscribeAppearanceEdits((patch) => {
-    if (!current() || identityPaused) return;
+    if (!current() || identityPaused || !getConfirmedRestoreScope(generation).known) return;
     Object.assign(initialAppearanceEdits, patch);
   });
 
@@ -184,35 +193,55 @@ function startSession(generation: number): () => void {
   };
 
   const offIdentityConfirmed = subscribeIdentityConfirmed((confirmedGeneration, confirmedScope) => {
-    if (!current() || confirmedGeneration !== generation || !identityPaused) return;
-    if (loaded === undefined || (owner !== null && confirmedScope === owner)) {
+    if (!current() || confirmedGeneration !== generation) return;
+    if (loaded === undefined) {
       identityPaused = false;
-      if (loaded !== undefined && JSON.stringify(snapshot(loaded)) !== saved) {
+      if (loading === null) void loadInitial();
+      return;
+    }
+    if (identityPaused && owner !== null && confirmedScope === owner) {
+      identityPaused = false;
+      if (JSON.stringify(snapshot(loaded)) !== saved) {
         schedule();
       }
     }
   });
 
-  const loadInitial = (): Promise<boolean> => {
+  const loadInitial = (userInitiated = false): Promise<boolean> => {
     if (!current()) return Promise.resolve(false);
     if (loaded !== undefined) return Promise.resolve(true);
     if (loading !== null) return loading;
     beginHomeLayoutSync(generation);
-    loading = Promise.all([loadStores(), readMeApiV1MeGet(), getUserPreferences()])
-      .then(([modules, identity, document]) => {
+    loading = (async () => {
+      try {
+        const [appearance, layout, session] = await loadDependencies();
+        if (!current()) return false;
+        if (!getConfirmedRestoreScope(generation).known) {
+          clearInitialAppearanceEdits();
+          failHomeLayoutSync(generation);
+          if (userInitiated) {
+            void message.warning('正在重新核对登录身份，请稍后再试。');
+            triggerIdentityRecheck();
+          }
+          return false;
+        }
+        const [identity, document] = await session.withAuthCookieLock(
+          () => Promise.all([readMeApiV1MeGet(), getUserPreferences()]),
+          'shared',
+        );
         if (!current()) return false;
         const fetchedScope = normalizeRestoreScope(identity.restore_scope);
         const confirmed = getConfirmedRestoreScope(generation);
-        if (confirmed.known && fetchedScope !== confirmed.scope) {
+        if (!confirmed.known || fetchedScope !== confirmed.scope) {
           failHomeLayoutSync(generation);
           handleIdentityMismatch();
           return false;
         }
-        const [appearance, layout] = modules;
         const serverAppearance = appearance.parseAppearance(document.appearance);
         const mergedAppearance = { ...serverAppearance, ...initialAppearanceEdits };
         ignoreQuotaError(() => appearance.useAppearanceStore.setState(mergedAppearance));
         ignoreQuotaError(() => layout.adoptHomeLayout(document.home_layout));
+        const modules: Stores = [appearance, layout];
         owner = fetchedScope;
         loaded = modules;
         identityPaused = false;
@@ -238,23 +267,22 @@ function startSession(generation: number): () => void {
         };
         if (JSON.stringify(snapshot(modules)) !== saved) schedule();
         return true;
-      })
-      .catch(() => {
+      } catch {
         if (!current()) return false;
         failHomeLayoutSync(generation);
         void message.warning('外观和首页摆法暂时没能从服务器读取，请稍后重试。');
         return false;
-      })
-      .finally(() => {
-        loading = null;
-      });
+      }
+    })().finally(() => {
+      loading = null;
+    });
     return loading;
   };
 
   const flushNow = async (): Promise<boolean> => {
     if (!current() || identityPaused) return false;
     if (loaded === undefined) {
-      const ready = await loadInitial();
+      const ready = await loadInitial(true);
       if (!ready) return false;
     }
     while (current() && loaded !== undefined && !identityPaused) {
@@ -267,16 +295,28 @@ function startSession(generation: number): () => void {
     return false;
   };
 
+  const guardUnload = (event: BeforeUnloadEvent) => {
+    if (!current() || loaded === undefined || identityPaused || activePut === null) return;
+    if (activePut.body === JSON.stringify(snapshot(loaded))) return;
+    again = true;
+    clearTimeout(timer);
+    timer = undefined;
+    event.preventDefault();
+    event.returnValue = '';
+  };
+
   const flushOnUnload = () => {
     if (!current() || loaded === undefined || owner === null || identityPaused) return;
     clearTimeout(timer);
     timer = undefined;
     const document = snapshot(loaded);
     const body = JSON.stringify(document);
-    if (body === saved && (activePut === null || activePut.body === body)) return;
     if (activePut !== null) {
+      if (activePut.body !== body) return;
       activePut.unloaded = true;
       activePut.controller.abort();
+    } else if (body === saved) {
+      return;
     }
     saved = null;
     void putUserPreferences(document, { restoreScope: owner, keepalive: true })
@@ -290,9 +330,10 @@ function startSession(generation: number): () => void {
 
   registerPreferencesSyncHandlers(generation, {
     flush: flushNow,
-    retry: loadInitial,
+    retry: () => loadInitial(true),
   });
   if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', guardUnload);
     window.addEventListener('pagehide', flushOnUnload);
   }
   void loadInitial();
@@ -303,6 +344,7 @@ function startSession(generation: number): () => void {
     timer = undefined;
     activePut?.controller.abort();
     if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', guardUnload);
       window.removeEventListener('pagehide', flushOnUnload);
     }
     offIdentityConfirmed();
