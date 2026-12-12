@@ -191,3 +191,10 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
 |---|---|---|---|---|---|
 | 第 2 档企业级完整表格整理引擎 | 第 1 档覆盖单个数据集的分组汇总、透视和排序 | 无 | 企业级表格整理引擎后续批次（待立项） | 实测多源 Join、占比或差值等派生计算列及复杂条件筛选，确认卡可查看整理规则和前几行预览 | [填表提案与整理实现](../../app/sheet_fill.py) |
+
+### 组织功能广场（一期） `P3-USER-SKILL-PLAZA-001`（2026-12-12）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| `5173` 试点库与正式库 `20261212_010000` 迁移及双账号真机验收 | 开发阶段 `5173` 正式测试环境正在执行其他任务，本棒暂未切流或对试点/正式库执行 `org_shared_skills` 建表迁移 | `5173` 正式测试环境空闲并获准更新部署 | `P3-USER-SKILL-PLAZA-001` 上线切流与后续正式部署批次 | 目标库完成 `20261212_010000_org_shared_skills` 迁移与 DML 授权，并经双账号实机验通分享、本人权限运行、导出 Excel、越权拦截与管理员审计下架 | 迁移脚本 [20261212_010000_org_shared_skills.py](../../alembic/versions/20261212_010000_org_shared_skills.py)；[共享路由](../../app/api/v1/shared_skills.py) |
+| 组织功能广场二期：「复制到我的功能」与 `/chat` `$` 提及联动 | 一期按裁决聚焦 `/apps` 软件中心功能广场即点即用与导出闭环，暂不将跨作者定义引入他人自动路由工具目录或改动 Runtime OpenAPI | 无 | `P3-USER-SKILL-PLAZA-002`（待立项） | 实现经复制者确认的独立副本创建及 `/chat` 零 Prompt 注入 `$` 显式点名（含冷历史中性摘要、401 重登恢复与 OpenAPI 同步）并通过双账号实测 | 仓库外 `P3-USER-SKILL-PLAZA-001/plan_v2.md` 第七节 |

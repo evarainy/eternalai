@@ -1,9 +1,4 @@
-"""Background export of a personal flow as xlsx (``report.user_skill_xlsx``).
-
-The API and worker admit the owner's current usable read flow. The worker
-re-runs it with the claimed job owner, checks its workbook and publishes the file.
-Logs carry stage, job, counts and closed codes only.
-"""
+"""Export a personal or published flow as xlsx using the claimed job owner's identity."""
 
 from __future__ import annotations
 
@@ -46,6 +41,7 @@ from app.infra.orchestration.agent_adapter import AgentOrchestrationAdapter
 from app.infra.persistence.capability_registry.repository import PostgreSQLCapabilityRegistry
 from app.infra.persistence.task_store.postgresql import PostgreSQLTaskStore
 from app.infra.persistence.user_skills import (
+    PostgreSQLSharedUserSkillStore,
     PostgreSQLUserSkillSessionStore,
     PostgreSQLUserSkillStore,
 )
@@ -67,7 +63,7 @@ from app.ports.desk_tijian import DeskTijianReaderPort
 from app.ports.desk_zhzx import DeskZhzxReaderPort
 from app.ports.file_artifacts import XLSX_MEDIA_TYPE, ChunkWriter, FileArtifactError
 from app.ports.identity_mapping import IdentityMappingPort
-from app.ports.user_skills import UserSkillOwner
+from app.ports.user_skills import UserSkillOwner, UserSkillSource
 from app.user_skills.runner import RunContext, UserSkillRunner
 from app.user_skills.service import (
     UserSkillFailure,
@@ -89,6 +85,8 @@ class UserSkillReportParams(BaseModel):
     skill_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
     version: int = Field(ge=1)
     input: dict[str, JsonValue] = Field(default_factory=dict, max_length=20)
+    # Preserve the canonical request and fingerprint of existing personal jobs.
+    skill_source: UserSkillSource = Field(default="personal", exclude_if=lambda v: v == "personal")
 
 
 def user_skill_report_kind(
@@ -107,11 +105,15 @@ def user_skill_report_kind(
         owner = UserSkillOwner(
             tenant_id=principal.org_ctx.tenant_id, ai_user_id=principal.ai_user_id,
         )
-        refusal = await service.export_refusal(owner, params.skill_id, params.version)
+        refusal = await service.export_refusal(
+            owner, params.skill_id, params.version, skill_source=params.skill_source,
+        )
         if refusal is not None:
             return refusal
         try:
-            if await service.requires_oa_binding(owner, params.skill_id, params.version):
+            if await service.requires_oa_binding(
+                owner, params.skill_id, params.version, skill_source=params.skill_source,
+            ):
                 return await oa_binding_refusal(identity_mapping, principal)
         except UserSkillFailure:
             return "user_skill_changed"
@@ -263,7 +265,9 @@ class UserSkillReportHandler:
         if outputs is None:
             raise BackgroundJobError("file_artifacts_unavailable")
         skill_owner = UserSkillOwner(tenant_id=owner.tenant_id, ai_user_id=owner.ai_user_id)
-        refusal = await self._service.export_refusal(skill_owner, params.skill_id, params.version)
+        refusal = await self._service.export_refusal(
+            skill_owner, params.skill_id, params.version, skill_source=params.skill_source,
+        )
         if refusal is not None:
             raise BackgroundJobError(refusal)
         try:
@@ -271,7 +275,7 @@ class UserSkillReportHandler:
                 skill_owner, owner.session_id, self._role_reader,
             ) as principal:
                 if await self._service.requires_oa_binding(
-                    skill_owner, params.skill_id, params.version,
+                    skill_owner, params.skill_id, params.version, skill_source=params.skill_source,
                 ):
                     refusal = await worker_skill_oa_refusal(
                         principal, self._identity_mapping, self._keeper,
@@ -284,10 +288,16 @@ class UserSkillReportHandler:
                     deadline=asyncio.get_running_loop().time() + WORKER_RUN_SECONDS,
                     roles=principal.roles, job_id=str(job_id),
                 )
-                payload, failed, code = await self._service.run_saved(
-                    (owner.tenant_id, owner.ai_user_id, owner.session_id),
-                    skill_owner, ctx, params.skill_id, params.version, params.input, max_rows=None,
-                )
+                if params.skill_source == "shared":
+                    payload, failed, code = await self._service.run_shared(
+                        ctx, params.skill_id, params.version, params.input, max_rows=None,
+                    )
+                else:
+                    payload, failed, code = await self._service.run_saved(
+                        (owner.tenant_id, owner.ai_user_id, owner.session_id),
+                        skill_owner, ctx, params.skill_id, params.version, params.input,
+                        max_rows=None,
+                    )
         except UserSkillFailure as failure:
             raise BackgroundJobError(
                 "user_skill_changed" if failure.status == 409 else "user_skill_unavailable"
@@ -418,6 +428,7 @@ def build_worker_user_skill_service(
     )
     return UserSkillService(
         store=PostgreSQLUserSkillStore(sessions),
+        shared_store=PostgreSQLSharedUserSkillStore(sessions),
         sessions=PostgreSQLUserSkillSessionStore(sessions),
         runner=UserSkillRunner(
             registry=view,

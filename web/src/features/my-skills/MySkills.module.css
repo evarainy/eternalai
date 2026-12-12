@@ -1,8 +1,13 @@
 .section {
-  margin-top: 1.6rem;
+  margin-top: 0;
 }
 
 .secRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 1.2rem;
   margin: 0.4rem 0.2rem 0.8rem;
 }
 
@@ -81,4 +86,299 @@
 
 .drawer {
   max-width: 100vw;
+}
+
+/* ── 我的功能（软件中心页签） ── */
+.myList {
+  display: grid;
+  gap: 12px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.myCard {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.95rem 1.1rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-card);
+  box-shadow: var(--card-shadow);
+}
+
+.myCardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.myCardInfo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.6rem;
+  min-width: 0;
+}
+
+/* ── 组织功能广场（实色纸面，零毛玻璃） ── */
+.plazaToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 0.9rem;
+  margin-bottom: 1rem;
+}
+
+.plazaSearch {
+  flex: 1 1 18rem;
+  max-width: 28rem;
+  min-width: min(17rem, 100%);
+}
+
+.searchClear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  color: var(--text-3);
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 999px;
+}
+
+.searchClear:hover {
+  color: var(--text);
+  background: var(--paper-3);
+}
+
+.plazaSummary {
+  color: var(--text-3);
+  font-size: 0.867rem;
+  white-space: nowrap;
+}
+
+.plazaGrid {
+  display: grid;
+  align-items: start;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr));
+}
+
+.plazaCard {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 1rem 1.1rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-card);
+  box-shadow: var(--card-shadow);
+  transition: border-color 0.2s var(--ease), box-shadow 0.2s var(--ease);
+}
+
+.plazaCard:hover {
+  border-color: rgb(36 80 200 / 35%);
+}
+
+.plazaCard[data-expanded='true'] {
+  grid-column: 1 / -1;
+  border-color: rgb(36 80 200 / 48%);
+}
+
+.cardTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.cardTitleGroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.cardTitle {
+  margin: 0;
+  color: var(--text);
+  font-size: 1.04rem;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.versionPill {
+  display: inline-flex;
+  align-items: center;
+  height: 1.35rem;
+  padding: 0 0.45rem;
+  color: var(--text-3);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.cardBadges {
+  display: flex;
+  flex-wrap: wrap;
+  flex: none;
+  gap: 0.35rem;
+}
+
+.cardPurpose {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.92rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.cardMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.85rem;
+  color: var(--text-3);
+  font-size: 0.82rem;
+}
+
+.metaAuthor {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.rulesToggle {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 0.25rem;
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: none;
+  border: 0;
+}
+
+.rulesToggle:hover {
+  color: var(--primary-hover);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.rulesChevron {
+  transition: transform 0.18s var(--ease);
+}
+
+.rulesToggle[aria-expanded='true'] .rulesChevron {
+  transform: rotate(180deg);
+}
+
+.rulesBox {
+  padding: 0.65rem 0.8rem;
+  color: var(--text-2);
+  font-size: 0.86rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+}
+
+.cardActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--line);
+}
+
+.cardRunArea {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+
+.emptyBox {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 2.2rem 1.5rem;
+  text-align: center;
+  background: var(--paper);
+  border: 1.5px dashed var(--line-3);
+  border-radius: var(--r-card);
+}
+
+.emptyBox > h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.emptyBox > p {
+  max-width: 34rem;
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.modalPreview {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  margin-bottom: 0.85rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  font-size: 0.9rem;
+}
+
+.modalRow {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.modalLabel {
+  color: var(--text-3);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.modalValue {
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+:global(html[data-fx='lite']) :is(.plazaCard, .rulesChevron) {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plazaCard,
+  .rulesChevron {
+    transition: none;
+  }
 }

@@ -167,10 +167,13 @@ export function ProtectedRoute() {
   }
 
   if (status !== 'authenticated') {
+    const from = location.pathname === '/apps' && location.hash === '#my-skills' && !location.search
+      ? '/apps?tab=mine'
+      : `${location.pathname}${location.search}`;
     return (
       <Navigate
         replace
-        state={{ from: `${location.pathname}${location.search}` }}
+        state={{ from }}
         to="/login"
       />
     );
@@ -313,7 +316,7 @@ export default function App({ routes = lazyRouteComponents }: AppProps) {
                   path="/apps"
                   element={(
                     <RouteLoadBoundary label="正在打开页面">
-                      <LazyAppsPage />
+                      <GenerationKeyed><LazyAppsPage /></GenerationKeyed>
                     </RouteLoadBoundary>
                   )}
                 />

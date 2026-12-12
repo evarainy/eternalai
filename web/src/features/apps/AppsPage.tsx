@@ -156,7 +156,17 @@ function SystemCard({ index, availability, availabilityFailed, onClose, onToggle
  * 点齿轮绑定账号。系统清单在 `systems.ts`。
  */
 /** `extra`: sections other features add below the systems grid (wired by the app routes). */
-export default function AppsPage({ actions, extra }: { actions?: ReactNode; extra?: ReactNode }) {
+export default function AppsPage({
+  actions,
+  extra,
+  hideSystems = false,
+  lead,
+}: {
+  actions?: ReactNode;
+  extra?: ReactNode;
+  hideSystems?: boolean;
+  lead?: ReactNode;
+}) {
   const [openKey, setOpenKey] = useState<BusinessSystem['key'] | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const close = useCallback(() => setOpenKey(null), []);
@@ -165,51 +175,58 @@ export default function AppsPage({ actions, extra }: { actions?: ReactNode; extr
     queryKey: ['system-entry-availability', generation],
     queryFn: ({ signal }) => getSystemEntryAvailability(signal),
     retry: false,
+    enabled: !hideSystems,
   });
 
   return (
-    <PageFrame actions={actions} title="软件中心">
+    <PageFrame actions={actions} lead={lead} title="软件中心">
       <div className={styles.page}>
-        <div className={styles.secRow}>
-          <h2 className={styles.sec}>业务系统</h2>
-          <ul aria-label="指示灯图例" className={styles.legend}>
-            {LEGEND.map(([state, text]) => (
-              <li key={state}>
-                <span aria-hidden="true" className={styles.light} data-state={state} />
-                {text}
-              </li>
-            ))}
-          </ul>
-        </div>
-        <div className={styles.grid}>
-          {SYSTEMS.map((system, index) => (
-            <SystemCard
-              availability={entries.data}
-              availabilityFailed={entries.isError}
-              index={index}
-              key={`${generation}/${system.key}`}
-              onClose={close}
-              onToggle={() => setOpenKey((key) => (key === system.key ? null : system.key))}
-              open={openKey === system.key}
-              system={system}
-            />
-          ))}
-          <button
-            className={styles.addCard}
-            onClick={() => setDialogOpen(true)}
-            style={{ '--i': SYSTEMS.length } as CSSProperties}
-            type="button"
-          >
-            <span aria-hidden="true" className={styles.addMark}>
-              <Icon name="plus" size={22} />
-            </span>
-            <b>添加软件</b>
-          </button>
-        </div>
+        {hideSystems ? null : (
+          <>
+            <div className={styles.secRow}>
+              <h2 className={styles.sec}>业务系统</h2>
+              <ul aria-label="指示灯图例" className={styles.legend}>
+                {LEGEND.map(([state, text]) => (
+                  <li key={state}>
+                    <span aria-hidden="true" className={styles.light} data-state={state} />
+                    {text}
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div className={styles.grid}>
+              {SYSTEMS.map((system, index) => (
+                <SystemCard
+                  availability={entries.data}
+                  availabilityFailed={entries.isError}
+                  index={index}
+                  key={`${generation}/${system.key}`}
+                  onClose={close}
+                  onToggle={() => setOpenKey((key) => (key === system.key ? null : system.key))}
+                  open={openKey === system.key}
+                  system={system}
+                />
+              ))}
+              <button
+                className={styles.addCard}
+                onClick={() => setDialogOpen(true)}
+                style={{ '--i': SYSTEMS.length } as CSSProperties}
+                type="button"
+              >
+                <span aria-hidden="true" className={styles.addMark}>
+                  <Icon name="plus" size={22} />
+                </span>
+                <b>添加软件</b>
+              </button>
+            </div>
+          </>
+        )}
         {extra}
       </div>
 
-      <NewSoftwareDialog onClose={() => setDialogOpen(false)} open={dialogOpen} />
+      {hideSystems ? null : (
+        <NewSoftwareDialog onClose={() => setDialogOpen(false)} open={dialogOpen} />
+      )}
     </PageFrame>
   );
 }
