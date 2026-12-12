@@ -88,7 +88,10 @@ FIDELITY_MESSAGE = "表格含图表、图片等对象，首版暂不支持，请
 _SOURCE_CHANGED_MESSAGE = "附件已失效或不属于本次对话，请让用户重新上传后再试。"
 _INVALID_MESSAGES = {
     "sheet": "工作表名称不在该附件中，请使用 untrusted_attachments 里的工作表名称。",
-    "duplicate_sheet": "每个工作表只能有一个映射。",
+    "duplicate_sheet": (
+        "每个工作表只能有一个映射。若需同时填入多个维度的字段，"
+        "请选择同时包含这些字段的单一明细数据集并用 transform 整理。"
+    ),
     "source": (
         "source 只能是 oa_pending（本人 OA 待办）、document（固定文档问答）"
         "或 dataset（本轮只读查询结果）。"
@@ -1259,11 +1262,14 @@ class SheetFillAdmission:
             plan = validate_plan(proposal, inspection, dataset_refs=refs)
         except SheetFillRejected as rejected:
             if dataset_items and rejected.code == "sheet_fill_proposal_invalid":
-                available = (
-                    effective_datasets
-                    if any(item.transform is not None for _, item in dataset_items)
-                    else datasets
-                )
+                available: Sequence[TurnDataset] = datasets
+                if any(item.transform is not None for _, item in dataset_items):
+                    seen_sources = {(ds.call_index, ds.dataset_path) for ds in effective_datasets}
+                    available = effective_datasets + [
+                        ds
+                        for ds in datasets
+                        if (ds.call_index, ds.dataset_path) not in seen_sources
+                    ]
                 raise _dataset_rejection(rejected.message, available) from None
             raise
         _require_coverage(proposal, inspection)

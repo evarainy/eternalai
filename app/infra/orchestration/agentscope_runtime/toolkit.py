@@ -734,6 +734,8 @@ class ProposeSheetFill(_ControlTool):
         "若明细需整理后再填，用 transform 的 group_by + aggregations 分组求和、计数或取极值。"
         "pivot 将字段值转成列，可同时用 aggregations 生成合计列。sort_by 按字段排序，可单独使用。"
         "fills 和 key_field 引用整理后的字段，透视列用实际列名。由系统计算，模型不得心算。"
+        "若表头同时含多个维度列，应选用同时包含这些维度字段的交叉明细数据集"
+        "并用 group_by + aggregations 合并多余维度，不要为同一工作表拆成多个映射。"
         "逐个处理表头非空且行数大于 header_row_end 的工作表，缺少可用来源、没有可填列"
         "或用户明确说不填的列入 skipped_sheets。"
         "每个工作表最多一个映射，fills 的列必须是表头非空的空白待填列。"
