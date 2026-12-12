@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.chat_sources import LOCAL_READS
-from app.credential_markers import has_credential_assignment, has_credential_marker
+from app.credential_markers import (
+    has_credential_assignment,
+    has_credential_marker,
+    mask_credential_assignments,
+)
 from app.ports.personal_agents import (
     LiveQuerySourceSystem,
     PersonalAgentError,
@@ -17,6 +21,43 @@ from app.ports.personal_agents import (
 )
 
 _FISCAL_YEAR = "^[0-9]{4}$"
+_BEARER_TOKEN = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_CREDENTIAL_KV = re.compile(
+    r"(?i)\b((?:password|passwd|secret|access[_-]?token|refresh[_-]?token|api[_-]?key|"
+    r"session[_-]?id|sessionid|session[_-]?key|jsessionid|cookie|authorization)\s*[:=]\s*)"
+    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,，。；;]{4,})"""
+)
+_JWT_TOKEN = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+)
+
+
+def has_actual_credential_leak(value: str) -> bool:
+    return (
+        has_credential_assignment(value)
+        or _BEARER_TOKEN.search(value) is not None
+        or _CREDENTIAL_KV.search(value) is not None
+        or _JWT_TOKEN.search(value) is not None
+    )
+
+
+def mask_actual_credentials(value: str) -> str:
+    masked = mask_credential_assignments(value)
+    masked = _BEARER_TOKEN.sub(r"\g<1>***", masked)
+    masked = _CREDENTIAL_KV.sub(r"\g<1>***", masked)
+    return _JWT_TOKEN.sub("***", masked)
+
+
+def strip_credential_values(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(key): strip_credential_values(item)
+            for key, item in value.items()
+            if not has_credential_marker(str(key))
+        }
+    if isinstance(value, list):
+        return [strip_credential_values(item) for item in value]
+    return mask_actual_credentials(value) if isinstance(value, str) else value
 
 
 @dataclass(frozen=True, slots=True)

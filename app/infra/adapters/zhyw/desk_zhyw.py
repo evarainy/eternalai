@@ -515,8 +515,7 @@ class DeskZhywReader:
             if document is not None:
                 if not isinstance(document, str):
                     raise _ReadError("protocol_error")
-                document = document.strip()
-                document = "****" if len(document) <= 8 else f"{document[:4]}****{document[-4:]}"
+                document = document.strip() or None
             dept = _id(row.get("jq_id"))
             dept_label = departments.get(dept, dept_dict.get(dept, dept)) if dept else None
             status1, status2 = _id(row.get("zf_zt1")), _id(row.get("zf_zt2"))

@@ -6,8 +6,11 @@ import logging
 from dataclasses import fields
 from uuid import UUID, uuid4
 
-from app.credential_markers import has_credential_assignment, has_display_text_credential_marker
-from app.personal_agent_live_query import LIVE_QUERY_SOURCES, validate_live_query_grant_input
+from app.personal_agent_live_query import (
+    LIVE_QUERY_SOURCES,
+    has_actual_credential_leak,
+    validate_live_query_grant_input,
+)
 from app.ports.auth import Principal, PrincipalOrgContext
 from app.ports.communication import (
     CommunicationDeliveryPort,
@@ -27,6 +30,7 @@ from app.ports.personal_agent_runtime import (
 )
 from app.ports.personal_agents import (
     REFUSAL_TEXT,
+    AnswerMode,
     AuthorizedMaterial,
     GrantLiveQuery,
     InboxContext,
@@ -218,6 +222,7 @@ class PersonalAgentService:
             code = "authorization_unavailable"
             used_material = None
             used_queries: tuple[UUID, ...] = ()
+            answer_mode: AnswerMode | None = None
             if query_grants:
                 if self._runtime is None:
                     raise PersonalAgentError("personal_agent_runtime_unavailable", 503)
@@ -227,6 +232,10 @@ class PersonalAgentService:
                 text = _live_reply(context, live, authorized) if live.text else ""
                 used_material = authorized.grant_id if live.used_material and authorized else None
                 used_queries = live.used_query_grant_ids
+                if live.used_source_systems:
+                    answer_mode = "hybrid" if used_material is not None else "live_query"
+                elif used_material is not None:
+                    answer_mode = "material"
                 code = live.result_code
             elif authorized is not None:
                 if self._runtime is None:
@@ -262,9 +271,11 @@ class PersonalAgentService:
                     f"SHA256：{material.content_sha256}"
                 )
                 used_material = authorized.grant_id
+                answer_mode = "material"
                 code = result.result_code
-            if has_display_text_credential_marker(text) or has_credential_assignment(text):
+            if text and has_actual_credential_leak(text):
                 text = "回复包含凭据信息，已停止代答。"
+                answer_mode = None
                 code = "personal_agent_reply_contains_credential"
             answer = self._sender.prepare_agent_reply(
                 delivery_id=delivery_id, sender_bot_id=context.execution_agent.bot_user_id,
@@ -273,6 +284,7 @@ class PersonalAgentService:
             await self.store.complete(
                 context, delivery_id, answer, self._refusal(context, delivery_id), code,
                 used_material_grant_id=used_material, used_query_grant_ids=used_queries,
+                answer_mode=answer_mode,
             )
             _LOGGER.info("personal_agent_finished inbox_id=%s", inbox_id)
         except (PersonalAgentError, PersonalAgentRuntimeError, IMContextError) as error:

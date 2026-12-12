@@ -70,10 +70,11 @@ _ORG_JOIN = """
         GROUP BY m.user_id
     ) org ON org.user_id=b.directory_user_id
 """
-_BINDING_SCOPE = (
+_BINDING_REALM_SCOPE = (
     "b.tenant_id=:tenant AND b.provider=:provider AND b.im_instance_id=:instance "
-    "AND b.realm_id=:realm AND b.status='active'"
+    "AND b.realm_id=:realm"
 )
+_BINDING_SCOPE = f"{_BINDING_REALM_SCOPE} AND b.status='active'"
 _GRANTEE_VIEW = (
     "b.ai_user_id AS grantee_ai_user_id, COALESCE(org.display_name,b.ai_user_id) "
     "AS grantee_display_name, org.department_names[1] AS grantee_department_name, "
@@ -394,7 +395,7 @@ class PostgreSQLPersonalAgentStore:
             rows = (await session.execute(text(
                 _QUERY_GRANT_VIEW + " FROM public.im_account_bindings b "
                 "JOIN public.personal_agent_query_grants g ON g.grantee_binding_id=b.binding_id "
-                + _ORG_JOIN + f" WHERE {_BINDING_SCOPE} AND g.agent_id=:id "
+                + _ORG_JOIN + f" WHERE {_BINDING_REALM_SCOPE} AND g.agent_id=:id "
                 "ORDER BY g.created_at DESC,g.grant_id"
             ), {**self._scope_params(agent), "id": agent_id})).mappings().all()
             return [self._query_grant_view(row) for row in rows]
@@ -927,6 +928,7 @@ class PostgreSQLPersonalAgentStore:
         refusal: DeliveryMessage, result_code: str, *,
         used_material_grant_id: UUID | None = None,
         used_query_grant_ids: tuple[UUID, ...] = (),
+        answer_mode: AnswerMode | None = None,
     ) -> None:
         async with self._session(write=True) as session:
             current, grant, query_grants = await self._locked(session, context)
@@ -944,12 +946,12 @@ class PostgreSQLPersonalAgentStore:
                 session, current, grant, query_grants, now,
                 used_material_grant_id, used_query_grant_ids,
             )
-            mode: AnswerMode | None = None
-            if allowed:
-                if used_query_grant_ids:
-                    mode = "hybrid" if used_material_grant_id is not None else "live_query"
-                else:
-                    mode = "material"
+            mode: AnswerMode | None = answer_mode if allowed else None
+            state = (
+                "completed" if allowed and mode is not None
+                else "failed" if allowed
+                else "refused"
+            )
             await self._enqueue(session, current, delivery_id,
                                 answer if allowed and answer is not None else refusal, "private")
             await session.execute(text(
@@ -957,7 +959,7 @@ class PostgreSQLPersonalAgentStore:
                 "used_material_grant_id=:material,used_query_grant_ids=CAST(:queries AS uuid[]),"
                 "answer_mode=:mode,updated_at=clock_timestamp() "
                 "WHERE inbox_id=:id AND state='running'"
-            ), {"id": current.inbox_id, "state": "completed" if allowed else "refused",
+            ), {"id": current.inbox_id, "state": state,
                 "code": result_code if allowed or answer is None else "authorization_unavailable",
                 "material": used_material_grant_id if allowed else None,
                 "queries": list(used_query_grant_ids) if allowed and used_query_grant_ids else None,
@@ -1015,11 +1017,13 @@ class PostgreSQLPersonalAgentStore:
                     "WHERE delivery_id=:id"
                 ), {"id": delivery_id})
                 return None
-            if private and current.state == "completed":
+            if private and current.state in {"completed", "failed"}:
                 now = (await session.execute(text("SELECT clock_timestamp()"))).scalar_one()
                 # Already completed material replies predate the usage columns.
                 used_material = (
-                    current.grant_id if current.answer_mode is None and not current.query_grant_ids
+                    current.grant_id
+                    if current.state == "completed" and current.answer_mode is None
+                    and not current.query_grant_ids
                     else current.used_material_grant_id
                 )
                 if not await self._used_authorized(
@@ -1029,7 +1033,7 @@ class PostgreSQLPersonalAgentStore:
                     await session.execute(text(
                         "UPDATE public.im_inbox SET state='refused',answer_mode=NULL,"
                         "result_code='authorization_unavailable',updated_at=clock_timestamp() "
-                        "WHERE inbox_id=:id AND state='completed'"
+                        "WHERE inbox_id=:id AND state IN ('completed','failed')"
                     ), {"id": context.inbox_id})
                     await session.execute(text(
                         "UPDATE public.im_deliveries SET card_content=:content "

@@ -325,7 +325,8 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   rate_pct: '报名率',
   institution_name: '体检机构',
   id_card_masked: '身份证（脱敏）',
-  phone_masked: '手机号（脱敏）',
+  phone: '手机号',
+  phone_masked: '手机号',
   gender: '性别',
   age: '年龄',
   phase_label: '阶段',
@@ -1182,7 +1183,15 @@ function renderTijianData(data: Record<string, unknown>): ReactNode {
 
   if (kind === 'registrations') {
     const items = Array.isArray(data.items) ? data.items.filter(isRecord) : [];
-    const showPhone = items.some((row) => typeof row.phone_masked === 'string' && row.phone_masked.trim().length > 0);
+    const readPhone = (row: Record<string, unknown>): string | null => {
+      const value = typeof row.phone === 'string' && row.phone.trim()
+        ? row.phone
+        : typeof row.phone_masked === 'string' && row.phone_masked.trim()
+          ? row.phone_masked
+          : null;
+      return value;
+    };
+    const showPhone = items.some((row) => readPhone(row) !== null);
     return (
       <div className={styles.dataStack}>
         {evHeader}
@@ -1201,7 +1210,7 @@ function renderTijianData(data: Record<string, unknown>): ReactNode {
                   <th>体检机构</th>
                   <th>来源</th>
                   <th>身份证（脱敏）</th>
-                  {showPhone ? <th>手机号（脱敏）</th> : null}
+                  {showPhone ? <th>手机号</th> : null}
                   <th>报名时间</th>
                 </tr>
               </thead>
@@ -1218,11 +1227,7 @@ function renderTijianData(data: Record<string, unknown>): ReactNode {
                     <td>{typeof row.source === 'string' ? row.source : '—'}</td>
                     <td>{typeof row.id_card_masked === 'string' ? row.id_card_masked : '—'}</td>
                     {showPhone ? (
-                      <td>
-                        {typeof row.phone_masked === 'string' && row.phone_masked.trim()
-                          ? row.phone_masked
-                          : '—'}
-                      </td>
+                      <td>{readPhone(row) ?? '—'}</td>
                     ) : null}
                     <td>{typeof row.created_at === 'string' ? row.created_at : '—'}</td>
                   </tr>

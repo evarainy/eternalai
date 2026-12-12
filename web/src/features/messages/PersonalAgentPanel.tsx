@@ -82,14 +82,20 @@ function formatLocalDateTimeInput(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-function presetDeadlineValue(preset: DurationPreset): string {
+function isPresetAvailable(preset: DurationPreset, now: Date = new Date()): boolean {
+  if (preset !== 'today') return true;
+  const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59);
+  return endOfToday.getTime() > now.getTime() + 60_000;
+}
+
+function presetDeadlineValue(preset: DurationPreset): string | null {
   const now = new Date();
   if (preset === '2h') return formatLocalDateTimeInput(new Date(now.getTime() + 2 * 60 * 60 * 1000));
   if (preset === '3d') return formatLocalDateTimeInput(new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000));
   if (preset === '7d') return formatLocalDateTimeInput(new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000));
   const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59);
   if (endOfToday.getTime() > now.getTime() + 60_000) return formatLocalDateTimeInput(endOfToday);
-  return formatLocalDateTimeInput(new Date(now.getTime() + 2 * 60 * 60 * 1000));
+  return null;
 }
 
 function sortQuerySources(sources: AgentQuerySource[]): AgentQuerySource[] {
@@ -169,6 +175,8 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
   const [grants, setGrants] = useState<AgentQueryGrant[]>([]);
   const [recipients, setRecipients] = useState<AgentRecipient[]>([]);
   const [initialized, setInitialized] = useState(false);
+  const [sourcesLoaded, setSourcesLoaded] = useState(false);
+  const [grantsLoaded, setGrantsLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
@@ -179,31 +187,47 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
   const [pendingGrant, setPendingGrant] = useState<GrantLiveQuery | null>(null);
 
   const refresh = useCallback(async () => {
-    const [nextSources, nextGrants, nextRecipients] = await Promise.all([
+    const [sourcesRes, grantsRes, recipientsRes] = await Promise.allSettled([
       listPersonalAgentQuerySources(agent.agent_id),
       listPersonalAgentQueryGrants(agent.agent_id),
       readAgentRecipients(agent.agent_id),
     ]);
     if (!current()) return;
-    const orderedSources = sortQuerySources(nextSources.sources);
-    setSources(orderedSources);
-    setGrants(nextGrants.grants);
-    setRecipients(nextRecipients.recipients);
+    const errors: string[] = [];
+    if (sourcesRes.status === 'fulfilled') {
+      const orderedSources = sortQuerySources(sourcesRes.value.sources);
+      setSources(orderedSources);
+      setSourcesLoaded(true);
+      setDraft((prev) => {
+        const matched = prev.sourceSystem
+          ? orderedSources.find((item) => item.source_system === prev.sourceSystem)
+          : undefined;
+        if (matched) return prev;
+        const first = orderedSources[0];
+        return first
+          ? {
+            sourceSystem: first.source_system,
+            capabilities: first.capabilities.map((cap) => cap.capability_id),
+            scopeValues: {},
+          }
+          : { sourceSystem: undefined, capabilities: [], scopeValues: {} };
+      });
+    } else {
+      errors.push(`业务系统来源读取失败：${personalAgentError(sourcesRes.reason)}`);
+    }
+    if (grantsRes.status === 'fulfilled') {
+      setGrants(grantsRes.value.grants);
+      setGrantsLoaded(true);
+    } else {
+      errors.push(`授权记录读取失败：${personalAgentError(grantsRes.reason)}`);
+    }
+    if (recipientsRes.status === 'fulfilled') {
+      setRecipients(recipientsRes.value.recipients);
+    } else {
+      errors.push(`同事列表读取失败：${personalAgentError(recipientsRes.reason)}`);
+    }
     setInitialized(true);
-    setDraft((prev) => {
-      const matched = prev.sourceSystem
-        ? orderedSources.find((item) => item.source_system === prev.sourceSystem)
-        : undefined;
-      if (matched) return prev;
-      const first = orderedSources[0];
-      return first
-        ? {
-          sourceSystem: first.source_system,
-          capabilities: first.capabilities.map((cap) => cap.capability_id),
-          scopeValues: {},
-        }
-        : { sourceSystem: undefined, capabilities: [], scopeValues: {} };
-    });
+    setError(errors.length > 0 ? errors.join('；') : null);
   }, [agent.agent_id, current]);
 
   const run = useCallback(async (action: () => Promise<unknown>) => {
@@ -249,11 +273,15 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
   }, [scopeProperties, draft.scopeValues]);
 
   const handleSelectSource = (source: AgentQuerySource) => {
-    setDraft({
-      sourceSystem: source.source_system,
-      capabilities: source.capabilities.map((cap) => cap.capability_id),
-      scopeValues: {},
-    });
+    setDraft((prev) => (
+      prev.sourceSystem === source.source_system
+        ? prev
+        : {
+          sourceSystem: source.source_system,
+          capabilities: source.capabilities.map((cap) => cap.capability_id),
+          scopeValues: {},
+        }
+    ));
   };
 
   const toggleCapability = (capabilityId: string, checked: boolean) => {
@@ -354,7 +382,9 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
 
             <div className={styles.field}>
               <label id="live-query-source-label">选择业务系统</label>
-              {sources.length === 0 && error === null ? (
+              {!sourcesLoaded ? (
+                <p className={styles.hint}>业务系统来源暂未加载成功，请点击上方“重新读取”重试；下方已有授权记录仍可正常查看和撤回。</p>
+              ) : sources.length === 0 ? (
                 <p className={styles.hint}>暂无可配置的业务系统来源，请联系维护人员核对。</p>
               ) : (
                 <div
@@ -511,15 +541,21 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
             <div className={styles.field}>
               <label htmlFor="live-query-deadline">授权截止时间（本机时间）</label>
               <div className={styles.presetRow} role="group" aria-label="快捷授权时长">
-                {DURATION_PRESETS.map((preset) => (
-                  <Button
-                    key={preset.key}
-                    disabled={busy || agent.status !== 'active'}
-                    onClick={() => setDeadline(presetDeadlineValue(preset.key))}
-                  >
-                    {preset.label}
-                  </Button>
-                ))}
+                {DURATION_PRESETS.map((preset) => {
+                  const presetAvailable = isPresetAvailable(preset.key);
+                  return (
+                    <Button
+                      key={preset.key}
+                      disabled={busy || agent.status !== 'active' || !presetAvailable}
+                      onClick={() => {
+                        const next = presetDeadlineValue(preset.key);
+                        if (next !== null) setDeadline(next);
+                      }}
+                    >
+                      {preset.label}
+                    </Button>
+                  );
+                })}
               </div>
               <Input
                 id="live-query-deadline"
@@ -545,7 +581,7 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
               <h3>已授权实时查询记录（{grants.length}）</h3>
             </div>
 
-            {!busy && error === null && grants.length === 0 ? (
+            {!busy && grantsLoaded && grants.length === 0 ? (
               <p className={styles.hint}>
                 还没有实时查询授权记录。请在上方选择同事、业务系统与有效期后创建授权。
               </p>

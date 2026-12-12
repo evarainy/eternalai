@@ -14,7 +14,6 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.chat_sources import LOCAL_READS, effective_output_schema
-from app.credential_markers import has_credential_assignment, mask_credential_assignments
 from app.credential_polling import OASessionKeeper, prepare_active_oa_read
 from app.infra.adapters.chat_reads import DeskChatReadAdapter, _oa_documents_view, _u8_view
 from app.infra.adapters.oa.contracts import OAPendingWorkflowCollection, OASystemMessageCollection
@@ -32,11 +31,14 @@ from app.infra.adapters.zhzx.desk_zhzx import expected_zhzx_binding_version
 from app.infra.auth.postgresql import PostgreSQLCredentialStore
 from app.infra.gateway.capability_gateway import _validate_arguments
 from app.infra.persistence.personal_agents import PersonalAgentQueryProofCipher
-from app.infra.sdui.response_envelope_builder import sanitize_response_data
 from app.infra.sdui.response_projection import project_response_data
 from app.infra.system_entry.u8_session import U8CardSessionStore
 from app.infra.system_entry.zhyw import ZhywEntry
-from app.personal_agent_live_query import LIVE_QUERY_SOURCES
+from app.personal_agent_live_query import (
+    LIVE_QUERY_SOURCES,
+    has_actual_credential_leak,
+    strip_credential_values,
+)
 from app.ports.auth import CredentialStoreError, OASessionCredential, Principal, PrincipalOrgContext
 from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.credential_binding import CredentialRecoveryState
@@ -180,7 +182,7 @@ def _strip_navigation(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [_strip_navigation(item) for item in value]
-    return mask_credential_assignments(value) if isinstance(value, str) else value
+    return value
 
 
 def _argument_error(schema: dict[str, Any], arguments: dict[str, Any]) -> bool:
@@ -209,7 +211,7 @@ def _arguments(
     ):
         raise _QueryUnavailable("query_arguments_invalid")
     if any(
-        isinstance(value, str) and has_credential_assignment(value) for value in inputs.values()
+        isinstance(value, str) and has_actual_credential_leak(value) for value in inputs.values()
     ):
         raise _QueryUnavailable("query_arguments_invalid")
     return inputs
@@ -268,7 +270,9 @@ class PersonalAgentLiveQueryAdapter:
             projected = project_response_data(raw, schema)
             if projected is None:
                 raise _QueryUnavailable("query_output_invalid")
-            result = LiveQueryToolResult("ok", sanitize_response_data(_strip_navigation(projected)))
+            result = LiveQueryToolResult(
+                "ok", strip_credential_values(_strip_navigation(projected)),
+            )
         except _QueryUnavailable as error:
             result = LiveQueryToolResult(error.code)
         except (OALiveIdentityExpired, OALiveIdentityUnbound):

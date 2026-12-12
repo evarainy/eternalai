@@ -56,7 +56,6 @@ from app.ports.desk_menjin import (
 from app.ports.desk_tijian import (
     DeskTijianReaderPort,
     TijianEventSummary,
-    mask_phone,
 )
 from app.ports.desk_zhzx import DeskZhzxReaderPort, ZhzxPageResult, clean_person_name
 from app.ports.error_codes import ErrorCode
@@ -1189,7 +1188,7 @@ class DeskChatReadAdapter:
                     "department_name": item.department_name,
                     "institution_name": item.institution_name,
                     "id_card_masked": item.id_card_masked,
-                    "phone_masked": mask_phone(item.phone),
+                    "phone": item.phone,
                     "source": source_labels[item.source],
                     "created_at": fmt_ms(item.created_at),
                 }

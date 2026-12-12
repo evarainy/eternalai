@@ -124,12 +124,21 @@ const REQUEST_RESULT_NOTES: Record<string, string> = {
   query_scope_conflict: '提问范围与已授权的限定范围或源系统返回范围不符。',
   query_grant_unavailable: '本次实时查询授权已失效或已被撤回。',
   query_capability_unavailable: '所选只读查询项当前不可用。',
+  capability_not_found: '所选只读查询项当前未启用。',
   query_arguments_invalid: '提问条件不符合该业务系统的查询要求，请补充具体条件后重新提问。',
+  work_object_series_request_invalid: '续页位置无效，请在 IM 中重新提问。',
+  erp_invalid_dept: '提问的分公司不在 ERP 有效范围内，请核对分公司名称后重新提问。',
+  erp_invalid_query: 'ERP 查询参数无效，请补充具体条件后重新提问。',
   query_not_used: '本次提问未命中已授权的实时查询范围，未能生成实时查询答复。',
   source_not_configured: '当前环境尚未接入该业务系统。',
   identity_unbound: '经办人的业务系统账号绑定已失效或发生变更。',
+  identity_expired: '经办人的目标业务系统会话已过期，重新验证后请在 IM 中重新提问。',
+  needs_binding_scope: '经办人尚未在工作台选择本人绑定的查询范围。',
   source_account_mismatch: '经办人的业务系统账号已换绑，与授权时不一致。',
+  tijian_not_found: '未找到指定的体检活动，请核对后重新提问。',
+  tijian_rate_limited: '体检系统当前限流，请稍后在 IM 中重新提问。',
   upstream_permission_denied: '目标业务系统拒绝了该范围的只读查询。',
+  adapter_payload_invalid: '目标业务系统返回字段不符合查询合同，未能生成答复。',
   adapter_timeout: '目标业务系统查询超时，请稍后在 IM 中重新提问。',
   adapter_error: '目标业务系统暂时返回异常，请稍后在 IM 中重新提问。',
   query_output_invalid: '目标业务系统返回结果格式异常，未能生成答复。',
@@ -205,6 +214,29 @@ export function resolveRecipient(recipient: AgentRecipient, imState: ImState): R
   };
 }
 
+export function resolveRecipients(recipients: AgentRecipient[], imState: ImState): ResolvedPerson[] {
+  const byId = new Map<string, ResolvedPerson>();
+  for (const recipient of recipients) {
+    if (!byId.has(recipient.ai_user_id)) {
+      byId.set(recipient.ai_user_id, resolveRecipient(recipient, imState));
+    }
+  }
+  const unique = [...byId.values()];
+  const labelCounts = new Map<string, number>();
+  for (const person of unique) {
+    labelCounts.set(person.label, (labelCounts.get(person.label) ?? 0) + 1);
+  }
+  return unique.map((person) => {
+    if ((labelCounts.get(person.label) ?? 0) <= 1) return person;
+    const disambiguated = `${person.label} · 账号 ${person.aiUserId}`;
+    return {
+      ...person,
+      label: disambiguated,
+      searchText: `${person.searchText} ${person.aiUserId.toLowerCase()}`,
+    };
+  });
+}
+
 export function formatGranteeLabel(
   grantee: {
     aiUserId: string;
@@ -215,8 +247,9 @@ export function formatGranteeLabel(
   recipients: AgentRecipient[],
   imState: ImState,
 ): string {
-  const matched = recipients.find((item) => item.ai_user_id === grantee.aiUserId);
-  if (matched) return resolveRecipient(matched, imState).label;
+  const resolvedList = resolveRecipients(recipients, imState);
+  const matched = resolvedList.find((item) => item.aiUserId === grantee.aiUserId);
+  if (matched) return matched.label;
 
   const uid = parseImUserId(grantee.imUserId);
   const imName = uid !== null ? imState.users[uid]?.full_name?.trim() || null : null;
@@ -227,5 +260,10 @@ export function formatGranteeLabel(
   const hasBackendRealName = backendName.length > 0 && backendName !== grantee.aiUserId;
   const name = hasBackendRealName ? backendName : (imName ?? (backendName || grantee.aiUserId));
   const departments = dedupeStrings([grantee.departmentName, imDept]);
-  return formatPersonLabel(name, departments, imTitle);
+  const baseLabel = formatPersonLabel(name, departments, imTitle);
+  const hasCollision = recipients.some(
+    (item) => item.ai_user_id !== grantee.aiUserId
+      && resolveRecipient(item, imState).label === baseLabel,
+  );
+  return hasCollision ? `${baseLabel} · 账号 ${grantee.aiUserId}` : baseLabel;
 }

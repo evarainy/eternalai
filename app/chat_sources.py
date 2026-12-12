@@ -1594,7 +1594,7 @@ _LOCAL_READ_DATA_SCHEMAS = {
         items=_array_schema(_object_schema(
             id=_INTEGER, name=_STRING, gender=_STRING, age=_INTEGER,
             department_name=_STRING, institution_name=_STRING, id_card_masked=_STRING,
-            phone_masked=_STRING, source=_STRING, created_at=_STRING,
+            phone=_STRING, source=_STRING, created_at=_STRING,
         )),
     ),
     "oa.list_pending_documents": _items_schema(_model_schema(

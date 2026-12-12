@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Input, Select } from 'antd';
-import { resolveRecipient } from './personalAgentApi';
-import type { AgentRecipient, ResolvedPerson } from './personalAgentApi';
+import { resolveRecipients } from './personalAgentApi';
+import type { AgentRecipient } from './personalAgentApi';
 import { useImStore } from './zulip/imStore';
 import styles from './personalAgent.module.css';
 
@@ -30,15 +30,10 @@ export function RecipientPicker({
   const [department, setDepartment] = useState<string | undefined>(undefined);
   const [keyword, setKeyword] = useState('');
 
-  const resolved = useMemo(() => {
-    const byId = new Map<string, ResolvedPerson>();
-    for (const recipient of recipients) {
-      if (!byId.has(recipient.ai_user_id)) {
-        byId.set(recipient.ai_user_id, resolveRecipient(recipient, imState));
-      }
-    }
-    return [...byId.values()].sort((a, b) => zhCollator.compare(a.name, b.name));
-  }, [recipients, imState]);
+  const resolved = useMemo(
+    () => resolveRecipients(recipients, imState).sort((a, b) => zhCollator.compare(a.name, b.name)),
+    [recipients, imState],
+  );
 
   const departmentOptions = useMemo(() => {
     const names = new Set<string>();
