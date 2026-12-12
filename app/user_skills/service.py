@@ -56,7 +56,9 @@ from app.ports.user_skills import (
     UserSkillVersionPayload,
 )
 from app.user_skills.definition import (
+    LABEL_MAX,
     NAME_MAX,
+    RULES_MAX,
     UserSkillDefinition,
     canonical_definition_json,
     compile_definition,
@@ -159,28 +161,42 @@ def skill_name(raw: str) -> str:
     return name
 
 
-def check_skill_texts(name: str, purpose: str | None, *other_texts: str) -> None:
-    """Check descriptor text and any additional text exposed by a shared flow."""
+def check_skill_texts(name: str, purpose: str | None) -> None:
+    """Check the skill's descriptor text."""
 
     try:
         _NAME.validate_python(name)
         validate_tool_text(name, max_chars=CAPABILITY_NAME_MAX_LENGTH)
     except (ValidationError, ToolDefinitionRejected):
         raise UserSkillFailure("name_invalid", 422, "名称里有不能使用的字符，请修改") from None
-    for index, value in enumerate((purpose, *other_texts)):
-        if value is None:
-            continue
+    if purpose is not None:
         try:
-            _PURPOSE.validate_python(value)
-            validate_tool_text(value, max_chars=CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH)
+            _PURPOSE.validate_python(purpose)
+            validate_tool_text(purpose, max_chars=CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH)
         except (ValidationError, ToolDefinitionRejected):
-            if index == 0:
-                raise UserSkillFailure(
-                    "purpose_invalid", 422, "用途里有不能使用的字符，请修改"
-                ) from None
             raise UserSkillFailure(
-                "shared_skill_text_invalid", 422, "共享公开文字里有不能使用的字符，请修改"
+                "purpose_invalid", 422, "用途里有不能使用的字符，请修改"
             ) from None
+
+
+def _check_shared_public_texts(business_rules: str, slots: Sequence[str]) -> None:
+    normalized = business_rules.replace("\r\n", "\n").replace("\r", "\n")
+    rules = normalized.strip()
+    try:
+        if (
+            not 1 <= len(rules) <= RULES_MAX
+            or not all(ch == "\n" or ch.isprintable() for ch in normalized)
+        ):
+            raise ToolDefinitionRejected("unsafe_text")
+        validate_tool_text(rules, max_chars=RULES_MAX)
+        for slot in slots:
+            if not slot.isprintable():
+                raise ToolDefinitionRejected("unsafe_text")
+            validate_tool_text(slot.strip(), max_chars=LABEL_MAX)
+    except ToolDefinitionRejected:
+        raise UserSkillFailure(
+            "shared_skill_text_invalid", 422, "共享公开文字里有不能使用的字符，请修改"
+        ) from None
 
 
 def _is_sensitive_shared_text(value: str) -> bool:
@@ -322,9 +338,18 @@ class UserSkillService:
             raise UserSkillFailure(
                 "shared_skill_private_capability", 422, "包含个人私密查询或管理能力，无法共享"
             )
-        other_texts = (payload.business_rules, *text_slots(definition))
-        _check_shared_sensitive(current.display_name, payload.purpose, *other_texts)
-        check_skill_texts(current.display_name, payload.purpose, *other_texts)
+        slots = text_slots(definition)
+        # Credential assignments can span lines in the shared business rules.
+        single_line_rules = payload.business_rules.replace("\r", " ").replace("\n", " ")
+        _check_shared_sensitive(
+            current.display_name,
+            payload.purpose,
+            payload.business_rules,
+            *slots,
+            single_line_rules,
+        )
+        check_skill_texts(current.display_name, payload.purpose)
+        _check_shared_public_texts(payload.business_rules, slots)
         admission = await self._runner.admit(
             definition, replace(_admin_context(owner), roles=principal.roles),
         )

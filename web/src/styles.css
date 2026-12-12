@@ -250,3 +250,25 @@ html[data-fx='lite'] * {
     animation-duration: 1.4s !important;
   }
 }
+
+/*
+ * Ant Design 定位浮层依赖同步改写 left/top 后立刻 getBoundingClientRect() 对齐；
+ * 0.01ms 非零过渡会导致首帧仍采样到 -1000vw 初始偏移，使浮层飞出视口，故必须严格为 0s。
+ */
+html[data-fx='lite'] .ant-popover,
+html[data-fx='lite'] .ant-tooltip,
+html[data-fx='lite'] .ant-dropdown,
+html[data-fx='lite'] .ant-select-dropdown,
+html[data-fx='lite'] .ant-picker-dropdown {
+  transition-duration: 0s !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ant-popover,
+  .ant-tooltip,
+  .ant-dropdown,
+  .ant-select-dropdown,
+  .ant-picker-dropdown {
+    transition-duration: 0s !important;
+  }
+}
