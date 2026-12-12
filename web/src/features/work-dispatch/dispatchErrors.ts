@@ -71,3 +71,44 @@ export function seriesFailure(error: unknown): string {
   }
   return '请求未确认成功，请主动重试原请求或重新读取核对。';
 }
+
+const PARSE_AUTH_LOSS_CODES = new Set([
+  'directory_scope_denied',
+  'directory_membership_missing',
+  'directory_membership_ambiguous',
+]);
+
+export function parseAccessLost(error: unknown): boolean {
+  return error instanceof ApiError
+    && (error.status === 401 || (error.status === 403 && PARSE_AUTH_LOSS_CODES.has(error.code)));
+}
+
+const parseErrors: Record<string, string> = {
+  '403:directory_scope_denied': getErrors['403:directory_scope_denied']!.text,
+  '403:directory_membership_missing': shared['403:directory_membership_missing']!.text,
+  '403:directory_membership_ambiguous': shared['403:directory_membership_ambiguous']!.text,
+  '403:not_department_head': shared['403:not_department_head']!.text,
+  '403:csrf_validation_failed': postErrors['403:csrf_validation_failed']!.text,
+  '503:organization_directory_missing': shared['503:organization_directory_missing']!.text,
+  '503:organization_directory_stale': shared['503:organization_directory_stale']!.text,
+  '503:organization_directory_unavailable': shared['503:organization_directory_unavailable']!.text,
+  '503:work_object_unavailable': shared['503:work_object_unavailable']!.text,
+  '503:dispatch_parse_timeout': 'AI 解析超时，本次未修改表单内容，请重试或手工填写。',
+  '503:dispatch_parse_unavailable': '智能解析服务暂不可用，请稍后重试或手工填写。',
+  '502:dispatch_parse_invalid': '未能从模型获得有效解析结果，请调整原文重试或手工填写。',
+};
+
+export function parseFailure(error: unknown): string {
+  if (error instanceof ApiError) {
+    const exact = parseErrors[`${error.status}:${error.code}`];
+    if (exact) return exact;
+    if (error.status === 401) return shared['401:authentication_required']!.text;
+    if (error.status === 403 || error.status === 404) {
+      return '当前身份暂不能使用智能解析，请核对权限后重试或手工填写。';
+    }
+    if (error.status === 422) {
+      return '通知原文不能为空且需在 10000 字以内，请检查后重试。';
+    }
+  }
+  return '智能解析未能完成，本次未覆盖已有表单，请重试或手工填写。';
+}

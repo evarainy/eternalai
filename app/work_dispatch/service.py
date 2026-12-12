@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import asdict
 from datetime import UTC, datetime
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from app.organization_directory_access import (
@@ -18,7 +19,11 @@ from app.organization_directory_access import (
 )
 from app.ports.auth import Principal
 from app.ports.dispatch_leader_roster import LeaderRosterError, LeaderRosterReadPort
-from app.ports.organization_directory import OrganizationDirectoryPort, OrganizationUserMembership
+from app.ports.organization_directory import (
+    OrganizationDepartment,
+    OrganizationDirectoryPort,
+    OrganizationUserMembership,
+)
 from app.ports.trace import TraceEvent, TracePort
 from app.ports.work_object import (
     DispatchKind,
@@ -56,8 +61,21 @@ from app.ports.work_object_scope import (
     is_leader,
     may_dispatch_to,
 )
+from app.ports.work_object_search import SEARCH_WHITESPACE, normalize_search_value
+from app.work_dispatch.notice_parser import ExtractedNotice, WorkDispatchNoticeParser
+from app.work_dispatch.notice_time import BEIJING, resolve_notice_due
 
 _LOGGER = logging.getLogger(__name__)
+_ALL_DEPARTMENTS = frozenset({
+    "各部门", "全部部门", "所有部门", "各单位", "全部单位", "全监各部门", "各内设机构",
+    "各科室及监区", "各监区及科室", "各科室、监区", "各监区、科室",
+})
+_ISSUE_MESSAGES = {
+    "ambiguous": "目录中有多个匹配对象，请人工选择。",
+    "unmatched": "授权目录中未找到匹配对象，请人工核对。",
+    "unauthorized": "当前账号无权交办给该对象。",
+    "unselectable": "匹配对象当前不可选，请人工核对目录。",
+}
 
 
 class WorkDispatchService:
@@ -72,6 +90,7 @@ class WorkDispatchService:
         id_factory: Callable[[], str] | None = None,
         directory_max_age_s: int = DEFAULT_MAX_AGE_S,
         monotonic: Callable[[], float] = time.monotonic,
+        notice_parser: WorkDispatchNoticeParser | None = None,
     ) -> None:
         self._store = store
         self._organization_directory = organization_directory
@@ -81,6 +100,7 @@ class WorkDispatchService:
         self._id_factory = id_factory or (lambda: uuid4().hex)
         self._directory_max_age_s = directory_max_age_s
         self._monotonic = monotonic
+        self._notice_parser = notice_parser
 
     @staticmethod
     def subject(principal: Principal) -> DispatchSubject:
@@ -448,6 +468,66 @@ class WorkDispatchService:
             int((self._monotonic() - started) * 1000),
         )
         return result
+
+    async def parse_notice_for_principal(self, principal: Principal, text: str) -> dict[str, Any]:
+        started = self._monotonic()
+        text = text.strip(SEARCH_WHITESPACE)
+        try:
+            if not text:
+                raise WorkDispatchError("dispatch_parse_request_invalid")
+            if self._notice_parser is None:
+                raise WorkDispatchError("dispatch_parse_unavailable")
+            subject = self.subject(principal)
+            if subject.tenant_id != "default":
+                raise WorkDispatchError("directory_scope_denied")
+            fresh = await self._fresh(subject)
+            actor = self._member(subject, fresh)
+            leaders = await self._leaders(subject)
+            can_delegate = is_department_head(actor) or is_leader(actor, leaders)
+
+            now_beijing = self._clock().astimezone(BEIJING)
+            extracted = await self._notice_parser.extract(text, now_beijing)
+            due = resolve_notice_due(text, extracted.due_expression, now_beijing)
+            targets, warnings = _match_notice_targets(text, extracted, fresh, actor, leaders)
+            directory_stale = self._recheck(fresh)
+        except WorkDispatchError as exc:
+            _LOGGER.warning(
+                "work_dispatch stage=parse_notice code=%s text_len=%d elapsed_ms=%d",
+                exc.code, len(text), int((self._monotonic() - started) * 1000),
+            )
+            raise
+
+        draft = {
+            "title": _draft_text(extracted.title, 200),
+            "kind": None if extracted.kind == "unknown" else extracted.kind,
+            "requirement": _draft_text(extracted.requirement, 10000),
+            "receipt_requirement": _draft_text(extracted.receipt_requirement, 2000),
+        }
+        unrecognized = [field for field, value in draft.items() if value is None]
+        if due.due_at is None:
+            unrecognized.append("due_at")
+        if not targets["matched"]:
+            unrecognized.append("targets")
+        _LOGGER.info(
+            "work_dispatch stage=parse_notice status=%s due_status=%s scope=%s matched=%d "
+            "issues=%d text_len=%d snapshot_version=%d elapsed_ms=%d",
+            "ok", due.status, targets["scope"], len(targets["matched"]), len(targets["issues"]),
+            len(text), fresh.view.snapshot_version, int((self._monotonic() - started) * 1000),
+        )
+        return {
+            "reference_time_beijing": now_beijing.isoformat(timespec="seconds"),
+            "draft": draft,
+            "due": asdict(due),
+            "targets": targets,
+            "unrecognized_fields": unrecognized,
+            "warnings": warnings,
+            "snapshot_version": fresh.view.snapshot_version,
+            "can_dispatch_departments": can_delegate,
+            "can_dispatch_others": can_delegate,
+            "can_self_dispatch": True,
+            "directory_stale": directory_stale,
+            "directory_last_synced_at": fresh.view.last_success_at,
+        }
 
     async def list_dispatch_options(
         self,
@@ -842,3 +922,292 @@ class WorkDispatchService:
         return await self._store.list_remark_history(
             work_object_id, self._scope(self.subject(principal)), before_version=before, limit=limit
         )
+
+
+def _draft_text(value: str | None, limit: int) -> str | None:
+    cleaned = (value or "").strip(SEARCH_WHITESPACE)[:limit].rstrip(SEARCH_WHITESPACE)
+    if not cleaned or cleaned.casefold() == "null":
+        return None
+    return cleaned
+
+
+def _unique_mentions(values: Iterable[str]) -> dict[str, str]:
+    mentions: dict[str, str] = {}
+    for value in values:
+        if normalized := normalize_search_value(value):
+            mentions.setdefault(normalized, value.strip(SEARCH_WHITESPACE))
+    return mentions
+
+
+def _department_option(department: OrganizationDepartment) -> dict[str, str]:
+    return {
+        "kind": "department",
+        "department_id": department.department_id,
+        "department_display_name": department.display_name,
+    }
+
+
+def _match_department(
+    mention: str,
+    departments: dict[str, OrganizationDepartment],
+    selectable: set[str],
+    can_dispatch: bool,
+) -> tuple[str, list[OrganizationDepartment]]:
+    exact = []
+    partial = []
+    for department in departments.values():
+        name = normalize_search_value(department.display_name)
+        if mention == name:
+            exact.append(department)
+        elif len(mention) >= 2 and mention in name:
+            partial.append(department)
+    if len(exact) > 1:
+        return "ambiguous", exact
+    if exact:
+        status = "matched" if exact[0].department_id in selectable else "unselectable"
+        return status, exact
+    allowed = [department for department in partial if department.department_id in selectable]
+    if len(allowed) > 1:
+        return "ambiguous", allowed
+    if allowed:
+        return "matched", allowed
+    if partial:
+        return "unselectable", partial
+    return ("unmatched" if can_dispatch else "unauthorized"), []
+
+
+def _target_issue(
+    kind: str, mention: str, status: str, candidates: Iterable[dict[str, str]] = ()
+) -> dict[str, Any]:
+    return {
+        "target_kind": kind,
+        "mention": mention,
+        "status": status,
+        "message": _ISSUE_MESSAGES[status],
+        "candidates": sorted(
+            candidates, key=lambda item: (item["department_id"], item.get("directory_user_id", ""))
+        )[:10],
+    }
+
+
+def _match_notice_users(
+    extracted: ExtractedNotice,
+    fresh: FreshDirectoryView,
+    actor: OrganizationUserMembership,
+    leaders: frozenset[str],
+    hint_departments: Iterable[OrganizationDepartment],
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    by_name: dict[str, list[OrganizationUserMembership]] = {}
+    for member in fresh.view.memberships:
+        name = normalize_search_value(member.display_name or "")
+        if name and may_dispatch_to(
+            actor,
+            leader_directory_user_ids=leaders,
+            target_kind="user",
+            target_department_id=member.department_id,
+            target_directory_user_id=member.user_id,
+        ):
+            by_name.setdefault(name, []).append(member)
+    department_names = {
+        dept.department_id: normalize_search_value(dept.display_name) for dept in hint_departments
+    }
+    can_dispatch_others = is_department_head(actor) or is_leader(actor, leaders)
+    matched = []
+    issues = []
+    seen = set()
+    for target in extracted.target_users:
+        name = normalize_search_value(target.name)
+        hint = normalize_search_value(target.department_hint or "")
+        key = (name, hint)
+        if not name or key in seen:
+            continue
+        seen.add(key)
+        members = by_name.get(name, [])
+        if hint:
+            department_ids = {key for key, name in department_names.items() if hint == name}
+            if not department_ids:
+                department_ids = {key for key, name in department_names.items() if hint in name}
+            members = [member for member in members if member.department_id in department_ids]
+        distinct_user_ids = {member.user_id for member in members}
+        options = []
+        multi_member = False
+        for member in members:
+            if len(fresh.memberships[member.user_id]) != 1:
+                multi_member = True
+            elif department := fresh.departments.get(member.department_id):
+                options.append({
+                    "kind": "user",
+                    "directory_user_id": member.user_id,
+                    "department_id": member.department_id,
+                    "display_name": cast(str, member.display_name),
+                    "department_display_name": department.display_name,
+                })
+        if len(distinct_user_ids) > 1:
+            issues.append(_target_issue("user", target.name, "ambiguous", options))
+        elif len(options) == 1:
+            matched.append(options[0])
+        else:
+            status = "unselectable" if multi_member else (
+                "unmatched" if can_dispatch_others else "unauthorized"
+            )
+            issues.append(_target_issue("user", target.name, status))
+    return matched, issues
+
+
+def _match_notice_targets(
+    text: str,
+    extracted: ExtractedNotice,
+    fresh: FreshDirectoryView,
+    actor: OrganizationUserMembership,
+    leaders: frozenset[str],
+) -> tuple[dict[str, Any], list[str]]:
+    can_dispatch = is_department_head(actor) or is_leader(actor, leaders)
+    scope = extracted.target_scope
+    if scope == "none" and (extracted.target_departments or extracted.target_users):
+        scope = "explicit"
+    warnings: list[str] = []
+    issues: list[dict[str, Any]] = []
+    matched: list[dict[str, str]] = []
+    destinations = _unique_mentions(extracted.destination_departments)
+    excluded_destinations: list[str] = []
+    unselectable_count = 0
+    departments = {
+        department_id: department
+        for department_id, department in fresh.departments.items()
+        if may_dispatch_to(
+            actor,
+            leader_directory_user_ids=leaders,
+            target_kind="department",
+            target_department_id=department_id,
+        )
+    }
+    heads: dict[str, list[str]] = {}
+    for member in fresh.view.memberships:
+        if member.department_id in departments and is_department_head(member):
+            heads.setdefault(member.department_id, []).append(member.user_id)
+    selectable = {
+        dept_id for dept_id, head_ids in heads.items()
+        if len(head_ids) == 1 and len(fresh.memberships[head_ids[0]]) == 1
+    }
+
+    def match_department(mention: str) -> tuple[str, list[OrganizationDepartment]]:
+        return _match_department(mention, departments, selectable, can_dispatch)
+
+    def department_issue(mention: str, status: str, found: list[OrganizationDepartment]) -> None:
+        candidates = (
+            (_department_option(dept) for dept in found if dept.department_id in selectable)
+            if status == "ambiguous"
+            else ()
+        )
+        issues.append(_target_issue("department", mention, status, candidates))
+
+    if scope == "explicit":
+        for normalized, mention in _unique_mentions(extracted.target_departments).items():
+            status, found = match_department(normalized)
+            if status == "matched":
+                matched.append(_department_option(found[0]))
+            else:
+                department_issue(mention, status, found)
+        hint_departments = departments.values() if can_dispatch else (
+            fresh.departments[actor.department_id],
+        )
+        users, user_issues = _match_notice_users(extracted, fresh, actor, leaders, hint_departments)
+        matched.extend(users)
+        issues.extend(user_issues)
+    elif scope == "all_departments":
+        expression = (extracted.all_departments_expression or "").strip(SEARCH_WHITESPACE)
+        normalized = normalize_search_value(expression).replace(" ", "")
+        normalized_text = normalize_search_value(text).replace(" ", "")
+        has_all_phrase = normalized in _ALL_DEPARTMENTS or any(
+            phrase in normalized for phrase in _ALL_DEPARTMENTS
+        )
+        has_unparsed_exclusion = (
+            not extracted.excluded_departments
+            and any(marker in normalized for marker in ("除", "不含", "不包括"))
+        )
+        if not can_dispatch:
+            issues.append(_target_issue("department", expression or "各部门", "unauthorized"))
+            scope = "none"
+        elif (
+            not has_all_phrase
+            or normalized not in normalized_text
+            or has_unparsed_exclusion
+        ):
+            issues.append({
+                **_target_issue("department", expression or "各部门", "unmatched"),
+                "message": "原文未能确认全单位承办范围，请人工选择部门。",
+            })
+            scope = "none"
+        else:
+            excluded: set[str] = set()
+            for normalized, mention in _unique_mentions(extracted.excluded_departments).items():
+                status, found = match_department(normalized)
+                if status in {"matched", "unselectable"} and len(found) == 1:
+                    excluded.add(found[0].department_id)
+                else:
+                    issues.append({
+                        **_target_issue("department", mention, status),
+                        "message": (
+                            f"原文要求排除的部门「{mention}」存在多个候选，"
+                            "已停止全选，请人工选择承办部门。"
+                            if status == "ambiguous"
+                            else f"原文要求排除的部门「{mention}」无法唯一确定，"
+                            "已停止全选，请人工选择承办部门。"
+                        ),
+                    })
+                    scope = "none"
+            if scope == "all_departments":
+                destination_ids = set()
+                for normalized, mention in destinations.items():
+                    status, found = match_department(normalized)
+                    if status == "matched":
+                        dept = found[0]
+                        if dept.department_id not in destination_ids:
+                            destination_ids.add(dept.department_id)
+                            excluded_destinations.append(dept.display_name)
+                            warnings.append(
+                                f"已自动排除报送目的地「{dept.display_name}」（仅作报送去向，"
+                                "未列为承办部门）；如该部门仍需一并办理，可在下方目录补充选择。"
+                            )
+                    elif status == "ambiguous":
+                        warnings.append(
+                            f"报送目的地「{mention}」在目录中对应多个部门，"
+                            "未自动排除，请人工核对是否移除。"
+                        )
+                excluded.update(destination_ids)
+                remaining = selectable - excluded
+                matched = [_department_option(departments[key]) for key in remaining]
+                unselectable_count = len(departments.keys() - selectable - excluded)
+                if not matched:
+                    warnings.append("排除报送目的地或指定范围后无剩余可交办部门，请人工选择。")
+                if unselectable_count:
+                    warnings.append(
+                        f"目录中有 {unselectable_count} 个部门当前缺少唯一可解析负责人，"
+                        "未自动选中，请人工核对。"
+                    )
+
+    unique = {(item["department_id"], item.get("directory_user_id", "")): item for item in matched}
+    selected = [unique[key] for key in sorted(unique)[:100]]
+    truncated = len(unique) > 100
+    if truncated:
+        label = "可交办部门" if scope == "all_departments" else "可交办对象"
+        warnings.append(f"已选中前 100 个{label}，另有 {len(unique) - 100} 个未纳入，请人工核对。")
+    if extracted.needs_department_head_review and any(
+        item["kind"] == "department" for item in selected
+    ):
+        warnings.append(
+            "交给部门的任务将先由部门负责人分配，承办人提交后进入部门审核；"
+            "原文审核与报送要求已保留在办理要求中。"
+        )
+    return {
+        "scope": scope,
+        "matched": selected,
+        "issues": issues,
+        "reporting_destinations": list(destinations.values()),
+        "excluded_destinations": excluded_destinations,
+        "unselectable_department_count": unselectable_count,
+        "total_selectable_department_count": (
+            len(unique) if scope == "all_departments" else len(selected)
+        ),
+        "truncated": truncated,
+    }, warnings

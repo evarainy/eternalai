@@ -28,6 +28,196 @@
   min-width: 0;
 }
 
+/* 智能解析通知面板：放在大标题之上，仅生成草稿、不自动发布。 */
+.parsePanel {
+  display: grid;
+  gap: 0.65rem;
+  margin-bottom: 1.2rem;
+  padding: 0.9rem 1rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+}
+
+.parseHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.parseTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--text);
+  font-size: 0.933rem;
+  font-weight: 700;
+}
+
+.parseTitle > svg {
+  color: var(--primary);
+  flex: none;
+}
+
+.parseBadge {
+  color: var(--text-3);
+  font-size: 0.8rem;
+}
+
+.parseActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.parseTrigger {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: rgb(36 80 200 / 28%);
+}
+
+.parseTrigger:hover:enabled {
+  border-color: var(--primary);
+}
+
+.parseFeedback {
+  display: grid;
+  gap: 0.55rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--line);
+}
+
+.parseMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 1rem;
+  color: var(--text-3);
+  font-size: 0.867rem;
+}
+
+.parseError {
+  margin: 0;
+  padding: 0.55rem 0.75rem;
+  color: var(--seal);
+  font-size: 0.933rem;
+  line-height: 1.5;
+  background: var(--seal-soft);
+  border-radius: var(--r-ctl);
+}
+
+.parseWarn {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  color: var(--warn);
+  font-size: 0.867rem;
+  line-height: 1.5;
+  background: var(--warn-soft);
+  border-radius: var(--r-ctl);
+}
+
+.parseInfo {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.867rem;
+  line-height: 1.5;
+}
+
+.parseHint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 0.867rem;
+  line-height: 1.5;
+}
+
+.parseConflict {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.65rem 0.8rem;
+  background: var(--warn-soft);
+  border: 1px solid rgb(154 91 6 / 24%);
+  border-radius: var(--r-ctl);
+}
+
+.parseConflictText {
+  margin: 0;
+  color: var(--warn);
+  font-size: 0.867rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.parseConflictActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.parseDueBox {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.parseQuickRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.parseIssues {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.parseIssue {
+  padding: 0.55rem 0.75rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+}
+
+.parseIssueBlock {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.parseIssueRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.parseIssueText {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.867rem;
+  line-height: 1.5;
+}
+
+.parseCandidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.parseWarnings {
+  margin: 0;
+  padding-left: 1.15rem;
+  color: var(--text-3);
+  font-size: 0.867rem;
+  line-height: 1.55;
+}
+
 .titleInput {
   display: block;
   width: 100%;

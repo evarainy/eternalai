@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Modal } from 'antd';
@@ -8,15 +8,17 @@ import { useReauthForm } from '../../app/reauthRestore';
 import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
 import { isCurrentDraftSession, useDraftSession } from '../../stores/sessionDraftStore';
 import type { DraftSessionToken } from '../../stores/sessionDraftStore';
-import { readOptions, postDispatch, importArtifactAttachment, validReceipt, optionKey, targetOf, trimDispatchText } from './dispatchApi';
-import type { DispatchOption, DispatchOptionsResponse, DispatchRequest, OptionScope } from './dispatchApi';
-import { accessLost, dispatchFailure, logDispatchFailure } from './dispatchErrors';
+import { readOptions, postDispatch, importArtifactAttachment, parseDispatchNotice, validReceipt, optionKey, targetOf, trimDispatchText } from './dispatchApi';
+import type { DispatchOption, DispatchOptionsResponse, DispatchRequest, OptionScope, ParseDispatchNoticeResponse } from './dispatchApi';
+import { accessLost, dispatchFailure, logDispatchFailure, parseAccessLost, parseFailure } from './dispatchErrors';
 import { browserZone, localTime, timeChoices } from './dispatchTime';
 import { DISPATCH_KINDS, EMPTY_DRAFT, REMINDER_CHOICES,
-  loadDraft, saveDraft, clearDraft, draftFromMessage, otherSavedDraft, parseDraft } from './dispatchDraft';
+  readSavedDraft, saveDraft, clearDraft, draftFromMessage, otherSavedDraft, parseDraft } from './dispatchDraft';
 import type { DispatchDraft } from './dispatchDraft';
 import AttachmentsPanel from './AttachmentsPanel';
 import type { AttachmentView } from './AttachmentsPanel';
+import NoticeParsePanel from './NoticeParsePanel';
+import type { ParsePendingConflicts } from './NoticeParsePanel';
 import { PageFrame } from '../../shared/ui/PageFrame';
 import { randomUuid } from '../../shared/lib/randomUuid';
 import { DispatchStatus } from './DispatchStatus';
@@ -25,6 +27,8 @@ import { Icon } from '../../shared/ui/Icon';
 
 type Selected = { option: DispatchOption; confirmed: boolean };
 type Submission = { body: DispatchRequest; key: string; uncertain: boolean };
+type ProtectedField = 'title' | 'kind' | 'requirement' | 'receipt' | 'dueAt' | 'targets';
+const ALL_PROTECTED_FIELDS: readonly ProtectedField[] = ['title', 'kind', 'requirement', 'receipt', 'dueAt', 'targets'];
 type ArtifactImportState =
   | { status: 'importing'; artifactId: string; key: string }
   | { status: 'failed'; artifactId: string; key: string; error: string; retryable: boolean };
@@ -100,6 +104,68 @@ function draftInZone(draft: DispatchDraft, zone: string): DispatchDraft {
   return draft.dueInstant ? { ...draft, dueAt: localTime(draft.dueInstant, zone) } : draft;
 }
 
+function resolveInitialDraft(
+  token: DraftSessionToken,
+  zone: string,
+  initialRequest: DispatchRequest | undefined,
+  series: boolean,
+  messageDraftId: string | undefined,
+): { draft: DispatchDraft; protectedFields: ReadonlySet<ProtectedField>; handoffPristine: boolean } {
+  if (initialRequest) {
+    return {
+      draft: {
+        ...EMPTY_DRAFT,
+        kind: initialRequest.kind,
+        title: initialRequest.title,
+        requirement: initialRequest.requirement,
+        receipt: initialRequest.receipt_requirement,
+        dispatchMode: initialRequest.dispatch_mode,
+        completionMode: initialRequest.completion_mode,
+        dueAt: initialRequest.due_at ? localTime(initialRequest.due_at, zone) : '',
+        dueInstant: initialRequest.due_at ?? undefined,
+        reminders: initialRequest.reminder_choices ?? [],
+      },
+      protectedFields: new Set(ALL_PROTECTED_FIELDS),
+      handoffPristine: false,
+    };
+  }
+  const incoming = messageDraftId ? pendingDispatchMessage.read(token) : null;
+  if (incoming && incoming.id === messageDraftId) {
+    return {
+      draft: draftFromMessage(incoming.id, incoming.text),
+      protectedFields: new Set(),
+      handoffPristine: true,
+    };
+  }
+  if (series) {
+    return {
+      draft: { ...EMPTY_DRAFT },
+      protectedFields: new Set(),
+      handoffPristine: false,
+    };
+  }
+  const saved = readSavedDraft(token);
+  if (messageDraftId && saved?.messageDraftId !== messageDraftId) {
+    return {
+      draft: { ...EMPTY_DRAFT, messageDraftId },
+      protectedFields: new Set(),
+      handoffPristine: false,
+    };
+  }
+  if (saved !== null) {
+    return {
+      draft: draftInZone(saved, zone),
+      protectedFields: new Set(ALL_PROTECTED_FIELDS),
+      handoffPristine: false,
+    };
+  }
+  return {
+    draft: draftInZone(parseDraft(null), zone),
+    protectedFields: new Set(),
+    handoffPristine: false,
+  };
+}
+
 /**
  * 任务交办：默认看「交办情况」，「新建交办」是第二个标签（地址带 `?tab=new`）。
  * 新建表单打开过一次后一直留着，切去看交办情况再回来，没存的内容还在。
@@ -158,18 +224,8 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   children, submitLabel = '发布', onSubmit, onAccessLost }: DispatchComposerProps) {
   const navigate = useNavigate();
   const [zone] = useState(browserZone);
-  const [draft, setDraft] = useState<DispatchDraft>(() => {
-    if (initialRequest) return { ...EMPTY_DRAFT, kind: initialRequest.kind, title: initialRequest.title,
-      requirement: initialRequest.requirement, receipt: initialRequest.receipt_requirement,
-      dispatchMode: initialRequest.dispatch_mode, completionMode: initialRequest.completion_mode,
-      dueAt: initialRequest.due_at ? localTime(initialRequest.due_at, zone) : '',
-      dueInstant: initialRequest.due_at ?? undefined, reminders: initialRequest.reminder_choices ?? [] };
-    const incoming = messageDraftId ? pendingDispatchMessage.read(token) : null;
-    if (incoming && incoming.id === messageDraftId) return draftFromMessage(incoming.id, incoming.text);
-    const saved = series ? { ...EMPTY_DRAFT } : loadDraft(token);
-    if (messageDraftId && saved.messageDraftId !== messageDraftId) return { ...EMPTY_DRAFT, messageDraftId };
-    return draftInZone(saved, zone);
-  });
+  const [initialState] = useState(() => resolveInitialDraft(token, zone, initialRequest, series, messageDraftId));
+  const [draft, setDraft] = useState<DispatchDraft>(() => initialState.draft);
   const [artifactImport, setArtifactImport] = useState<ArtifactImportState | null>(() => {
     if (initialRequest || series || !messageDraftId) return null;
     const incoming = pendingDispatchMessage.read(token);
@@ -208,9 +264,69 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const [legacyConfirmed, setLegacyConfirmed] = useState(false);
   const [timeConfirmed, setTimeConfirmed] = useState(!draft.dueAt || !!draft.dueInstant);
   const [initialDraft, setInitialDraft] = useState(draft);
+  const [parsing, setParsing] = useState(false);
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [parseResult, setParseResult] = useState<ParseDispatchNoticeResponse | null>(null);
+  const [appliedFields, setAppliedFields] = useState<string[]>([]);
+  const [pendingConflicts, setPendingConflicts] = useState<ParsePendingConflicts | null>(null);
+  const [parseCandidatesStale, setParseCandidatesStale] = useState(false);
+  const [targetsSkippedDueToStale, setTargetsSkippedDueToStale] = useState(false);
+  const [mergeTargetNotice, setMergeTargetNotice] = useState<string | null>(null);
   // 目录选择面板：新建时默认摊开；「更多」里是办理方式和完成条件。
   const [pickerOpen, setPickerOpen] = useState(initialRequest === undefined);
   const [moreOpen, setMoreOpen] = useState(false);
+  const parseAbortRef = useRef<AbortController | null>(null);
+  const parseRequestIdRef = useRef(0);
+  const protectedFieldsRef = useRef<ReadonlySet<ProtectedField>>(initialState.protectedFields);
+  const handoffPristineRef = useRef(initialState.handoffPristine);
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const latestDraftRef = useRef(draft);
+  latestDraftRef.current = draft;
+  const latestSelectedRef = useRef(selected);
+  latestSelectedRef.current = selected;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const directoryStateRef = useRef(directoryState);
+  directoryStateRef.current = directoryState;
+  const latestChosenInstantRef = useRef(chosenInstant);
+  latestChosenInstantRef.current = chosenInstant;
+  const latestTimeConfirmedRef = useRef(timeConfirmed);
+  latestTimeConfirmedRef.current = timeConfirmed;
+  const abortPendingParse = useCallback(() => {
+    parseAbortRef.current?.abort();
+    parseAbortRef.current = null;
+    parseRequestIdRef.current += 1;
+  }, []);
+  const cancelPendingParse = useCallback(() => {
+    abortPendingParse();
+    setParsing(false);
+  }, [abortPendingParse]);
+  const clearParseUiState = useCallback(() => {
+    setParseResult(null);
+    setParseError(null);
+    setPendingConflicts(null);
+    setAppliedFields([]);
+    setParseCandidatesStale(false);
+    setTargetsSkippedDueToStale(false);
+    setMergeTargetNotice(null);
+  }, []);
+  const dropPendingTargetConflicts = () => {
+    setPendingConflicts((prev) => {
+      if (!prev || !prev.targets) return prev;
+      const rest: ParsePendingConflicts = { ...prev };
+      delete rest.targets;
+      return Object.keys(rest).length > 0 ? rest : null;
+    });
+  };
+  const markFieldProtected = (field: ProtectedField) => {
+    const next = new Set(protectedFieldsRef.current);
+    next.add(field);
+    protectedFieldsRef.current = next;
+    handoffPristineRef.current = false;
+  };
   // 消息带入的内容只留在本次会话内存；普通交办沿用同账号重登恢复。
   useReauthForm('work-dispatch', {
     enabled: !series && initialRequest === undefined && !draft.messageDraftId,
@@ -219,6 +335,13 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     isPristine: () => JSON.stringify(draft) === JSON.stringify(initialDraft),
     apply: (restored) => {
       const next = draftInZone(restored, zone);
+      cancelPendingParse();
+      clearParseUiState();
+      protectedFieldsRef.current = new Set(ALL_PROTECTED_FIELDS);
+      handoffPristineRef.current = false;
+      latestDraftRef.current = next;
+      latestChosenInstantRef.current = next.dueInstant ?? '';
+      latestTimeConfirmedRef.current = !next.dueAt || !!next.dueInstant;
       setDraft(next);
       setChosenInstant(next.dueInstant ?? '');
       setTimeConfirmed(!next.dueAt || !!next.dueInstant);
@@ -239,6 +362,15 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     if (!incoming || incoming.id !== messageDraftId) return;
     if (!initialRequest && !series && draftMessageIdRef.current !== incoming.id) {
       const next = draftFromMessage(incoming.id, incoming.text);
+      cancelPendingParse();
+      clearParseUiState();
+      protectedFieldsRef.current = new Set();
+      handoffPristineRef.current = true;
+      latestDraftRef.current = next;
+      latestSelectedRef.current = [];
+      latestChosenInstantRef.current = '';
+      latestTimeConfirmedRef.current = true;
+      phaseRef.current = 'editing';
       submissionRevision.current += 1;
       sending.current = false;
       frozen.current = null;
@@ -260,7 +392,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
         : null);
     }
     pendingDispatchMessage.clear(token);
-  }, [initialRequest, messageDraftId, series, token]);
+  }, [cancelPendingParse, clearParseUiState, initialRequest, messageDraftId, series, token]);
   useEffect(() => {
     if (importArtifactId === null || importKey === null) return;
     const op = ++artifactImportOp.current;
@@ -314,9 +446,17 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const legacy = !!(draft.assignee || draft.visibility || draft.targets.length);
   const locked = phase !== 'editing';
   const current = () => alive.current && isCurrentDraftSession(token);
-  const invalidateSelection = () => setSelected((items) => items.map((item) => ({ ...item, confirmed: false })));
+  const invalidateSelection = () => {
+    const apply = (items: Selected[]): Selected[] => items.map((item) => ({ ...item, confirmed: false }));
+    latestSelectedRef.current = apply(latestSelectedRef.current);
+    setSelected(apply);
+  };
   const clearPrivate = () => {
+    cancelPendingLoad();
+    cancelPendingParse();
+    clearParseUiState();
     artifactImportOp.current += 1; setArtifactImport(null);
+    latestSelectedRef.current = [];
     setSelected([]); setAttachments([]); setPage(null); setLeadKey(''); frozen.current = null;
     onAccessLost?.();
   };
@@ -337,31 +477,43 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     const controller = new AbortController();
     abortRef.current = controller;
     const sequence = requestSequence.current;
-    setScope(nextScope); setDirectoryState('loading'); setDirectoryError(null);
+    scopeRef.current = nextScope;
+    setScope(nextScope);
+    directoryStateRef.current = 'loading';
+    setDirectoryState('loading');
+    setDirectoryError(null);
     if (!cursor) setPage(null);
     try {
       const result = await readOptions(nextScope, cursor, search, controller.signal);
       if (!current() || sequence !== requestSequence.current || controller.signal.aborted) return;
       const changed = snapshotVersion.current !== null && snapshotVersion.current !== result.snapshot_version;
       if (changed) {
-        invalidateSelection(); setDirectoryError('目录已更新，请重新选择或确认所有对象。');
+        invalidateSelection();
+        setParseCandidatesStale(true);
+        dropPendingTargetConflicts();
+        setDirectoryError('目录已更新，请重新选择或确认所有对象。');
         if (cursor) { void load(nextScope, undefined, search); return; }
       }
       snapshotVersion.current = result.snapshot_version;
       setPage((previous) => cursor && previous && !changed
         ? { ...result, items: [...previous.items, ...result.items] as DispatchOptionsResponse['items'] } : result);
       setLoadedQuery(search);
+      directoryStateRef.current = 'ready';
       setDirectoryState('ready');
     } catch (error) {
       if (!current() || sequence !== requestSequence.current || controller.signal.aborted) return;
       logDispatchFailure('directory_read', error);
-      if (accessLost(error)) clearPrivate(); else invalidateSelection();
-      setPage(null); setDirectoryState('failed'); setDirectoryError(dispatchFailure('GET', error).text);
+      if (accessLost(error)) clearPrivate(); else { invalidateSelection(); setParseCandidatesStale(true); dropPendingTargetConflicts(); }
+      setPage(null);
+      directoryStateRef.current = 'failed';
+      setDirectoryState('failed');
+      setDirectoryError(dispatchFailure('GET', error).text);
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
     }
   };
   const switchScope = (nextScope: OptionScope) => {
+    queryRef.current = '';
     setQuery('');
     void load(nextScope, undefined, '');
   };
@@ -377,35 +529,386 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     return () => {
       alive.current = false;
       cancelPendingLoad();
+      abortPendingParse();
       frozen.current = null;
     };
     // A fresh authenticated composer starts one directory chain.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
-    if (locked) cancelPendingLoad();
+    if (locked) {
+      cancelPendingLoad();
+      cancelPendingParse();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [locked]);
   const update = <K extends keyof DispatchDraft>(key: K, value: DispatchDraft[K]) => {
-    setNotice(null); setDraft((previous) => ({ ...previous, [key]: value }));
+    if (key === 'title' || key === 'kind' || key === 'requirement' || key === 'receipt') {
+      markFieldProtected(key);
+    }
+    setNotice(null);
+    latestDraftRef.current = { ...latestDraftRef.current, [key]: value };
+    setDraft((previous) => ({ ...previous, [key]: value }));
   };
   const addTarget = (option: DispatchOption) => {
-    setSelected((items) => {
+    markFieldProtected('targets');
+    const apply = (items: Selected[]): Selected[] => {
       const index = items.findIndex((item) => optionKey(item.option) === optionKey(option));
-      return index >= 0 ? items.map((item, i) => i === index ? { option, confirmed: true } : item)
-        : [...items, { option, confirmed: true }];
+      if (index >= 0) return items.map((item, i) => i === index ? { option, confirmed: true } : item);
+      if (items.length >= 100) return items;
+      return [...items, { option, confirmed: true }];
+    };
+    latestSelectedRef.current = apply(latestSelectedRef.current);
+    setSelected(apply);
+  };
+  const applyParsedInstant = (instantUtc: string) => {
+    const localStr = localTime(instantUtc, zone);
+    const matched = timeChoices(localStr, zone).find((choice) => choice.instant === instantUtc);
+    const resolvedInstant = matched?.instant ?? instantUtc;
+    const duePatch: Partial<DispatchDraft> = {
+      dueAt: localStr,
+      dueInstant: resolvedInstant,
+      dueZone: matched ? zone : undefined,
+      dueOffset: matched ? matched.offset : undefined,
+    };
+    latestChosenInstantRef.current = resolvedInstant;
+    latestTimeConfirmedRef.current = true;
+    latestDraftRef.current = { ...latestDraftRef.current, ...duePatch };
+    setChosenInstant(resolvedInstant);
+    setTimeConfirmed(true);
+    setDraft((old) => ({ ...old, ...duePatch }));
+  };
+  const applyParseResult = (result: ParseDispatchNoticeResponse) => {
+    const currentSnap = snapshotVersion.current;
+    let skippedTargets = false;
+    const dedupedMatched: DispatchOption[] = [];
+    const matchedKeys = new Set<string>();
+    for (const option of result.targets.matched) {
+      const key = optionKey(option);
+      if (!matchedKeys.has(key)) {
+        matchedKeys.add(key);
+        dedupedMatched.push(option);
+      }
+    }
+
+    let effectiveSelected = latestSelectedRef.current;
+
+    if (currentSnap !== null && result.snapshot_version < currentSnap) {
+      skippedTargets = true;
+      setTargetsSkippedDueToStale(true);
+      setParseCandidatesStale(true);
+    } else {
+      setTargetsSkippedDueToStale(false);
+      setParseCandidatesStale(false);
+      if (currentSnap !== null && result.snapshot_version > currentSnap) {
+        cancelPendingLoad();
+        setPage(null);
+        const matchedByKey = new Map(dedupedMatched.map((option) => [optionKey(option), option]));
+        effectiveSelected = effectiveSelected.map((item) => {
+          const fresh = matchedByKey.get(optionKey(item.option));
+          return fresh ? { option: fresh, confirmed: item.confirmed } : { ...item, confirmed: false };
+        });
+        latestSelectedRef.current = effectiveSelected;
+        setSelected(effectiveSelected);
+        snapshotVersion.current = result.snapshot_version;
+        if (directoryStateRef.current !== 'failed') {
+          void load(scopeRef.current, undefined, queryRef.current);
+        }
+      } else if (currentSnap === null && directoryStateRef.current !== 'failed') {
+        snapshotVersion.current = result.snapshot_version;
+      }
+    }
+
+    const currentDraft = latestDraftRef.current;
+    const protectedSet = protectedFieldsRef.current;
+    const handoffPristine = handoffPristineRef.current;
+    const nextProtected = new Set(protectedSet);
+
+    const applied: string[] = [];
+    const conflicts: ParsePendingConflicts = {};
+    let nextDraft = currentDraft;
+    let draftChanged = false;
+
+    const parsedTitle = result.draft.title !== null && trimDispatchText(result.draft.title).length > 0
+      ? result.draft.title : null;
+    if (parsedTitle !== null) {
+      const canAutoFill = !protectedSet.has('title')
+        && (trimDispatchText(currentDraft.title).length === 0 || handoffPristine);
+      if (canAutoFill) {
+        nextDraft = { ...nextDraft, title: parsedTitle };
+        draftChanged = true;
+        nextProtected.add('title');
+        applied.push('标题');
+      } else if (trimDispatchText(currentDraft.title) !== trimDispatchText(parsedTitle)) {
+        conflicts.title = parsedTitle;
+      }
+    }
+
+    const parsedKind = result.draft.kind;
+    if (parsedKind !== null) {
+      const canAutoFill = !protectedSet.has('kind');
+      if (canAutoFill) {
+        nextDraft = { ...nextDraft, kind: parsedKind };
+        draftChanged = true;
+        nextProtected.add('kind');
+        applied.push('类型');
+      } else if (currentDraft.kind !== parsedKind) {
+        conflicts.kind = parsedKind;
+      }
+    }
+
+    const parsedRequirement = result.draft.requirement !== null && trimDispatchText(result.draft.requirement).length > 0
+      ? result.draft.requirement : null;
+    if (parsedRequirement !== null) {
+      const canAutoFill = !protectedSet.has('requirement')
+        && (trimDispatchText(currentDraft.requirement).length === 0 || handoffPristine);
+      if (canAutoFill) {
+        nextDraft = { ...nextDraft, requirement: parsedRequirement };
+        draftChanged = true;
+        nextProtected.add('requirement');
+        applied.push('办理要求');
+      } else if (trimDispatchText(currentDraft.requirement) !== trimDispatchText(parsedRequirement)) {
+        conflicts.requirement = parsedRequirement;
+      }
+    }
+
+    const parsedReceipt = result.draft.receipt_requirement !== null && trimDispatchText(result.draft.receipt_requirement).length > 0
+      ? result.draft.receipt_requirement : null;
+    if (parsedReceipt !== null) {
+      const canAutoFill = !protectedSet.has('receipt') && trimDispatchText(currentDraft.receipt).length === 0;
+      if (canAutoFill) {
+        nextDraft = { ...nextDraft, receipt: parsedReceipt };
+        draftChanged = true;
+        nextProtected.add('receipt');
+        applied.push('回执要求');
+      } else if (trimDispatchText(currentDraft.receipt) !== trimDispatchText(parsedReceipt)) {
+        conflicts.receipt = parsedReceipt;
+      }
+    }
+
+    let appliedDueInstant: string | null = null;
+    if (result.due.status === 'resolved' && result.due.due_at !== null) {
+      const parsedDueUtc = result.due.due_at;
+      const canAutoFill = !protectedSet.has('dueAt') && currentDraft.dueAt === '';
+      if (canAutoFill) {
+        appliedDueInstant = parsedDueUtc;
+        nextProtected.add('dueAt');
+        applied.push('截止时间');
+      } else {
+        const currentChoices = currentDraft.dueAt ? timeChoices(currentDraft.dueAt, zone) : [];
+        const currentInstant = currentDraft.dueAt
+          ? (latestChosenInstantRef.current || (currentChoices.length === 1 ? currentChoices[0]!.instant : null))
+          : null;
+        if (currentInstant !== parsedDueUtc || !latestTimeConfirmedRef.current) {
+          conflicts.dueAt = { instantUtc: parsedDueUtc, beijingDisplay: result.due.beijing_display };
+        }
+      }
+    }
+
+    if (!skippedTargets && dedupedMatched.length > 0) {
+      const canAutoFill = effectiveSelected.length === 0 && !protectedSet.has('targets');
+      if (canAutoFill) {
+        const nextSelected: Selected[] = dedupedMatched.map((option) => ({ option, confirmed: true }));
+        latestSelectedRef.current = nextSelected;
+        setSelected(nextSelected);
+        nextProtected.add('targets');
+        applied.push(`交办对象（${dedupedMatched.length} 个）`);
+      } else {
+        const currentKeys = new Set(effectiveSelected.map((item) => optionKey(item.option)));
+        const identical = currentKeys.size === matchedKeys.size
+          && dedupedMatched.every((option) => currentKeys.has(optionKey(option)))
+          && effectiveSelected.every((item) => item.confirmed);
+        if (!identical) {
+          conflicts.targets = dedupedMatched;
+        }
+      }
+    }
+
+    if (draftChanged) {
+      latestDraftRef.current = nextDraft;
+      setDraft(nextDraft);
+    }
+    if (appliedDueInstant !== null) {
+      applyParsedInstant(appliedDueInstant);
+    }
+
+    handoffPristineRef.current = false;
+    protectedFieldsRef.current = nextProtected;
+    setAppliedFields(applied);
+    setPendingConflicts(Object.keys(conflicts).length > 0 ? conflicts : null);
+    setParseResult(result);
+  };
+  const runParse = async () => {
+    if (!current() || locked) return;
+    const submittedText = trimDispatchText(latestDraftRef.current.brief);
+    if (submittedText.length === 0) return;
+
+    abortPendingParse();
+    const controller = new AbortController();
+    parseAbortRef.current = controller;
+    const reqId = ++parseRequestIdRef.current;
+
+    setParsing(true);
+    clearParseUiState();
+
+    try {
+      const result = await parseDispatchNotice(submittedText, controller.signal);
+      if (
+        !current()
+        || reqId !== parseRequestIdRef.current
+        || phaseRef.current !== 'editing'
+        || controller.signal.aborted
+        || trimDispatchText(latestDraftRef.current.brief) !== submittedText
+      ) {
+        return;
+      }
+      console.info('[work-dispatch]', {
+        stage: 'parse_notice_completed',
+        due_status: result.due.status,
+        matched_count: result.targets.matched.length,
+        issue_count: result.targets.issues.length,
+        unrecognized_count: result.unrecognized_fields.length,
+        snapshot_version: result.snapshot_version,
+      });
+      applyParseResult(result);
+    } catch (error) {
+      if (
+        !current()
+        || reqId !== parseRequestIdRef.current
+        || phaseRef.current !== 'editing'
+        || controller.signal.aborted
+        || trimDispatchText(latestDraftRef.current.brief) !== submittedText
+      ) {
+        return;
+      }
+      logDispatchFailure('parse_notice', error);
+      if (parseAccessLost(error)) clearPrivate();
+      setParseError(parseFailure(error));
+    } finally {
+      if (parseAbortRef.current === controller) parseAbortRef.current = null;
+      if (alive.current && reqId === parseRequestIdRef.current) setParsing(false);
+    }
+  };
+  const handleOverwriteFields = () => {
+    const conflicts = pendingConflicts;
+    if (!conflicts || locked) return;
+    const nextProtected = new Set(protectedFieldsRef.current);
+    let nextDraft = latestDraftRef.current;
+    let draftChanged = false;
+    if (conflicts.title !== undefined) {
+      nextDraft = { ...nextDraft, title: conflicts.title };
+      nextProtected.add('title');
+      draftChanged = true;
+    }
+    if (conflicts.kind !== undefined) {
+      nextDraft = { ...nextDraft, kind: conflicts.kind };
+      nextProtected.add('kind');
+      draftChanged = true;
+    }
+    if (conflicts.requirement !== undefined) {
+      nextDraft = { ...nextDraft, requirement: conflicts.requirement };
+      nextProtected.add('requirement');
+      draftChanged = true;
+    }
+    if (conflicts.receipt !== undefined) {
+      nextDraft = { ...nextDraft, receipt: conflicts.receipt };
+      nextProtected.add('receipt');
+      draftChanged = true;
+    }
+    if (draftChanged) {
+      latestDraftRef.current = nextDraft;
+      setDraft(nextDraft);
+    }
+    if (conflicts.dueAt !== undefined) {
+      applyParsedInstant(conflicts.dueAt.instantUtc);
+      nextProtected.add('dueAt');
+    }
+    let remainingTargets = conflicts.targets;
+    if (remainingTargets && remainingTargets.length > 0 && latestSelectedRef.current.length === 0 && !parseCandidatesStale) {
+      const appliedTargets: Selected[] = remainingTargets.map((option) => ({ option, confirmed: true }));
+      latestSelectedRef.current = appliedTargets;
+      setSelected(appliedTargets);
+      nextProtected.add('targets');
+      remainingTargets = undefined;
+    }
+    protectedFieldsRef.current = nextProtected;
+    handoffPristineRef.current = false;
+    setPendingConflicts(remainingTargets && remainingTargets.length > 0 ? { targets: remainingTargets } : null);
+  };
+  const handleMergeTargets = () => {
+    const conflictTargets = pendingConflicts?.targets;
+    if (!conflictTargets || conflictTargets.length === 0 || locked || parseCandidatesStale) return;
+    const freshByKey = new Map(conflictTargets.map((option) => [optionKey(option), option]));
+    const updatedExisting = latestSelectedRef.current.map((item) => {
+      const fresh = freshByKey.get(optionKey(item.option));
+      return fresh ? { option: fresh, confirmed: true } : item;
     });
+    const existingKeys = new Set(updatedExisting.map((item) => optionKey(item.option)));
+    const additions: Selected[] = [];
+    let droppedCount = 0;
+    for (const option of conflictTargets) {
+      const key = optionKey(option);
+      if (existingKeys.has(key)) continue;
+      if (updatedExisting.length + additions.length >= 100) {
+        droppedCount += 1;
+        continue;
+      }
+      existingKeys.add(key);
+      additions.push({ option, confirmed: true });
+    }
+    const merged = [...updatedExisting, ...additions];
+    latestSelectedRef.current = merged;
+    setSelected(merged);
+    markFieldProtected('targets');
+    setMergeTargetNotice(
+      droppedCount > 0
+        ? `交办对象已达 100 个上限，已保留前 100 个，跳过其余 ${droppedCount} 个解析对象。`
+        : null,
+    );
+    dropPendingTargetConflicts();
+  };
+  const handleReplaceTargets = () => {
+    const conflictTargets = pendingConflicts?.targets;
+    if (!conflictTargets || conflictTargets.length === 0 || locked || parseCandidatesStale) return;
+    const replaced: Selected[] = conflictTargets.map((option) => ({ option, confirmed: true }));
+    latestSelectedRef.current = replaced;
+    setSelected(replaced);
+    markFieldProtected('targets');
+    if (leadKey && !replaced.some((item) => optionKey(item.option) === leadKey)) {
+      setLeadKey('');
+    }
+    setMergeTargetNotice(null);
+    dropPendingTargetConflicts();
+  };
+  const handleApplyQuickDue = (instantUtc: string) => {
+    if (locked) return;
+    applyParsedInstant(instantUtc);
+    markFieldProtected('dueAt');
+  };
+  const handleClearSource = () => {
+    if (locked || parsing) return;
+    clearParseUiState();
+    latestDraftRef.current = { ...latestDraftRef.current, brief: '' };
+    setDraft((old) => ({ ...old, brief: '' }));
+  };
+  const searchDirectoryForIssue = (targetKind: 'department' | 'user', mention: string) => {
+    if (locked) return;
+    const nextScope: OptionScope = { kind: targetKind };
+    setPickerOpen(true);
+    queryRef.current = mention;
+    setQuery(mention);
+    void load(nextScope, undefined, mention);
   };
   const send = async (submission: Submission) => {
     if (!current() || sending.current) return;
     cancelPendingLoad();
     const rev = submissionRevision.current;
     const sameDraft = () => current() && rev === submissionRevision.current;
-    sending.current = true; setPhase('pending'); setNotice(null);
+    sending.current = true; phaseRef.current = 'pending'; setPhase('pending'); setNotice(null);
     try {
       const result = await onSubmit(submission.body, submission.key, draft.messageDraftId);
       if (!sameDraft()) return;
-      frozen.current = null; setPhase('success'); setNoticeError(false); setNotice(result);
+      frozen.current = null; phaseRef.current = 'success'; setPhase('success'); setNoticeError(false); setNotice(result);
       console.info('[work-dispatch]', { stage: 'request_confirmed', operation: series ? 'series_save' : 'dispatch' });
     } catch (error) {
       if (!sameDraft()) return;
@@ -415,13 +918,13 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       if (accessLost(error)) clearPrivate();
       const definite = error instanceof ApiError && error.status >= 400 && error.status < 500;
       if (failure.category === 'stop' || definite && submission.uncertain) {
-        frozen.current = null; setPhase('stopped');
+        frozen.current = null; phaseRef.current = 'stopped'; setPhase('stopped');
         setNotice(`${failure.text}${submission.uncertain ? ' 先前提交结果仍待确认，请先到工作事项核对。' : ''}`);
       } else if (definite) {
-        frozen.current = null; setPhase('editing');
+        frozen.current = null; phaseRef.current = 'editing'; setPhase('editing');
         setNotice(error instanceof ApiError && error.status === 412 ? '规则已更新，请重新读取后再编辑。' : failure.text);
       } else {
-        submission.uncertain = true; frozen.current = submission; setPhase('uncertain');
+        submission.uncertain = true; frozen.current = submission; phaseRef.current = 'uncertain'; setPhase('uncertain');
         setNotice(`${failure.text} 请重试原请求或先核对结果。`);
       }
     } finally { if (rev === submissionRevision.current) sending.current = false; }
@@ -437,6 +940,8 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       || (draft.dispatchMode === 'collaborative' && !lead) || (legacy && !legacyConfirmed) || !timeValid) {
       setNoticeError(true); setNotice('请核对标题、已确认目录对象、唯一主办和截止时间。'); return;
     }
+    cancelPendingParse();
+    setPendingConflicts(null);
     const body: DispatchRequest = { kind: draft.kind, title, requirement, receipt_requirement: receipt,
       due_at: series ? null : instant, reminder_choices: series || instant ? [...draft.reminders] : [],
       targets: selected.map((item) => targetOf(item.option)), dispatch_mode: draft.dispatchMode,
@@ -457,6 +962,15 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const reset = () => {
     const saved = otherSavedDraft(token, draft.messageDraftId);
     const next = draftInZone(saved ?? { ...EMPTY_DRAFT }, zone);
+    cancelPendingParse();
+    clearParseUiState();
+    protectedFieldsRef.current = saved ? new Set(ALL_PROTECTED_FIELDS) : new Set();
+    handoffPristineRef.current = false;
+    latestDraftRef.current = next;
+    latestSelectedRef.current = [];
+    latestChosenInstantRef.current = next.dueInstant ?? '';
+    latestTimeConfirmedRef.current = !next.dueAt || !!next.dueInstant;
+    phaseRef.current = 'editing';
     submissionRevision.current += 1; sending.current = false; frozen.current = null;
     artifactImportOp.current += 1; setArtifactImport(null);
     setDraft(next); setInitialDraft(next); setChosenInstant(next.dueInstant ?? '');
@@ -471,6 +985,40 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   return <div className={styles.composer}>
     <div className={styles.form}>
       {typeof children === 'function' ? children(locked) : children}
+      {!series && initialRequest === undefined ? <NoticeParsePanel
+        appliedFields={appliedFields}
+        isSelected={isSelected}
+        locked={locked}
+        mergeTargetNotice={mergeTargetNotice}
+        onApplyQuickDue={handleApplyQuickDue}
+        onCancel={cancelPendingParse}
+        onClearSource={handleClearSource}
+        onKeepExisting={() => setPendingConflicts(null)}
+        onMergeTargets={handleMergeTargets}
+        onOverwriteFields={handleOverwriteFields}
+        onParse={() => void runParse()}
+        onPickCandidate={addTarget}
+        onReplaceTargets={handleReplaceTargets}
+        onSearchDirectory={searchDirectoryForIssue}
+        onSourceChange={(value) => {
+          setNotice(null);
+          if (value !== latestDraftRef.current.brief) {
+            cancelPendingParse();
+            clearParseUiState();
+            handoffPristineRef.current = false;
+          }
+          latestDraftRef.current = { ...latestDraftRef.current, brief: value };
+          setDraft((old) => ({ ...old, brief: value }));
+        }}
+        parseCandidatesStale={parseCandidatesStale}
+        parseError={parseError}
+        parseResult={parseResult}
+        parsing={parsing}
+        pendingConflicts={pendingConflicts}
+        selectedCount={selected.length}
+        sourceText={draft.brief}
+        targetsSkippedDueToStale={targetsSkippedDueToStale}
+      /> : null}
       <input aria-label="标题" className={styles.titleInput} disabled={locked} id="dispatch-title" maxLength={200}
         onChange={(event) => update('title', event.target.value)} placeholder="要交办什么事" value={draft.title} />
 
@@ -489,8 +1037,12 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
               {shortLabelOf(item.option)}{item.confirmed ? '' : '（待重新确认）'}
               <button aria-label={`移除 ${labelOf(item.option)}`} disabled={locked} type="button"
                 onClick={() => {
-                  if (optionKey(item.option) === leadKey) setLeadKey('');
-                  setSelected((items) => items.filter((entry) => optionKey(entry.option) !== optionKey(item.option)));
+                  markFieldProtected('targets');
+                  const removeKey = optionKey(item.option);
+                  if (removeKey === leadKey) setLeadKey('');
+                  const apply = (items: Selected[]): Selected[] => items.filter((entry) => optionKey(entry.option) !== removeKey);
+                  latestSelectedRef.current = apply(latestSelectedRef.current);
+                  setSelected(apply);
                 }}>
                 <Icon name="close" size={13} strokeWidth={2.2} />
               </button>
@@ -573,15 +1125,32 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
         <label className={styles.fl} htmlFor="dispatch-due">截止时间</label>
         <div>
           <input className={`${styles.box} ${styles.boxShort}`} disabled={locked} id="dispatch-due" type="datetime-local" value={draft.dueAt}
-            onChange={(event) => { setChosenInstant(''); setTimeConfirmed(true); setDraft((old) => ({ ...old, dueAt: event.target.value, dueInstant: undefined, reminders: event.target.value ? old.reminders : [] })); }} />
+            onChange={(event) => {
+              markFieldProtected('dueAt');
+              const nextValue = event.target.value;
+              latestChosenInstantRef.current = '';
+              latestTimeConfirmedRef.current = true;
+              latestDraftRef.current = { ...latestDraftRef.current, dueAt: nextValue, dueInstant: undefined, reminders: nextValue ? latestDraftRef.current.reminders : [] };
+              setChosenInstant('');
+              setTimeConfirmed(true);
+              setDraft((old) => ({ ...old, dueAt: nextValue, dueInstant: undefined, reminders: nextValue ? old.reminders : [] }));
+            }} />
           {draft.dueAt ? <p className={styles.hint}>时区：{zone} {choices.map((choice) => choice.offset).join(' / ')}</p> : null}
           {draft.dueAt && choices.length === 0 ? <p className={styles.alert} role="alert">该本地日期时间不存在，请重新选择。</p> : null}
           {choices.length > 1 ? <select aria-label="选择截止时间偏移" className={`${styles.box} ${styles.boxShort}`} disabled={locked}
-            onChange={(event) => setChosenInstant(event.target.value)} value={chosenInstant}>
+            onChange={(event) => {
+              markFieldProtected('dueAt');
+              latestChosenInstantRef.current = event.target.value;
+              setChosenInstant(event.target.value);
+            }} value={chosenInstant}>
             <option disabled value="">这个时刻出现两次，请选一个</option>
             {choices.map((choice) => <option key={choice.instant} value={choice.instant}>{choice.offset}</option>)}
           </select> : null}
-          {!timeConfirmed ? <button className="wb-btn wb-btn-sm" disabled={locked} onClick={() => setTimeConfirmed(true)} type="button">确认旧截止时间与时区</button> : null}
+          {!timeConfirmed ? <button className="wb-btn wb-btn-sm" disabled={locked} onClick={() => {
+            markFieldProtected('dueAt');
+            latestTimeConfirmedRef.current = true;
+            setTimeConfirmed(true);
+          }} type="button">确认旧截止时间与时区</button> : null}
         </div>
       </div> : null}
 
