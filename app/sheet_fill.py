@@ -11,8 +11,9 @@ import hmac
 import json
 import re
 import secrets
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, InvalidOperation, Overflow, localcontext
 from typing import Annotated, Any, Literal, Protocol, Self, TypedDict, cast
 from uuid import UUID
 
@@ -65,6 +66,7 @@ FIELD_CATALOG: Mapping[str, tuple[str, tuple[str, ...]]] = {
 MAX_MAPPINGS = 5
 MAX_LEGACY_FILLS = 5
 MAX_FILLS = 20
+MAX_PIVOT_COLUMNS = 30
 DATASET_MAX_ROWS = 2000
 DATASET_MAX_BYTES = 2 * 1024 * 1024
 MAX_PLAN_JSON_BYTES = 4096
@@ -76,6 +78,7 @@ OA_MAX_ROWS = 2000
 DOCUMENT_MAX_QUESTIONS = 30
 MAX_EXCEL_ROW = 1048576
 _COLUMN = re.compile(r"^[A-Z]{1,2}$")
+_GROUPED_NUMBER = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 _HEADER_COLUMNS = 50
 _SHA256_HEX = r"^[0-9a-f]{64}$"
 _ILLEGAL_CELL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]+")
@@ -102,6 +105,7 @@ _INVALID_MESSAGES = {
         "每表最多填写 2000 行，append 不能超过数据集行数。"
     ),
     "dataset_keys": "lookup 必须指定 key_column 和 key_field，append 请省略这两项。",
+    "transform_source": "transform 仅适用于 source=dataset。",
     "attachment": "attachment_id 不是本轮附件。",
     "skipped": "skipped_sheets 只能列该附件里没有放进 mappings 的工作表名称，且不能重复。",
     "coverage": (
@@ -115,6 +119,7 @@ _TOO_MANY_ROWS_MESSAGE = (
     "数据行超过上限：OA 待办每表最多 2000 行，文档问答每次合计最多 30 个问题；请缩小行范围。"
 )
 _PLAN_TOO_LARGE_MESSAGE = "填表方案超过大小限制，请减少工作表或列映射后重试。"
+_DATASET_TOO_LARGE_MESSAGE = "查询数据超过大小限制，请减少来源行数或字段后重试。"
 _DATASET_UNAVAILABLE_MESSAGE = "查询数据暂时无法保存，请稍后重试。"
 
 
@@ -478,6 +483,41 @@ class SheetFillProposalFill(BaseModel):
     field: StrictStr = Field(max_length=64)
 
 
+class SheetFillTransformAggregation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    as_field: StrictStr = Field(min_length=1, max_length=64)
+    op: Literal["sum", "count", "min", "max"]
+    field: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+
+
+class SheetFillTransformPivot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    column_field: StrictStr = Field(min_length=1, max_length=64)
+    value_field: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+    agg: Literal["sum", "count"]
+    fill_zero: StrictBool = True
+
+
+class SheetFillTransformSort(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field: StrictStr = Field(min_length=1, max_length=64)
+    descending: StrictBool = False
+
+
+class SheetFillTransform(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group_by: list[Annotated[StrictStr, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=8,
+    )
+    aggregations: list[SheetFillTransformAggregation] = Field(default_factory=list, max_length=12)
+    pivot: SheetFillTransformPivot | None = None
+    sort_by: SheetFillTransformSort | None = None
+
+
 class SheetFillProposalMapping(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -492,6 +532,7 @@ class SheetFillProposalMapping(BaseModel):
     call_index: StrictInt | None = None
     key_field: StrictStr | None = Field(default=None, max_length=64)
     fills: list[SheetFillProposalFill] = Field(min_length=1, max_length=MAX_FILLS)
+    transform: SheetFillTransform | None = None
 
 
 class SheetFillProposal(BaseModel):
@@ -501,6 +542,51 @@ class SheetFillProposal(BaseModel):
     mappings: list[SheetFillProposalMapping] = Field(min_length=1, max_length=MAX_MAPPINGS)
     # Sheets the model deliberately leaves blank, preserved in the confirmation plan.
     skipped_sheets: list[StrictStr] = Field(default_factory=list, max_length=100)
+
+
+_TRANSFORM_FIELD_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 64}
+_TRANSFORM_INPUT_SCHEMA = {
+    "type": "object",
+    "description": "仅用于 dataset，先整理再映射，fills 和 key_field 使用整理后的字段名",
+    "properties": {
+        "group_by": {"type": "array", "maxItems": 8, "items": _TRANSFORM_FIELD_SCHEMA},
+        "aggregations": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "as_field": _TRANSFORM_FIELD_SCHEMA,
+                    "op": {"type": "string", "enum": ["sum", "count", "min", "max"]},
+                    "field": _TRANSFORM_FIELD_SCHEMA,
+                },
+                "required": ["as_field", "op"],
+                "additionalProperties": False,
+            },
+        },
+        "pivot": {
+            "type": "object",
+            "properties": {
+                "column_field": _TRANSFORM_FIELD_SCHEMA,
+                "value_field": _TRANSFORM_FIELD_SCHEMA,
+                "agg": {"type": "string", "enum": ["sum", "count"]},
+                "fill_zero": {"type": "boolean", "default": True},
+            },
+            "required": ["column_field", "agg"],
+            "additionalProperties": False,
+        },
+        "sort_by": {
+            "type": "object",
+            "properties": {
+                "field": _TRANSFORM_FIELD_SCHEMA,
+                "descending": {"type": "boolean", "default": False},
+            },
+            "required": ["field"],
+            "additionalProperties": False,
+        },
+    },
+    "additionalProperties": False,
+}
 
 
 PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
@@ -551,6 +637,7 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
                         "type": "string", "maxLength": 64, "minLength": 1,
                         "description": "lookup 用此字段匹配工作表 key_column，append 省略",
                     },
+                    "transform": _TRANSFORM_INPUT_SCHEMA,
                     "fills": {
                         "type": "array",
                         "minItems": 1,
@@ -639,6 +726,8 @@ def validate_plan(
         seen.add(item.sheet)
         if sheet.max_row is None or sheet.max_column is None or sheet.header is None:
             raise SheetFillRejected("sheet_fill_sheet_size_unknown", _SIZE_UNKNOWN_MESSAGE)
+        if item.source != "dataset" and item.transform is not None:
+            raise _invalid("transform_source")
         ref = dataset_refs.get(item.sheet) if dataset_refs is not None else None
         mode = _dataset_mode(item) if item.source == "dataset" else None
         catalog = FIELD_CATALOG.get(item.source)
@@ -763,9 +852,9 @@ def _dataset_fields(mapping: SheetFillDatasetMapping | SheetFillProposalMapping)
 
 def _dataset_rejection(message: str, datasets: Sequence[TurnDataset]) -> SheetFillRejected:
     lines: list[str] = []
-    for dataset in datasets[:5]:
+    for dataset in datasets[:12]:
         if dataset.rows:
-            fields = "、".join(dataset.fields[:12]) + ("…" if len(dataset.fields) > 12 else "")
+            fields = "、".join(dataset.fields[:24]) + ("…" if len(dataset.fields) > 24 else "")
             lines.append(
                 f"[#{dataset.call_index}] {dataset.capability_id} / {dataset.dataset_path}"
                 f"（{len(dataset.rows)}行，字段：{fields}）"
@@ -778,6 +867,217 @@ def _dataset_rejection(message: str, datasets: Sequence[TurnDataset]) -> SheetFi
     return SheetFillRejected(
         "sheet_fill_proposal_invalid", f"{message}\n{schema}" if schema else message,
     )
+
+
+_DatasetRow = dict[str, str | None]
+
+
+def _parse_decimal(text: str) -> Decimal | None:
+    text = text.strip()
+    if "_" in text:
+        return None
+    if "," in text:
+        if _GROUPED_NUMBER.fullmatch(text) is None:
+            return None
+        text = text.replace(",", "")
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() else None
+
+
+def _format_decimal(value: Decimal) -> str:
+    if value.is_zero():
+        return "0"
+    exponent = cast(int, value.as_tuple().exponent)
+    if max(value.adjusted() + 1, -exponent) > DATASET_MAX_BYTES:
+        raise SheetFillRejected("sheet_fill_dataset_too_large", _DATASET_TOO_LARGE_MESSAGE)
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _sum_decimals(values: Iterable[Decimal]) -> Decimal:
+    numbers = [value for value in values if not value.is_zero()]
+    if not numbers:
+        return Decimal(0)
+    # Align the inputs at their smallest exponent and leave room for a carry per row count.
+    exponent = min(cast(int, value.as_tuple().exponent) for value in numbers)
+    span = max(value.adjusted() for value in numbers) - exponent + 1
+    if span > DATASET_MAX_BYTES:
+        raise SheetFillRejected("sheet_fill_dataset_too_large", _DATASET_TOO_LARGE_MESSAGE)
+    precision = span + len(str(len(numbers)))
+    with localcontext(Context(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX)):
+        try:
+            return sum(numbers[1:], numbers[0])
+        except Overflow:
+            raise SheetFillRejected(
+                "sheet_fill_dataset_too_large", _DATASET_TOO_LARGE_MESSAGE,
+            ) from None
+
+
+def _numeric_keys(values: Iterable[str]) -> dict[str, Decimal] | None:
+    numbers: dict[str, Decimal] = {}
+    for value in values:
+        number = _parse_decimal(value)
+        if number is None:
+            return None
+        numbers[value] = number
+    return numbers
+
+
+def _column_values(rows: Sequence[_DatasetRow], name: str) -> Iterator[str]:
+    return (value for row in rows if (value := row.get(name)) is not None and value.strip())
+
+
+def _aggregate(
+    rows: Sequence[_DatasetRow],
+    name: str | None,
+    op: Literal["sum", "count", "min", "max"],
+    dataset: TurnDataset,
+    numeric_keys: Mapping[str, Decimal] | None = None,
+) -> str | None:
+    if name is None:
+        return str(len(rows))
+    values = list(_column_values(rows, name))
+    if op == "count":
+        return str(len(values))
+    if not values:
+        return None
+    if op == "sum":
+        numbers = _numeric_keys(values)
+        if numbers is None:
+            raise _dataset_rejection(f"字段 {name} 含有非数字值，不能求和。", (dataset,))
+        return _format_decimal(_sum_decimals(numbers[value] for value in values))
+    extreme = min if op == "min" else max
+    if numeric_keys is not None:
+        return _format_decimal(extreme(numeric_keys[value] for value in values))
+    return extreme(values)
+
+
+def _sort_dataset(dataset: TurnDataset, sort: SheetFillTransformSort) -> TurnDataset:
+    if sort.field not in dataset.fields:
+        raise _dataset_rejection("sort_by.field 必须是整理后的可用字段。", (dataset,))
+    present: list[tuple[str, _DatasetRow]] = []
+    missing: list[_DatasetRow] = []
+    for row in dataset.rows:
+        value = row.get(sort.field)
+        if value is None:
+            missing.append(row)
+        else:
+            present.append((value, row))
+    numbers = _numeric_keys(value for value, _ in present)
+    present.sort(
+        key=lambda entry: entry[0] if numbers is None else numbers[entry[0]],
+        reverse=sort.descending,
+    )
+    return replace(dataset, rows=tuple(row for _, row in present) + tuple(missing))
+
+
+def _apply_transform(dataset: TurnDataset, transform: SheetFillTransform) -> TurnDataset:
+    group_by = transform.group_by
+    pivot = transform.pivot
+    sort = transform.sort_by
+    if not (group_by or transform.aggregations or pivot is not None):
+        if sort is None:
+            raise _dataset_rejection("transform 至少需要一项整理规则。", (dataset,))
+        return _sort_dataset(dataset, sort)
+
+    group_fields = set(group_by)
+    if len(group_fields) != len(group_by) or not group_fields.issubset(dataset.fields):
+        raise _dataset_rejection("group_by 必须使用可用字段且不能重复。", (dataset,))
+    aggregations: dict[str, SheetFillTransformAggregation] = {}
+    for aggregation in transform.aggregations:
+        name = aggregation.as_field.strip()
+        if not name or name in group_fields or name in aggregations:
+            raise _dataset_rejection("as_field 不能为空或与其他输出字段重名。", (dataset,))
+        if aggregation.field not in dataset.fields and (
+            aggregation.op != "count" or aggregation.field is not None
+        ):
+            raise _dataset_rejection("aggregation.field 必须是可用字段，计行数可省略。", (dataset,))
+        aggregations[name] = aggregation
+    extreme_fields = {
+        aggregation.field for aggregation in aggregations.values()
+        if aggregation.op in {"min", "max"}
+    }
+    numeric_keys: dict[str | None, dict[str, Decimal] | None] = {
+        name: _numeric_keys(_column_values(dataset.rows, name))
+        for name in extreme_fields if name is not None
+    }
+
+    pivot_columns: tuple[str, ...] = ()
+    if pivot is not None:
+        if pivot.column_field not in dataset.fields or pivot.column_field in group_fields:
+            raise _dataset_rejection("pivot.column_field 必须是可用的非分组字段。", (dataset,))
+        if pivot.value_field not in dataset.fields and (
+            pivot.agg != "count" or pivot.value_field is not None
+        ):
+            raise _dataset_rejection("pivot.value_field 必须是可用字段，计行数可省略。", (dataset,))
+        pivot_columns = tuple(dict.fromkeys(
+            value.strip() for value in _column_values(dataset.rows, pivot.column_field)
+        ))
+        if not 1 <= len(pivot_columns) <= MAX_PIVOT_COLUMNS:
+            raise _dataset_rejection(f"透视需要 1 至 {MAX_PIVOT_COLUMNS} 个非空列名。", (dataset,))
+        if any(
+            len(name) > 64 or name in group_fields or name in aggregations
+            for name in pivot_columns
+        ):
+            raise _dataset_rejection("透视列名不可超过 64 字符或与其他输出字段重名。", (dataset,))
+
+    groups: dict[tuple[str | None, ...], list[_DatasetRow]] = {} if group_by else {(): []}
+    for row in dataset.rows:
+        groups.setdefault(tuple(row.get(name) for name in group_by), []).append(row)
+    output: list[_DatasetRow] = []
+    for key, rows in groups.items():
+        result = dict(zip(group_by, key, strict=True))
+        if pivot is not None:
+            buckets: dict[str, list[_DatasetRow]] = {}
+            for row in rows:
+                if column := (row.get(pivot.column_field) or "").strip():
+                    buckets.setdefault(column, []).append(row)
+            for column in pivot_columns:
+                value = _aggregate(buckets.get(column, ()), pivot.value_field, pivot.agg, dataset)
+                if pivot.agg == "count" and value == "0":
+                    value = None
+                result[column] = "0" if value is None and pivot.fill_zero else value
+        for name, aggregation in aggregations.items():
+            result[name] = _aggregate(
+                rows, aggregation.field, aggregation.op, dataset,
+                numeric_keys.get(aggregation.field),
+            )
+        output.append(result)
+    fields = (*group_by, *pivot_columns, *aggregations)
+    effective = replace(dataset, fields=fields, rows=tuple(output))
+    return _sort_dataset(effective, sort) if sort is not None else effective
+
+
+def _transform_summary(
+    transform: SheetFillTransform, item: SheetFillProposalMapping, header: tuple[str, ...],
+) -> str:
+    columns = [(fill.field, fill.column) for fill in item.fills]
+    if item.key_field is not None and item.key_column is not None:
+        columns.insert(0, (item.key_field, item.key_column))
+    labels: dict[str, str] = {}
+    for name, column in columns:
+        if title := _header_at(header, column.strip().upper()):
+            labels.setdefault(name, title.rsplit(" / ", 1)[-1])
+
+    operations = {"sum": "求和", "count": "计数", "min": "取最小值", "max": "取最大值"}
+    parts: list[str] = []
+    if transform.group_by:
+        groups = "、".join(labels.get(name, name) for name in transform.group_by)
+        parts.append(f"按{groups}分组")
+    if transform.pivot is not None:
+        name = transform.pivot.column_field
+        parts.append(f"按{labels.get(name, name)}透视{operations[transform.pivot.agg]}")
+    for aggregation in transform.aggregations:
+        name = aggregation.as_field.strip()
+        parts.append(f"{labels.get(name, name)}{operations[aggregation.op]}")
+    if transform.sort_by is not None:
+        name = transform.sort_by.field
+        direction = "降序" if transform.sort_by.descending else "升序"
+        parts.append(f"按{labels.get(name, name)}{direction}")
+    return "，".join(parts)
 
 
 def _select_dataset(
@@ -894,10 +1194,19 @@ class SheetFillAdmission:
                 raise _dataset_rejection("本轮没有可用的非空数据集，请先调用可导出的只读查询。", ())
         inspection = await self._inspect(principal, session_id, proposal.attachment_id)
         calls = dataset_calls or {}
+        headers = {sheet.name: sheet.header for sheet in inspection.descriptor.sheets}
+        effective_datasets: list[TurnDataset] = []
         refs: dict[str, _DatasetReference] = {}
         snapshots: dict[str, tuple[tuple[str, ...], tuple[dict[str, str | None], ...]]] = {}
         for item in dataset_items:
             dataset = _select_dataset(item, datasets, calls)
+            source_label = dataset.source_label
+            if item.transform is not None:
+                dataset = _apply_transform(dataset, item.transform)
+                summary = _transform_summary(item.transform, item, headers.get(item.sheet) or ())
+                text = f"{source_label} · {summary}"
+                source_label = text if len(text) <= 120 else text[:119] + "…"
+            effective_datasets.append(dataset)
             fields = tuple(sorted(_dataset_fields(item)))
             if not set(fields).issubset(dataset.fields):
                 raise _dataset_rejection(_INVALID_MESSAGES["field"], (dataset,))
@@ -905,11 +1214,10 @@ class SheetFillAdmission:
             encoded = dataset_json(fields, rows)
             if len(encoded) > DATASET_MAX_BYTES:
                 raise SheetFillRejected(
-                    "sheet_fill_dataset_too_large",
-                    "查询数据超过大小限制，请减少来源行数或字段后重试。",
+                    "sheet_fill_dataset_too_large", _DATASET_TOO_LARGE_MESSAGE,
                 )
             refs[item.sheet] = {
-                "source_label": dataset.source_label,
+                "source_label": source_label,
                 "dataset_id": secrets.token_urlsafe(24),
                 "dataset_sha256": hashlib.sha256(encoded).hexdigest(),
                 "dataset_rows": len(rows),
@@ -920,7 +1228,11 @@ class SheetFillAdmission:
             plan = validate_plan(proposal, inspection, dataset_refs=refs)
         except SheetFillRejected as rejected:
             if dataset_items and rejected.code == "sheet_fill_proposal_invalid":
-                raise _dataset_rejection(rejected.message, datasets) from None
+                available = (
+                    effective_datasets if any(item.transform is not None for item in dataset_items)
+                    else datasets
+                )
+                raise _dataset_rejection(rejected.message, available) from None
             raise
         _require_coverage(proposal, inspection)
         digest = plan_digest(plan) if refs else ""
