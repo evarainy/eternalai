@@ -532,6 +532,7 @@ app/infra/system_entry/*
 
 # Personal saved read flows (我的功能): exact source files only.
 !app/api/v1/my_skills.py
+!app/api/v1/shared_skills.py
 !app/ports/user_skills.py
 !app/ports/conversation_history.py
 !app/ports/user_memories.py

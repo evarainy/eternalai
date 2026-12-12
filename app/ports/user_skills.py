@@ -10,11 +10,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
 UserSkillState = Literal["usable", "paused", "disabled"]
 UserSkillPauseReason = Literal["capability_changed", "capability_unavailable"]
+SharedUserSkillStatus = Literal["published", "unpublished", "removed_by_admin"]
+UserSkillSource = Literal["personal", "shared"]
 # (tenant_id, ai_user_id, bound session_id) from the trusted scope.
 SessionKey = tuple[str, str, str]
 
@@ -56,6 +59,25 @@ class UserSkillVersion(BaseModel):
     pause_reason: UserSkillPauseReason | None
     current_version: int
     updated_at: datetime
+    payload: UserSkillVersionPayload
+
+
+@dataclass(frozen=True)
+class SharedUserSkillRecord:
+    tenant_id: str
+    skill_id: UUID
+    owner_user_id: str
+    published_version: int
+    display_name: str
+    author_display_name: str
+    author_department_name: str | None
+    status: SharedUserSkillStatus
+    removed_reason: str | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class SharedUserSkillEntry(SharedUserSkillRecord):
     payload: UserSkillVersionPayload
 
 
@@ -169,6 +191,41 @@ class UserSkillStorePort(Protocol):
         ...
 
 
+class SharedUserSkillStorePort(Protocol):
+    """Tenant catalogue over frozen versions; author mutations are owner-scoped."""
+
+    async def list_published(self, tenant_id: str) -> list[SharedUserSkillEntry]: ...
+
+    async def get_published(
+        self, tenant_id: str, skill_id: UUID
+    ) -> SharedUserSkillEntry | None: ...
+
+    async def list_by_owner(
+        self, tenant_id: str, owner_user_id: str
+    ) -> dict[UUID, SharedUserSkillRecord]: ...
+
+    async def publish(
+        self,
+        tenant_id: str,
+        skill_id: UUID,
+        owner_user_id: str,
+        *,
+        expected_current_version: int,
+        expected_display_name: str,
+        author_display_name: str,
+        author_department_name: str | None,
+    ) -> SharedUserSkillEntry: ...
+
+    async def unpublish(
+        self, tenant_id: str, skill_id: UUID, owner_user_id: str
+    ) -> Literal["unpublished", "not_found", "admin_removed"]: ...
+
+    async def admin_remove(
+        self, tenant_id: str, skill_id: UUID, expected_published_version: int,
+        admin_user_id: str, reason: str,
+    ) -> tuple[Literal["removed", "not_found", "version_conflict"], int | None]: ...
+
+
 class UserSkillSessionStorePort(Protocol):
     """Session working state, keyed by the trusted (tenant, user, bound session)."""
 
@@ -215,12 +272,17 @@ __all__ = (
     "RecordEntry",
     "RecordExclusion",
     "SessionKey",
+    "SharedUserSkillEntry",
+    "SharedUserSkillRecord",
+    "SharedUserSkillStatus",
+    "SharedUserSkillStorePort",
     "TrialSnapshot",
     "UserSkillError",
     "UserSkillHead",
     "UserSkillOwner",
     "UserSkillPauseReason",
     "UserSkillSessionStorePort",
+    "UserSkillSource",
     "UserSkillState",
     "UserSkillStorePort",
     "UserSkillVersion",

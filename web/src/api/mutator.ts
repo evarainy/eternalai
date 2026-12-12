@@ -149,6 +149,7 @@ export interface ApiRequestConfig {
   params?: Record<string, unknown>;
   data?: unknown;
   signal?: AbortSignal;
+  keepalive?: boolean;
   responseType?: 'json' | 'blob';
   rawBody?: BodyInit;
 }
@@ -156,7 +157,9 @@ export interface ApiRequestConfig {
 export const requestWithResponse = async <T>(
   config: ApiRequestConfig,
 ): Promise<{ data: T; etag: string | null; headers: Headers }> => {
-  const { url, method, headers, params, data, signal, rawBody, responseType = 'json' } = config;
+  const {
+    url, method, headers, params, data, signal, keepalive, rawBody, responseType = 'json',
+  } = config;
   const authGeneration = useAuthStore.getState().generation;
   const requestHeaders = { ...headers };
   removeHeaderCaseInsensitive(requestHeaders, 'X-EternalAI-Roles');
@@ -173,7 +176,11 @@ export const requestWithResponse = async <T>(
   const queryString = query.toString();
   const suffix = queryString ? '?' + queryString : '';
   const response = await fetch(url + suffix, {
-    method, headers: requestHeaders, body: rawBody ?? (data instanceof Blob ? data : data === undefined ? undefined : JSON.stringify(data)), signal,
+    method,
+    headers: requestHeaders,
+    body: rawBody ?? (data instanceof Blob ? data : data === undefined ? undefined : JSON.stringify(data)),
+    signal,
+    ...(keepalive !== undefined ? { keepalive } : {}),
   });
   if (response.status === 401) {
     useAuthStore.getState().markUnauthenticated(authGeneration);

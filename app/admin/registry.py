@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -48,7 +49,7 @@ from app.ports.identity_mapping import (
     IdentityMappingPort,
     TargetSystem,
 )
-from app.ports.policy_guard import ManagementPlanePolicyContext, PolicyGuardPort
+from app.ports.policy_guard import ManagementPlanePolicyContext, PolicyDecision, PolicyGuardPort
 from app.ports.task_store import (
     TASK_STORE_QUERY_LIMIT,
     AdminTaskBrowseStorePort,
@@ -601,14 +602,10 @@ class AdminRegistryService:
             attributes={"reason_code": reason_code},
         )
 
-    async def _authorize(
-        self,
-        action: AdminAction,
-        context: AdminRequestContext,
-        *,
-        capability_id: str | None = None,
-    ) -> None:
-        decision = await self._policy_guard.decide(
+    async def _management_decision(
+        self, action: AdminAction, context: AdminRequestContext,
+    ) -> PolicyDecision:
+        return await self._policy_guard.decide(
             ai_user_id=context.ai_user_id,
             capability_id=ADMIN_POLICY_CAPABILITY_BY_ACTION[action],
             arguments={},
@@ -620,6 +617,35 @@ class AdminRegistryService:
                 roles=list(context.roles),
             ),
         )
+
+    async def can_remove_shared_skill(self, context: AdminRequestContext) -> bool:
+        decision = await self._management_decision("shared_skill_remove", context)
+        return decision.decision == "allow"
+
+    async def authorize_shared_skill_removal(self, context: AdminRequestContext) -> None:
+        await self._authorize("shared_skill_remove", context)
+
+    async def record_shared_skill_removal(
+        self, context: AdminRequestContext, skill_id: UUID,
+        published_version: int, reason_length: int,
+    ) -> None:
+        await self._record(
+            action="shared_skill_remove", context=context, status="ok", decision="allow",
+            attributes={
+                "skill_id": str(skill_id),
+                "published_version": published_version,
+                "reason_length": reason_length,
+            },
+        )
+
+    async def _authorize(
+        self,
+        action: AdminAction,
+        context: AdminRequestContext,
+        *,
+        capability_id: str | None = None,
+    ) -> None:
+        decision = await self._management_decision(action, context)
         if decision.decision == "allow":
             return
         await self._record(

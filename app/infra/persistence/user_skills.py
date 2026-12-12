@@ -1,9 +1,4 @@
-"""PostgreSQL storage of personal saved read flows and their session working state.
-
-Every query is scoped by the server-authenticated owner (and, for session
-state, the bound session id), so another user's rows are indistinguishable
-from missing ones. Deleted flows (``deleted_at``) are invisible to every read.
-"""
+"""PostgreSQL storage of personal flows, tenant publications and session state."""
 
 from __future__ import annotations
 
@@ -12,10 +7,10 @@ import logging
 from dataclasses import asdict
 from datetime import datetime
 from time import monotonic
-from typing import Any
-from uuid import uuid4
+from typing import Any, Literal
+from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -25,6 +20,8 @@ from app.ports.user_skills import (
     RecordEntry,
     RecordExclusion,
     SessionKey,
+    SharedUserSkillEntry,
+    SharedUserSkillRecord,
     TrialSnapshot,
     UserSkillError,
     UserSkillHead,
@@ -42,6 +39,19 @@ _HEAD_COLUMNS = (
 )
 _NAME_INDEX = "uq_user_skills_owner_name"
 _LIVE = "deleted_at IS NULL"
+_SHARED_COLUMNS = (
+    "s.tenant_id, s.skill_id, u.owner_user_id, s.published_version, s.display_name, "
+    "s.author_display_name, s.author_department_name, s.status, s.removed_reason, s.updated_at"
+)
+_SHARED_OWNER_JOIN = (
+    "JOIN public.user_skills u ON u.tenant_id=s.tenant_id AND u.skill_id=s.skill_id "
+)
+_SHARED_VERSION_JOIN = (
+    "JOIN public.user_skill_versions v ON v.tenant_id=s.tenant_id AND v.skill_id=s.skill_id "
+    "AND v.version=s.published_version"
+)
+_VERSION_PAYLOAD_FIELDS = ("definition", "definition_digest", "purpose", "business_rules")
+_VERSION_PAYLOAD_COLUMNS = ", ".join(f"v.{field}" for field in _VERSION_PAYLOAD_FIELDS)
 
 MAX_RECORDS = 40
 MAX_RECORD_BYTES = 256 * 1024
@@ -83,7 +93,23 @@ def _json(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) else value
 
 
-def _version_row(row: Any) -> UserSkillVersion:
+def _version_payload(row: RowMapping) -> UserSkillVersionPayload:
+    return UserSkillVersionPayload(
+        definition=_json(row["definition"]),
+        definition_digest=bytes(row["definition_digest"]),
+        purpose=row["purpose"],
+        business_rules=row["business_rules"],
+    )
+
+
+def _shared_entry(row: RowMapping) -> SharedUserSkillEntry:
+    return SharedUserSkillEntry(
+        **{key: value for key, value in row.items() if key not in _VERSION_PAYLOAD_FIELDS},
+        payload=_version_payload(row),
+    )
+
+
+def _version_row(row: RowMapping) -> UserSkillVersion:
     return UserSkillVersion(
         skill_id=row["skill_id"],
         version=row["version"],
@@ -92,12 +118,7 @@ def _version_row(row: Any) -> UserSkillVersion:
         pause_reason=row["pause_reason"],
         current_version=row["current_version"],
         updated_at=row["updated_at"],
-        payload=UserSkillVersionPayload(
-            definition=_json(row["definition"]),
-            definition_digest=bytes(row["definition_digest"]),
-            purpose=row["purpose"],
-            business_rules=row["business_rules"],
-        ),
+        payload=_version_payload(row),
     )
 
 
@@ -498,21 +519,185 @@ class PostgreSQLUserSkillStore:
         return None if row is None else UserSkillHead(**dict(row))
 
     async def delete(self, owner: UserSkillOwner, skill_id: str) -> bool:
+        params = {**_owner(owner), "skill": skill_id}
         try:
             async with self._sessions() as session, session.begin():
-                row = (
-                    await session.execute(
-                        text(
-                            "UPDATE public.user_skills SET deleted_at=now(), updated_at=now() "
-                            "WHERE tenant_id=:tenant AND owner_user_id=:owner AND "
-                            "skill_id=CAST(:skill AS UUID) AND " + _LIVE + " RETURNING 1"
-                        ),
-                        {**_owner(owner), "skill": skill_id},
-                    )
-                ).one_or_none()
+                deleted_at = (await session.execute(text(
+                    "UPDATE public.user_skills SET deleted_at=now(), updated_at=now() "
+                    "WHERE tenant_id=:tenant AND owner_user_id=:owner AND "
+                    "skill_id=CAST(:skill AS UUID) AND " + _LIVE + " RETURNING deleted_at"
+                ), params)).scalar_one_or_none()
+                if deleted_at is None:
+                    return False
+                await session.execute(text(
+                    "UPDATE public.org_shared_skills SET status='unpublished', updated_at=:now "
+                    "WHERE tenant_id=:tenant AND skill_id=CAST(:skill AS UUID) "
+                    "AND status='published'"
+                ), {**params, "now": deleted_at})
         except SQLAlchemyError as exc:
             raise UserSkillError(type(exc).__name__) from None
-        return row is not None
+        return True
+
+
+class PostgreSQLSharedUserSkillStore:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._sessions = session_factory
+
+    async def _published(
+        self, tenant_id: str, skill_id: UUID | None = None
+    ) -> list[SharedUserSkillEntry]:
+        params = {"tenant": tenant_id}
+        where = "s.tenant_id=:tenant AND s.status='published' AND u.deleted_at IS NULL"
+        if skill_id is not None:
+            where += " AND s.skill_id=CAST(:skill AS UUID)"
+            params["skill"] = str(skill_id)
+        try:
+            async with self._sessions() as session:
+                rows = (await session.execute(text(
+                    "SELECT " + _SHARED_COLUMNS + ", " + _VERSION_PAYLOAD_COLUMNS
+                    + " FROM public.org_shared_skills s " + _SHARED_OWNER_JOIN
+                    + _SHARED_VERSION_JOIN + " WHERE " + where + " ORDER BY s.updated_at DESC"
+                ), params)).mappings().all()
+        except SQLAlchemyError as exc:
+            raise UserSkillError(type(exc).__name__) from None
+        return [_shared_entry(row) for row in rows]
+
+    async def list_published(self, tenant_id: str) -> list[SharedUserSkillEntry]:
+        return await self._published(tenant_id)
+
+    async def get_published(self, tenant_id: str, skill_id: UUID) -> SharedUserSkillEntry | None:
+        rows = await self._published(tenant_id, skill_id)
+        return rows[0] if rows else None
+
+    async def list_by_owner(
+        self, tenant_id: str, owner_user_id: str
+    ) -> dict[UUID, SharedUserSkillRecord]:
+        try:
+            async with self._sessions() as session:
+                rows = (await session.execute(text(
+                    "SELECT " + _SHARED_COLUMNS + " FROM public.org_shared_skills s "
+                    + _SHARED_OWNER_JOIN + " WHERE s.tenant_id=:tenant "
+                    "AND u.owner_user_id=:owner AND u.deleted_at IS NULL"
+                ), {"tenant": tenant_id, "owner": owner_user_id})).mappings().all()
+        except SQLAlchemyError as exc:
+            raise UserSkillError(type(exc).__name__) from None
+        return {row["skill_id"]: SharedUserSkillRecord(**row) for row in rows}
+
+    async def publish(
+        self,
+        tenant_id: str,
+        skill_id: UUID,
+        owner_user_id: str,
+        *,
+        expected_current_version: int,
+        expected_display_name: str,
+        author_display_name: str,
+        author_department_name: str | None,
+    ) -> SharedUserSkillEntry:
+        params = {"tenant": tenant_id, "skill": str(skill_id), "owner": owner_user_id}
+        try:
+            async with self._sessions() as session, session.begin():
+                head = (await session.execute(text(
+                    "SELECT state, current_version, display_name FROM public.user_skills "
+                    "WHERE tenant_id=:tenant AND skill_id=CAST(:skill AS UUID) "
+                    "AND owner_user_id=:owner AND deleted_at IS NULL FOR UPDATE"
+                ), params)).mappings().one_or_none()
+                if head is None:
+                    raise UserSkillError("not_found")
+                if head["state"] != "usable":
+                    raise UserSkillError("not_usable")
+                if (
+                    head["current_version"] != expected_current_version
+                    or head["display_name"] != expected_display_name
+                ):
+                    raise UserSkillError("conflict")
+                # The upsert predicate shares the row lock with admin removal.
+                row = (await session.execute(text(
+                    """
+                    WITH published AS (
+                        INSERT INTO public.org_shared_skills AS prior (
+                            tenant_id, skill_id, published_version, display_name,
+                            author_display_name, author_department_name, status, updated_at
+                        ) VALUES (
+                            :tenant, CAST(:skill AS UUID), :version, :name, :author,
+                            :department, 'published', now()
+                        )
+                        ON CONFLICT (tenant_id, skill_id) DO UPDATE SET
+                            published_version=EXCLUDED.published_version,
+                            display_name=EXCLUDED.display_name,
+                            author_display_name=EXCLUDED.author_display_name,
+                            author_department_name=EXCLUDED.author_department_name,
+                            status='published', removed_reason=NULL, removed_by_user_id=NULL,
+                            updated_at=EXCLUDED.updated_at
+                        WHERE prior.status <> 'removed_by_admin'
+                            OR EXCLUDED.published_version > prior.published_version
+                            OR EXCLUDED.display_name <> prior.display_name
+                        RETURNING *
+                    )
+                    SELECT """ + _SHARED_COLUMNS + ", " + _VERSION_PAYLOAD_COLUMNS
+                    + " FROM published s " + _SHARED_OWNER_JOIN + _SHARED_VERSION_JOIN
+                ), {
+                    **params, "version": expected_current_version, "name": expected_display_name,
+                    "author": author_display_name, "department": author_department_name,
+                })).mappings().one_or_none()
+                if row is None:
+                    raise UserSkillError("shared_skill_admin_removed_unchanged")
+                return _shared_entry(row)
+        except SQLAlchemyError as exc:
+            raise UserSkillError(type(exc).__name__) from None
+
+    async def unpublish(
+        self, tenant_id: str, skill_id: UUID, owner_user_id: str
+    ) -> Literal["unpublished", "not_found", "admin_removed"]:
+        params = {"tenant": tenant_id, "skill": str(skill_id), "owner": owner_user_id}
+        try:
+            async with self._sessions() as session, session.begin():
+                status = (await session.execute(text(
+                    "SELECT s.status FROM public.org_shared_skills s " + _SHARED_OWNER_JOIN
+                    + " WHERE s.tenant_id=:tenant AND s.skill_id=CAST(:skill AS UUID) "
+                    "AND u.owner_user_id=:owner AND u.deleted_at IS NULL FOR UPDATE OF s"
+                ), params)).scalar_one_or_none()
+                if status == "removed_by_admin":
+                    return "admin_removed"
+                if status != "published":
+                    return "not_found"
+                await session.execute(text(
+                    "UPDATE public.org_shared_skills SET status='unpublished', updated_at=now() "
+                    "WHERE tenant_id=:tenant AND skill_id=CAST(:skill AS UUID)"
+                ), params)
+        except SQLAlchemyError as exc:
+            raise UserSkillError(type(exc).__name__) from None
+        return "unpublished"
+
+    async def admin_remove(
+        self, tenant_id: str, skill_id: UUID, expected_published_version: int,
+        admin_user_id: str, reason: str,
+    ) -> tuple[Literal["removed", "not_found", "version_conflict"], int | None]:
+        params = {"tenant": tenant_id, "skill": str(skill_id)}
+        try:
+            async with self._sessions() as session, session.begin():
+                version = (await session.execute(text(
+                    "SELECT published_version FROM public.org_shared_skills WHERE "
+                    "tenant_id=:tenant AND skill_id=CAST(:skill AS UUID) "
+                    "AND status='published' FOR UPDATE"
+                ), params)).scalar_one_or_none()
+                if version is None:
+                    return "not_found", None
+                if version != expected_published_version:
+                    return "version_conflict", None
+                removed_version = (await session.execute(text(
+                    "UPDATE public.org_shared_skills SET status='removed_by_admin', "
+                    "removed_by_user_id=:admin, removed_reason=:reason, updated_at=now() "
+                    "WHERE tenant_id=:tenant AND skill_id=CAST(:skill AS UUID) "
+                    "AND status='published' AND published_version=:version "
+                    "RETURNING published_version"
+                ), {
+                    **params, "version": expected_published_version,
+                    "admin": admin_user_id, "reason": reason,
+                })).scalar_one()
+                return "removed", int(removed_version)
+        except SQLAlchemyError as exc:
+            raise UserSkillError(type(exc).__name__) from None
 
 
 class PostgreSQLUserSkillSessionStore:
@@ -985,4 +1170,8 @@ class PostgreSQLUserSkillSessionStore:
         return context if live else None
 
 
-__all__ = ("PostgreSQLUserSkillSessionStore", "PostgreSQLUserSkillStore")
+__all__ = (
+    "PostgreSQLSharedUserSkillStore",
+    "PostgreSQLUserSkillSessionStore",
+    "PostgreSQLUserSkillStore",
+)

@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal, NoReturn, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -21,7 +21,7 @@ from app.api.v1.csrf import PrincipalDependency
 from app.api.v1.runtime import _bind_session
 from app.chat_sources import ChatReadRequest, chat_read_request
 from app.ports.auth import Principal, SessionRevocationStorePort, authenticated_session
-from app.ports.user_skills import UserSkillError, UserSkillOwner
+from app.ports.user_skills import SharedUserSkillStatus, UserSkillError, UserSkillOwner
 from app.user_skills.runner import RunContext
 from app.user_skills.service import UserSkillFailure, UserSkillService
 
@@ -29,6 +29,7 @@ _log = logging.getLogger(__name__)
 _NO_STORE = {"Cache-Control": "no-store"}
 API_RUN_SECONDS = 120.0
 SessionId = Field(min_length=1, max_length=512)
+_T = TypeVar("_T")
 
 
 class _Strict(BaseModel):
@@ -78,10 +79,20 @@ class SkillForm(BaseModel):
     labels: dict[str, str]
 
 
+class SkillShareSummary(BaseModel):
+    status: SharedUserSkillStatus
+    published_version: int
+    published_name: str
+    has_newer_version: bool
+    has_name_change: bool
+    removed_reason: str | None = None
+
+
 class SkillListItem(BaseModel):
     skill_id: str
     name: str
     purpose: str
+    business_rules: str
     state: Literal["usable", "paused", "disabled"]
     pause_reason_label: str | None = None
     can_regenerate: bool
@@ -89,6 +100,7 @@ class SkillListItem(BaseModel):
     updated_at: str | None = None
     exportable: bool
     form: SkillForm
+    share: SkillShareSummary | None = None
 
 
 class SkillListResponse(BaseModel):
@@ -152,7 +164,50 @@ def _context(principal: Principal, session_id: str, entry: Literal["trial", "run
         channel="web",
         entry=entry,
         deadline=asyncio.get_running_loop().time() + API_RUN_SECONDS,
+        roles=principal.roles,
     )
+
+
+def _configured(service: UserSkillService | None) -> UserSkillService:
+    if service is None:
+        _fail(503, "user_skills_unavailable", "功能暂不可用")
+    return service
+
+
+@asynccontextmanager
+async def _read_request(
+    principal: Principal, session_id: str, session_revocations: SessionRevocationStorePort | None,
+) -> AsyncIterator[None]:
+    if session_revocations is None:
+        yield
+        return
+    login = authenticated_session.get()
+    if login is None or login.principal != principal:
+        raise HTTPException(401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE)
+    scope = ChatReadRequest(login, session_id, session_revocations)
+    token = chat_read_request.set(scope)
+    try:
+        if not await scope.active():
+            raise HTTPException(401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE)
+        try:
+            yield
+        finally:
+            if not await scope.active():
+                raise HTTPException(
+                    401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE,
+                ) from None
+    finally:
+        chat_read_request.reset(token)
+
+
+async def _guarded(call: Awaitable[_T]) -> _T:
+    try:
+        return await call
+    except UserSkillFailure as failure:
+        _fail(failure.status, failure.code, failure.label)
+    except UserSkillError as error:
+        _log.warning("user_skills op=store result=unavailable error=%s", error.code)
+        _fail(503, "user_skills_unavailable", "功能存储暂不可用")
 
 
 def make_router(
@@ -171,48 +226,11 @@ def make_router(
         503: {"description": "Unavailable"},
     }
 
-    def configured() -> UserSkillService:
-        if service is None:
-            _fail(503, "user_skills_unavailable", "功能暂不可用")
-        return service
-
     def bind(principal: Principal, session_id: str) -> tuple[str, str, str]:
         bound = _bind_session(
             principal=principal, requested_session_id=session_id, session_binder=session_binder
         )
         return (principal.org_ctx.tenant_id, principal.ai_user_id, bound)
-
-    @asynccontextmanager
-    async def read_request(principal: Principal, session_id: str) -> AsyncIterator[None]:
-        if session_revocations is None:
-            yield
-            return
-        login = authenticated_session.get()
-        if login is None or login.principal != principal:
-            raise HTTPException(401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE)
-        scope = ChatReadRequest(login, session_id, session_revocations)
-        token = chat_read_request.set(scope)
-        try:
-            if not await scope.active():
-                raise HTTPException(401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE)
-            try:
-                yield
-            finally:
-                if not await scope.active():
-                    raise HTTPException(
-                        401, detail={"code": "chat_session_invalid"}, headers=_NO_STORE,
-                    ) from None
-        finally:
-            chat_read_request.reset(token)
-
-    async def guarded(call: Any) -> Any:
-        try:
-            return await call
-        except UserSkillFailure as failure:
-            _fail(failure.status, failure.code, failure.label)
-        except UserSkillError as error:
-            _log.warning("user_skills op=store result=unavailable error=%s", error.code)
-            _fail(503, "user_skills_unavailable", "功能存储暂不可用")
 
     @router.post("/proposals/{proposal_id}/trials", response_model=TrialResponse, responses=errors)
     async def trial(
@@ -223,9 +241,9 @@ def make_router(
     ) -> TrialResponse:
         key = bind(principal, body.session_id)
         raw = body.model_dump(mode="json", exclude={"session_id"})
-        async with read_request(principal, key[2]):
-            outcome = await guarded(
-                configured().trial(
+        async with _read_request(principal, key[2], session_revocations):
+            outcome = await _guarded(
+                _configured(service).trial(
                     key, _owner(principal), _context(principal, key[2], "trial"), proposal_id, raw
                 )
             )
@@ -241,7 +259,7 @@ def make_router(
         principal: Principal = Depends(require_principal),
     ) -> SaveResponse:
         key = bind(principal, body.session_id)
-        saved = await guarded(configured().save(key, _owner(principal), body.trial_id))
+        saved = await _guarded(_configured(service).save(key, _owner(principal), body.trial_id))
         response.headers.update(_NO_STORE)
         return SaveResponse(**saved)
 
@@ -250,9 +268,26 @@ def make_router(
         response: Response,
         principal: Principal = Depends(require_principal),
     ) -> SkillListResponse:
-        items = await guarded(configured().list(_owner(principal)))
+        skills = _configured(service)
+        owner = _owner(principal)
+        items = [SkillListItem(**item) for item in await _guarded(skills.list(owner))]
+        if skills.shared_store is not None:
+            records = await _guarded(
+                skills.shared_store.list_by_owner(owner.tenant_id, owner.ai_user_id)
+            )
+            shares = {str(skill_id): record for skill_id, record in records.items()}
+            for item in items:
+                if (share := shares.get(item.skill_id)) is not None:
+                    item.share = SkillShareSummary(
+                        status=share.status,
+                        published_version=share.published_version,
+                        published_name=share.display_name,
+                        has_newer_version=item.current_version > share.published_version,
+                        has_name_change=item.name != share.display_name,
+                        removed_reason=share.removed_reason,
+                    )
         response.headers.update(_NO_STORE)
-        return SkillListResponse(items=[SkillListItem(**item) for item in items])
+        return SkillListResponse(items=items)
 
     @router.patch("/{skill_id}", response_model=StateResponse, responses=errors)
     async def set_state(
@@ -261,8 +296,8 @@ def make_router(
         response: Response,
         principal: Principal = Depends(require_principal),
     ) -> StateResponse:
-        changed = await guarded(
-            configured().set_enabled(
+        changed = await _guarded(
+            _configured(service).set_enabled(
                 _owner(principal), skill_id, body.state, body.expected_current_version
             )
         )
@@ -276,7 +311,9 @@ def make_router(
         response: Response,
         principal: Principal = Depends(require_principal),
     ) -> RenameResponse:
-        renamed = await guarded(configured().rename(_owner(principal), skill_id, body.name))
+        renamed = await _guarded(
+            _configured(service).rename(_owner(principal), skill_id, body.name)
+        )
         response.headers.update(_NO_STORE)
         return RenameResponse(**renamed)
 
@@ -290,7 +327,7 @@ def make_router(
         skill_id: str,
         principal: Principal = Depends(require_principal),
     ) -> Response:
-        await guarded(configured().delete(_owner(principal), skill_id))
+        await _guarded(_configured(service).delete(_owner(principal), skill_id))
         return Response(status_code=status.HTTP_204_NO_CONTENT, headers=_NO_STORE)
 
     @router.post("/{skill_id}/regenerations", response_model=TrialResponse, responses=errors)
@@ -301,9 +338,9 @@ def make_router(
         principal: Principal = Depends(require_principal),
     ) -> TrialResponse:
         key = bind(principal, body.session_id)
-        async with read_request(principal, key[2]):
-            outcome = await guarded(
-                configured().regenerate(
+        async with _read_request(principal, key[2], session_revocations):
+            outcome = await _guarded(
+                _configured(service).regenerate(
                     key, _owner(principal), _context(principal, key[2], "trial"), skill_id,
                     body.expected_current_version, body.input,
                 )
@@ -319,9 +356,9 @@ def make_router(
         principal: Principal = Depends(require_principal),
     ) -> RunResponse:
         key = bind(principal, body.session_id)
-        async with read_request(principal, key[2]):
-            payload, _failed, _code = await guarded(
-                configured().run_saved(
+        async with _read_request(principal, key[2], session_revocations):
+            payload, _failed, _code = await _guarded(
+                _configured(service).run_saved(
                     key,
                     _owner(principal),
                     _context(principal, key[2], "run"),
@@ -345,7 +382,7 @@ def make_router(
         principal: Principal = Depends(require_principal),
     ) -> Response:
         key = bind(principal, body.session_id)
-        if not await guarded(configured().request_takeover(key, run_id)):
+        if not await _guarded(_configured(service).request_takeover(key, run_id)):
             _fail(404, "run_not_found", "这次查询已过期，请重新查询")
         return Response(status_code=status.HTTP_204_NO_CONTENT, headers=_NO_STORE)
 

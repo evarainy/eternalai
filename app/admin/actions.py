@@ -20,6 +20,7 @@ AdminAction: TypeAlias = Literal[
     "leader_roster_candidates",
     "leader_roster_add",
     "leader_roster_revoke",
+    "shared_skill_remove",
 ]
 
 AUDIT_READER_ROLE = "audit_reader"
@@ -41,6 +42,7 @@ ADMIN_POLICY_CAPABILITY_BY_ACTION: dict[AdminAction, str] = {
     "leader_roster_candidates": "admin_leader_roster_candidates",
     "leader_roster_add": "admin_leader_roster_add",
     "leader_roster_revoke": "admin_leader_roster_revoke",
+    "shared_skill_remove": "admin_shared_skill_remove",
 }
 
 ADMIN_LITE_POLICY_CAPABILITY_IDS = frozenset(ADMIN_POLICY_CAPABILITY_BY_ACTION.values())

@@ -935,7 +935,7 @@ LOGOUT-002 测试里，空身份查询只在以下条件同时成立时豁免：
 | plan | Claude Code 写，粒度与人工停点按 `AGENTS.md` 分档表；Goal 要求或主控判断需要独立计划评审时，由 codex `gpt-6.3-astra` high 只读评审。评审结论不代替任何人工授权 |
 | 全部前端代码；主要框架代码（Runtime、核心框架、跨层合同与公共 ports） | Claude Code（Opus 5.5） |
 | 其他常规后端实现 | Claude 按复杂度自写，或派 codex `gpt-6.2-sol`（雨爷 2026-10-25「核心、复杂任务你用opus5.5去完成，其他的工作可以直接安排codex」） |
-| 生产改动跨模型静态评审 | 按实际作者分配，评审模型不同于作者模型，且独立于对应施工上下文：Claude 写的由 codex `gpt-6.2-sol` 审（雨爷 2026-10-22「代码评审用 Sol」）；codex `gpt-6.2-sol` 写的由 codex `gpt-6.3-astra` 审（雨爷 2026-11-19「sol写代码 review是astra 所以算是跨模型评审」）；`gpt-6.3-astra` 写的由 `gpt-6.2-sol` 或 Claude 审。混合作者的候选按作者划定评审范围，各评审方绑定同一最终 base/head 并核对相关接缝 |
+| 生产改动跨模型静态评审 | 按实际作者分配，评审模型不同于作者模型，且独立于对应施工上下文：Claude 写的由 codex `gpt-6.2-sol` 审（雨爷 2026-10-22「代码评审用 Sol」）；codex `gpt-6.2-sol` 写的由 codex `gpt-6.3-astra` 审（雨爷 2026-11-19「sol写代码 review是astra 所以算是跨模型评审」；**2026-12-12 起所有 Astra 静态评审思考强度统一默认为 `high`、关闭 `fast`，且上一轮无 P0 不进入下一轮 Review，见 `docs/phase3/DECISIONS.md` 同日裁决**）；`gpt-6.3-astra` 写的由 `gpt-6.2-sol` 或 Claude 审。混合作者的候选按作者划定评审范围，各评审方绑定同一最终 base/head 并核对相关接缝 |
 | 杂活与机械活（commit/push/PR/CI 核查、测试迁移、环境排查、原文搬运与核对） | codex `gpt-6.2-sol`；effort 按任务 |
 | 给人读、会反复加载的文字（DECISIONS、STATUS、PLAN、AGENTS、PR 说明、汇报） | Claude Code 亲自写；codex 只做机械搬运、核对与评审（雨爷 2026-11-19「这几个文件你亲自改，sol模型不说人话」） |
 | 联网搜索与调研 | codex `gpt-6.2-sol` |

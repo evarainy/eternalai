@@ -18,13 +18,18 @@ from uuid import UUID, uuid4
 from pydantic import TypeAdapter, ValidationError
 
 from app.chat_sources import LOCAL_READS, chat_read_request, has_personal_number, source_retention
-from app.infra.sdui.credential_markers import has_credential_marker
+from app.credential_markers import (
+    has_credential_assignment,
+    has_credential_marker,
+    has_display_text_credential_marker,
+)
 from app.knowledge.capability_selection import (
     ToolDefinitionRejected,
     capability_fingerprint,
     project_tool_input_schema,
     validate_tool_text,
 )
+from app.ports.auth import Principal
 from app.ports.capability_registry import (
     CAPABILITY_NAME_MAX_LENGTH,
     CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH,
@@ -38,10 +43,13 @@ from app.ports.user_skills import (
     RecordEntry,
     RecordExclusion,
     SessionKey,
+    SharedUserSkillEntry,
+    SharedUserSkillStorePort,
     TrialSnapshot,
     UserSkillError,
     UserSkillOwner,
     UserSkillSessionStorePort,
+    UserSkillSource,
     UserSkillState,
     UserSkillStorePort,
     UserSkillVersion,
@@ -54,6 +62,7 @@ from app.user_skills.definition import (
     compile_definition,
     definition_digest,
     params_schema,
+    text_slots,
 )
 from app.user_skills.proposal import (
     ProposalRejected,
@@ -104,6 +113,12 @@ TAKEOVER_ERRORS = frozenset(
 )
 _NAME = TypeAdapter(CapabilityName)
 _PURPOSE = TypeAdapter(CapabilityShortDescription)
+_PRIVATE_SHARE_PREFIXES = ("history.", "identity.", "files.", "browser_runs.")
+_PRIVATE_SHARE_CAPABILITIES = frozenset({
+    "desk.list_memos", "desk.list_applications", "delivery.records", "platform.action_entry",
+    "mcp_status.connections", "mcp_status.operations", "directory.snapshot_status",
+})
+_SHARED_SOURCE_CHANGED = "该共享功能依赖的数据源已变更，待作者更新后可用"
 
 
 class UserSkillFailure(Exception):
@@ -144,21 +159,43 @@ def skill_name(raw: str) -> str:
     return name
 
 
-def check_skill_texts(name: str, purpose: str | None) -> None:
-    """The flow's name and purpose pass the run descriptor and model tool-text rules."""
+def check_skill_texts(name: str, purpose: str | None, *other_texts: str) -> None:
+    """Check descriptor text and any additional text exposed by a shared flow."""
 
     try:
         _NAME.validate_python(name)
         validate_tool_text(name, max_chars=CAPABILITY_NAME_MAX_LENGTH)
     except (ValidationError, ToolDefinitionRejected):
         raise UserSkillFailure("name_invalid", 422, "名称里有不能使用的字符，请修改") from None
-    if purpose is None:
-        return
-    try:
-        _PURPOSE.validate_python(purpose)
-        validate_tool_text(purpose, max_chars=CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH)
-    except (ValidationError, ToolDefinitionRejected):
-        raise UserSkillFailure("purpose_invalid", 422, "用途里有不能使用的字符，请修改") from None
+    for index, value in enumerate((purpose, *other_texts)):
+        if value is None:
+            continue
+        try:
+            _PURPOSE.validate_python(value)
+            validate_tool_text(value, max_chars=CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH)
+        except (ValidationError, ToolDefinitionRejected):
+            if index == 0:
+                raise UserSkillFailure(
+                    "purpose_invalid", 422, "用途里有不能使用的字符，请修改"
+                ) from None
+            raise UserSkillFailure(
+                "shared_skill_text_invalid", 422, "共享公开文字里有不能使用的字符，请修改"
+            ) from None
+
+
+def _is_sensitive_shared_text(value: str) -> bool:
+    return (
+        has_personal_number(value)
+        or has_display_text_credential_marker(value)
+        or has_credential_assignment(value)
+    )
+
+
+def _check_shared_sensitive(*texts: str) -> None:
+    if any(_is_sensitive_shared_text(value) for value in texts):
+        raise UserSkillFailure(
+            "shared_skill_text_sensitive", 422, "公开文字不能包含个人敏感号码或登录凭据"
+        )
 
 
 def unusable_label(current: UserSkillVersion) -> str:
@@ -180,11 +217,13 @@ class UserSkillService:
         read_workflow_leaves: Mapping[str, Sequence[tuple[str, str, Mapping[str, Any]]]],
         exportable_local_capabilities: AbstractSet[str] = frozenset(),
         oa_export_enabled: bool = True,
+        shared_store: SharedUserSkillStorePort | None = None,
     ) -> None:
         self._read_workflow_leaves = dict(read_workflow_leaves)
         self._exportable_local_capabilities = frozenset(exportable_local_capabilities)
         self._oa_export_enabled = oa_export_enabled
         self._store = store
+        self.shared_store = shared_store
         self.sessions = sessions
         self._runner = runner
         self._registry = registry
@@ -208,6 +247,7 @@ class UserSkillService:
                 "skill_id": version.skill_id,
                 "name": version.display_name,
                 "purpose": version.payload.purpose,
+                "business_rules": version.payload.business_rules,
                 "state": version.state,
                 "pause_reason_label": (
                     None if version.pause_reason is None else _PAUSE_LABELS[version.pause_reason]
@@ -222,27 +262,178 @@ class UserSkillService:
             })
         return items
 
+    def _shares(self) -> SharedUserSkillStorePort:
+        if self.shared_store is None:
+            raise UserSkillFailure("shared_skills_unavailable", 503, "功能广场暂不可用")
+        return self.shared_store
+
+    async def list_shared(self, tenant_id: str) -> Sequence[SharedUserSkillEntry]:
+        return await self._shares().list_published(tenant_id)
+
+    async def shared_item(
+        self, entry: SharedUserSkillEntry, ai_user_id: str, can_admin_remove: bool,
+    ) -> dict[str, Any]:
+        definition = UserSkillDefinition.model_validate(entry.payload.definition)
+        temporary = _temporary_source(definition)
+        return _shared_item(
+            entry, definition, ai_user_id, can_admin_remove,
+            exportable=not temporary and await self._exportable(definition),
+            temporary=temporary,
+        )
+
+    async def publish_shared(
+        self,
+        principal: Principal,
+        skill_id: UUID,
+        *,
+        expected_current_version: int,
+        expected_display_name: str,
+        author_department_name: str | None,
+        can_admin_remove: bool,
+    ) -> dict[str, Any]:
+        shares = self._shares()
+        owner = UserSkillOwner(
+            tenant_id=principal.org_ctx.tenant_id, ai_user_id=principal.ai_user_id,
+        )
+        current = await self._store.get_current(owner, str(skill_id))
+        if current is None:
+            raise UserSkillFailure(*_SHARE_PUBLISH_FAILURES["not_found"])
+        if current.state != "usable":
+            raise UserSkillFailure(*_SHARE_PUBLISH_FAILURES["not_usable"])
+        if (
+            current.current_version != expected_current_version
+            or current.display_name != expected_display_name
+        ):
+            raise UserSkillFailure(*_SHARE_PUBLISH_FAILURES["conflict"])
+        if not 1 <= len(principal.display_name.strip()) <= 80:
+            raise UserSkillFailure(
+                "shared_skill_author_invalid", 422, "当前用户的显示姓名不符合要求"
+            )
+        _check_shared_sensitive(principal.display_name)
+        if author_department_name is not None and _is_sensitive_shared_text(author_department_name):
+            author_department_name = None
+        payload = current.payload
+        definition = UserSkillDefinition.model_validate(payload.definition)
+        if any(
+            step.capability_id.startswith(_PRIVATE_SHARE_PREFIXES)
+            or step.capability_id in _PRIVATE_SHARE_CAPABILITIES
+            for step in definition.steps
+        ):
+            raise UserSkillFailure(
+                "shared_skill_private_capability", 422, "包含个人私密查询或管理能力，无法共享"
+            )
+        other_texts = (payload.business_rules, *text_slots(definition))
+        _check_shared_sensitive(current.display_name, payload.purpose, *other_texts)
+        check_skill_texts(current.display_name, payload.purpose, *other_texts)
+        admission = await self._runner.admit(
+            definition, replace(_admin_context(owner), roles=principal.roles),
+        )
+        if admission.error_code is not None:
+            raise UserSkillFailure(
+                "shared_skill_not_admissible", 422,
+                "当前账号无权使用功能依赖的查询"
+                if admission.error_code == "policy_denied" else _SHARED_SOURCE_CHANGED,
+            )
+        temporary = any(
+            source_retention(leaf.capability_id) == "temporary" for leaf in admission.leaves
+        )
+        exportable = not temporary and all(
+            self._is_exportable_spec(leaf) for leaf in admission.leaves
+        )
+        try:
+            # The version is immutable. The upsert rechecks the head under its lock.
+            entry = await shares.publish(
+                owner.tenant_id, skill_id, owner.ai_user_id,
+                expected_current_version=expected_current_version,
+                expected_display_name=expected_display_name,
+                author_display_name=principal.display_name,
+                author_department_name=author_department_name,
+            )
+        except UserSkillError as error:
+            failure = _SHARE_PUBLISH_FAILURES.get(error.code)
+            if failure is None:
+                raise
+            raise UserSkillFailure(*failure) from None
+        _LOGGER.info("user_skill.shared op=publish skill=%s version=%d", skill_id,
+                     entry.published_version)
+        return _shared_item(
+            entry, definition, principal.ai_user_id, can_admin_remove,
+            exportable=exportable, temporary=temporary,
+        )
+
+    async def unpublish_shared(self, owner: UserSkillOwner, skill_id: UUID) -> None:
+        result = await self._shares().unpublish(owner.tenant_id, skill_id, owner.ai_user_id)
+        if result == "admin_removed":
+            raise UserSkillFailure("shared_skill_admin_removed", 409, "该功能已由管理员下架")
+        if result == "not_found":
+            raise UserSkillFailure("shared_skill_not_found", 404, "共享功能不存在")
+        _LOGGER.info("user_skill.shared op=unpublish skill=%s", skill_id)
+
+    async def admin_remove_shared(
+        self, tenant_id: str, skill_id: UUID, expected_published_version: int,
+        admin_user_id: str, reason: str,
+    ) -> tuple[int, int]:
+        reason = reason.strip()
+        if not 1 <= len(reason) <= 200:
+            raise UserSkillFailure(
+                "shared_skill_reason_invalid", 422, "下架原因需填写 1 到 200 个字"
+            )
+        _check_shared_sensitive(reason)
+        result, version = await self._shares().admin_remove(
+            tenant_id, skill_id, expected_published_version, admin_user_id, reason,
+        )
+        if result == "not_found":
+            raise UserSkillFailure("shared_skill_not_found", 404, "共享功能不存在")
+        if result == "version_conflict":
+            raise UserSkillFailure("shared_skill_version_conflict", 409, "共享版本已更新，请刷新")
+        assert version is not None
+        return version, len(reason)
+
+    async def _published_version(
+        self, tenant_id: str, skill_id: str, version: int,
+    ) -> SharedUserSkillEntry:
+        try:
+            canonical = UUID(skill_id)
+        except ValueError:
+            raise UserSkillFailure("shared_skill_not_found", 404, "共享功能不存在") from None
+        entry = await self._shares().get_published(tenant_id, canonical)
+        if entry is None:
+            raise UserSkillFailure("shared_skill_not_found", 404, "共享功能不存在")
+        if entry.published_version != version:
+            raise UserSkillFailure("shared_skill_version_conflict", 409, "共享版本已更新，请刷新")
+        return entry
+
     async def _exportable(self, definition: UserSkillDefinition) -> bool:
         for step in definition.steps:
             spec = await self._registry.get(step.capability_id)
-            if (
-                spec is None or spec.status != "active" or spec.type != "query"
-                or source_retention(spec.capability_id) != "normal"
-                or not (
-                    spec.capability_id in self._exportable_local_capabilities
-                    or self._oa_export_enabled and is_oa_export_query(spec)
-                )
-            ):
+            if spec is None or not self._is_exportable_spec(spec):
                 return False
         return True
 
+    def _is_exportable_spec(self, spec: CapabilitySpec) -> bool:
+        return (
+            spec.status == "active"
+            and spec.type == "query"
+            and source_retention(spec.capability_id) == "normal"
+            and (
+                spec.capability_id in self._exportable_local_capabilities
+                or self._oa_export_enabled and is_oa_export_query(spec)
+            )
+        )
+
     async def requires_oa_binding(
-        self, owner: UserSkillOwner, skill_id: str, version: int,
+        self, owner: UserSkillOwner, skill_id: str, version: int, *,
+        skill_source: UserSkillSource = "personal",
     ) -> bool:
-        current = await self.current(owner, skill_id)
-        if current is None or current.state != "usable" or current.current_version != version:
-            raise UserSkillFailure("conflict", 409, "功能状态已变化，请重新选择")
-        definition = UserSkillDefinition.model_validate(current.payload.definition)
+        if skill_source == "shared":
+            shared = await self._published_version(owner.tenant_id, skill_id, version)
+            payload = shared.payload
+        else:
+            current = await self.current(owner, skill_id)
+            if current is None or current.state != "usable" or current.current_version != version:
+                raise UserSkillFailure("conflict", 409, "功能状态已变化，请重新选择")
+            payload = current.payload
+        definition = UserSkillDefinition.model_validate(payload.definition)
         for step in definition.steps:
             spec = await self._registry.get(step.capability_id)
             if spec is not None and is_oa_export_query(spec):
@@ -624,50 +815,16 @@ class UserSkillService:
             raise UserSkillFailure("capability_candidate_stale", 409, "功能已更新，请重新打开")
         if expected_name is not None and current.display_name != expected_name:
             raise UserSkillFailure("renamed", 409, "功能名称已变化，请重新选择后再发送")
-        definition = UserSkillDefinition.model_validate(current.payload.definition)
-        clean = {name: value for name, value in inputs.items() if value not in (None, "")}
-        request = chat_read_request.get()
-        temporary = (
-            (request is not None and request.temporary)
-            or has_personal_number(clean)
-            or any(source_retention(step.capability_id) == "temporary" for step in definition.steps)
+        target = _saved_target(current.skill_id, version, current.display_name, current.payload)
+        result, outcome, clean, temporary = await self._run_version(
+            target, inputs, ctx, max_rows=max_rows, pause_owner=owner,
         )
-        if temporary and request is not None:
-            request.temporary = True
-        try:
-            check_inputs(definition, clean)
-        except InputInvalid as invalid:
-            form = needs_input(
-                current, definition, clean, (*invalid.missing, *invalid.invalid),
-                notice_label=invalid.notice_label,
-            )
-            if temporary:
-                form["temporary"] = True
-            return form, False, None
-        target = RunTarget(
-            workflow_id=workflow_id(current.skill_id), version_label=str(version),
-            name=current.display_name, purpose=current.payload.purpose,
-            definition=definition, skill_id=current.skill_id, version=version,
-        )
-        outcome = await self._runner.run(target, clean, ctx, max_rows=max_rows)
-        if outcome.pause is not None:
-            await self._store.set_state(
-                owner, current.skill_id, from_states=frozenset({"usable"}), to_state="paused",
-                pause_reason=outcome.pause, expected_current_version=version,
-            )
-            _LOGGER.info("user_skill.paused skill=%s reason=%s", current.skill_id, outcome.pause)
-        result = dict(outcome.result)
-        result["exportable"] = not temporary and await self._exportable(definition)
-        if temporary:
-            result["temporary"] = True
-            result.pop("input", None)
-        if ctx.entry == "worker" and outcome.failed_capability_id is not None:
-            result["failed_capability_id"] = outcome.failed_capability_id
-            result["failed_target_system"] = outcome.failed_target_system
+        if outcome is None:
+            return result, False, None
         may_keep = not temporary and not _has_credential(clean)
         takeover = may_keep and _takeover_allowed(outcome)
         if ctx.entry != "worker" and may_keep:
-            snapshot = _run_snapshot(current, definition, clean, outcome, takeover)
+            snapshot = _run_snapshot(current, target.definition, clean, outcome, takeover)
             if _has_credential(snapshot) or has_personal_number(snapshot):
                 takeover = False
             else:
@@ -676,17 +833,101 @@ class UserSkillService:
         result["takeover_allowed"] = takeover
         return result, outcome.status == "failed", outcome.error_code
 
+    async def run_shared(
+        self,
+        ctx: RunContext,
+        skill_id: str,
+        version: int,
+        inputs: Mapping[str, Any],
+        *,
+        max_rows: int | None = MAX_DISPLAY_ROWS,
+    ) -> tuple[dict[str, Any], bool, str | None]:
+        entry = await self._published_version(ctx.tenant_id, skill_id, version)
+        target = _saved_target(str(entry.skill_id), version, entry.display_name, entry.payload)
+        result, outcome, _, _ = await self._run_version(target, inputs, ctx, max_rows=max_rows)
+        result.update(skill_source="shared", takeover_allowed=False)
+        if outcome is None:
+            _LOGGER.info("user_skill.shared op=run entry=%s skill=%s version=%d status=needs_input",
+                         ctx.entry, entry.skill_id, version)
+            return result, False, None
+        if outcome.pause is not None or outcome.error_code in {
+            "capability_not_found", "capability_candidate_stale",
+        }:
+            result["reason_label"] = _SHARED_SOURCE_CHANGED
+        _LOGGER.info("user_skill.shared op=run entry=%s skill=%s version=%d status=%s code=%s",
+                     ctx.entry, entry.skill_id, version, outcome.status, outcome.error_code)
+        return result, outcome.status == "failed", outcome.error_code
+
+    async def _run_version(
+        self,
+        target: RunTarget,
+        inputs: Mapping[str, Any],
+        ctx: RunContext,
+        *,
+        max_rows: int | None,
+        pause_owner: UserSkillOwner | None = None,
+    ) -> tuple[dict[str, Any], RunOutcome | None, dict[str, Any], bool]:
+        skill_id, version = target.skill_id, target.version
+        assert skill_id is not None and version is not None
+        definition = target.definition
+        clean = {name: value for name, value in inputs.items() if value not in (None, "")}
+        request = chat_read_request.get()
+        temporary = (
+            (request is not None and request.temporary)
+            or has_personal_number(clean)
+            or _temporary_source(definition)
+        )
+        if temporary and request is not None:
+            request.temporary = True
+        try:
+            check_inputs(definition, clean)
+        except InputInvalid as invalid:
+            form = _needs_input(
+                skill_id, version, target.name, definition, clean,
+                (*invalid.missing, *invalid.invalid), notice_label=invalid.notice_label,
+            )
+            if temporary:
+                form["temporary"] = True
+            return form, None, clean, temporary
+        outcome = await self._runner.run(target, clean, ctx, max_rows=max_rows)
+        if outcome.pause is not None and pause_owner is not None:
+            await self._store.set_state(
+                pause_owner, skill_id, from_states=frozenset({"usable"}), to_state="paused",
+                pause_reason=outcome.pause, expected_current_version=version,
+            )
+            _LOGGER.info("user_skill.paused skill=%s reason=%s", skill_id, outcome.pause)
+        result = dict(outcome.result)
+        result["exportable"] = (
+            not temporary and not _has_credential(clean) and await self._exportable(definition)
+        )
+        if temporary:
+            result["temporary"] = True
+            result.pop("input", None)
+        if ctx.entry == "worker" and outcome.failed_capability_id is not None:
+            result["failed_capability_id"] = outcome.failed_capability_id
+            result["failed_target_system"] = outcome.failed_target_system
+        return result, outcome, clean, temporary
+
     async def export_refusal(
-        self, owner: UserSkillOwner, skill_id: str, version: int
+        self, owner: UserSkillOwner, skill_id: str, version: int, *,
+        skill_source: UserSkillSource = "personal",
     ) -> str | None:
         """None when the flow may be exported now, else a closed job refusal code."""
 
-        current = await self.current(owner, skill_id)
-        if current is None:
-            return "user_skill_unavailable"
-        if current.state != "usable" or current.current_version != version:
-            return "user_skill_changed"
-        definition = UserSkillDefinition.model_validate(current.payload.definition)
+        if skill_source == "shared":
+            try:
+                shared = await self._published_version(owner.tenant_id, skill_id, version)
+            except UserSkillFailure as error:
+                return "user_skill_changed" if error.status == 409 else "user_skill_unavailable"
+            payload = shared.payload
+        else:
+            current = await self.current(owner, skill_id)
+            if current is None:
+                return "user_skill_unavailable"
+            if current.state != "usable" or current.current_version != version:
+                return "user_skill_changed"
+            payload = current.payload
+        definition = UserSkillDefinition.model_validate(payload.definition)
         if not await self._exportable(definition):
             return "user_skill_export_unsupported"
         return None
@@ -733,6 +974,16 @@ _SAVE_FAILURES: dict[str, tuple[str, int, str]] = {
 }
 
 
+_SHARE_PUBLISH_FAILURES: dict[str, tuple[str, int, str]] = {
+    "not_found": ("not_found", 404, "功能不存在"),
+    "not_usable": ("not_usable", 409, "只有可用的个人功能可以上架"),
+    "conflict": ("conflict", 409, "功能版本或名称已变化，请刷新后重试"),
+    "shared_skill_admin_removed_unchanged": (
+        "shared_skill_admin_removed_unchanged", 409, "更新功能版本或名称后才可重新上架",
+    ),
+}
+
+
 def is_oa_export_query(spec: CapabilitySpec) -> bool:
     return spec.capability_id in {"oa.list_pending_workflows", "oa.list_system_messages"} or (
         spec.target_system == "oa" and spec.capability_id not in LOCAL_READS
@@ -741,13 +992,50 @@ def is_oa_export_query(spec: CapabilitySpec) -> bool:
 
 def _has_credential(value: Any) -> bool:
     if isinstance(value, str):
-        return has_credential_marker(value)
+        return has_credential_marker(value) or has_credential_assignment(value)
     if isinstance(value, Mapping):
-        return any(has_credential_marker(str(key)) or _has_credential(item)
-                   for key, item in value.items())
+        return any(
+            _has_credential(str(key)) or _has_credential(item) for key, item in value.items()
+        )
     if isinstance(value, (list, tuple)):
         return any(_has_credential(item) for item in value)
     return False
+
+
+def _saved_target(
+    skill_id: str, version: int, name: str, payload: UserSkillVersionPayload,
+) -> RunTarget:
+    return RunTarget(
+        workflow_id=workflow_id(skill_id), version_label=str(version),
+        name=name, purpose=payload.purpose,
+        definition=UserSkillDefinition.model_validate(payload.definition),
+        skill_id=skill_id, version=version,
+    )
+
+
+def _shared_item(
+    entry: SharedUserSkillEntry, definition: UserSkillDefinition, ai_user_id: str,
+    can_admin_remove: bool, *, exportable: bool, temporary: bool,
+) -> dict[str, Any]:
+    return {
+        "skill_id": str(entry.skill_id),
+        "name": entry.display_name,
+        "purpose": entry.payload.purpose,
+        "business_rules": entry.payload.business_rules,
+        "published_version": entry.published_version,
+        "author_display_name": entry.author_display_name,
+        "author_department_name": entry.author_department_name,
+        "updated_at": entry.updated_at.isoformat(),
+        "exportable": exportable,
+        "temporary": temporary,
+        "form": _form(definition),
+        "is_owner": entry.owner_user_id == ai_user_id,
+        "can_admin_remove": can_admin_remove,
+    }
+
+
+def _temporary_source(definition: UserSkillDefinition) -> bool:
+    return any(source_retention(step.capability_id) == "temporary" for step in definition.steps)
 
 
 def _form(definition: UserSkillDefinition) -> dict[str, Any]:
@@ -774,11 +1062,27 @@ def needs_input(
     *,
     notice_label: str | None = None,
 ) -> dict[str, Any]:
+    return _needs_input(
+        current.skill_id, current.current_version, current.display_name,
+        definition, prefill, missing, notice_label=notice_label,
+    )
+
+
+def _needs_input(
+    skill_id: str,
+    version: int,
+    name: str,
+    definition: UserSkillDefinition,
+    prefill: Mapping[str, Any],
+    missing: Sequence[str],
+    *,
+    notice_label: str | None,
+) -> dict[str, Any]:
     payload = {
         "kind": "needs_input",
-        "skill_id": current.skill_id,
-        "version": current.current_version,
-        "name": current.display_name,
+        "skill_id": skill_id,
+        "version": version,
+        "name": name,
         "form": {**_form(definition), "prefill": dict(prefill)},
         "missing": list(missing) or [param.name for param in definition.params
                                      if param.required and param.name not in prefill],

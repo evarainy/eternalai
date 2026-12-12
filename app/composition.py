@@ -170,6 +170,7 @@ from app.infra.persistence.task_store.postgresql import (
 from app.infra.persistence.user_memories import PostgreSQLUserMemoryStore
 from app.infra.persistence.user_preferences import PostgreSQLUserPreferencesStore
 from app.infra.persistence.user_skills import (
+    PostgreSQLSharedUserSkillStore,
     PostgreSQLUserSkillSessionStore,
     PostgreSQLUserSkillStore,
 )
@@ -363,7 +364,7 @@ def build_user_skill_service(
     exportable_local_capabilities: frozenset[str],
     oa_export_enabled: bool,
 ) -> UserSkillService | None:
-    """Personal saved flows; one instance shared by chat and the HTTP API."""
+    """Saved flows and the tenant catalogue served by the online runtime."""
 
     if human_gate is None:
         return None
@@ -379,6 +380,7 @@ def build_user_skill_service(
     }
     return UserSkillService(
         store=PostgreSQLUserSkillStore(session_factory),
+        shared_store=PostgreSQLSharedUserSkillStore(session_factory),
         sessions=PostgreSQLUserSkillSessionStore(session_factory),
         runner=UserSkillRunner(
             registry=capability_registry,

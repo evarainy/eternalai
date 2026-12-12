@@ -6,7 +6,9 @@ session, so one user cannot even express another user's preferences.
 
 from __future__ import annotations
 
+import hmac
 import logging
+from collections.abc import Callable
 from typing import NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -23,9 +25,11 @@ from app.ports.user_preferences import (
 _log = logging.getLogger(__name__)
 # A real document is well under 1 KiB; the cap keeps this from becoming storage.
 MAX_BODY_BYTES = 16 * 1024
+RESTORE_SCOPE_HEADER = "X-EternalAI-Restore-Scope"
 # Constant URL shared by everyone on a workstation: never let the browser cache it.
 _NO_STORE = {"Cache-Control": "no-store"}
 _MESSAGES = {
+    "identity_changed": "Authenticated identity has changed.",
     "user_preferences_unavailable": "Preference storage is unavailable.",
     "user_preferences_too_large": "The preferences document is too large.",
     "user_preferences_invalid": "The preferences document is not valid.",
@@ -40,6 +44,7 @@ def _fail(status: int, code: str) -> NoReturn:
 
 def make_router(
     store: UserPreferencesPort | None, require_principal: PrincipalDependency,
+    *, restore_scope: Callable[[Principal], str] | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -76,6 +81,14 @@ def make_router(
             preferences = UserPreferences.model_validate_json(raw)
         except ValidationError:
             _fail(422, "user_preferences_invalid")
+        expected_scope = request.headers.get(RESTORE_SCOPE_HEADER)
+        if expected_scope is not None:
+            actual_scope = restore_scope(principal) if restore_scope is not None else None
+            if actual_scope is None or not hmac.compare_digest(
+                expected_scope.strip().encode(), actual_scope.encode(),
+            ):
+                _log.info("user_preferences op=write result=identity_changed bytes=%d", len(raw))
+                _fail(409, "identity_changed")
         try:
             await port.write(principal, preferences)
         except UserPreferencesError as exc:
