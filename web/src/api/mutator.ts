@@ -149,6 +149,7 @@ export interface ApiRequestConfig {
   params?: Record<string, unknown>;
   data?: unknown;
   signal?: AbortSignal;
+  keepalive?: boolean;
   responseType?: 'json' | 'blob';
   rawBody?: BodyInit;
 }
@@ -156,7 +157,9 @@ export interface ApiRequestConfig {
 export const requestWithResponse = async <T>(
   config: ApiRequestConfig,
 ): Promise<{ data: T; etag: string | null; headers: Headers }> => {
-  const { url, method, headers, params, data, signal, rawBody, responseType = 'json' } = config;
+  const {
+    url, method, headers, params, data, signal, keepalive, rawBody, responseType = 'json',
+  } = config;
   const authGeneration = useAuthStore.getState().generation;
   const requestHeaders = { ...headers };
   removeHeaderCaseInsensitive(requestHeaders, 'X-EternalAI-Roles');
@@ -172,9 +175,14 @@ export const requestWithResponse = async <T>(
   // URLSearchParams.size only exists from Chrome 113; the field browser is Chrome 101.
   const queryString = query.toString();
   const suffix = queryString ? '?' + queryString : '';
-  const response = await fetch(url + suffix, {
-    method, headers: requestHeaders, body: rawBody ?? (data instanceof Blob ? data : data === undefined ? undefined : JSON.stringify(data)), signal,
-  });
+  const fetchInit: RequestInit = {
+    method,
+    headers: requestHeaders,
+    body: rawBody ?? (data instanceof Blob ? data : data === undefined ? undefined : JSON.stringify(data)),
+    signal,
+  };
+  if (keepalive !== undefined) fetchInit.keepalive = keepalive;
+  const response = await fetch(url + suffix, fetchInit);
   if (response.status === 401) {
     useAuthStore.getState().markUnauthenticated(authGeneration);
     throw new ApiError(401, 'authentication_required', 'Authentication is required.');

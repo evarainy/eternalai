@@ -6,7 +6,8 @@ import message from 'antd/es/message';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { startCustomizingHome } from '../features/desk/homeLayout';
 import {
-  isHomeLayoutSyncPending,
+  getHomeLayoutSyncStatus,
+  retryPreferencesSync,
   subscribeHomeLayoutSync,
 } from './preferencesSyncBridge';
 import { leaderRosterQueryKey, readLeaderRoster } from '../features/leader-roster/leaderRosterApi';
@@ -266,10 +267,10 @@ export function AppShell() {
   const setSize = useAppearanceStore((state) => state.setSize);
   const setClock = useAppearanceStore((state) => state.setClock);
   const setFx = useAppearanceStore((state) => state.setFx);
-  const homeLayoutSyncPending = useSyncExternalStore(
+  const homeLayoutSyncStatus = useSyncExternalStore(
     subscribeHomeLayoutSync,
-    isHomeLayoutSyncPending,
-    () => false,
+    getHomeLayoutSyncStatus,
+    () => 'ready' as const,
   );
   const [openPanel, setOpenPanel] = useState<ShellPanel | null>(null);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
@@ -278,6 +279,14 @@ export function AppShell() {
   );
   const popoverRef = useRef<HTMLElement | null>(null);
   const railFootRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const identity = useCurrentIdentity();
   const [avatarBroken, setAvatarBroken] = useState(false);
@@ -582,6 +591,23 @@ export function AppShell() {
                 className={styles.menuRow}
                 data-testid="user-menu-customize-home"
                 onClick={() => {
+                  const status = getHomeLayoutSyncStatus();
+                  if (status === 'pending') {
+                    void message.info('正在读取您的首页摆法，请稍候');
+                    return;
+                  }
+                  if (status === 'failed') {
+                    const clickedGeneration = useAuthStore.getState().generation;
+                    void retryPreferencesSync().then((ok) => {
+                      if (!ok || !mountedRef.current || useAuthStore.getState().generation !== clickedGeneration) {
+                        return;
+                      }
+                      if (!startCustomizingHome()) return;
+                      setOpenPanel(null);
+                      navigate(AI_ASSISTANT_PATH);
+                    });
+                    return;
+                  }
                   if (!startCustomizingHome()) {
                     void message.info('正在读取您的首页摆法，请稍候');
                     return;
@@ -593,7 +619,13 @@ export function AppShell() {
               >
                 <Icon name="grid" size={18} />
                 <span>自定义首页</span>
-                <em>{homeLayoutSyncPending ? '正在读取您的首页摆法，请稍候' : '增删、排列卡片'}</em>
+                <em>
+                  {homeLayoutSyncStatus === 'pending'
+                    ? '正在读取您的首页摆法，请稍候'
+                    : homeLayoutSyncStatus === 'failed'
+                      ? '读取失败，点击重试'
+                      : '增删、排列卡片'}
+                </em>
               </button>
               <div className={styles.option}>
                 <Icon name="droplet" size={18} />

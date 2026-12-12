@@ -459,7 +459,9 @@ def create_app(
         prefix="/api/v1/me",
     )
     application.include_router(
-        make_user_preferences_router(user_preferences, csrf_protected_principal),
+        make_user_preferences_router(
+            user_preferences, csrf_protected_principal, restore_scope=session_restore_scope,
+        ),
         prefix="/api/v1/preferences",
     )
     application.include_router(

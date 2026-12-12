@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import {
-  isHomeLayoutSyncPending,
+  isHomeLayoutSyncBlocked,
   subscribeCloseHomeCustomizing,
 } from '../../app/preferencesSyncBridge';
 
@@ -178,12 +178,18 @@ export const useHomeLayoutStore = create<HomeLayoutState>()(
       columns: DEFAULT_COLUMNS,
       customizing: false,
       startCustomizing: () => {
-        if (isHomeLayoutSyncPending()) return;
+        if (isHomeLayoutSyncBlocked()) return;
         set({ customizing: true });
       },
-      finishCustomizing: () => set({ customizing: false }),
+      finishCustomizing: () => {
+        try {
+          set({ customizing: false });
+        } catch (error) {
+          if (!isQuotaExceededError(error) || useHomeLayoutStore.getState().customizing) throw error;
+        }
+      },
       place: (id, column, index, size) => {
-        if (isHomeLayoutSyncPending()) return;
+        if (isHomeLayoutSyncBlocked()) return;
         set((state) => {
           const current = state.columns.flat().find((slot) => slot.id === id);
           const from = state.columns.findIndex((slots) => slots.some((slot) => slot.id === id));
@@ -201,24 +207,24 @@ export const useHomeLayoutStore = create<HomeLayoutState>()(
         });
       },
       resize: (id, size) => {
-        if (isHomeLayoutSyncPending()) return;
+        if (isHomeLayoutSyncBlocked()) return;
         set((state) => ({
           columns: state.columns.map((column) =>
             column.map((slot) => (slot.id === id ? { ...slot, size } : slot))),
         }));
       },
       remove: (id) => {
-        if (isHomeLayoutSyncPending()) return;
+        if (isHomeLayoutSyncBlocked()) return;
         set((state) => ({ columns: without(state.columns, id) }));
       },
       applyPreset: (presetId) => {
-        if (isHomeLayoutSyncPending()) return;
+        if (isHomeLayoutSyncBlocked()) return;
         const preset = HOME_PRESETS.find((item) => item.id === presetId);
         if (preset === undefined) return;
         set({ columns: cloneColumns(preset.columns) });
       },
       reset: () => {
-        if (isHomeLayoutSyncPending()) return;
+        if (isHomeLayoutSyncBlocked()) return;
         set({ columns: DEFAULT_COLUMNS });
       },
     }),
@@ -258,9 +264,9 @@ function isQuotaExceededError(error: unknown): boolean {
     && (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED');
 }
 
-/** 给外壳的设置菜单用：进入自定义首页；首读尚未完成时返回 false。 */
+/** 给外壳的设置菜单用：进入自定义首页；首读尚未成功时返回 false。 */
 export function startCustomizingHome(): boolean {
-  if (isHomeLayoutSyncPending()) return false;
+  if (isHomeLayoutSyncBlocked()) return false;
   try {
     useHomeLayoutStore.getState().startCustomizing();
   } catch (error) {

@@ -2,13 +2,24 @@ import type { AppearanceChoices } from '../stores/appearanceStore';
 
 /**
  * Zero-side-effect coordination between `userPreferencesSync`, `homeLayout`,
- * `appearanceStore`, and `AppShell`. Kept out of the persisted stores so
+ * `appearanceStore`, `Desk`, and `AppShell`. Kept out of the persisted stores so
  * `main.tsx` can start sync without eagerly reading `localStorage` before login.
  */
 type Listener = () => void;
 type AppearanceEditListener = (patch: Partial<AppearanceChoices>) => void;
 
-let pendingHomeLayoutGeneration: number | null = null;
+export type HomeLayoutSyncStatus = 'ready' | 'pending' | 'failed';
+
+export interface PreferencesSyncHandlers {
+  flush: () => Promise<boolean>;
+  retry: () => Promise<boolean>;
+}
+
+let homeLayoutSyncGeneration: number | null = null;
+let homeLayoutSyncStatus: HomeLayoutSyncStatus = 'ready';
+let activeHandlersGeneration: number | null = null;
+let activeHandlers: PreferencesSyncHandlers | null = null;
+
 const homeLayoutSyncListeners = new Set<Listener>();
 const customizingCloseListeners = new Set<Listener>();
 const appearanceEditListeners = new Set<AppearanceEditListener>();
@@ -18,20 +29,39 @@ function notify(listeners: ReadonlySet<Listener>): void {
 }
 
 export function beginHomeLayoutSync(generation: number): void {
-  const changed = pendingHomeLayoutGeneration !== generation;
-  pendingHomeLayoutGeneration = generation;
+  const changed = homeLayoutSyncGeneration !== generation || homeLayoutSyncStatus !== 'pending';
+  homeLayoutSyncGeneration = generation;
+  homeLayoutSyncStatus = 'pending';
+  notify(customizingCloseListeners);
+  if (changed) notify(homeLayoutSyncListeners);
+}
+
+export function failHomeLayoutSync(generation: number): void {
+  if (homeLayoutSyncGeneration !== generation) return;
+  const changed = homeLayoutSyncStatus !== 'failed';
+  homeLayoutSyncStatus = 'failed';
   notify(customizingCloseListeners);
   if (changed) notify(homeLayoutSyncListeners);
 }
 
 export function endHomeLayoutSync(generation: number): void {
-  if (pendingHomeLayoutGeneration !== generation) return;
-  pendingHomeLayoutGeneration = null;
-  notify(homeLayoutSyncListeners);
+  if (homeLayoutSyncGeneration !== generation) return;
+  homeLayoutSyncGeneration = null;
+  const changed = homeLayoutSyncStatus !== 'ready';
+  homeLayoutSyncStatus = 'ready';
+  if (changed) notify(homeLayoutSyncListeners);
+}
+
+export function getHomeLayoutSyncStatus(): HomeLayoutSyncStatus {
+  return homeLayoutSyncStatus;
 }
 
 export function isHomeLayoutSyncPending(): boolean {
-  return pendingHomeLayoutGeneration !== null;
+  return homeLayoutSyncStatus === 'pending';
+}
+
+export function isHomeLayoutSyncBlocked(): boolean {
+  return homeLayoutSyncStatus !== 'ready';
 }
 
 export function subscribeHomeLayoutSync(listener: Listener): () => void {
@@ -39,6 +69,28 @@ export function subscribeHomeLayoutSync(listener: Listener): () => void {
   return () => {
     homeLayoutSyncListeners.delete(listener);
   };
+}
+
+export function registerPreferencesSyncHandlers(
+  generation: number,
+  handlers: PreferencesSyncHandlers,
+): void {
+  activeHandlersGeneration = generation;
+  activeHandlers = handlers;
+}
+
+export function unregisterPreferencesSyncHandlers(generation: number): void {
+  if (activeHandlersGeneration !== generation) return;
+  activeHandlersGeneration = null;
+  activeHandlers = null;
+}
+
+export function flushUserPreferences(): Promise<boolean> {
+  return activeHandlers === null ? Promise.resolve(true) : activeHandlers.flush();
+}
+
+export function retryPreferencesSync(): Promise<boolean> {
+  return activeHandlers === null ? Promise.resolve(true) : activeHandlers.retry();
 }
 
 export function requestCloseHomeCustomizing(): void {
