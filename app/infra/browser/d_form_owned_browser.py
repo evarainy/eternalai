@@ -49,6 +49,7 @@ _D_FORM_LOG_STAGES = frozenset(
         "cancel_check",
         "failure",
         "browser_start",
+        "login_driver",
         "credential",
         "login_response",
         "credential_login_id",
@@ -522,6 +523,8 @@ class OwnedDFormBrowser:
         self.chromium_sandbox = chromium_sandbox
         self.job: Any = None
         self.playwright: Any = None
+        self._driver_start: asyncio.Task[Any] | None = None
+        self._driver_stop: asyncio.Task[bool] | None = None
         self.browser: Any = None
         self.context: Any = None
         self.page: Any = None
@@ -638,11 +641,30 @@ class OwnedDFormBrowser:
         await context.add_init_script(BLOCK_SERVICE_WORKERS)
         return root
 
+    async def _start_login_driver(self) -> None:
+        from playwright.async_api import async_playwright
+
+        # Cancelling Playwright.start() can orphan its already spawned Node process.
+        # Keep the exact task for cleanup, even when the caller stops waiting.
+        began = time.monotonic()
+        log_d_form_stage("login_driver", "started", "OK", began)
+        self.driver_start_attempted = True
+        self.attachment_cleanup_proven = False
+        self._driver_start = asyncio.create_task(async_playwright().start())
+        try:
+            driver = await asyncio.wait_for(asyncio.shield(self._driver_start), 30)
+        except TimeoutError:
+            log_d_form_stage("login_driver", "failed", "timeout", began)
+            raise
+        if self._driver_stop is not None:
+            raise BrowserReadExecutionError("denied")
+        self.playwright = driver
+        log_d_form_stage("login_driver", "success", "OK", began)
+
     async def create_and_login(self, vault: RunBoundOACredentialVault, fence: Fence) -> None:
         """Exactly one private consumer and one matching main-frame login POST."""
         import psutil
         from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-        from playwright.async_api import async_playwright
 
         self._stage("browser_start")
         await fence()
@@ -746,11 +768,10 @@ class OwnedDFormBrowser:
                     lines = active_port.read_text(encoding="ascii").splitlines()
             self.port = int(lines[0])
             step = "driver"
-            # Same synchronous step, no await between: from here only a real stop
-            # of this driver may prove the attachment gone again.
-            self.driver_start_attempted = True
-            self.attachment_cleanup_proven = False
-            self.playwright = await asyncio.wait_for(async_playwright().start(), 15)
+            # Chromium and driver cold starts can together consume a worker lease.
+            await fence()
+            await self._start_login_driver()
+            await fence()
             step = "cdp_connect"
             # Exact browser endpoint: no HTTP discovery request, so a host HTTP proxy
             # never sits between the driver and this loopback port.
@@ -1035,6 +1056,24 @@ class OwnedDFormBrowser:
             portal.entry_settled = True
         log_d_form_stage("portal_entry", "success", "OK", self.began)
 
+    async def _stop_login_driver(self) -> bool:
+        try:
+            # A late start is only allowed to stop. Never connect it to Chromium.
+            driver = self.playwright
+            if driver is None and self._driver_start is not None:
+                driver = await self._driver_start
+            if driver is None:
+                return False
+            try:
+                if self.context is not None:
+                    await asyncio.wait_for(self.context.unroute_all(behavior="ignoreErrors"), 3)
+            finally:
+                await driver.stop()
+        except Exception as error:
+            log_d_form_browser_failure("driver_stop", error, self.began, self.job)
+            return False
+        return True
+
     async def stop_automation(self) -> None:
         """Disconnect the private Playwright driver, preserving this Job/window."""
         if self.portal is not None and not self.attachment_cleanup_proven:
@@ -1043,16 +1082,18 @@ class OwnedDFormBrowser:
             self.attachment_cleanup_proven = await self.portal.cleanup()
             if not self.attachment_cleanup_proven:
                 return
-        if self.playwright is not None:
+        if self.playwright is not None or self._driver_start is not None:
+            # Both the initial stop and terminal cleanup join the same real stop.
+            if self._driver_stop is None:
+                self._driver_stop = asyncio.create_task(self._stop_login_driver())
             try:
-                if self.context is not None:
-                    # Route callbacks still in flight must not touch a closing target.
-                    await self.context.unroute_all(behavior="ignoreErrors")
-                await asyncio.wait_for(self.playwright.stop(), 10)
-            except Exception as error:
+                if not await asyncio.wait_for(asyncio.shield(self._driver_stop), 10):
+                    return
+            except TimeoutError as error:
                 log_d_form_browser_failure("driver_stop", error, self.began, self.job)
                 return  # Attachment state unknown: the caller quarantines the lease.
             self.playwright = None
+            self._driver_start = None
             self.attachment_cleanup_proven = True
         if self.portal is None and self.playwright is None and not self.driver_start_attempted:
             # No driver start was ever attempted and no portal exists: nothing attached.
