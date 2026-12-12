@@ -230,6 +230,27 @@ const PROJECTS = [
       { path: '/api/v1/im-deliveries/{delivery_id}/verify', method: 'post', operationId: 'verifyIMDelivery' },
     ],
   },
+  {
+    project: 'personalAgents',
+    input: './openapi/personal-agents.openapi.json',
+    target: './src/generated/personal-agents/personal-agents.ts',
+    operations: [
+      { path: '/api/v1/im-inbound/{agent_id}', method: 'post', operationId: 'receivePersonalAgentIM' },
+      { path: '/api/v1/personal-agents', method: 'get', operationId: 'listPersonalAgents' },
+      { path: '/api/v1/personal-agents/requests', method: 'get', operationId: 'listPersonalAgentRequests' },
+      { path: '/api/v1/personal-agents/{agent_id}/grants', method: 'get', operationId: 'listPersonalAgentGrants' },
+      { path: '/api/v1/personal-agents/{agent_id}/grants', method: 'post', operationId: 'grantPersonalAgentMaterial' },
+      { path: '/api/v1/personal-agents/{agent_id}/grants/{grant_id}/revoke', method: 'post', operationId: 'revokePersonalAgentGrant' },
+      { path: '/api/v1/personal-agents/{agent_id}/materials', method: 'get', operationId: 'listPersonalAgentMaterials' },
+      { path: '/api/v1/personal-agents/{agent_id}/materials', method: 'post', operationId: 'publishPersonalAgentMaterial' },
+      { path: '/api/v1/personal-agents/{agent_id}/materials/{version}/withdraw', method: 'post', operationId: 'withdrawPersonalAgentMaterial' },
+      { path: '/api/v1/personal-agents/{agent_id}/query-grants', method: 'get', operationId: 'listPersonalAgentQueryGrants' },
+      { path: '/api/v1/personal-agents/{agent_id}/query-grants', method: 'post', operationId: 'grantPersonalAgentLiveQuery' },
+      { path: '/api/v1/personal-agents/{agent_id}/query-grants/{grant_id}/revoke', method: 'post', operationId: 'revokePersonalAgentQueryGrant' },
+      { path: '/api/v1/personal-agents/{agent_id}/query-sources', method: 'get', operationId: 'listPersonalAgentQuerySources' },
+      { path: '/api/v1/personal-agents/{agent_id}/recipients', method: 'get', operationId: 'listPersonalAgentRecipients' },
+    ],
+  },
 ] as const;
 
 const ADMIN_PROJECT = {
@@ -265,9 +286,11 @@ from app.api.v1.csrf import make_require_csrf, make_csrf_protected_principal
 from app.api.v1.credential_bindings import make_router as bindings_router
 from app.api.v1.health import make_router as health_router
 from app.api.v1.im_deliveries import make_router as im_deliveries_router
+from app.api.v1.im_inbound import make_router as im_inbound_router
 from app.api.v1.mcp import make_router as mcp_router
 from app.api.v1.me import make_router as me_router
 from app.api.v1.memories import make_router as memories_router
+from app.api.v1.personal_agents import make_router as personal_agents_router
 from app.api.v1.runtime import make_router as runtime_router
 from app.api.v1.im_context import make_router as im_context_router
 from app.api.v1.work_objects import make_router as work_router
@@ -299,6 +322,8 @@ def create_app(*, work_object_service=None, session_tokens=None, session_revocat
     app.include_router(health_router(), prefix="/api/v1")
     app.include_router(background_jobs_router(None, protected), prefix="/api/v1/background-jobs")
     app.include_router(im_deliveries_router(None, protected), prefix="/api/v1/im-deliveries")
+    app.include_router(personal_agents_router(None, protected), prefix="/api/v1/personal-agents")
+    app.include_router(im_inbound_router(None), prefix="/api/v1/im-inbound")
     return app
 
 

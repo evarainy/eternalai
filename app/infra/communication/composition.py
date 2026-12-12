@@ -13,11 +13,15 @@ from app.infra.communication.zulip import (
     ZulipInboundAdapter,
 )
 from app.infra.persistence.im_deliveries import PostgreSQLIMDeliveryStore
-from app.infra.persistence.personal_agents import PostgreSQLPersonalAgentStore
 from app.personal_agents import PersonalAgentService
 from app.ports.communication import CommunicationDeliveryPort
 from app.ports.file_artifacts import FileArtifactSharePort
 from app.ports.personal_agent_runtime import PersonalAgentRuntimePort
+from app.ports.personal_agents import (
+    OwnerSourceBindingPort,
+    PersonalAgentStorePort,
+    QuerySourceCatalogPort,
+)
 
 
 def build_im_delivery(
@@ -50,20 +54,22 @@ def build_im_delivery(
 
 
 def build_personal_agents(
-    settings: PersonalAgentSettings | None, sessions: async_sessionmaker[AsyncSession],
+    settings: PersonalAgentSettings | None, store: PersonalAgentStorePort,
     sender: CommunicationDeliveryPort,
-    runtime: PersonalAgentRuntimePort | None = None,
+    runtime: PersonalAgentRuntimePort | None = None, *,
+    query_catalog: QuerySourceCatalogPort | None = None,
+    owner_bindings: OwnerSourceBindingPort | None = None,
 ) -> PersonalAgentService | None:
     if settings is None:
         return None
     zulip = settings.zulip
     bots = {bot.bot_id: (bot.bot_email, bot.bot_api_key) for bot in settings.bots}
     return PersonalAgentService(
-        store=PostgreSQLPersonalAgentStore(sessions),
+        store=store,
         inbound=ZulipInboundAdapter(
             ZulipCommunicationAdapter(zulip),
             webhook_tokens={bot.bot_id: bot.webhook_token for bot in settings.bots},
             bot_credentials=bots,
         ),
-        sender=sender, runtime=runtime,
+        sender=sender, runtime=runtime, query_catalog=query_catalog, owner_bindings=owner_bindings,
     )

@@ -28,7 +28,9 @@ from app.ports.desk import (
     DeskOAReaderPort,
     DeskU8ReaderPort,
     DeskZhywReaderPort,
+    OAPendingDocumentsResult,
     U8BudgetResult,
+    U8BudgetSnapshot,
     ZhywMetricKey,
 )
 from app.ports.desk_erp import (
@@ -298,6 +300,20 @@ def erp_chat_handlers(reader: DeskErpReaderPort | None) -> dict[str, AdditionalR
     return {capability: bind(method) for capability, method in methods.items()}
 
 
+def _u8_scope(snapshot: U8BudgetSnapshot) -> dict[str, Any]:
+    return {
+        "kind": "current_account_set",
+        "unit": snapshot.unit,
+        "departments": list(dict.fromkeys(
+            row.department for row in snapshot.rows if row.department
+        )),
+        **snapshot.model_dump(
+            include={"company_code", "company_name", "account_set_code", "account_set_name"},
+            exclude_none=True,
+        ),
+    }
+
+
 def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceReadView | None:
     snapshot = result.data
     if snapshot is None:
@@ -347,7 +363,7 @@ def _budget_view(result: U8BudgetResult, arguments: dict[str, Any]) -> SourceRea
     return SourceReadView(
         summary=summary,
         data=data,
-        scope={"kind": "current_account_set", "unit": snapshot.unit},
+        scope=_u8_scope(snapshot),
         observed_at=snapshot.synced_at,
         coverage=coverage,
         stale=stale,
@@ -385,9 +401,18 @@ def _u8_view(
             "budget_scope_status": restriction,
             "snapshot_stale": stale,
         },
-        scope={"kind": "current_account_set", "unit": snapshot.unit},
+        scope=_u8_scope(snapshot),
         observed_at=snapshot.synced_at,
     )
+
+
+def _oa_documents_view(result: OAPendingDocumentsResult) -> SourceReadView:
+    items = [item.model_dump(include={"title", "drafter", "drafted_at"}) for item in result.items]
+    coverage = _coverage(
+        result.page, result.page_size, result.total, len(items),
+        distinct_count=len(items), has_more=result.page < result.page_count,
+    )
+    return _page_view("OA 待阅公文", items, coverage, observed_at=result.synced_at, scope=_SELF)
 
 
 class DeskChatReadAdapter:
@@ -519,24 +544,7 @@ class DeskChatReadAdapter:
         result = await self._oa.list_pending_documents(principal, page=arguments.get("page", 1))
         if result.status != "ok":
             return result.status, None
-        items = [
-            item.model_dump(include={"title", "drafter", "drafted_at"}) for item in result.items
-        ]
-        coverage = _coverage(
-            result.page,
-            result.page_size,
-            result.total,
-            len(items),
-            distinct_count=len(items),
-            has_more=result.page < result.page_count,
-        )
-        return "ok", _page_view(
-            "OA 待阅公文",
-            items,
-            coverage,
-            observed_at=result.synced_at,
-            scope=_SELF,
-        )
+        return "ok", _oa_documents_view(result)
 
     async def _zhyw_read(
         self,

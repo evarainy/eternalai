@@ -33,6 +33,32 @@ export interface GrantList {
   grants: GrantView[];
 }
 
+export type GrantLiveQueryScopeConstraints = {[key: string]: string};
+
+export type GrantLiveQuerySourceSystem = typeof GrantLiveQuerySourceSystem[keyof typeof GrantLiveQuerySourceSystem];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const GrantLiveQuerySourceSystem = {
+  u8: 'u8',
+  oa: 'oa',
+  zhyw: 'zhyw',
+  zhzx: 'zhzx',
+  menjin: 'menjin',
+  erp: 'erp',
+  tijian: 'tijian',
+} as const;
+
+export interface GrantLiveQuery {
+  /** @minItems 1 */
+  allowed_capabilities: string[];
+  expires_at: string;
+  /** @minLength 1 */
+  grantee_ai_user_id: string;
+  scope_constraints?: GrantLiveQueryScopeConstraints;
+  source_system: GrantLiveQuerySourceSystem;
+}
+
 export interface GrantMaterial {
   expires_at: string;
   /** @minLength 1 */
@@ -41,13 +67,19 @@ export interface GrantMaterial {
   material_version: number;
 }
 
+export type GrantViewGranteeDepartmentName = string | null;
+
+export type GrantViewGranteeImUserId = string | null;
+
 export type GrantViewRevokedAt = string | null;
 
 export interface GrantView {
   expires_at: string;
   grant_id: string;
   grantee_ai_user_id: string;
+  grantee_department_name?: GrantViewGranteeDepartmentName;
   grantee_display_name: string;
+  grantee_im_user_id?: GrantViewGranteeImUserId;
   material_version: number;
   revoked_at: GrantViewRevokedAt;
 }
@@ -56,9 +88,20 @@ export interface GranteeList {
   recipients: GranteeView[];
 }
 
+export type GranteeViewDepartmentName = string | null;
+
+export type GranteeViewImUserId = string | null;
+
+export type GranteeViewJobTitle = string | null;
+
 export interface GranteeView {
   ai_user_id: string;
+  department_ids?: string[];
+  department_name?: GranteeViewDepartmentName;
+  department_names?: string[];
   display_name: string;
+  im_user_id?: GranteeViewImUserId;
+  job_title?: GranteeViewJobTitle;
 }
 
 export interface HTTPValidationError {
@@ -95,6 +138,116 @@ export interface PublishMaterial {
   expires_at: string;
   /** @minLength 1 */
   title: string;
+}
+
+export interface QueryCapabilityOption {
+  capability_id: string;
+  description: string;
+  name: string;
+}
+
+export interface QueryGrantList {
+  grants: QueryGrantView[];
+}
+
+export type QueryGrantViewGranteeDepartmentName = string | null;
+
+export type QueryGrantViewGranteeImUserId = string | null;
+
+export type QueryGrantViewRevokedAt = string | null;
+
+export type QueryGrantViewScopeConstraints = {[key: string]: string};
+
+export type QueryGrantViewSourceSystem = typeof QueryGrantViewSourceSystem[keyof typeof QueryGrantViewSourceSystem];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const QueryGrantViewSourceSystem = {
+  u8: 'u8',
+  oa: 'oa',
+  zhyw: 'zhyw',
+  zhzx: 'zhzx',
+  menjin: 'menjin',
+  erp: 'erp',
+  tijian: 'tijian',
+} as const;
+
+export type QueryGrantViewStatus = typeof QueryGrantViewStatus[keyof typeof QueryGrantViewStatus];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const QueryGrantViewStatus = {
+  active: 'active',
+  expired: 'expired',
+  revoked: 'revoked',
+  binding_changed: 'binding_changed',
+} as const;
+
+export interface QueryGrantView {
+  allowed_capabilities: string[];
+  created_at: string;
+  expires_at: string;
+  grant_id: string;
+  grantee_ai_user_id: string;
+  grantee_department_name?: QueryGrantViewGranteeDepartmentName;
+  grantee_display_name: string;
+  grantee_im_user_id?: QueryGrantViewGranteeImUserId;
+  revoked_at: QueryGrantViewRevokedAt;
+  scope_constraints: QueryGrantViewScopeConstraints;
+  source_system: QueryGrantViewSourceSystem;
+  status: QueryGrantViewStatus;
+}
+
+export interface QuerySourceList {
+  sources: QuerySourceView[];
+}
+
+export type QuerySourceViewOwnerStatus = typeof QuerySourceViewOwnerStatus[keyof typeof QuerySourceViewOwnerStatus];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const QuerySourceViewOwnerStatus = {
+  ready: 'ready',
+  bound: 'bound',
+  session_required: 'session_required',
+  unbound: 'unbound',
+  not_configured: 'not_configured',
+} as const;
+
+export type QuerySourceViewScopeConstraintSchema = { [key: string]: unknown };
+
+export type QuerySourceViewScopeKind = typeof QuerySourceViewScopeKind[keyof typeof QuerySourceViewScopeKind];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const QuerySourceViewScopeKind = {
+  owner_binding: 'owner_binding',
+  system_scope: 'system_scope',
+} as const;
+
+export type QuerySourceViewSourceSystem = typeof QuerySourceViewSourceSystem[keyof typeof QuerySourceViewSourceSystem];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const QuerySourceViewSourceSystem = {
+  u8: 'u8',
+  oa: 'oa',
+  zhyw: 'zhyw',
+  zhzx: 'zhzx',
+  menjin: 'menjin',
+  erp: 'erp',
+  tijian: 'tijian',
+} as const;
+
+export interface QuerySourceView {
+  binding_required: boolean;
+  capabilities: QueryCapabilityOption[];
+  description: string;
+  name: string;
+  owner_status: QuerySourceViewOwnerStatus;
+  scope_constraint_schema: QuerySourceViewScopeConstraintSchema;
+  scope_kind: QuerySourceViewScopeKind;
+  source_system: QuerySourceViewSourceSystem;
 }
 
 export type ReplyViewRemoteMessageId = string | null;
@@ -137,6 +290,8 @@ export interface RequestList {
   requests: RequestView[];
 }
 
+export type RequestViewAnswerMode = 'material' | 'live_query' | 'hybrid' | null;
+
 export type RequestViewDelegation = DelegationView | null;
 
 export type RequestViewResultCode = string | null;
@@ -155,6 +310,7 @@ export const RequestViewState = {
 
 export interface RequestView {
   agent_display_name: string;
+  answer_mode?: RequestViewAnswerMode;
   delegation?: RequestViewDelegation;
   deliveries: ReplyView[];
   inbox_id: string;
@@ -175,3 +331,8 @@ export interface ValidationError {
   msg: string;
   type: string;
 }
+
+export type ListPersonalAgentRecipientsParams = {
+query?: string | null;
+department_id?: string | null;
+};

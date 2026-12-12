@@ -7,6 +7,13 @@ from typing import Protocol
 from uuid import UUID
 
 from app.ports.auth import Principal
+from app.ports.capability_registry import CapabilitySpec
+from app.ports.personal_agents import (
+    AuthorizedMaterial,
+    AuthorizedQueryGrant,
+    InboxContext,
+    LiveQuerySourceSystem,
+)
 from app.ports.request_context import RequestOrgContext
 
 
@@ -31,6 +38,32 @@ class PublishedMaterialAnswer:
     content_sha256: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class LiveQueryGrantSpec:
+    grant: AuthorizedQueryGrant
+    capability: CapabilitySpec
+
+
+@dataclass(frozen=True, slots=True)
+class LiveQueryRequest:
+    context: InboxContext
+    question: str = field(repr=False)
+    authorized_query_grants: tuple[AuthorizedQueryGrant, ...]
+    authorized_material: AuthorizedMaterial | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LiveQueryAnswer:
+    text: str = field(repr=False)
+    result_code: str
+    used_material: bool
+    used_query_grant_ids: tuple[UUID, ...]
+    used_source_systems: tuple[LiveQuerySourceSystem, ...]
+    succeeded_calls: int
+    failed_calls: int
+    partial_note: str | None = None
+
+
 class PersonalAgentRuntimeError(RuntimeError):
     """A symbolic failure, with no provider response or material text."""
 
@@ -43,3 +76,5 @@ class PersonalAgentRuntimePort(Protocol):
     async def answer_published_material(
         self, request: PublishedMaterialRequest,
     ) -> PublishedMaterialAnswer: ...
+
+    async def answer_live_query(self, request: LiveQueryRequest) -> LiveQueryAnswer: ...

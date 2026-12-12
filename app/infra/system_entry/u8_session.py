@@ -40,6 +40,10 @@ class U8BindingScope(BaseModel):
     binding_id: str
     binding_revision: int
 
+    @property
+    def binding_version(self) -> str:
+        return f"{self.binding_id}:{self.binding_revision}"
+
     def redis_key(self, prefix: str) -> str:
         identity = [self.tenant_id, self.ai_user_id, self.binding_id, self.binding_revision]
         return prefix + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -104,6 +108,9 @@ class U8CardSessionStore:
 
     async def get_session(self, scope: U8BindingScope) -> _SessionPayload | None:
         return await self._read_session(scope.redis_key(_SESSION_PREFIX))
+
+    async def has_session(self, scope: U8BindingScope) -> bool:
+        return bool(await self._redis.exists(scope.redis_key(_SESSION_PREFIX)))
 
     async def _read_session(self, key: str) -> _SessionPayload | None:
         encrypted = await self._redis.get(key)

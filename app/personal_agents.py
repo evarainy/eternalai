@@ -1,4 +1,4 @@
-"""One explicitly shared text, one verified IM requester and one tool-free answer."""
+"""Verify IM requesters and answer from their explicit personal-agent grants."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import logging
 from dataclasses import fields
 from uuid import UUID, uuid4
 
+from app.credential_markers import has_credential_assignment, has_display_text_credential_marker
+from app.personal_agent_live_query import LIVE_QUERY_SOURCES, validate_live_query_grant_input
 from app.ports.auth import Principal, PrincipalOrgContext
 from app.ports.communication import (
     CommunicationDeliveryPort,
@@ -17,16 +19,24 @@ from app.ports.communication import (
 from app.ports.im_context import IMContextError
 from app.ports.im_deliveries import DeliveryBinding, DeliveryRecord
 from app.ports.personal_agent_runtime import (
+    LiveQueryAnswer,
+    LiveQueryRequest,
     PersonalAgentRuntimeError,
     PersonalAgentRuntimePort,
     PublishedMaterialRequest,
 )
 from app.ports.personal_agents import (
     REFUSAL_TEXT,
+    AuthorizedMaterial,
+    GrantLiveQuery,
     InboxContext,
+    OwnerSourceBindingPort,
     PersonalAgent,
     PersonalAgentError,
     PersonalAgentStorePort,
+    QueryGrantView,
+    QuerySourceCatalogPort,
+    QuerySourceView,
     ReceiveResult,
 )
 from app.ports.request_context import RequestOrgContext
@@ -40,15 +50,70 @@ def _reader_binding(binding: DeliveryBinding) -> IMAccountBinding:
     })
 
 
+def _live_reply(
+    context: InboxContext, answer: LiveQueryAnswer, material: AuthorizedMaterial | None,
+) -> str:
+    scope = []
+    if answer.used_source_systems:
+        sources = "、".join(LIVE_QUERY_SOURCES[item].name for item in answer.used_source_systems)
+        scope.append(f"实时查询（{sources}）")
+    if answer.used_material:
+        scope.append("发布资料")
+    basis = f"根据{'和'.join(scope)}" if scope else ""
+    parts = [f"AI {basis}代{context.execution_agent.display_name}答复，未经本人核实。", answer.text]
+    if answer.used_material and material is not None:
+        document = material.material
+        parts.append(
+            f"资料：{document.title} · v{document.version}\nSHA256：{document.content_sha256}"
+        )
+    if answer.partial_note:
+        parts.append(answer.partial_note)
+    return "\n\n".join(parts)
+
+
 class PersonalAgentService:
     def __init__(
         self, store: PersonalAgentStorePort, inbound: CommunicationInboundPort,
-        sender: CommunicationDeliveryPort, runtime: PersonalAgentRuntimePort | None = None,
+        sender: CommunicationDeliveryPort, runtime: PersonalAgentRuntimePort | None = None, *,
+        query_catalog: QuerySourceCatalogPort | None = None,
+        owner_bindings: OwnerSourceBindingPort | None = None,
     ) -> None:
         self.store = store
         self._inbound = inbound
         self._sender = sender
         self._runtime = runtime
+        self._query_catalog = query_catalog
+        self._owner_bindings = owner_bindings
+
+    async def query_sources(self, principal: Principal, agent_id: UUID) -> list[QuerySourceView]:
+        await self.store.owned_agent(principal, agent_id)
+        if self._query_catalog is None:
+            raise PersonalAgentError("personal_agent_query_sources_unavailable", 503)
+        return await self._query_catalog.list_sources(principal)
+
+    async def query_grants(self, principal: Principal, agent_id: UUID) -> list[QueryGrantView]:
+        return await self.store.list_query_grants(principal, agent_id)
+
+    async def grant_live_query(
+        self, principal: Principal, agent_id: UUID, request: GrantLiveQuery,
+    ) -> QueryGrantView:
+        await self.store.owned_agent(principal, agent_id)
+        if self._owner_bindings is None:
+            raise PersonalAgentError("personal_agent_query_sources_unavailable", 503)
+        capabilities, constraints = validate_live_query_grant_input(
+            request.source_system, request.allowed_capabilities, request.scope_constraints,
+        )
+        binding = await self._owner_bindings.resolve_owner_binding_for_grant(
+            principal, request.source_system,
+        )
+        return await self.store.grant_live_query(principal, agent_id, request.model_copy(update={
+            "allowed_capabilities": capabilities, "scope_constraints": constraints,
+        }), binding)
+
+    async def revoke_query_grant(
+        self, principal: Principal, agent_id: UUID, grant_id: UUID,
+    ) -> QueryGrantView:
+        return await self.store.revoke_query_grant(principal, agent_id, grant_id)
 
     async def receive(self, agent_id: UUID, payload: dict[str, object]) -> ReceiveResult:
         agent = await self.store.agent(agent_id)
@@ -144,10 +209,26 @@ class PersonalAgentService:
                 )
                 await self.store.enqueue_status(context, status_id, status)
             authorized = await self.store.material(context)
+            query_grants = (
+                await self.store.authorized_query_grants(context)
+                if context.query_grant_ids and context.delegation is None else ()
+            )
             delivery_id = uuid4()
-            answer = None
+            text = ""
             code = "authorization_unavailable"
-            if authorized is not None:
+            used_material = None
+            used_queries: tuple[UUID, ...] = ()
+            if query_grants:
+                if self._runtime is None:
+                    raise PersonalAgentError("personal_agent_runtime_unavailable", 503)
+                live = await self._runtime.answer_live_query(LiveQueryRequest(
+                    context, question, query_grants, authorized_material=authorized,
+                ))
+                text = _live_reply(context, live, authorized) if live.text else ""
+                used_material = authorized.grant_id if live.used_material and authorized else None
+                used_queries = live.used_query_grant_ids
+                code = live.result_code
+            elif authorized is not None:
                 if self._runtime is None:
                     raise PersonalAgentError("personal_agent_runtime_unavailable", 503)
                 material = authorized.material
@@ -180,13 +261,18 @@ class PersonalAgentService:
                     f"{result.text}\n\n资料：{material.title} · v{material.version}\n"
                     f"SHA256：{material.content_sha256}"
                 )
-                answer = self._sender.prepare_agent_reply(
-                    delivery_id=delivery_id, sender_bot_id=context.execution_agent.bot_user_id,
-                    recipient_im_user_id=actor.im_user_id, text=text,
-                )
+                used_material = authorized.grant_id
                 code = result.result_code
+            if has_display_text_credential_marker(text) or has_credential_assignment(text):
+                text = "回复包含凭据信息，已停止代答。"
+                code = "personal_agent_reply_contains_credential"
+            answer = self._sender.prepare_agent_reply(
+                delivery_id=delivery_id, sender_bot_id=context.execution_agent.bot_user_id,
+                recipient_im_user_id=context.actor.im_user_id, text=text,
+            ) if text else None
             await self.store.complete(
                 context, delivery_id, answer, self._refusal(context, delivery_id), code,
+                used_material_grant_id=used_material, used_query_grant_ids=used_queries,
             )
             _LOGGER.info("personal_agent_finished inbox_id=%s", inbox_id)
         except (PersonalAgentError, PersonalAgentRuntimeError, IMContextError) as error:

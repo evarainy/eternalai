@@ -35,6 +35,9 @@ from app.ports.system_entry import SystemEntryError, SystemEntryFailureCode
 
 _LOG = logging.getLogger("uvicorn.error.desk_zhyw")
 _TOKEN_TTL_SECONDS = 1800
+expected_zhyw_binding_digest: ContextVar[str | None] = ContextVar(
+    "personal_agent_zhyw_binding_digest", default=None,
+)
 _TZ_CHINA = timezone(timedelta(hours=8))
 _STATISTICS_PATH = "/ces/cxtj/gjcx"
 _ENTRY_STATUSES: dict[SystemEntryFailureCode, DeskZhywStatus] = {
@@ -243,6 +246,9 @@ class DeskZhywReader:
 
     async def _read(self, principal: Principal, op: str) -> _Read:
         _, digest = await self._binding(principal, op)
+        expected = expected_zhyw_binding_digest.get()
+        if expected is not None and digest != expected:
+            raise _ReadError("account_mismatch")
         org = principal.org_ctx
         key = (org.tenant_id, principal.ai_user_id, org.directory_user_id, digest)
         return _Read(principal, key, op)
@@ -253,6 +259,11 @@ class DeskZhywReader:
         status: DeskZhywStatus
         try:
             if sign:
+                expected = expected_zhyw_binding_digest.get()
+                if expected is not None:
+                    return await self._entry.issue_sso_jwt(
+                        principal, expected_binding_digest=expected,
+                    )
                 return await self._entry.issue_sso_jwt(principal)
             return await self._entry.verify_and_digest_binding(principal)
         except SystemEntryError as exc:
@@ -269,7 +280,15 @@ class DeskZhywReader:
         if current is not None and current.generation == used.generation:
             del self._tokens[key]
 
+    async def _check_expected_binding(self, read: _Read) -> None:
+        expected = expected_zhyw_binding_digest.get()
+        if expected is not None:
+            _, digest = await self._binding(read.principal, read.op)
+            if digest != expected:
+                raise _ReadError("account_mismatch")
+
     async def _token(self, read: _Read) -> _Token:
+        await self._check_expected_binding(read)
         cached = self._tokens.get(read.key)
         if cached is not None and time.monotonic() < cached.expires_at:
             return cached
@@ -284,7 +303,10 @@ class DeskZhywReader:
             }
             jwt, digest = await self._binding(read.principal, read.op, sign=True)
             if digest != read.key[-1]:
-                raise _ReadError("upstream_error")
+                raise _ReadError(
+                    "account_mismatch" if expected_zhyw_binding_digest.get() is not None
+                    else "upstream_error",
+                )
             payload = await self._send(
                 read.op, "sso", "/ces/ssoLogin", params={"userName": jwt},
             )
@@ -421,6 +443,7 @@ class DeskZhywReader:
             totals = {key: metrics.get(key) for key in ZhywSummaryCounts.model_fields}
             totals["jyrs"] = _data(detention).get("jyrs")
             counts = ZhywSummaryCounts.model_validate(totals, strict=True)
+            await self._check_expected_binding(read)
         except (_ReadError, ValidationError) as exc:
             status = exc.status if isinstance(exc, _ReadError) else "protocol_error"
             _LOG.info("op=%s status=%s stage=result", op, status)
@@ -462,6 +485,7 @@ class DeskZhywReader:
             if total is None:
                 raise _ReadError("protocol_error")
             items = [self._todo(row) for row in rows]
+            await self._check_expected_binding(read)
         except _ReadError as exc:
             _LOG.info("op=%s status=%s stage=result", op, exc.status)
             return ZhywTodosResult(status=exc.status, page=page, page_size=page_size)
@@ -517,6 +541,7 @@ class DeskZhywReader:
             )
             rows, total = _page(payload, search=True)
             items, scope = await self._inmates(read, rows, release=False)
+            await self._check_expected_binding(read)
         except _ReadError as exc:
             _LOG.info("op=%s status=%s stage=result", op, exc.status)
             return ZhywInmateListResult(status=exc.status, page=page)
@@ -547,6 +572,7 @@ class DeskZhywReader:
             if total is None:
                 raise _ReadError("protocol_error")
             items, scope = await self._inmates(read, rows, release=metric_key.startswith("sf_"))
+            await self._check_expected_binding(read)
         except _ReadError as exc:
             _LOG.info("op=%s status=%s stage=result", op, exc.status)
             return ZhywInmateListResult(status=exc.status, page=page, page_size=page_size)

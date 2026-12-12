@@ -1663,7 +1663,11 @@ _SOURCE_SCOPE_FIELDS = {
         "business_date": _STRING, "window_days": _INTEGER, "source": _STRING,
         "from": _STRING, "to": _STRING,
     },
-    "u8": {"unit": _STRING},
+    "u8": {
+        "unit": _STRING, "company_code": _STRING, "company_name": _STRING,
+        "account_set_code": _STRING, "account_set_name": _STRING,
+        "departments": _array_schema(_STRING),
+    },
     "zhyw": {"unit": _STRING, "label": _nullable_schema(_STRING), "metric_key": _STRING},
 }
 

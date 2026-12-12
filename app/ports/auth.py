@@ -258,6 +258,11 @@ class CredentialStorePort(Protocol):
         tenant_id: str,
     ) -> CredentialSnapshot: ...
 
+    async def load_for_expected_binding(
+        self, ai_user_id: str, target_system: str, *, tenant_id: str,
+        binding_id: str, binding_revision: int,
+    ) -> OASessionCredential | None: ...
+
     async def claim_write(self, snapshot: CredentialSnapshot) -> CredentialWriteStamp: ...
 
     async def store(

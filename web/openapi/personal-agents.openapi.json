@@ -85,6 +85,57 @@
         "title": "GrantList",
         "type": "object"
       },
+      "GrantLiveQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Allowed Capabilities",
+            "type": "array"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "grantee_ai_user_id": {
+            "minLength": 1,
+            "title": "Grantee Ai User Id",
+            "type": "string"
+          },
+          "scope_constraints": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Scope Constraints",
+            "type": "object"
+          },
+          "source_system": {
+            "enum": [
+              "u8",
+              "oa",
+              "zhyw",
+              "zhzx",
+              "menjin",
+              "erp",
+              "tijian"
+            ],
+            "title": "Source System",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grantee_ai_user_id",
+          "source_system",
+          "allowed_capabilities",
+          "expires_at"
+        ],
+        "title": "GrantLiveQuery",
+        "type": "object"
+      },
       "GrantMaterial": {
         "additionalProperties": false,
         "properties": {
@@ -128,9 +179,31 @@
             "title": "Grantee Ai User Id",
             "type": "string"
           },
+          "grantee_department_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grantee Department Name"
+          },
           "grantee_display_name": {
             "title": "Grantee Display Name",
             "type": "string"
+          },
+          "grantee_im_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grantee Im User Id"
           },
           "material_version": {
             "title": "Material Version",
@@ -182,9 +255,56 @@
             "title": "Ai User Id",
             "type": "string"
           },
+          "department_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Department Ids",
+            "type": "array"
+          },
+          "department_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Department Name"
+          },
+          "department_names": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Department Names",
+            "type": "array"
+          },
           "display_name": {
             "title": "Display Name",
             "type": "string"
+          },
+          "im_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Im User Id"
+          },
+          "job_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Title"
           }
         },
         "required": [
@@ -334,6 +454,245 @@
         "title": "PublishMaterial",
         "type": "object"
       },
+      "QueryCapabilityOption": {
+        "properties": {
+          "capability_id": {
+            "title": "Capability Id",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability_id",
+          "name",
+          "description"
+        ],
+        "title": "QueryCapabilityOption",
+        "type": "object"
+      },
+      "QueryGrantList": {
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/QueryGrantView"
+            },
+            "title": "Grants",
+            "type": "array"
+          }
+        },
+        "required": [
+          "grants"
+        ],
+        "title": "QueryGrantList",
+        "type": "object"
+      },
+      "QueryGrantView": {
+        "properties": {
+          "allowed_capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Capabilities",
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "grant_id": {
+            "format": "uuid",
+            "title": "Grant Id",
+            "type": "string"
+          },
+          "grantee_ai_user_id": {
+            "title": "Grantee Ai User Id",
+            "type": "string"
+          },
+          "grantee_department_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grantee Department Name"
+          },
+          "grantee_display_name": {
+            "title": "Grantee Display Name",
+            "type": "string"
+          },
+          "grantee_im_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grantee Im User Id"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "scope_constraints": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Scope Constraints",
+            "type": "object"
+          },
+          "source_system": {
+            "enum": [
+              "u8",
+              "oa",
+              "zhyw",
+              "zhzx",
+              "menjin",
+              "erp",
+              "tijian"
+            ],
+            "title": "Source System",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "expired",
+              "revoked",
+              "binding_changed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant_id",
+          "grantee_ai_user_id",
+          "grantee_display_name",
+          "source_system",
+          "allowed_capabilities",
+          "scope_constraints",
+          "status",
+          "created_at",
+          "expires_at",
+          "revoked_at"
+        ],
+        "title": "QueryGrantView",
+        "type": "object"
+      },
+      "QuerySourceList": {
+        "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/QuerySourceView"
+            },
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources"
+        ],
+        "title": "QuerySourceList",
+        "type": "object"
+      },
+      "QuerySourceView": {
+        "properties": {
+          "binding_required": {
+            "title": "Binding Required",
+            "type": "boolean"
+          },
+          "capabilities": {
+            "items": {
+              "$ref": "#/components/schemas/QueryCapabilityOption"
+            },
+            "title": "Capabilities",
+            "type": "array"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "owner_status": {
+            "enum": [
+              "ready",
+              "bound",
+              "session_required",
+              "unbound",
+              "not_configured"
+            ],
+            "title": "Owner Status",
+            "type": "string"
+          },
+          "scope_constraint_schema": {
+            "additionalProperties": true,
+            "title": "Scope Constraint Schema",
+            "type": "object"
+          },
+          "scope_kind": {
+            "enum": [
+              "owner_binding",
+              "system_scope"
+            ],
+            "title": "Scope Kind",
+            "type": "string"
+          },
+          "source_system": {
+            "enum": [
+              "u8",
+              "oa",
+              "zhyw",
+              "zhzx",
+              "menjin",
+              "erp",
+              "tijian"
+            ],
+            "title": "Source System",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_system",
+          "name",
+          "description",
+          "binding_required",
+          "scope_kind",
+          "owner_status",
+          "capabilities",
+          "scope_constraint_schema"
+        ],
+        "title": "QuerySourceView",
+        "type": "object"
+      },
       "ReplyView": {
         "properties": {
           "delivery_id": {
@@ -417,6 +776,22 @@
           "agent_display_name": {
             "title": "Agent Display Name",
             "type": "string"
+          },
+          "answer_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "material",
+                  "live_query",
+                  "hybrid"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Mode"
           },
           "delegation": {
             "anyOf": [
@@ -884,6 +1259,184 @@
         "summary": "Withdraw"
       }
     },
+    "/api/v1/personal-agents/{agent_id}/query-grants": {
+      "get": {
+        "operationId": "listPersonalAgentQueryGrants",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryGrantList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Query Grants"
+      },
+      "post": {
+        "operationId": "grantPersonalAgentLiveQuery",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantLiveQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryGrantView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Grant Live Query"
+      }
+    },
+    "/api/v1/personal-agents/{agent_id}/query-grants/{grant_id}/revoke": {
+      "post": {
+        "operationId": "revokePersonalAgentQueryGrant",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryGrantView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Query Grant"
+      }
+    },
+    "/api/v1/personal-agents/{agent_id}/query-sources": {
+      "get": {
+        "operationId": "listPersonalAgentQuerySources",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuerySourceList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Query Sources"
+      }
+    },
     "/api/v1/personal-agents/{agent_id}/recipients": {
       "get": {
         "operationId": "listPersonalAgentRecipients",
@@ -896,6 +1449,38 @@
               "format": "uuid",
               "title": "Agent Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Query"
+            }
+          },
+          {
+            "in": "query",
+            "name": "department_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Department Id"
             }
           }
         ],

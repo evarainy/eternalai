@@ -43,6 +43,8 @@ class U8Context:
     gsdm: str
     ztbh: str
     kjnd: str
+    gsmc: str | None = None
+    ztmc: str | None = None
 
 
 class U8CardApiError(RuntimeError):
@@ -147,7 +149,11 @@ class U8Login:
             business_date = date.fromisoformat(ywrq)
         except ValueError:
             raise U8CardApiError("protocol_error") from None
-        return U8Context(gsdm, ztbh, business_date.isoformat()[:4])
+        return U8Context(
+            gsdm, ztbh, business_date.isoformat()[:4],
+            gsmc=_optional_context_field(data, "gsmc", "GSMC", "dwmc", "DWMC"),
+            ztmc=_optional_context_field(data, "ztmc", "ZTMC"),
+        )
 
     async def list_budget_schemes(self, token: SecretStr, ctx: U8Context) -> list[str]:
         data = await self._card_post(token, "/pubys/basic/basicinfodata", list, body={
@@ -234,6 +240,14 @@ class U8Login:
                 raise U8CardApiError("captcha_required")
             raise U8CardApiError("protocol_error")
         return data
+
+
+def _optional_context_field(data: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def _context_field(value: object) -> str:

@@ -7,6 +7,7 @@ import logging
 import re
 from collections import defaultdict
 from collections.abc import Iterable
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from time import monotonic
 from typing import Any, Literal
@@ -38,6 +39,9 @@ _LOG = logging.getLogger("uvicorn.error.desk_zhzx")
 _EARLY_REFRESH = timedelta(seconds=60)
 _PAGE_LIMIT = 200
 _DAILY_REPORTS = "daily-reports"
+expected_zhzx_binding_version: ContextVar[str | None] = ContextVar(
+    "personal_agent_zhzx_binding_version", default=None,
+)
 _MESSAGES: dict[DeskZhzxStatus, str] = {
     "unbound": "请先绑定本人指挥中心账号。",
     "expired": "指挥中心会话已失效，请核对本人绑定。",
@@ -324,25 +328,40 @@ class DeskZhzxReader:
             _LOG.warning("op=logout status=%s http_status=%s", error.status, error.http_status)
 
     async def _scope(self, principal: Principal) -> _BindingKey:
+        tenant_id = principal.org_ctx.tenant_id
+        expected = expected_zhzx_binding_version.get()
         try:
+            if expected is not None:
+                binding = await self._bindings.get_password_binding(
+                    principal.ai_user_id, "zhzx", tenant_id=tenant_id,
+                )
+                if not binding.bound:
+                    raise _ReadError("unbound")
             snapshot = await self._bindings.snapshot(
-                principal.ai_user_id, "zhzx", tenant_id=principal.org_ctx.tenant_id,
+                principal.ai_user_id, "zhzx", tenant_id=tenant_id,
             )
         except (CredentialStoreError, SQLAlchemyError, ValueError):
             raise _ReadError("upstream_error") from None
-        if snapshot.absent:
+        version = f"{snapshot.binding_id}:{snapshot.binding_revision}"
+        if snapshot.absent or (
+            expected is not None and expected != version
+        ):
             raise _ReadError("unbound")
         return _binding_key(snapshot)
 
     async def _check_scope(self, principal: Principal, key: _BindingKey) -> None:
         if await self._scope(principal) != key:
-            raise _ReadError("expired")
+            raise _ReadError(
+                "unbound" if expected_zhzx_binding_version.get() is not None else "expired",
+            )
 
     async def _session(
         self, principal: Principal, key: _BindingKey, *, rejected: ZhzxToken | None = None,
     ) -> ZhzxToken:
         owner = (key[0], key[1])
         async with self._locks.setdefault(owner, asyncio.Lock()):
+            if expected_zhzx_binding_version.get() is not None:
+                await self._check_scope(principal, key)
             cached = self._tokens.get(owner)
             if cached is not None and cached[0] == key:
                 token = cached[1]

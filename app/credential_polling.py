@@ -652,10 +652,15 @@ async def prepare_active_oa_read(
     tenant_id: str,
     ai_user_id: str,
     trigger: CredentialRecoveryTrigger,
+    pinned: tuple[CredentialRecoveryState, OASessionCredential] | None = None,
 ) -> OAKeepaliveStatus:
     """Prepare an eligible owner's active binding; only a dead heartbeat permits login."""
 
-    observed = await keeper.observe(tenant_id=tenant_id, ai_user_id=ai_user_id)
+    if pinned is None:
+        observed = await keeper.observe(tenant_id=tenant_id, ai_user_id=ai_user_id)
+        credential = None
+    else:
+        observed, credential = pinned
     if observed is None:
         return "binding_unavailable"
     if observed.revoked or observed.poll_status == "invalid":
@@ -669,7 +674,7 @@ async def prepare_active_oa_read(
     ):
         return "binding_unavailable"
     probe = await keeper.probe(
-        tenant_id=tenant_id, ai_user_id=ai_user_id, observed=observed, credential=None
+        tenant_id=tenant_id, ai_user_id=ai_user_id, observed=observed, credential=credential
     )
     if probe != "dead":
         return probe

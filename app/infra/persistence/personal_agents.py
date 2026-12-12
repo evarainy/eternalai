@@ -1,8 +1,11 @@
-"""Explicit published-text grants, atomic IM Inbox and the existing delivery Outbox."""
+"""Personal-agent grants, the atomic IM Inbox and the existing delivery Outbox."""
 
 from __future__ import annotations
 
 import hashlib
+import hmac
+import json
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import fields
@@ -10,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -21,18 +25,24 @@ from app.ports.communication import DeliveryMessage, InboundEvent
 from app.ports.im_deliveries import DeliveryBinding, DeliveryRecord
 from app.ports.personal_agents import (
     AgentView,
+    AnswerMode,
     AuthorizedMaterial,
+    AuthorizedQueryGrant,
     ChatMaterialGrant,
     DelegationContext,
     DelegationView,
     GranteeView,
+    GrantLiveQuery,
     GrantMaterial,
     GrantView,
     InboxContext,
     MaterialView,
+    OwnerSourceBindingSnapshot,
     PersonalAgent,
     PersonalAgentError,
     PublishMaterial,
+    QueryGrantStatus,
+    QueryGrantView,
     ReceiveResult,
     ReplyView,
     RequestView,
@@ -45,6 +55,67 @@ _EVENT_KEY = (
     "AND realm_id=:realm_id AND target_bot_id=:target_bot_id "
     "AND source_message_id=:source_message_id AND trigger_kind=:trigger_kind"
 )
+
+
+_ORG_JOIN = """
+    LEFT JOIN (
+        SELECT m.user_id, min(NULLIF(btrim(m.display_name), '')) AS display_name,
+               min(NULLIF(btrim(m.job_title), '')) AS job_title,
+               array_agg(d.department_id ORDER BY d.department_id)
+                   FILTER (WHERE d.department_id IS NOT NULL) AS department_ids,
+               array_agg(d.display_name ORDER BY d.department_id)
+                   FILTER (WHERE d.department_id IS NOT NULL) AS department_names
+        FROM public.organization_user_memberships m
+        LEFT JOIN public.organization_departments d ON d.department_id=m.department_id
+        GROUP BY m.user_id
+    ) org ON org.user_id=b.directory_user_id
+"""
+_BINDING_SCOPE = (
+    "b.tenant_id=:tenant AND b.provider=:provider AND b.im_instance_id=:instance "
+    "AND b.realm_id=:realm AND b.status='active'"
+)
+_GRANTEE_VIEW = (
+    "b.ai_user_id AS grantee_ai_user_id, COALESCE(org.display_name,b.ai_user_id) "
+    "AS grantee_display_name, org.department_names[1] AS grantee_department_name, "
+    "b.im_user_id AS grantee_im_user_id"
+)
+_GRANT_VIEW = f"SELECT g.grant_id,g.material_version,g.expires_at,g.revoked_at,{_GRANTEE_VIEW}"
+_QUERY_GRANT_VIEW = (
+    "SELECT g.grant_id,g.source_system,g.allowed_capabilities,g.scope_constraints,"
+    f"g.created_at,g.expires_at,g.revoked_at,g.grantee_binding_version,{_GRANTEE_VIEW},"
+    f"clock_timestamp() AS as_of,{', '.join(f'b.{item.name}' for item in fields(DeliveryBinding))}"
+)
+
+
+class PersonalAgentQueryProofCipher:
+    def __init__(self, credential_encryption_key: bytes) -> None:
+        self._cipher = AESGCM(hmac.digest(
+            credential_encryption_key, b"eternalai-personal-agent-query-proof-v1", "sha256",
+        ))
+
+    @staticmethod
+    def _aad(owner: DeliveryBinding, agent_id: UUID, grant_id: UUID, version: str) -> bytes:
+        return json.dumps([
+            owner.tenant_id, str(agent_id), str(grant_id), owner.ai_user_id,
+            owner.directory_user_id, version,
+        ]).encode()
+
+    def encrypt(
+        self, proof: str, *, owner: DeliveryBinding, agent_id: UUID, grant_id: UUID, version: str,
+    ) -> bytes:
+        nonce = secrets.token_bytes(12)
+        return nonce + self._cipher.encrypt(
+            nonce, proof.encode(), self._aad(owner, agent_id, grant_id, version),
+        )
+
+    def decrypt(self, owner: DeliveryBinding, grant: AuthorizedQueryGrant) -> str | None:
+        value = grant.owner_binding_proof_encrypted
+        if value is None:
+            return None
+        return self._cipher.decrypt(
+            value[:12], value[12:],
+            self._aad(owner, grant.agent_id, grant.grant_id, grant.owner_source_binding_version),
+        ).decode()
 
 
 def _agent(row: RowMapping) -> PersonalAgent:
@@ -60,8 +131,12 @@ def _material(row: RowMapping) -> MaterialView:
 
 
 class PostgreSQLPersonalAgentStore:
-    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, sessions: async_sessionmaker[AsyncSession], *,
+        proof_cipher: PersonalAgentQueryProofCipher | None = None,
+    ) -> None:
         self._sessions = sessions
+        self._proof_cipher = proof_cipher
 
     @asynccontextmanager
     async def _session(self, *, write: bool = False) -> AsyncIterator[AsyncSession]:
@@ -100,6 +175,10 @@ class PostgreSQLPersonalAgentStore:
                 != (agent.provider, agent.im_instance_id, agent.realm_id)):
             raise PersonalAgentError("personal_agent_mapping_changed")
         return agent
+
+    async def owned_agent(self, principal: Principal, agent_id: UUID) -> PersonalAgent:
+        async with self._session() as session:
+            return await self._owned(session, principal, agent_id)
 
     async def agents(self, principal: Principal) -> list[AgentView]:
         async with self._session() as session:
@@ -219,32 +298,161 @@ class PostgreSQLPersonalAgentStore:
     @staticmethod
     async def _grant_view(session: AsyncSession, grant_id: UUID) -> GrantView:
         row = (await session.execute(text(
-            "SELECT g.grant_id,g.material_version,b.ai_user_id AS grantee_ai_user_id,"
-            "b.ai_user_id AS grantee_display_name,g.expires_at,g.revoked_at "
-            "FROM public.personal_agent_grants g JOIN public.im_account_bindings b "
-            "ON b.binding_id=g.grantee_binding_id WHERE g.grant_id=:id"
+            _GRANT_VIEW + " FROM public.im_account_bindings b "
+            "JOIN public.personal_agent_grants g ON g.grantee_binding_id=b.binding_id "
+            + _ORG_JOIN + " WHERE g.grant_id=:id"
         ), {"id": grant_id})).mappings().one()
         return GrantView(**dict(row))
 
-    async def grants(self, principal: Principal, agent_id: UUID) -> list[GrantView]:
-        async with self._session() as session:
-            await self._owned(session, principal, agent_id)
-            ids = (await session.execute(text(
-                "SELECT grant_id FROM public.personal_agent_grants WHERE agent_id=:id "
-                "ORDER BY created_at DESC,grant_id"
-            ), {"id": agent_id})).scalars().all()
-            return [await self._grant_view(session, grant_id) for grant_id in ids]
+    @staticmethod
+    def _scope_params(agent: PersonalAgent) -> dict[str, Any]:
+        return {"tenant": agent.tenant_id, "provider": agent.provider,
+                "instance": agent.im_instance_id, "realm": agent.realm_id}
 
-    async def recipients(self, principal: Principal, agent_id: UUID) -> list[GranteeView]:
+    async def grants(self, principal: Principal, agent_id: UUID) -> list[GrantView]:
         async with self._session() as session:
             agent = await self._owned(session, principal, agent_id)
             rows = (await session.execute(text(
-                "SELECT ai_user_id,ai_user_id AS display_name FROM public.im_account_bindings "
-                "WHERE tenant_id=:tenant AND provider=:provider AND im_instance_id=:instance "
-                "AND realm_id=:realm AND status='active' ORDER BY ai_user_id"
-            ), {"tenant": agent.tenant_id, "provider": agent.provider,
-                "instance": agent.im_instance_id, "realm": agent.realm_id})).mappings().all()
+                _GRANT_VIEW + " FROM public.im_account_bindings b "
+                "JOIN public.personal_agent_grants g ON g.grantee_binding_id=b.binding_id "
+                + _ORG_JOIN + f" WHERE {_BINDING_SCOPE} AND g.agent_id=:id "
+                "ORDER BY g.created_at DESC,g.grant_id"
+            ), {**self._scope_params(agent), "id": agent_id})).mappings().all()
+            return [GrantView(**dict(row)) for row in rows]
+
+    async def recipients(
+        self, principal: Principal, agent_id: UUID, *,
+        query: str | None = None, department_id: str | None = None,
+    ) -> list[GranteeView]:
+        async with self._session() as session:
+            agent = await self._owned(session, principal, agent_id)
+            filters = ""
+            params = self._scope_params(agent)
+            if query and query.strip():
+                filters += (
+                    " AND strpos(lower(concat_ws(' ',b.ai_user_id,org.display_name,"
+                    "org.job_title,array_to_string(org.department_names,' '))),lower(:query))>0"
+                )
+                params["query"] = query.strip()
+            if department_id is not None:
+                filters += (
+                    " AND EXISTS (SELECT 1 FROM public.organization_user_memberships m "
+                    "WHERE m.user_id=b.directory_user_id AND m.department_id=:department_id)"
+                )
+                params["department_id"] = department_id
+            rows = (await session.execute(text(
+                "SELECT b.ai_user_id,COALESCE(org.display_name,b.ai_user_id) AS display_name,"
+                "b.im_user_id,COALESCE(org.department_ids,ARRAY[]::text[]) AS department_ids,"
+                "COALESCE(org.department_names,ARRAY[]::text[]) AS department_names,"
+                "org.department_names[1] AS department_name,org.job_title "
+                "FROM public.im_account_bindings b " + _ORG_JOIN
+                + f" WHERE {_BINDING_SCOPE}" + filters + " ORDER BY display_name,b.ai_user_id"
+            ), params)).mappings().all()
             return [GranteeView(**dict(row)) for row in rows]
+
+    async def _grantee(
+        self, session: AsyncSession, agent: PersonalAgent, ai_user_id: str,
+    ) -> DeliveryBinding:
+        row = (await session.execute(text(
+            f"SELECT {_BINDING_COLUMNS} FROM public.im_account_bindings b "
+            f"WHERE {_BINDING_SCOPE} AND b.ai_user_id=:user"
+        ), {**self._scope_params(agent), "user": ai_user_id})).mappings().one_or_none()
+        if row is None:
+            raise PersonalAgentError("personal_agent_grantee_unavailable", 422)
+        return DeliveryBinding(**dict(row))
+
+    @staticmethod
+    def _query_grant_view(row: RowMapping) -> QueryGrantView:
+        grantee = DeliveryBinding(**{item.name: row[item.name] for item in fields(DeliveryBinding)})
+        status: QueryGrantStatus = (
+            "revoked" if row["revoked_at"] is not None
+            else "expired" if row["expires_at"] <= row["as_of"]
+            else "binding_changed" if grantee.status != "active"
+            or grantee.version != bytes(row["grantee_binding_version"])
+            else "active"
+        )
+        return QueryGrantView(
+            **{name: row[name] for name in QueryGrantView.model_fields if name != "status"},
+            status=status,
+        )
+
+    async def _query_grant_by_id(
+        self, session: AsyncSession, grant_id: UUID,
+    ) -> QueryGrantView:
+        row = (await session.execute(text(
+            _QUERY_GRANT_VIEW + " FROM public.im_account_bindings b "
+            "JOIN public.personal_agent_query_grants g ON g.grantee_binding_id=b.binding_id "
+            + _ORG_JOIN + " WHERE g.grant_id=:id"
+        ), {"id": grant_id})).mappings().one()
+        return self._query_grant_view(row)
+
+    async def list_query_grants(
+        self, principal: Principal, agent_id: UUID,
+    ) -> list[QueryGrantView]:
+        async with self._session() as session:
+            agent = await self._owned(session, principal, agent_id)
+            rows = (await session.execute(text(
+                _QUERY_GRANT_VIEW + " FROM public.im_account_bindings b "
+                "JOIN public.personal_agent_query_grants g ON g.grantee_binding_id=b.binding_id "
+                + _ORG_JOIN + f" WHERE {_BINDING_SCOPE} AND g.agent_id=:id "
+                "ORDER BY g.created_at DESC,g.grant_id"
+            ), {**self._scope_params(agent), "id": agent_id})).mappings().all()
+            return [self._query_grant_view(row) for row in rows]
+
+    async def grant_live_query(
+        self, principal: Principal, agent_id: UUID, request: GrantLiveQuery,
+        owner_binding: OwnerSourceBindingSnapshot,
+    ) -> QueryGrantView:
+        async with self._session(write=True) as session:
+            agent = await self._owned(session, principal, agent_id, lock=True)
+            grantee = await self._grantee(session, agent, request.grantee_ai_user_id)
+            now = (await session.execute(text("SELECT clock_timestamp()"))).scalar_one()
+            if request.expires_at <= now:
+                raise PersonalAgentError("personal_agent_expiry_invalid", 422)
+            grant_id = uuid4()
+            proof = None
+            version = owner_binding.owner_source_binding_version
+            if request.source_system == "zhyw":
+                if self._proof_cipher is None or owner_binding.oa_login_id_proof is None:
+                    raise PersonalAgentError("personal_agent_query_binding_unavailable")
+                owner = await self._binding(session, agent.owner_binding_id)
+                proof = self._proof_cipher.encrypt(
+                    owner_binding.oa_login_id_proof, owner=owner, agent_id=agent_id,
+                    grant_id=grant_id, version=version,
+                )
+            await session.execute(text(
+                "UPDATE public.personal_agent_query_grants SET revoked_at=:now "
+                "WHERE agent_id=:agent AND grantee_binding_id=:binding "
+                "AND source_system=:source AND revoked_at IS NULL"
+            ), {"now": now, "agent": agent_id, "binding": grantee.binding_id,
+                "source": request.source_system})
+            await session.execute(text(
+                "INSERT INTO public.personal_agent_query_grants "
+                "(grant_id,agent_id,grantee_binding_id,grantee_binding_version,source_system,"
+                "allowed_capabilities,scope_constraints,owner_source_binding_version,"
+                "owner_binding_proof_encrypted,created_at,expires_at) "
+                "VALUES (:id,:agent,:binding,:hash,:source,CAST(:capabilities AS jsonb),"
+                "CAST(:constraints AS jsonb),:version,:proof,:now,:expiry)"
+            ), {"id": grant_id, "agent": agent_id, "binding": grantee.binding_id,
+                "hash": grantee.version, "source": request.source_system,
+                "capabilities": json.dumps(request.allowed_capabilities),
+                "constraints": json.dumps(request.scope_constraints),
+                "version": version, "proof": proof, "now": now, "expiry": request.expires_at})
+            return await self._query_grant_by_id(session, grant_id)
+
+    async def revoke_query_grant(
+        self, principal: Principal, agent_id: UUID, grant_id: UUID,
+    ) -> QueryGrantView:
+        async with self._session(write=True) as session:
+            await self._owned(session, principal, agent_id, lock=True)
+            revoked = (await session.execute(text(
+                "UPDATE public.personal_agent_query_grants SET revoked_at="
+                "COALESCE(revoked_at,clock_timestamp()) WHERE agent_id=:agent AND grant_id=:id "
+                "RETURNING grant_id"
+            ), {"agent": agent_id, "id": grant_id})).scalar_one_or_none()
+            if revoked is None:
+                raise PersonalAgentError("personal_agent_query_grant_not_found", 404)
+            return await self._query_grant_by_id(session, grant_id)
 
     async def grant(
         self, principal: Principal, agent_id: UUID, request: GrantMaterial,
@@ -259,16 +467,7 @@ class PostgreSQLPersonalAgentStore:
             if (material is None or material["withdrawn_at"] is not None
                     or not now < request.expires_at <= material["expires_at"]):
                 raise PersonalAgentError("personal_agent_expiry_invalid", 422)
-            row = (await session.execute(text(
-                f"SELECT {_BINDING_COLUMNS} FROM public.im_account_bindings "
-                "WHERE tenant_id=:tenant AND ai_user_id=:user AND provider=:provider "
-                "AND im_instance_id=:instance AND realm_id=:realm AND status='active'"
-            ), {"tenant": agent.tenant_id, "user": request.grantee_ai_user_id,
-                "provider": agent.provider, "instance": agent.im_instance_id,
-                "realm": agent.realm_id})).mappings().one_or_none()
-            if row is None:
-                raise PersonalAgentError("personal_agent_grantee_unavailable", 422)
-            grantee = DeliveryBinding(**dict(row))
+            grantee = await self._grantee(session, agent, request.grantee_ai_user_id)
             await session.execute(text(
                 "UPDATE public.personal_agent_grants SET revoked_at=clock_timestamp() "
                 "WHERE agent_id=:id AND grantee_binding_id=:binding AND revoked_at IS NULL"
@@ -328,7 +527,7 @@ class PostgreSQLPersonalAgentStore:
     ) -> ReceiveResult | None:
         row = (await session.execute(text(
             "SELECT inbox_id,payload_fingerprint FROM public.im_inbox "
-            f"WHERE {_EVENT_KEY} FOR UPDATE"
+            f"WHERE {_EVENT_KEY}"
         ), params)).mappings().one_or_none()
         if row is None:
             return None
@@ -434,6 +633,15 @@ class PostgreSQLPersonalAgentStore:
                     "AND g.expires_at>clock_timestamp() AND m.expires_at>clock_timestamp()"
                 ), {"agent": delegate_agent_id or agent_id, "binding": actor.binding_id,
                     "hash": actor.version})).scalar_one_or_none()
+                query_grant_ids = None
+                if delegate_agent_id is None:
+                    query_grant_ids = list((await session.execute(text(
+                        "SELECT grant_id FROM public.personal_agent_query_grants "
+                        "WHERE agent_id=:agent AND grantee_binding_id=:binding "
+                        "AND grantee_binding_version=:hash AND revoked_at IS NULL "
+                        "AND expires_at>clock_timestamp() ORDER BY grant_id FOR UPDATE"
+                    ), {"agent": agent_id, "binding": actor.binding_id,
+                        "hash": actor.version})).scalars()) or None
                 inbox_id = uuid4()
                 queue_id = await defer_job(session, queue_name=GENERAL_QUEUE,
                                            task_name="personal_agents.answer",
@@ -443,14 +651,15 @@ class PostgreSQLPersonalAgentStore:
                     "(inbox_id,tenant_id,provider,im_instance_id,realm_id,"
                     "target_bot_id,agent_id,source_message_id,trigger_kind,payload_fingerprint,"
                     "actor_binding_id,actor_binding_version,conversation_ref,conversation_kind,"
-                    "received_at,queue_job_id,grant_id,delegate_agent_id,state,updated_at) VALUES "
+                    "received_at,queue_job_id,grant_id,query_grant_ids,delegate_agent_id,"
+                    "state,updated_at) VALUES "
                     "(:id,:tenant_id,:provider,:im_instance_id,:realm_id,:target_bot_id,:agent,"
                     ":source_message_id,:trigger_kind,:payload_fingerprint,:actor,:hash,"
                     ":conversation_ref,:conversation_kind,clock_timestamp(),:queue,:grant,"
-                    ":delegate,'queued',clock_timestamp())"
+                    "CAST(:query_grants AS uuid[]),:delegate,'queued',clock_timestamp())"
                 ), {**params, "id": inbox_id, "agent": agent_id, "actor": actor.binding_id,
                     "hash": actor.version, "queue": queue_id, "grant": grant_id,
-                    "delegate": delegate_agent_id})
+                    "delegate": delegate_agent_id, "query_grants": query_grant_ids})
                 await session.commit()
                 return ReceiveResult(inbox_id, "queued")
         except (IntegrityError, SQLAlchemyError):
@@ -490,6 +699,10 @@ class PostgreSQLPersonalAgentStore:
         return InboxContext(
             inbox_id, agent, actor, owner, bytes(row["actor_binding_version"]), event,
             row["grant_id"], row["state"], delegation,
+            query_grant_ids=tuple(row["query_grant_ids"] or ()),
+            used_material_grant_id=row["used_material_grant_id"],
+            used_query_grant_ids=tuple(row["used_query_grant_ids"] or ()),
+            answer_mode=row["answer_mode"],
         )
 
     @staticmethod
@@ -547,7 +760,7 @@ class PostgreSQLPersonalAgentStore:
 
     async def _locked(
         self, session: AsyncSession, context: InboxContext,
-    ) -> tuple[InboxContext, RowMapping | None]:
+    ) -> tuple[InboxContext, RowMapping | None, dict[UUID, RowMapping]]:
         await session.execute(text(
             "SELECT agent_id FROM public.personal_agents WHERE agent_id=:id FOR UPDATE"
         ), {"id": context.execution_agent.agent_id})
@@ -563,10 +776,18 @@ class PostgreSQLPersonalAgentStore:
             grant = (await session.execute(text(
                 "SELECT * FROM public.personal_agent_grants WHERE grant_id=:id FOR UPDATE"
             ), {"id": context.grant_id})).mappings().one()
+        query_grants: dict[UUID, RowMapping] = {}
+        if context.query_grant_ids:
+            rows = (await session.execute(text(
+                "SELECT * FROM public.personal_agent_query_grants WHERE agent_id=:agent "
+                "AND grant_id=ANY(CAST(:ids AS uuid[])) ORDER BY grant_id FOR UPDATE"
+            ), {"agent": context.execution_agent.agent_id,
+                "ids": list(context.query_grant_ids)})).mappings()
+            query_grants = {row["grant_id"]: row for row in rows}
         await session.execute(text(
             "SELECT inbox_id FROM public.im_inbox WHERE inbox_id=:id FOR UPDATE"
         ), {"id": context.inbox_id})
-        return await self._context(session, context.inbox_id), grant
+        return await self._context(session, context.inbox_id), grant, query_grants
 
     async def _authorized(
         self, session: AsyncSession, context: InboxContext, grant: RowMapping | None,
@@ -601,12 +822,69 @@ class PostgreSQLPersonalAgentStore:
 
     async def material(self, context: InboxContext) -> AuthorizedMaterial | None:
         async with self._session() as session:
-            current, grant = await self._locked(session, context)
+            current, grant, _ = await self._locked(session, context)
             if current.state != "running":
                 return None
             now = (await session.execute(text("SELECT clock_timestamp()"))).scalar_one()
             await self._check_deadline(session, current, now)
             return await self._authorized(session, current, grant, now)
+
+    @staticmethod
+    def _query_authorized(context: InboxContext, row: RowMapping, now: datetime) -> bool:
+        return (
+            context.delegation is None
+            and row["grant_id"] in context.query_grant_ids
+            and row["agent_id"] == context.agent.agent_id
+            and row["grantee_binding_id"] == context.actor.binding_id
+            and bytes(row["grantee_binding_version"]) == context.actor.version
+            and row["revoked_at"] is None
+            and row["expires_at"] > now
+        )
+
+    async def authorized_query_grants(
+        self, context: InboxContext,
+    ) -> tuple[AuthorizedQueryGrant, ...]:
+        if not context.query_grant_ids:
+            return ()
+        async with self._session() as session:
+            current, _, rows = await self._locked(session, context)
+            if current.state != "running" or not self._identities_valid(current):
+                return ()
+            now = (await session.execute(text("SELECT clock_timestamp()"))).scalar_one()
+            return tuple(AuthorizedQueryGrant(
+                grant_id=row["grant_id"], agent_id=row["agent_id"],
+                source_system=row["source_system"],
+                allowed_capabilities=tuple(row["allowed_capabilities"]),
+                scope_constraints=row["scope_constraints"],
+                owner_source_binding_version=row["owner_source_binding_version"],
+                owner_binding_proof_encrypted=row["owner_binding_proof_encrypted"],
+            ) for row in rows.values() if self._query_authorized(current, row, now))
+
+    async def is_query_grant_active(self, context: InboxContext, grant_id: UUID) -> bool:
+        if grant_id not in context.query_grant_ids:
+            return False
+        async with self._session() as session:
+            current, _, rows = await self._locked(session, context)
+            row = rows.get(grant_id)
+            if row is None or current.state != "running" or not self._identities_valid(current):
+                return False
+            now = (await session.execute(text("SELECT clock_timestamp()"))).scalar_one()
+            return self._query_authorized(current, row, now)
+
+    async def _used_authorized(
+        self, session: AsyncSession, context: InboxContext, material: RowMapping | None,
+        queries: dict[UUID, RowMapping], now: datetime,
+        used_material: UUID | None, used_queries: tuple[UUID, ...],
+    ) -> bool:
+        if used_material is not None and (
+            used_material != context.grant_id
+            or await self._authorized(session, context, material, now) is None
+        ):
+            return False
+        return (used_material is not None or bool(used_queries)) and all(
+            grant_id in queries and self._query_authorized(context, queries[grant_id], now)
+            for grant_id in used_queries
+        )
 
     @staticmethod
     async def _enqueue(
@@ -640,16 +918,18 @@ class PostgreSQLPersonalAgentStore:
         self, context: InboxContext, delivery_id: UUID, message: DeliveryMessage,
     ) -> None:
         async with self._session(write=True) as session:
-            current, _ = await self._locked(session, context)
+            current, _, _ = await self._locked(session, context)
             if current.state == "running" and self._identities_valid(current):
                 await self._enqueue(session, current, delivery_id, message, "group_status")
 
     async def complete(
         self, context: InboxContext, delivery_id: UUID, answer: DeliveryMessage | None,
-        refusal: DeliveryMessage, result_code: str,
+        refusal: DeliveryMessage, result_code: str, *,
+        used_material_grant_id: UUID | None = None,
+        used_query_grant_ids: tuple[UUID, ...] = (),
     ) -> None:
         async with self._session(write=True) as session:
-            current, grant = await self._locked(session, context)
+            current, grant, query_grants = await self._locked(session, context)
             if current.state != "running":
                 return
             if not self._identities_valid(current):
@@ -660,15 +940,28 @@ class PostgreSQLPersonalAgentStore:
                 return
             now = (await session.execute(text("SELECT clock_timestamp()"))).scalar_one()
             await self._check_deadline(session, current, now)
-            authorized = await self._authorized(session, current, grant, now)
-            allowed = answer is not None and authorized is not None
+            allowed = answer is not None and await self._used_authorized(
+                session, current, grant, query_grants, now,
+                used_material_grant_id, used_query_grant_ids,
+            )
+            mode: AnswerMode | None = None
+            if allowed:
+                if used_query_grant_ids:
+                    mode = "hybrid" if used_material_grant_id is not None else "live_query"
+                else:
+                    mode = "material"
             await self._enqueue(session, current, delivery_id,
                                 answer if allowed and answer is not None else refusal, "private")
             await session.execute(text(
                 "UPDATE public.im_inbox SET state=:state,result_code=:code,"
-                "updated_at=clock_timestamp() WHERE inbox_id=:id AND state='running'"
+                "used_material_grant_id=:material,used_query_grant_ids=CAST(:queries AS uuid[]),"
+                "answer_mode=:mode,updated_at=clock_timestamp() "
+                "WHERE inbox_id=:id AND state='running'"
             ), {"id": current.inbox_id, "state": "completed" if allowed else "refused",
-                "code": result_code if allowed else "authorization_unavailable"})
+                "code": result_code if allowed or answer is None else "authorization_unavailable",
+                "material": used_material_grant_id if allowed else None,
+                "queries": list(used_query_grant_ids) if allowed and used_query_grant_ids else None,
+                "mode": mode})
 
     async def fail(self, inbox_id: UUID, code: str) -> None:
         async with self._session(write=True) as session:
@@ -690,7 +983,7 @@ class PostgreSQLPersonalAgentStore:
         refusal: DeliveryMessage,
     ) -> tuple[DeliveryRecord, DeliveryMessage] | None:
         async with self._session(write=True) as session:
-            current, grant = await self._locked(session, context)
+            current, grant, query_grants = await self._locked(session, context)
             row = (await session.execute(text(
                 "SELECT * FROM public.im_deliveries WHERE delivery_id=:id "
                 "AND origin_inbox_id=:inbox AND state='ready' FOR UPDATE"
@@ -724,9 +1017,17 @@ class PostgreSQLPersonalAgentStore:
                 return None
             if private and current.state == "completed":
                 now = (await session.execute(text("SELECT clock_timestamp()"))).scalar_one()
-                if await self._authorized(session, current, grant, now) is None:
+                # Already completed material replies predate the usage columns.
+                used_material = (
+                    current.grant_id if current.answer_mode is None and not current.query_grant_ids
+                    else current.used_material_grant_id
+                )
+                if not await self._used_authorized(
+                    session, current, grant, query_grants, now,
+                    used_material, current.used_query_grant_ids,
+                ):
                     await session.execute(text(
-                        "UPDATE public.im_inbox SET state='refused',"
+                        "UPDATE public.im_inbox SET state='refused',answer_mode=NULL,"
                         "result_code='authorization_unavailable',updated_at=clock_timestamp() "
                         "WHERE inbox_id=:id AND state='completed'"
                     ), {"id": context.inbox_id})

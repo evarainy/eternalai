@@ -138,8 +138,12 @@ class ZhywEntry:
         signature = _b64url(hmac.digest(self._signing_key, signed, "sha256"))
         return (signed + b"." + signature).decode("ascii")
 
-    async def issue_sso_jwt(self, principal: Principal) -> tuple[str, str]:
+    async def issue_sso_jwt(
+        self, principal: Principal, *, expected_binding_digest: str | None = None,
+    ) -> tuple[str, str]:
         account, binding_digest = await self.verify_and_digest_binding(principal)
+        if expected_binding_digest is not None and binding_digest != expected_binding_digest:
+            raise SystemEntryError("entry_account_mismatch")
         return self._issue_sso_jwt_for_account(account), binding_digest
 
     async def enter(self, principal: Principal) -> str:

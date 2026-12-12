@@ -7,13 +7,18 @@
 import type {
   AgentList,
   GrantList,
+  GrantLiveQuery,
   GrantMaterial,
   GrantView,
   GranteeList,
   InboundAck,
+  ListPersonalAgentRecipientsParams,
   MaterialList,
   MaterialView,
   PublishMaterial,
+  QueryGrantList,
+  QueryGrantView,
+  QuerySourceList,
   RequestList
 } from './personal-agents.schemas';
 
@@ -138,13 +143,67 @@ export const withdrawPersonalAgentMaterial = (
     }
 
 /**
+ * @summary Query Grants
+ */
+export const listPersonalAgentQueryGrants = (
+    agentId: string,
+ ) => {
+      return customInstance<QueryGrantList>(
+      {url: `/api/v1/personal-agents/${agentId}/query-grants`, method: 'GET'
+    },
+      );
+    }
+
+/**
+ * @summary Grant Live Query
+ */
+export const grantPersonalAgentLiveQuery = (
+    agentId: string,
+    grantLiveQuery: GrantLiveQuery,
+ ) => {
+      return customInstance<QueryGrantView>(
+      {url: `/api/v1/personal-agents/${agentId}/query-grants`, method: 'POST',
+      headers: {'Content-Type': 'application/json', },
+      data: grantLiveQuery
+    },
+      );
+    }
+
+/**
+ * @summary Revoke Query Grant
+ */
+export const revokePersonalAgentQueryGrant = (
+    agentId: string,
+    grantId: string,
+ ) => {
+      return customInstance<QueryGrantView>(
+      {url: `/api/v1/personal-agents/${agentId}/query-grants/${grantId}/revoke`, method: 'POST'
+    },
+      );
+    }
+
+/**
+ * @summary Query Sources
+ */
+export const listPersonalAgentQuerySources = (
+    agentId: string,
+ ) => {
+      return customInstance<QuerySourceList>(
+      {url: `/api/v1/personal-agents/${agentId}/query-sources`, method: 'GET'
+    },
+      );
+    }
+
+/**
  * @summary Recipients
  */
 export const listPersonalAgentRecipients = (
     agentId: string,
+    params?: ListPersonalAgentRecipientsParams,
  ) => {
       return customInstance<GranteeList>(
-      {url: `/api/v1/personal-agents/${agentId}/recipients`, method: 'GET'
+      {url: `/api/v1/personal-agents/${agentId}/recipients`, method: 'GET',
+        params
     },
       );
     }
@@ -158,4 +217,8 @@ export type RevokePersonalAgentGrantResult = NonNullable<Awaited<ReturnType<type
 export type ListPersonalAgentMaterialsResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgentMaterials>>>
 export type PublishPersonalAgentMaterialResult = NonNullable<Awaited<ReturnType<typeof publishPersonalAgentMaterial>>>
 export type WithdrawPersonalAgentMaterialResult = NonNullable<Awaited<ReturnType<typeof withdrawPersonalAgentMaterial>>>
+export type ListPersonalAgentQueryGrantsResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgentQueryGrants>>>
+export type GrantPersonalAgentLiveQueryResult = NonNullable<Awaited<ReturnType<typeof grantPersonalAgentLiveQuery>>>
+export type RevokePersonalAgentQueryGrantResult = NonNullable<Awaited<ReturnType<typeof revokePersonalAgentQueryGrant>>>
+export type ListPersonalAgentQuerySourcesResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgentQuerySources>>>
 export type ListPersonalAgentRecipientsResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgentRecipients>>>
