@@ -392,6 +392,13 @@ function BrowserRunMonitor({
   // shows a neutral label. Unsealed failures keep the card's original notices.
   const handoffEnded = handoff !== null && read.run.result !== null
     && (read.run.status === 'failed' || read.run.status === 'cancelled');
+  const fillFailedNotSent = fillStopMode && handoff === null && read.run.status === 'failed'
+    && read.run.result?.effect === 'not_sent' && read.fillStop != null
+    && read.fillStop.execution_status === 'failed'
+    && read.fillStop.completed_fields.length === 0 && read.fillStop.submit_actions === 0
+    && read.fillStop.field_checks.category !== true
+    && read.fillStop.field_checks.position !== true
+    && read.fillStop.field_checks.description !== true;
   return (
     <div>
       {fillStopMode && read.run.progress?.phase === 'queued' && read.run.result === null
@@ -434,10 +441,13 @@ function BrowserRunMonitor({
         <Alert showIcon type={read.run.status === 'completed' && read.run.result?.verification === 'verified'
           && read.fillStop.verification === 'verified' ? 'success' : 'warning'}
           title={read.run.status === 'completed' && read.run.result?.verification === 'verified' && read.fillStop.verification === 'verified'
-            ? '三项已填写并核验，已停止' : '填写任务状态已回传'}
-          description={`类别：${read.fillStop.field_checks.category === true ? '匹配' : '未核验通过'}；`
-            + `位置：${read.fillStop.field_checks.position === true ? '匹配' : '未核验通过'}；`
-            + `描述：${read.fillStop.field_checks.description === true ? '匹配' : '未核验通过'}。`
+            ? '三项已填写并核验，已停止'
+            : fillFailedNotSent ? '报修填写未完成，未发送报修字段填写操作' : '填写任务状态已回传'}
+          description={(fillFailedNotSent
+            ? '报修填写未完成，未发送报修字段填写操作。类别：未填写；位置：未填写；描述：未填写。'
+            : `类别：${read.fillStop.field_checks.category === true ? '匹配' : '未核验通过'}；`
+              + `位置：${read.fillStop.field_checks.position === true ? '匹配' : '未核验通过'}；`
+              + `描述：${read.fillStop.field_checks.description === true ? '匹配' : '未核验通过'}。`)
             + `耗时 ${read.fillStop.seconds.toFixed(3)} 秒；状态码 ${read.fillStop.error_code}。`
             + (read.fillStop.cleanup_confirmed ? '' : ' 执行连接清理仍待核验。')} />
       ) : null}
