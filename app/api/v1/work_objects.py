@@ -307,6 +307,88 @@ class DispatchOptionsResponse(BaseModel):
         return self
 
 
+class ParseDispatchNoticeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=10000)
+
+
+class ParsedDispatchDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(min_length=1, max_length=200)
+    kind: DispatchKind | None
+    requirement: str | None = Field(max_length=10000)
+    receipt_requirement: str | None = Field(max_length=2000)
+
+
+def _notice_utc_seconds(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+class ParsedDispatchDue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["resolved", "none", "past", "date_only", "ambiguous", "contradictory"]
+    raw_expression: str | None
+    due_at: datetime | None
+    beijing_display: str | None
+    resolved_date: str | None
+    message: str | None
+
+    _serialize_due_at = field_serializer("due_at", when_used="json")(_notice_utc_seconds)
+
+
+class ParsedTargetIssue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_kind: Literal["department", "user"]
+    mention: str
+    status: Literal["ambiguous", "unmatched", "unauthorized", "unselectable"]
+    message: str
+    candidates: list[DepartmentDispatchOption | UserDispatchOption] = Field(
+        max_length=10, repr=False
+    )
+
+
+class ParsedDispatchTargets(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: Literal["none", "explicit", "all_departments"]
+    matched: list[DepartmentDispatchOption | UserDispatchOption] = Field(max_length=100, repr=False)
+    issues: list[ParsedTargetIssue]
+    reporting_destinations: list[str]
+    excluded_destinations: list[str]
+    unselectable_department_count: int = Field(ge=0)
+    total_selectable_department_count: int = Field(ge=0)
+    truncated: bool
+
+
+class ParseDispatchNoticeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reference_time_beijing: str
+    draft: ParsedDispatchDraft
+    due: ParsedDispatchDue
+    targets: ParsedDispatchTargets
+    unrecognized_fields: list[
+        Literal["title", "kind", "requirement", "receipt_requirement", "due_at", "targets"]
+    ]
+    warnings: list[str]
+    snapshot_version: int = Field(ge=1)
+    can_dispatch_departments: bool
+    can_dispatch_others: bool
+    can_self_dispatch: bool
+    directory_stale: bool
+    directory_last_synced_at: datetime | None
+
+    _serialize_last_sync = field_serializer("directory_last_synced_at", when_used="json")(
+        _notice_utc_seconds
+    )
+
+
 def _without_head_authority(scope: AuthorizedWorkObjectScope) -> AuthorizedWorkObjectScope:
     return scope.model_copy(
         update={
@@ -623,7 +705,9 @@ class ProtectedWorkRoute(APIRoute):
                 return result
             except WorkDispatchError as exc:
                 _LOGGER.warning("work_dispatch stage=http code=%s", exc.code)
-                if self.name in {"dispatch_work_objects", "list_dispatch_options"}:
+                if self.name in {
+                    "dispatch_work_objects", "list_dispatch_options", "parse_dispatch_notice"
+                }:
                     _raise_dispatch_error(_DISPATCH_HTTP.get(exc.code, 503), exc.code)
                 _lifecycle_error(exc.code)
             except RequestValidationError:
@@ -639,12 +723,15 @@ class ProtectedWorkRoute(APIRoute):
                 code = {
                     "dispatch_work_objects": "dispatch_request_invalid",
                     "list_dispatch_options": "dispatch_options_request_invalid",
+                    "parse_dispatch_notice": "dispatch_parse_request_invalid",
                     "upload_attachment": "work_object_attachment_invalid",
                     "import_attachment_from_artifact": "work_object_attachment_invalid",
                 }.get(self.name, "work_object_lifecycle_request_invalid")
                 if "series" in self.name:
                     code = "work_object_series_request_invalid"
-                if self.name in {"dispatch_work_objects", "list_dispatch_options"}:
+                if self.name in {
+                    "dispatch_work_objects", "list_dispatch_options", "parse_dispatch_notice"
+                }:
                     _raise_dispatch_error(422, code)
                 _lifecycle_error(code)
             except HTTPException as exc:
@@ -843,6 +930,27 @@ def make_router(
         result = await configured().dispatch_for_principal(principal, body, request_key(request))
         response.status_code = 200 if result.replayed else 201
         return result
+
+    @router.post(
+        "/parse-notice",
+        response_model=ParseDispatchNoticeResponse,
+        responses={
+            **errors,
+            200: {
+                "headers": {"Cache-Control": {"schema": {"const": "no-store", "type": "string"}}},
+            },
+            502: {
+                "model": WorkObjectError,
+                "headers": {"Cache-Control": {"schema": {"const": "no-store", "type": "string"}}},
+            },
+        },
+    )
+    async def parse_dispatch_notice(
+        body: ParseDispatchNoticeRequest,
+        principal: Principal = Depends(require_principal),
+    ) -> ParseDispatchNoticeResponse:
+        result = await configured().dispatch.parse_notice_for_principal(principal, body.text)
+        return ParseDispatchNoticeResponse.model_validate(result)
 
     @router.get(
         "/dispatch-options",
@@ -1562,6 +1670,10 @@ _DISPATCH_HTTP = {
     "work_object_series_local_time_invalid": 422,
     "work_object_lifecycle_request_invalid": 422,
     "dispatch_options_request_invalid": 422,
+    "dispatch_parse_request_invalid": 422,
+    "dispatch_parse_invalid": 502,
+    "dispatch_parse_timeout": 503,
+    "dispatch_parse_unavailable": 503,
     "dispatch_request_invalid": 422,
     "idempotency_key_invalid": 422,
 }
@@ -1616,6 +1728,10 @@ def _raise_dispatch_error(http_status: int, code: str) -> NoReturn:
         http_status = 404
     messages = {
         "dispatch_options_request_invalid": "Dispatch options request is invalid.",
+        "dispatch_parse_request_invalid": "Dispatch notice parse request is invalid.",
+        "dispatch_parse_invalid": "Dispatch notice parser returned an invalid result.",
+        "dispatch_parse_timeout": "Dispatch notice parsing timed out.",
+        "dispatch_parse_unavailable": "Dispatch notice parser is unavailable.",
         "organization_directory_snapshot_changed": (
             "Organization directory has changed; reload the selection."
         ),
