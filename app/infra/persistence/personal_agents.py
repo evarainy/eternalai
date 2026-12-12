@@ -316,7 +316,7 @@ class PostgreSQLPersonalAgentStore:
             rows = (await session.execute(text(
                 _GRANT_VIEW + " FROM public.im_account_bindings b "
                 "JOIN public.personal_agent_grants g ON g.grantee_binding_id=b.binding_id "
-                + _ORG_JOIN + f" WHERE {_BINDING_SCOPE} AND g.agent_id=:id "
+                + _ORG_JOIN + f" WHERE {_BINDING_REALM_SCOPE} AND g.agent_id=:id "
                 "ORDER BY g.created_at DESC,g.grant_id"
             ), {**self._scope_params(agent), "id": agent_id})).mappings().all()
             return [GrantView(**dict(row)) for row in rows]

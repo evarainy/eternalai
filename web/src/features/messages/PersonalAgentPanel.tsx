@@ -730,15 +730,19 @@ function AgentMaterials({ agent }: { agent: PersonalAgent }) {
   const [authorization, setAuthorization] = useState<GrantMaterial | null>(null);
 
   const refresh = useCallback(async () => {
-    const [nextMaterials, nextGrants, nextRecipients] = await Promise.all([
+    const [materialsRes, grantsRes, recipientsRes] = await Promise.allSettled([
       readAgentMaterials(agent.agent_id), readAgentGrants(agent.agent_id), readAgentRecipients(agent.agent_id),
     ]);
-    if (current()) {
-      setMaterials(nextMaterials.materials);
-      setGrants(nextGrants.grants);
-      setRecipients(nextRecipients.recipients);
-      setInitialized(true);
-    }
+    if (!current()) return;
+    const errors: string[] = [];
+    if (materialsRes.status === 'fulfilled') setMaterials(materialsRes.value.materials);
+    else errors.push(`资料列表读取失败：${personalAgentError(materialsRes.reason)}`);
+    if (grantsRes.status === 'fulfilled') setGrants(grantsRes.value.grants);
+    else errors.push(`资料授权读取失败：${personalAgentError(grantsRes.reason)}`);
+    if (recipientsRes.status === 'fulfilled') setRecipients(recipientsRes.value.recipients);
+    else errors.push(`同事列表读取失败：${personalAgentError(recipientsRes.reason)}`);
+    setInitialized(true);
+    setError(errors.length > 0 ? errors.join('；') : null);
   }, [agent.agent_id, current]);
 
   const run = useCallback(async (action: () => Promise<unknown>) => {
