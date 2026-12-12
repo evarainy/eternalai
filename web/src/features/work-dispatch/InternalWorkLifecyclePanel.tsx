@@ -314,6 +314,7 @@ function DirectoryTargets({ token, departmentId, onlyUsers = false, value, onCha
   const [page, setPage] = useState<DispatchOptionsResponse | null>(null);
   const [scope, setScope] = useState<OptionScope>({ kind: 'user', ...(departmentId ? { department_id: departmentId } : {}) });
   const [query, setQuery] = useState('');
+  const [loadedQuery, setLoadedQuery] = useState('');
   const [error, setError] = useState('');
   const alive = useRef(true);
   const sequence = useRef(0);
@@ -326,21 +327,25 @@ function DirectoryTargets({ token, departmentId, onlyUsers = false, value, onCha
       searchTimerRef.current = null;
     }
   };
-  const load = async (next: OptionScope, cursor?: string, search = query) => {
+  const cancelPendingLoad = () => {
     clearSearchTimer();
     abortRef.current?.abort();
+    abortRef.current = null;
+    sequence.current += 1;
+  };
+  const load = async (next: OptionScope, cursor?: string, search = query) => {
+    cancelPendingLoad();
     const controller = new AbortController();
     abortRef.current = controller;
-    const request = ++sequence.current; setScope(next); setError('');
+    const request = sequence.current; setScope(next); setError('');
     if (!cursor) setPage(null);
     try {
       const response = await readOptions(next, cursor, search, controller.signal);
       if (!alive.current || !isCurrentDraftSession(token) || request !== sequence.current || controller.signal.aborted) return;
       setPage((old) => cursor && old ? { ...response, items: [...old.items, ...response.items] as DispatchOptionsResponse['items'] } : response);
+      setLoadedQuery(search);
     } catch (readError) {
-      if (!alive.current || !isCurrentDraftSession(token) || request !== sequence.current
-        || controller.signal.aborted
-        || (readError instanceof DOMException && readError.name === 'AbortError')) return;
+      if (!alive.current || !isCurrentDraftSession(token) || request !== sequence.current || controller.signal.aborted) return;
       logDispatchFailure('handling_directory', readError); setPage(null); setError(lifecycleErrorText(readError)); if (accessLost(readError)) onAccessLost();
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
@@ -351,9 +356,8 @@ function DirectoryTargets({ token, departmentId, onlyUsers = false, value, onCha
     void load(next, undefined, '');
   };
   const scheduleSearch = (nextScope: OptionScope, nextValue: string) => {
-    clearSearchTimer();
+    cancelPendingLoad();
     searchTimerRef.current = window.setTimeout(() => {
-      searchTimerRef.current = null;
       void load(nextScope, undefined, nextValue);
     }, SEARCH_DEBOUNCE_MS);
   };
@@ -364,12 +368,13 @@ function DirectoryTargets({ token, departmentId, onlyUsers = false, value, onCha
     void load(initialScope, undefined, '');
     return () => {
       alive.current = false;
-      sequence.current += 1;
-      clearSearchTimer();
-      abortRef.current?.abort();
-      abortRef.current = null;
+      cancelPendingLoad();
     };
   }, [departmentId, onlyUsers]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (disabled) cancelPendingLoad();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [disabled]);
   return <div className={styles.targets}>
     <Space wrap><Button disabled={disabled} onClick={() => switchScope({ kind: 'user', ...(departmentId ? { department_id: departmentId } : {}) })}>选择人员</Button>
       {!onlyUsers ? <Button disabled={disabled} onClick={() => switchScope({ kind: 'department' })}>选择部门</Button> : null}
@@ -381,14 +386,14 @@ function DirectoryTargets({ token, departmentId, onlyUsers = false, value, onCha
           setQuery(nextValue);
           if (!composingRef.current) scheduleSearch(scope, nextValue);
         }}
-        onCompositionStart={() => { composingRef.current = true; }}
+        onCompositionStart={() => { composingRef.current = true; clearSearchTimer(); }}
         onCompositionEnd={(event) => {
           composingRef.current = false;
           const nextValue = event.currentTarget.value;
           setQuery(nextValue);
-          void load(scope, undefined, nextValue);
+          scheduleSearch(scope, nextValue);
         }}
-        onSearch={(nextValue) => void load(scope, undefined, nextValue)}
+        onSearch={(nextValue) => { if (!composingRef.current) void load(scope, undefined, nextValue); }}
         disabled={disabled}
       /></Space>
     {error ? <p role="alert">{error}</p> : null}
@@ -400,7 +405,7 @@ function DirectoryTargets({ token, departmentId, onlyUsers = false, value, onCha
         const options = [...value, ...(page?.items ?? [])];
         onChange(selectedKeys.slice(0, max).map((key) => options.find((item) => optionKey(item) === key)!));
       }} />
-    {page?.has_more ? <Button disabled={disabled} onClick={() => void load(scope, page.next_cursor!, query)}>加载更多目录</Button> : null}
+    {page?.has_more && query === loadedQuery ? <Button disabled={disabled} onClick={() => void load(scope, page.next_cursor!)}>加载更多目录</Button> : null}
     {value.length ? <p>已明确选择 {value.length} 个对象。</p> : null}
   </div>;
 }

@@ -196,6 +196,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   attachmentsRef.current = attachments;
   const [scope, setScope] = useState<OptionScope>({ kind: 'user' });
   const [query, setQuery] = useState('');
+  const [loadedQuery, setLoadedQuery] = useState('');
   const [page, setPage] = useState<DispatchOptionsResponse | null>(null);
   const [directoryState, setDirectoryState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [directoryError, setDirectoryError] = useState<string | null>(null);
@@ -325,12 +326,17 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       searchTimerRef.current = null;
     }
   };
-  const load = async (nextScope: OptionScope, cursor?: string, search = query) => {
+  const cancelPendingLoad = () => {
     clearSearchTimer();
     abortRef.current?.abort();
+    abortRef.current = null;
+    requestSequence.current += 1;
+  };
+  const load = async (nextScope: OptionScope, cursor?: string, search = query) => {
+    cancelPendingLoad();
     const controller = new AbortController();
     abortRef.current = controller;
-    const sequence = ++requestSequence.current;
+    const sequence = requestSequence.current;
     setScope(nextScope); setDirectoryState('loading'); setDirectoryError(null);
     if (!cursor) setPage(null);
     try {
@@ -344,11 +350,10 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       snapshotVersion.current = result.snapshot_version;
       setPage((previous) => cursor && previous && !changed
         ? { ...result, items: [...previous.items, ...result.items] as DispatchOptionsResponse['items'] } : result);
+      setLoadedQuery(search);
       setDirectoryState('ready');
     } catch (error) {
-      if (!current() || sequence !== requestSequence.current
-        || controller.signal.aborted
-        || (error instanceof DOMException && error.name === 'AbortError')) return;
+      if (!current() || sequence !== requestSequence.current || controller.signal.aborted) return;
       logDispatchFailure('directory_read', error);
       if (accessLost(error)) clearPrivate(); else invalidateSelection();
       setPage(null); setDirectoryState('failed'); setDirectoryError(dispatchFailure('GET', error).text);
@@ -361,9 +366,8 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     void load(nextScope, undefined, '');
   };
   const scheduleSearch = (nextScope: OptionScope, nextValue: string) => {
-    clearSearchTimer();
+    cancelPendingLoad();
     searchTimerRef.current = window.setTimeout(() => {
-      searchTimerRef.current = null;
       void load(nextScope, undefined, nextValue);
     }, SEARCH_DEBOUNCE_MS);
   };
@@ -372,15 +376,16 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     void load({ kind: 'user' }, undefined, '');
     return () => {
       alive.current = false;
-      requestSequence.current += 1;
-      clearSearchTimer();
-      abortRef.current?.abort();
-      abortRef.current = null;
+      cancelPendingLoad();
       frozen.current = null;
     };
     // A fresh authenticated composer starts one directory chain.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useEffect(() => {
+    if (locked) cancelPendingLoad();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locked]);
   const update = <K extends keyof DispatchDraft>(key: K, value: DispatchDraft[K]) => {
     setNotice(null); setDraft((previous) => ({ ...previous, [key]: value }));
   };
@@ -393,6 +398,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   };
   const send = async (submission: Submission) => {
     if (!current() || sending.current) return;
+    cancelPendingLoad();
     const rev = submissionRevision.current;
     const sameDraft = () => current() && rev === submissionRevision.current;
     sending.current = true; setPhase('pending'); setNotice(null);
@@ -514,24 +520,24 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
                     setQuery(nextValue);
                     if (!composingRef.current) scheduleSearch(scope, nextValue);
                   }}
-                  onCompositionStart={() => { composingRef.current = true; }}
+                  onCompositionStart={() => { composingRef.current = true; clearSearchTimer(); }}
                   onCompositionEnd={(event) => {
                     composingRef.current = false;
                     const nextValue = event.currentTarget.value;
                     setQuery(nextValue);
-                    void load(scope, undefined, nextValue);
+                    scheduleSearch(scope, nextValue);
                   }}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' && !composingRef.current && !event.nativeEvent.isComposing) {
                       event.preventDefault();
-                      void load(scope, undefined, query);
+                      void load(scope);
                     }
                   }}
                   placeholder={scope.kind === 'user' ? '搜索姓名或部门' : '搜索部门名称'}
                   value={query}
                 />
               </label>
-              <button className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked} onClick={() => void load(scope, undefined, query)} type="button">
+              <button className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked} onClick={() => void load(scope)} type="button">
                 <Icon name="retry" size={15} />重新读取
               </button>
             </div>
@@ -549,7 +555,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
                   {isSelected(option) ? '重新确认' : '选择'}
                 </button>
               </li>)}</ul>
-              {page.has_more ? <button className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked} onClick={() => void load(scope, page.next_cursor!, query)} type="button">加载下一页</button> : null}
+              {page.has_more && query === loadedQuery ? <button className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked} onClick={() => void load(scope, page.next_cursor!)} type="button">加载下一页</button> : null}
             </> : null}
           </div> : null}
         </div>
