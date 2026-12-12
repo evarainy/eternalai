@@ -10,10 +10,10 @@ depends_on = None
 
 def upgrade() -> None:
     op.execute("""
-        CREATE TABLE public.personal_agent_query_grants (
+        CREATE TABLE personal_agent_query_grants (
             grant_id UUID PRIMARY KEY,
-            agent_id UUID NOT NULL REFERENCES public.personal_agents(agent_id),
-            grantee_binding_id UUID NOT NULL REFERENCES public.im_account_bindings(binding_id),
+            agent_id UUID NOT NULL REFERENCES personal_agents(agent_id),
+            grantee_binding_id UUID NOT NULL REFERENCES im_account_bindings(binding_id),
             grantee_binding_version BYTEA NOT NULL,
             source_system TEXT NOT NULL CHECK (
                 source_system IN ('u8', 'oa', 'zhyw', 'zhzx', 'menjin', 'erp', 'tijian')
@@ -49,18 +49,18 @@ def upgrade() -> None:
     """)
     op.execute("""
         CREATE UNIQUE INDEX ux_personal_agent_active_query_grant
-        ON public.personal_agent_query_grants (agent_id, grantee_binding_id, source_system)
+        ON personal_agent_query_grants (agent_id, grantee_binding_id, source_system)
         WHERE revoked_at IS NULL
     """)
     op.execute("""
         CREATE INDEX ix_personal_agent_query_grants_agent_grantee
-        ON public.personal_agent_query_grants (agent_id, grantee_binding_id, created_at DESC)
+        ON personal_agent_query_grants (agent_id, grantee_binding_id, created_at DESC)
     """)
     op.execute("""
-        ALTER TABLE public.im_inbox
+        ALTER TABLE im_inbox
             ADD COLUMN query_grant_ids UUID[],
             ADD COLUMN used_material_grant_id UUID
-                REFERENCES public.personal_agent_grants(grant_id),
+                REFERENCES personal_agent_grants(grant_id),
             ADD COLUMN used_query_grant_ids UUID[],
             ADD COLUMN answer_mode TEXT CHECK (answer_mode IN ('material', 'live_query', 'hybrid'))
     """)
@@ -68,14 +68,14 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute(
-        "LOCK TABLE public.personal_agent_query_grants, public.im_inbox IN ACCESS EXCLUSIVE MODE"
+        "LOCK TABLE personal_agent_query_grants, im_inbox IN ACCESS EXCLUSIVE MODE"
     )
     op.execute("""
         DO $$
         BEGIN
-            IF EXISTS (SELECT 1 FROM public.personal_agent_query_grants)
+            IF EXISTS (SELECT 1 FROM personal_agent_query_grants)
                OR EXISTS (
-                   SELECT 1 FROM public.im_inbox
+                   SELECT 1 FROM im_inbox
                    WHERE query_grant_ids IS NOT NULL OR used_material_grant_id IS NOT NULL
                       OR used_query_grant_ids IS NOT NULL OR answer_mode IS NOT NULL
                )
@@ -86,10 +86,10 @@ def downgrade() -> None:
         $$
     """)
     op.execute("""
-        ALTER TABLE public.im_inbox
+        ALTER TABLE im_inbox
             DROP COLUMN answer_mode,
             DROP COLUMN used_query_grant_ids,
             DROP COLUMN used_material_grant_id,
             DROP COLUMN query_grant_ids
     """)
-    op.drop_table("personal_agent_query_grants", schema="public")
+    op.execute("DROP TABLE personal_agent_query_grants")
