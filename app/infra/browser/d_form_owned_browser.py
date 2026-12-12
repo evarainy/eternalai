@@ -248,6 +248,7 @@ _D_FORM_BROWSER_FAILURE_STEPS = frozenset(
         "cdp_connect",
         "cdp_context",
         "guard",
+        "driver_unroute",
         "driver_stop",
     }
 )
@@ -524,7 +525,7 @@ class OwnedDFormBrowser:
         self.job: Any = None
         self.playwright: Any = None
         self._driver_start: asyncio.Task[Any] | None = None
-        self._driver_stop: asyncio.Task[bool] | None = None
+        self._driver_stop: asyncio.Task[None] | None = None
         self.browser: Any = None
         self.context: Any = None
         self.page: Any = None
@@ -1056,23 +1057,28 @@ class OwnedDFormBrowser:
             portal.entry_settled = True
         log_d_form_stage("portal_entry", "success", "OK", self.began)
 
-    async def _stop_login_driver(self) -> bool:
+    async def _stop_login_driver(self) -> None:
         try:
             # A late start is only allowed to stop. Never connect it to Chromium.
             driver = self.playwright
             if driver is None and self._driver_start is not None:
                 driver = await self._driver_start
             if driver is None:
-                return False
-            try:
-                if self.context is not None:
+                return
+            if self.context is not None:
+                try:
                     await asyncio.wait_for(self.context.unroute_all(behavior="ignoreErrors"), 3)
-            finally:
-                await driver.stop()
+                except Exception as error:
+                    # A failed route drain does not prevent disconnecting the driver.
+                    log_d_form_browser_failure("driver_unroute", error, self.began, self.job)
+            await driver.stop()
         except Exception as error:
             log_d_form_browser_failure("driver_stop", error, self.began, self.job)
-            return False
-        return True
+            return
+        # The caller may already have timed out. Only this actual stop proves exit.
+        self.playwright = None
+        self._driver_start = None
+        self.attachment_cleanup_proven = True
 
     async def stop_automation(self) -> None:
         """Disconnect the private Playwright driver, preserving this Job/window."""
@@ -1087,14 +1093,10 @@ class OwnedDFormBrowser:
             if self._driver_stop is None:
                 self._driver_stop = asyncio.create_task(self._stop_login_driver())
             try:
-                if not await asyncio.wait_for(asyncio.shield(self._driver_stop), 10):
-                    return
+                await asyncio.wait_for(asyncio.shield(self._driver_stop), 10)
             except TimeoutError as error:
                 log_d_form_browser_failure("driver_stop", error, self.began, self.job)
                 return  # Attachment state unknown: the caller quarantines the lease.
-            self.playwright = None
-            self._driver_start = None
-            self.attachment_cleanup_proven = True
         if self.portal is None and self.playwright is None and not self.driver_start_attempted:
             # No driver start was ever attempted and no portal exists: nothing attached.
             self.attachment_cleanup_proven = True
