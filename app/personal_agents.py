@@ -232,10 +232,11 @@ class PersonalAgentService:
                 text = _live_reply(context, live, authorized) if live.text else ""
                 used_material = authorized.grant_id if live.used_material and authorized else None
                 used_queries = live.used_query_grant_ids
-                if live.used_source_systems:
-                    answer_mode = "hybrid" if used_material is not None else "live_query"
-                elif used_material is not None:
-                    answer_mode = "material"
+                if live.result_code in {"answered", "partial_answer"}:
+                    if live.used_source_systems:
+                        answer_mode = "hybrid" if used_material is not None else "live_query"
+                    elif used_material is not None:
+                        answer_mode = "material"
                 code = live.result_code
             elif authorized is not None:
                 if self._runtime is None:

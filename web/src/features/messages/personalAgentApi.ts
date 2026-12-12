@@ -237,20 +237,14 @@ export function resolveRecipients(recipients: AgentRecipient[], imState: ImState
   });
 }
 
-export function formatGranteeLabel(
-  grantee: {
-    aiUserId: string;
-    displayName: string;
-    departmentName?: string | null;
-    imUserId?: string | null;
-  },
-  recipients: AgentRecipient[],
-  imState: ImState,
-): string {
-  const resolvedList = resolveRecipients(recipients, imState);
-  const matched = resolvedList.find((item) => item.aiUserId === grantee.aiUserId);
-  if (matched) return matched.label;
+export interface GranteeLabelInput {
+  aiUserId: string;
+  displayName: string;
+  departmentName?: string | null;
+  imUserId?: string | null;
+}
 
+function baseGranteeLabel(grantee: GranteeLabelInput, imState: ImState): string {
   const uid = parseImUserId(grantee.imUserId);
   const imName = uid !== null ? imState.users[uid]?.full_name?.trim() || null : null;
   const imDept = uid !== null ? userDept(imState, uid) : null;
@@ -260,10 +254,43 @@ export function formatGranteeLabel(
   const hasBackendRealName = backendName.length > 0 && backendName !== grantee.aiUserId;
   const name = hasBackendRealName ? backendName : (imName ?? (backendName || grantee.aiUserId));
   const departments = dedupeStrings([grantee.departmentName, imDept]);
-  const baseLabel = formatPersonLabel(name, departments, imTitle);
-  const hasCollision = recipients.some(
+  return formatPersonLabel(name, departments, imTitle);
+}
+
+export function formatGranteeLabel(
+  grantee: GranteeLabelInput,
+  recipients: AgentRecipient[],
+  imState: ImState,
+  peerGrantees: GranteeLabelInput[] = [],
+): string {
+  const resolvedList = resolveRecipients(recipients, imState);
+  const matched = resolvedList.find((item) => item.aiUserId === grantee.aiUserId);
+  const resolvedBase = matched
+    ? resolveRecipient(
+      recipients.find((item) => item.ai_user_id === grantee.aiUserId)!,
+      imState,
+    ).label
+    : baseGranteeLabel(grantee, imState);
+
+  if (matched && matched.label !== resolvedBase) return matched.label;
+
+  const hasRecipientCollision = recipients.some(
     (item) => item.ai_user_id !== grantee.aiUserId
-      && resolveRecipient(item, imState).label === baseLabel,
+      && resolveRecipient(item, imState).label === resolvedBase,
   );
-  return hasCollision ? `${baseLabel} · 账号 ${grantee.aiUserId}` : baseLabel;
+  const hasPeerCollision = peerGrantees.some(
+    (peer) => peer.aiUserId !== grantee.aiUserId
+      && (
+        recipients.some((r) => r.ai_user_id === peer.aiUserId)
+          ? resolveRecipient(
+            recipients.find((r) => r.ai_user_id === peer.aiUserId)!,
+            imState,
+          ).label
+          : baseGranteeLabel(peer, imState)
+      ) === resolvedBase,
+  );
+  if (hasRecipientCollision || hasPeerCollision) {
+    return `${resolvedBase} · 账号 ${grantee.aiUserId}`;
+  }
+  return matched ? matched.label : resolvedBase;
 }

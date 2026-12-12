@@ -21,11 +21,20 @@ from app.ports.personal_agents import (
 )
 
 _FISCAL_YEAR = "^[0-9]{4}$"
-_BEARER_TOKEN = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_CREDENTIAL_KEY = (
+    r"(?:password|passwd|secret|token|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|api[_-]?key|session[_-]?id|sessionid|session[_-]?key|"
+    r"jsessionid|cookie|authorization)"
+)
+_BEARER_TOKEN = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]{6,})")
+_AUTH_HEADER = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])((?:authorization|cookie)[ \t]*[:：][ \t]*)"
+    r"(?![ \t]*\*{3}(?:[ \t]*$|[\r\n]))(\S[^\r\n]*)"
+)
 _CREDENTIAL_KV = re.compile(
-    r"(?i)\b((?:password|passwd|secret|access[_-]?token|refresh[_-]?token|api[_-]?key|"
-    r"session[_-]?id|sessionid|session[_-]?key|jsessionid|cookie|authorization)\s*[:=]\s*)"
-    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,，。；;]{4,})"""
+    rf"""(?i)(?<![A-Za-z0-9_])(["']?{_CREDENTIAL_KEY}["']?[ \t]*[:：=＝][ \t]*)"""
+    r"""(?![ \t]*\*{3}(?:$|[\s,，。；;\]\}\)'"]))"""
+    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,，。；;\]\}\)'"]+)"""
 )
 _JWT_TOKEN = re.compile(
     r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
@@ -36,6 +45,7 @@ def has_actual_credential_leak(value: str) -> bool:
     return (
         has_credential_assignment(value)
         or _BEARER_TOKEN.search(value) is not None
+        or _AUTH_HEADER.search(value) is not None
         or _CREDENTIAL_KV.search(value) is not None
         or _JWT_TOKEN.search(value) is not None
     )
@@ -43,6 +53,7 @@ def has_actual_credential_leak(value: str) -> bool:
 
 def mask_actual_credentials(value: str) -> str:
     masked = mask_credential_assignments(value)
+    masked = _AUTH_HEADER.sub(r"\g<1>***", masked)
     masked = _BEARER_TOKEN.sub(r"\g<1>***", masked)
     masked = _CREDENTIAL_KV.sub(r"\g<1>***", masked)
     return _JWT_TOKEN.sub("***", masked)

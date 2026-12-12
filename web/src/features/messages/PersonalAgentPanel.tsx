@@ -589,12 +589,18 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
 
             <ul className={styles.records} aria-label="实时查询授权列表">
               {grants.map((item) => {
+                const peerGrantees = grants.map((entry) => ({
+                  aiUserId: entry.grantee_ai_user_id,
+                  displayName: entry.grantee_display_name,
+                  departmentName: entry.grantee_department_name,
+                  imUserId: entry.grantee_im_user_id,
+                }));
                 const colleague = formatGranteeLabel({
                   aiUserId: item.grantee_ai_user_id,
                   displayName: item.grantee_display_name,
                   departmentName: item.grantee_department_name,
                   imUserId: item.grantee_im_user_id,
-                }, recipients, imState);
+                }, recipients, imState, peerGrantees);
                 const systemName = SOURCE_SYSTEM_LABELS[item.source_system] ?? item.source_system;
                 const canRevoke = item.revoked_at === null && item.status !== 'expired';
                 return (
@@ -881,12 +887,18 @@ function AgentMaterials({ agent }: { agent: PersonalAgent }) {
           const material = materials.find((entry) => entry.version === item.material_version);
           const materialAvailable = material !== undefined && material.withdrawn_at === null
             && Date.parse(material.expires_at) > Date.now();
+          const peerGrantees = grants.map((entry) => ({
+            aiUserId: entry.grantee_ai_user_id,
+            displayName: entry.grantee_display_name,
+            departmentName: entry.grantee_department_name,
+            imUserId: entry.grantee_im_user_id,
+          }));
           const colleague = formatGranteeLabel({
             aiUserId: item.grantee_ai_user_id,
             displayName: item.grantee_display_name,
             departmentName: item.grantee_department_name,
             imUserId: item.grantee_im_user_id,
-          }, recipients, imState);
+          }, recipients, imState, peerGrantees);
           return <li key={item.grant_id} className={styles.record}>
             <Space wrap><strong>{colleague}</strong>
               <Tag>{item.revoked_at !== null ? '已撤回' : Date.parse(item.expires_at) <= Date.now()
