@@ -109,7 +109,7 @@ from app.infra.adapters.u8.desk_u8 import DeskU8Reader
 from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
 from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader
 from app.infra.auth.background import OAPasswordCredentialAcquirer
-from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder
+from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder, identity_surrogate
 from app.infra.auth.oa import (
     OACredentialVerifier,
     PrincipalRoleReader,
@@ -250,7 +250,12 @@ from app.ports.response_projection_contract import ApprovedResponseProjection
 from app.ports.runtime import RuntimePort
 from app.ports.structured_output import StructuredOutputPort
 from app.ports.system_entry import SystemEntryError
-from app.ports.task_store import DFormCollectionStorePort, SessionStorePort, TaskStorePort
+from app.ports.task_store import (
+    AdminTaskBrowseStorePort,
+    DFormCollectionStorePort,
+    SessionStorePort,
+    TaskStorePort,
+)
 from app.ports.trace import TracePort, TraceQueryPort
 from app.ports.user_memories import UserMemoryStore
 from app.ports.user_preferences import UserPreferencesPort
@@ -586,6 +591,8 @@ def build_admin_registry_service(
     identity_mapping: IdentityMappingPort,
     trace_port: TracePort,
     trace_query: TraceQueryPort,
+    task_browse_store: AdminTaskBrowseStorePort | None = None,
+    identity_hmac_key: bytes | None = None,
 ) -> AdminRegistryService:
     """Wire Admin Lite with the closed management-action allowlist."""
     policy_guard = MinimalPolicyGuard(
@@ -605,6 +612,9 @@ def build_admin_registry_service(
         trace_port=trace_port,
         trace_query=trace_query,
         binding_mutations=binding_mutations,
+        task_browse_store=task_browse_store,
+        identity_hmac_key=identity_hmac_key,
+        task_account_surrogate=lambda account, key: identity_surrogate(account, key=key),
     )
 
 
@@ -1509,6 +1519,8 @@ def build_production_components(
         identity_mapping=resolved_identity_mapping,
         trace_port=resolved_trace_port,
         trace_query=trace_query,
+        task_browse_store=task_store,
+        identity_hmac_key=settings.identity_hmac_key,
     )
     directory_source_factory = BoundOrganizationDirectorySourceFactory(
         ai_user_id=settings.organization_directory_sync_source_ai_user_id,

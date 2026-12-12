@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
 
@@ -15,7 +16,11 @@ from app.admin.actions import (
 from app.admin.evidence import (
     AdminBindingListResponse,
     AdminBindingView,
+    AdminTaskAccountListResponse,
+    AdminTaskAccountView,
     AdminTaskEventView,
+    AdminTaskEvidenceItemView,
+    AdminTaskEvidenceListResponse,
     AdminTaskView,
     AdminTracePersistedView,
 )
@@ -43,7 +48,12 @@ from app.ports.identity_mapping import (
     TargetSystem,
 )
 from app.ports.policy_guard import ManagementPlanePolicyContext, PolicyGuardPort
-from app.ports.task_store import TASK_STORE_QUERY_LIMIT, TaskStorePort
+from app.ports.task_store import (
+    TASK_STORE_QUERY_LIMIT,
+    AdminTaskBrowseStorePort,
+    TaskStatus,
+    TaskStorePort,
+)
 from app.ports.trace import (
     TRACE_QUERY_LIMIT,
     TraceEvent,
@@ -144,6 +154,7 @@ class AdminRequestContext:
     roles: tuple[str, ...]
     org_ctx: PrincipalOrgContext
     principal_authenticated: bool = False
+    display_name: str | None = None
 
 
 class AdminRoleNotAllowedError(RuntimeError):
@@ -160,6 +171,10 @@ class AdminInvalidStatusTransitionError(RuntimeError):
 
 class AdminTaskFilterRequiredError(RuntimeError):
     """Raised after authorization when no bounded Task filter was supplied."""
+
+
+class AdminTaskBrowseUnavailableError(RuntimeError):
+    """Raised after authorization when the Task browse store is unavailable."""
 
 
 class AdminTaskNotFoundError(RuntimeError):
@@ -186,6 +201,9 @@ class AdminRegistryService:
         policy_guard: PolicyGuardPort,
         trace_port: TracePort,
         trace_query: TraceQueryPort,
+        task_browse_store: AdminTaskBrowseStorePort | None = None,
+        identity_hmac_key: bytes | None = None,
+        task_account_surrogate: Callable[[str, bytes], str] | None = None,
     ) -> None:
         self._capability_registry = capability_registry
         self._task_store = task_store
@@ -193,6 +211,9 @@ class AdminRegistryService:
         self._policy_guard = policy_guard
         self._trace_port = trace_port
         self._trace_query = trace_query
+        self._task_browse_store = task_browse_store
+        self._identity_hmac_key = identity_hmac_key
+        self._task_account_surrogate = task_account_surrogate
 
     async def list_capabilities(
         self,
@@ -315,6 +336,105 @@ class AdminRegistryService:
             attributes={"result_count": len(views)},
         )
         return views
+
+    async def list_task_evidence(
+        self,
+        context: AdminRequestContext,
+        *,
+        account: str | None = None,
+        session_id: str | None = None,
+        status: TaskStatus | None = None,
+        limit: int = 50,
+    ) -> AdminTaskEvidenceListResponse:
+        await self._authorize("tasks_list", context)
+        if self._task_browse_store is None:
+            raise AdminTaskBrowseUnavailableError
+
+        account = account.strip() if account else None
+        candidates: set[str] = set()
+        if account:
+            candidates.add(account)
+            if self._identity_hmac_key is not None and self._task_account_surrogate is not None:
+                try:
+                    candidates.add(self._task_account_surrogate(account, self._identity_hmac_key))
+                except ValueError:
+                    pass  # Keep the exact account-id match if OA normalization rejects it.
+            if (
+                context.display_name
+                and account.casefold() == context.display_name.strip().casefold()
+            ):
+                candidates.add(context.ai_user_id)
+
+        page = await self._task_browse_store.list_recent_tasks(
+            tenant_id=context.org_ctx.tenant_id,
+            ai_user_ids=tuple(sorted(candidates)) if account else None,
+            session_id=(session_id.strip() or None) if session_id else None,
+            status=status,
+            limit=limit,
+        )
+        capability_names = {
+            spec.capability_id: spec.name for spec in await self._capability_registry.list()
+        }
+        views = []
+        for record in page.items:
+            is_current_user = record.ai_user_id == context.ai_user_id
+            views.append(
+                AdminTaskEvidenceItemView(
+                    task_id=record.task_id,
+                    session_id=record.session_id,
+                    ai_user_id=record.ai_user_id,
+                    account_label=(context.display_name or None) if is_current_user else None,
+                    is_current_user=is_current_user,
+                    status=record.status,
+                    capability_id=record.capability_id,
+                    capability_name=(
+                        capability_names.get(record.capability_id)
+                        if record.capability_id is not None else None
+                    ),
+                    error_code=record.error_code,
+                    event_count=record.event_count,
+                    last_event_at=record.last_event_at,
+                )
+            )
+        await self._record(
+            action="tasks_list",
+            context=context,
+            status="ok",
+            decision="allow",
+            attributes={"result_count": len(views), "browse_mode": "task_evidence"},
+        )
+        return AdminTaskEvidenceListResponse(items=views, total=page.total)
+
+    async def list_task_accounts(
+        self, context: AdminRequestContext, *, limit: int = TASK_STORE_QUERY_LIMIT,
+    ) -> AdminTaskAccountListResponse:
+        await self._authorize("tasks_list", context)
+        if self._task_browse_store is None:
+            raise AdminTaskBrowseUnavailableError
+
+        accounts = await self._task_browse_store.list_task_accounts(
+            tenant_id=context.org_ctx.tenant_id, limit=limit,
+        )
+        views = []
+        for account in accounts:
+            is_current_user = account.ai_user_id == context.ai_user_id
+            views.append(
+                AdminTaskAccountView(
+                    ai_user_id=account.ai_user_id,
+                    account_label=(context.display_name or None) if is_current_user else None,
+                    is_current_user=is_current_user,
+                    task_count=account.task_count,
+                    last_event_at=account.last_event_at,
+                )
+            )
+        await self._record(
+            action="tasks_list",
+            context=context,
+            status="ok",
+            decision="allow",
+            attributes={"result_count": len(views), "browse_mode": "task_accounts"},
+        )
+        return AdminTaskAccountListResponse(items=views)
 
     async def list_task_events(
         self,
@@ -869,6 +989,9 @@ class AdminRegistryServiceWithBindingMutations(AdminRegistryService):
         trace_port: TracePort,
         trace_query: TraceQueryPort,
         binding_mutations: AdminBindingMutationService,
+        task_browse_store: AdminTaskBrowseStorePort | None = None,
+        identity_hmac_key: bytes | None = None,
+        task_account_surrogate: Callable[[str, bytes], str] | None = None,
     ) -> None:
         super().__init__(
             capability_registry=capability_registry,
@@ -877,6 +1000,9 @@ class AdminRegistryServiceWithBindingMutations(AdminRegistryService):
             policy_guard=policy_guard,
             trace_port=trace_port,
             trace_query=trace_query,
+            task_browse_store=task_browse_store,
+            identity_hmac_key=identity_hmac_key,
+            task_account_surrogate=task_account_surrogate,
         )
         self._binding_mutations = binding_mutations
 
@@ -910,6 +1036,7 @@ __all__ = (
     "AdminRegistryServiceWithBindingMutations",
     "AdminRequestContext",
     "AdminRoleNotAllowedError",
+    "AdminTaskBrowseUnavailableError",
     "AdminTaskFilterRequiredError",
     "AdminTaskNotFoundError",
     "AdminTraceFilterRequiredError",
