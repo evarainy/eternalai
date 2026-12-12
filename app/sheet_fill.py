@@ -558,7 +558,13 @@ _TRANSFORM_INPUT_SCHEMA = {
                 "properties": {
                     "as_field": _TRANSFORM_FIELD_SCHEMA,
                     "op": {"type": "string", "enum": ["sum", "count", "min", "max"]},
-                    "field": _TRANSFORM_FIELD_SCHEMA,
+                    "field": {
+                        **_TRANSFORM_FIELD_SCHEMA,
+                        "description": (
+                            "参与聚合的字段名；op 为 sum/min/max 时必填，"
+                            "count 省略时计行数、提供时计非空值数"
+                        ),
+                    },
                 },
                 "required": ["as_field", "op"],
                 "additionalProperties": False,
@@ -568,7 +574,13 @@ _TRANSFORM_INPUT_SCHEMA = {
             "type": "object",
             "properties": {
                 "column_field": _TRANSFORM_FIELD_SCHEMA,
-                "value_field": _TRANSFORM_FIELD_SCHEMA,
+                "value_field": {
+                    **_TRANSFORM_FIELD_SCHEMA,
+                    "description": (
+                        "透视汇总值字段名；agg 为 sum 时必填，"
+                        "count 省略时计行数、提供时计非空值数"
+                    ),
+                },
                 "agg": {"type": "string", "enum": ["sum", "count"]},
                 "fill_zero": {"type": "boolean", "default": True},
             },
@@ -854,7 +866,7 @@ def _dataset_rejection(message: str, datasets: Sequence[TurnDataset]) -> SheetFi
     lines: list[str] = []
     for dataset in datasets[:12]:
         if dataset.rows:
-            fields = "、".join(dataset.fields[:24]) + ("…" if len(dataset.fields) > 24 else "")
+            fields = "、".join(dataset.fields[:50]) + ("…" if len(dataset.fields) > 50 else "")
             lines.append(
                 f"[#{dataset.call_index}] {dataset.capability_id} / {dataset.dataset_path}"
                 f"（{len(dataset.rows)}行，字段：{fields}）"
@@ -962,7 +974,7 @@ def _sort_dataset(dataset: TurnDataset, sort: SheetFillTransformSort) -> TurnDat
     missing: list[_DatasetRow] = []
     for row in dataset.rows:
         value = row.get(sort.field)
-        if value is None:
+        if value is None or not value.strip():
             missing.append(row)
         else:
             present.append((value, row))
@@ -1024,10 +1036,15 @@ def _apply_transform(dataset: TurnDataset, transform: SheetFillTransform) -> Tur
         ):
             raise _dataset_rejection("透视列名不可超过 64 字符或与其他输出字段重名。", (dataset,))
 
-    groups: dict[tuple[str | None, ...], list[_DatasetRow]] = {} if group_by else {(): []}
+    groups: dict[tuple[str | None, ...], list[_DatasetRow]] = {}
     for row in dataset.rows:
-        groups.setdefault(tuple(row.get(name) for name in group_by), []).append(row)
+        key = tuple(
+            (value.strip() or None) if value is not None else None
+            for value in (row.get(name) for name in group_by)
+        )
+        groups.setdefault(key, []).append(row)
     output: list[_DatasetRow] = []
+    total_chars = 0
     for key, rows in groups.items():
         result = dict(zip(group_by, key, strict=True))
         if pivot is not None:
@@ -1036,15 +1053,20 @@ def _apply_transform(dataset: TurnDataset, transform: SheetFillTransform) -> Tur
                 if column := (row.get(pivot.column_field) or "").strip():
                     buckets.setdefault(column, []).append(row)
             for column in pivot_columns:
-                value = _aggregate(buckets.get(column, ()), pivot.value_field, pivot.agg, dataset)
-                if pivot.agg == "count" and value == "0":
-                    value = None
-                result[column] = "0" if value is None and pivot.fill_zero else value
+                bucket = buckets.get(column)
+                if bucket is None:
+                    result[column] = "0" if pivot.fill_zero else None
+                else:
+                    value = _aggregate(bucket, pivot.value_field, pivot.agg, dataset)
+                    result[column] = "0" if value is None and pivot.fill_zero else value
         for name, aggregation in aggregations.items():
             result[name] = _aggregate(
                 rows, aggregation.field, aggregation.op, dataset,
                 numeric_keys.get(aggregation.field),
             )
+        total_chars += sum(len(value) for value in result.values() if value is not None)
+        if total_chars > DATASET_MAX_BYTES:
+            raise SheetFillRejected("sheet_fill_dataset_too_large", _DATASET_TOO_LARGE_MESSAGE)
         output.append(result)
     fields = (*group_by, *pivot_columns, *aggregations)
     effective = replace(dataset, fields=fields, rows=tuple(output))
@@ -1182,7 +1204,11 @@ class SheetFillAdmission:
         datasets: tuple[TurnDataset, ...] = (), blocked_temporary: bool = False,
         dataset_calls: Mapping[int, str] | None = None,
     ) -> SheetFillPlan:
-        dataset_items = [item for item in proposal.mappings if item.source == "dataset"]
+        dataset_items = [
+            (index, item)
+            for index, item in enumerate(proposal.mappings)
+            if item.source == "dataset"
+        ]
         if dataset_items:
             if self._dataset_store is None:
                 raise SheetFillRejected(
@@ -1198,7 +1224,7 @@ class SheetFillAdmission:
         effective_datasets: list[TurnDataset] = []
         refs: dict[str, _DatasetReference] = {}
         snapshots: dict[str, tuple[tuple[str, ...], tuple[dict[str, str | None], ...]]] = {}
-        for item in dataset_items:
+        for mapping_index, item in dataset_items:
             dataset = _select_dataset(item, datasets, calls)
             source_label = dataset.source_label
             if item.transform is not None:
@@ -1209,7 +1235,12 @@ class SheetFillAdmission:
             effective_datasets.append(dataset)
             fields = tuple(sorted(_dataset_fields(item)))
             if not set(fields).issubset(dataset.fields):
-                raise _dataset_rejection(_INVALID_MESSAGES["field"], (dataset,))
+                message = (
+                    f"mappings[{mapping_index}] 的字段不在整理后的可用字段内。"
+                    if item.transform is not None
+                    else _INVALID_MESSAGES["field"]
+                )
+                raise _dataset_rejection(message, (dataset,))
             rows = tuple({name: row.get(name) for name in fields} for row in dataset.rows)
             encoded = dataset_json(fields, rows)
             if len(encoded) > DATASET_MAX_BYTES:
@@ -1229,7 +1260,8 @@ class SheetFillAdmission:
         except SheetFillRejected as rejected:
             if dataset_items and rejected.code == "sheet_fill_proposal_invalid":
                 available = (
-                    effective_datasets if any(item.transform is not None for item in dataset_items)
+                    effective_datasets
+                    if any(item.transform is not None for _, item in dataset_items)
                     else datasets
                 )
                 raise _dataset_rejection(rejected.message, available) from None
