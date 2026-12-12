@@ -14,7 +14,8 @@ _CREDENTIAL_MARKER = re.compile(
 _HORIZONTAL_SPACE = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]*"
 _CREDENTIAL_ASSIGNMENT = re.compile(
     rf"((?:密码|口令|验证码|(?<![A-Za-z0-9_])PIN){_HORIZONTAL_SPACE}"
-    rf"(?>[是为]{_HORIZONTAL_SPACE}(?:[:：]{_HORIZONTAL_SPACE})?|[:：]{_HORIZONTAL_SPACE}))"
+    rf"(?>[是为]{_HORIZONTAL_SPACE}(?:[:：=＝]{_HORIZONTAL_SPACE})?"
+    rf"|[:：=＝]{_HORIZONTAL_SPACE}))"
     r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|“[^”\r\n]*”|‘[^’\r\n]*’|[^\s，。；、！？]+)""",
     re.IGNORECASE,
 )

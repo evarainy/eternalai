@@ -6,7 +6,8 @@ import { listSharedSkills } from '../../api/userSkills';
 import { useIdentityPending } from '../../app/identity';
 import { useAuthStore } from '../../stores/authStore';
 
-export function useSharedSkills(enabled = true) {
+export function useSharedSkills() {
+  const authStatus = useAuthStore((state) => state.status);
   const generation = useAuthStore((state) => state.generation);
   // Paused while the login is being confirmed (revalidation cancels what is in flight).
   const pending = useIdentityPending();
@@ -14,7 +15,7 @@ export function useSharedSkills(enabled = true) {
     queryKey: ['shared-skills', generation],
     queryFn: listSharedSkills,
     retry: false,
-    enabled: enabled && pending === null,
+    enabled: authStatus === 'authenticated' && pending === null,
   });
 }
 

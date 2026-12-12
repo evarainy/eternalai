@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, Field, JsonValue
 
-from app.admin.registry import AdminRegistryService, AdminRequestContext
+from app.admin.registry import AdminRegistryService, AdminRequestContext, AdminRoleNotAllowedError
 from app.api.v1.admin import _request_context
 from app.api.v1.csrf import PrincipalDependency
 from app.api.v1.me import _read_snapshot
@@ -96,8 +96,12 @@ def make_router(
     async def require_admin(
         principal: Principal = Depends(require_principal),
     ) -> tuple[AdminRegistryService, AdminRequestContext]:
+        if admin is None:
+            _fail(403, "role_not_allowed", "需要管理员权限")
         context = _request_context(principal)
-        if admin is None or not await admin.can_remove_shared_skill(context):
+        try:
+            await admin.authorize_shared_skill_removal(context)
+        except AdminRoleNotAllowedError:
             _fail(403, "role_not_allowed", "需要管理员权限")
         return admin, context
 
@@ -114,14 +118,12 @@ def make_router(
             profile = await _read_snapshot(user_profile, principal.ai_user_id)
             if profile.org is not None:
                 department = profile.org.department_name
-        entry = await _guarded(skills.publish_shared(
+        item = await _guarded(skills.publish_shared(
             principal, skill_id,
             expected_current_version=body.expected_current_version,
             expected_display_name=body.expected_display_name,
             author_department_name=department,
-        ))
-        item = await _guarded(skills.shared_item(
-            entry, principal.ai_user_id, await admin_allowed(principal),
+            can_admin_remove=await admin_allowed(principal),
         ))
         response.headers.update(_NO_STORE)
         return SharedSkillItem(**item)

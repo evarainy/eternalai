@@ -6,6 +6,7 @@ import {
   Alert, Button, Card, Checkbox, Flex, Input, InputNumber, Radio, Select, Space, Switch, Table,
   Tag, Typography,
 } from 'antd';
+import { currentIdentityPending, useIdentityPending } from '../../app/identity';
 import { randomUuid } from '../../shared/lib/randomUuid';
 import type {
   UserSkillChoice, UserSkillForm, UserSkillNeedsInput, UserSkillPayload, UserSkillProposal,
@@ -37,6 +38,8 @@ interface CardProps {
   onExportAccepted?: (jobId: string) => void;
   /** 把一句话填进输入框，由用户自己发出。 */
   onAsk?: (text: string) => void;
+  /** 补参提交失败时通知上层保留提示。 */
+  onRunError?: (error: unknown) => void;
 }
 
 export function UserSkillCard(props: CardProps) {
@@ -58,7 +61,14 @@ export function UserSkillCard(props: CardProps) {
     case 'proposal':
       return <ProposalView proposal={current} sessionId={props.sessionId} />;
     case 'needs_input':
-      return <NeedsInputView payload={current} sessionId={props.sessionId} onResult={next} />;
+      return (
+        <NeedsInputView
+          payload={current}
+          sessionId={props.sessionId}
+          onResult={next}
+          onRunError={props.onRunError}
+        />
+      );
     case 'choice':
       return <ChoiceView payload={current} sessionId={props.sessionId} onResult={next} />;
     default:
@@ -144,15 +154,22 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
   result: UserSkillResult; sessionId: string | null;
   onExportAccepted?: (jobId: string) => void; onAsk?: (text: string) => void;
 }) {
+  const identityPending = useIdentityPending() !== null;
   const [exportKey] = useState(() => randomUuid());
   const [phase, setPhase] = useState<'idle' | 'busy' | 'done'>('idle');
   const [notice, setNotice] = useState('');
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const statusTag = result.status === 'completed'
     ? <Tag color="green">查询完成</Tag>
     : result.status === 'partial' ? <Tag color="orange">部分完成</Tag>
       : result.check_failed ? <Tag color="orange">未通过检查</Tag> : <Tag color="red">没有成功</Tag>;
 
   const exportFile = async () => {
+    if (currentIdentityPending() !== null) return;
     if (sessionId === null || result.skill_id === null || result.version === null) return;
     setPhase('busy');
     try {
@@ -162,105 +179,121 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
         result.skill_id,
         result.version,
         result.input ?? {},
-        result.skill_source === 'shared' ? 'shared' : undefined,
+        result.skill_source,
       );
+      if (!mountedRef.current) return;
       setPhase('done');
       onExportAccepted?.(accepted.job_id);
     } catch (error) {
+      if (!mountedRef.current) return;
       setPhase('idle');
       setNotice(skillErrorText(error));
     }
   };
   const takeover = async () => {
+    if (currentIdentityPending() !== null) return;
     if (sessionId === null || result.run_id === undefined) return;
     try {
       await requestTakeover(sessionId, result.run_id);
+      if (!mountedRef.current) return;
       onAsk?.('请接手处理刚才失败的查询');
     } catch (error) {
+      if (!mountedRef.current) return;
       setNotice(skillErrorText(error));
     }
   };
 
   return (
     <Card aria-label="功能查询结果" size="small">
-      <Flex align="center" gap={8} wrap>
-        <Title level={5} style={{ margin: 0 }}>按「{result.name}」查询</Title>
-        {statusTag}
-      </Flex>
-      {result.inputs.length > 0 ? (
-        <Paragraph>
-          <Text type="secondary">
-            使用了：{result.inputs.map((item) => `${item.label} ${item.value}`).join('，')}
-          </Text>
-        </Paragraph>
-      ) : null}
-      {result.reason_label ? (
-        <Alert type={result.check_failed ? 'warning' : 'error'} showIcon title={result.reason_label} />
-      ) : null}
-      {result.notice_label ? <Paragraph>{result.notice_label}</Paragraph> : null}
-      {result.tables.map((table) => (
-        <div key={table.table_id} style={{ marginTop: 12 }}>
-          <Text strong>{table.title}</Text>
-          <Text type="secondary">
-            （成功 {table.counts.ok ?? 0}，未找到 {table.counts.not_found ?? 0}，
-            失败 {table.counts.failed ?? 0}，未执行 {table.counts.not_executed ?? 0}）
-          </Text>
-          {table.completeness_label ? <div><Text type="warning">{table.completeness_label}</Text></div> : null}
-          <Table<Row> size="small" pagination={{ pageSize: 20, hideOnSinglePage: true }}
-            rowKey={(_, index) => String(index)}
-            dataSource={table.rows.map((row, index) => ({ ...row, key: index }))}
-            columns={[
-              ...table.columns.map((column, index) => ({
-                title: column.label, key: `c${index}`,
-                render: (_: unknown, row: Row) => row.cells[index] ?? '',
-              })),
-              {
-                title: '状态', key: 'status',
-                render: (_: unknown, row: Row) => (
-                  <Tag color={ROW_STATUS[row.status]?.color}>
-                    {ROW_STATUS[row.status]?.label ?? row.status}
-                    {row.reason_label ? `：${row.reason_label}` : ''}
-                  </Tag>
-                ),
-              },
-            ]} />
-        </div>
-      ))}
-      <Space style={{ marginTop: 8 }} wrap>
-        {onExportAccepted && result.exportable && result.skill_id !== null
-          && result.status !== 'failed' ? (
-          <Button loading={phase === 'busy'} disabled={phase !== 'idle' || sessionId === null}
-            onClick={() => void exportFile()}>
-            {phase === 'done' ? '已开始导出' : '导出 Excel'}
-          </Button>
+      {identityPending ? <Text type="secondary" role="status">正在核对登录身份…</Text> : null}
+      <div hidden={identityPending}>
+        <Flex align="center" gap={8} wrap>
+          <Title level={5} style={{ margin: 0 }}>按「{result.name}」查询</Title>
+          {statusTag}
+        </Flex>
+        {result.inputs.length > 0 ? (
+          <Paragraph>
+            <Text type="secondary">
+              使用了：{result.inputs.map((item) => `${item.label} ${item.value}`).join('，')}
+            </Text>
+          </Paragraph>
         ) : null}
-        {result.skill_id !== null && !result.exportable && result.status !== 'failed' ? (
-          <Text type="secondary">
-            {result.temporary === true
-              ? '含临时敏感明细，暂不支持导出 Excel。'
-              : '这个功能暂不支持导出 Excel。'}
-          </Text>
+        {result.reason_label ? (
+          <Alert type={result.check_failed ? 'warning' : 'error'} showIcon title={result.reason_label} />
         ) : null}
-        {onAsk && result.takeover_allowed && result.skill_source !== 'shared' ? (
-          <Button onClick={() => void takeover()} disabled={sessionId === null}>让 AI 接手</Button>
-        ) : null}
-      </Space>
-      {notice ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={notice} /> : null}
+        {result.notice_label ? <Paragraph>{result.notice_label}</Paragraph> : null}
+        {result.tables.map((table) => (
+          <div key={table.table_id} style={{ marginTop: 12 }}>
+            <Text strong>{table.title}</Text>
+            <Text type="secondary">
+              （成功 {table.counts.ok ?? 0}，未找到 {table.counts.not_found ?? 0}，
+              失败 {table.counts.failed ?? 0}，未执行 {table.counts.not_executed ?? 0}）
+            </Text>
+            {table.completeness_label ? <div><Text type="warning">{table.completeness_label}</Text></div> : null}
+            <Table<Row> size="small" pagination={{ pageSize: 20, hideOnSinglePage: true }}
+              rowKey={(_, index) => String(index)}
+              dataSource={table.rows.map((row, index) => ({ ...row, key: index }))}
+              columns={[
+                ...table.columns.map((column, index) => ({
+                  title: column.label, key: `c${index}`,
+                  render: (_: unknown, row: Row) => row.cells[index] ?? '',
+                })),
+                {
+                  title: '状态', key: 'status',
+                  render: (_: unknown, row: Row) => (
+                    <Tag color={ROW_STATUS[row.status]?.color}>
+                      {ROW_STATUS[row.status]?.label ?? row.status}
+                      {row.reason_label ? `：${row.reason_label}` : ''}
+                    </Tag>
+                  ),
+                },
+              ]} />
+          </div>
+        ))}
+        <Space style={{ marginTop: 8 }} wrap>
+          {onExportAccepted && result.exportable && result.skill_id !== null
+            && result.status !== 'failed' ? (
+            <Button
+              loading={phase === 'busy'}
+              disabled={phase !== 'idle' || sessionId === null || identityPending}
+              onClick={() => void exportFile()}
+            >
+              {phase === 'done' ? '已开始导出' : '导出 Excel'}
+            </Button>
+          ) : null}
+          {result.skill_id !== null && !result.exportable && result.status !== 'failed' ? (
+            <Text type="secondary">
+              {result.temporary === true
+                ? '含临时敏感明细，暂不支持导出 Excel。'
+                : '这个功能暂不支持导出 Excel。'}
+            </Text>
+          ) : null}
+          {onAsk && result.takeover_allowed && result.skill_source !== 'shared' ? (
+            <Button onClick={() => void takeover()} disabled={sessionId === null || identityPending}>
+              让 AI 接手
+            </Button>
+          ) : null}
+        </Space>
+        {notice ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={notice} /> : null}
+      </div>
     </Card>
   );
 }
 
 // ---------------------------------------------------------------- needs input
-function NeedsInputView({ payload, sessionId, onResult }: {
+function NeedsInputView({ payload, sessionId, onResult, onRunError }: {
   payload: UserSkillNeedsInput; sessionId: string | null;
   onResult: (payload: UserSkillPayload) => void;
+  onRunError?: (error: unknown) => void;
 }) {
+  const identityPending = useIdentityPending() !== null;
   const [values, setValues] = useState<Record<string, unknown>>(payload.form.prefill ?? {});
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const refreshMySkills = useRefreshMySkills();
   const refreshSharedSkills = useRefreshSharedSkills();
   const run = async () => {
+    if (currentIdentityPending() !== null) return;
     if (sessionId === null) return;
     setBusy(true);
     setNotice('');
@@ -277,6 +310,7 @@ function NeedsInputView({ payload, sessionId, onResult }: {
       }
     } catch (error) {
       setNotice(skillErrorText(error));
+      onRunError?.(error);
       if (payload.skill_source === 'shared') refreshSharedSkills();
       else refreshMySkills();
     } finally {
@@ -286,12 +320,15 @@ function NeedsInputView({ payload, sessionId, onResult }: {
   const alertText = notice || payload.notice_label;
   return (
     <Card aria-label="补充查询内容" size="small">
-      <Title level={5} style={{ marginTop: 0 }}>「{payload.name}」需要填写</Title>
-      <FormFields form={payload.form} values={values}
-        onChange={(name, value) => setValues((old) => ({ ...old, [name]: value }))} />
-      <Button type="primary" style={{ marginTop: 8 }} loading={busy}
-        disabled={sessionId === null} onClick={() => void run()}>开始查询</Button>
-      {alertText ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={alertText} /> : null}
+      {identityPending ? <Text type="secondary" role="status">正在核对登录身份…</Text> : null}
+      <div hidden={identityPending}>
+        <Title level={5} style={{ marginTop: 0 }}>「{payload.name}」需要填写</Title>
+        <FormFields form={payload.form} values={values}
+          onChange={(name, value) => setValues((old) => ({ ...old, [name]: value }))} />
+        <Button type="primary" style={{ marginTop: 8 }} loading={busy}
+          disabled={sessionId === null || identityPending} onClick={() => void run()}>开始查询</Button>
+        {alertText ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={alertText} /> : null}
+      </div>
     </Card>
   );
 }
@@ -301,9 +338,11 @@ function ChoiceView({ payload, sessionId, onResult }: {
   payload: UserSkillChoice; sessionId: string | null;
   onResult: (payload: UserSkillPayload) => void;
 }) {
+  const identityPending = useIdentityPending() !== null;
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const choose = async (skillId: string, version: number) => {
+    if (currentIdentityPending() !== null) return;
     if (sessionId === null) return;
     setBusy(skillId);
     try {
@@ -317,17 +356,20 @@ function ChoiceView({ payload, sessionId, onResult }: {
   };
   return (
     <Card aria-label="选择功能" size="small">
-      <Title level={5} style={{ marginTop: 0 }}>请选择要使用的功能</Title>
-      <Space direction="vertical" style={{ width: '100%' }}>
-        {payload.options.map((option) => (
-          <Flex key={option.skill_id} align="center" justify="space-between" gap={8} wrap>
-            <span><Text strong>{option.name}</Text> <Text type="secondary">{option.purpose}</Text></span>
-            <Button loading={busy === option.skill_id} disabled={busy !== null || sessionId === null}
-              onClick={() => void choose(option.skill_id, option.version)}>使用</Button>
-          </Flex>
-        ))}
-      </Space>
-      {notice ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={notice} /> : null}
+      {identityPending ? <Text type="secondary" role="status">正在核对登录身份…</Text> : null}
+      <div hidden={identityPending}>
+        <Title level={5} style={{ marginTop: 0 }}>请选择要使用的功能</Title>
+        <Space direction="vertical" style={{ width: '100%' }}>
+          {payload.options.map((option) => (
+            <Flex key={option.skill_id} align="center" justify="space-between" gap={8} wrap>
+              <span><Text strong>{option.name}</Text> <Text type="secondary">{option.purpose}</Text></span>
+              <Button loading={busy === option.skill_id} disabled={busy !== null || sessionId === null || identityPending}
+                onClick={() => void choose(option.skill_id, option.version)}>使用</Button>
+            </Flex>
+          ))}
+        </Space>
+        {notice ? <Alert style={{ marginTop: 8 }} type="warning" showIcon title={notice} /> : null}
+      </div>
     </Card>
   );
 }
@@ -338,6 +380,7 @@ const NO_CHECK: CheckChoice = { nonEmpty: false, maxOn: false, max: null };
 const MAX_CHECK = 200;
 
 function ProposalView({ proposal, sessionId }: { proposal: UserSkillProposal; sessionId: string | null }) {
+  const identityPending = useIdentityPending() !== null;
   const [choices, setChoices] = useState<Record<string, string>>(() => Object.fromEntries(
     proposal.bindings.filter((b) => b.prefill !== null).map((b) => [b.binding_id, b.prefill!]),
   ));
@@ -406,6 +449,7 @@ function ProposalView({ proposal, sessionId }: { proposal: UserSkillProposal; se
   const changed = () => { editVersion.current += 1; setTrial(null); setNotice(''); };
 
   const tryRun = async () => {
+    if (currentIdentityPending() !== null) return;
     if (sessionId === null) return;
     const version = editVersion.current;
     setPhase('trying');
@@ -438,6 +482,7 @@ function ProposalView({ proposal, sessionId }: { proposal: UserSkillProposal; se
     }
   };
   const save = async () => {
+    if (currentIdentityPending() !== null) return;
     if (sessionId === null || trial === null) return;
     setPhase('saving');
     try {
@@ -561,9 +606,9 @@ function ProposalView({ proposal, sessionId }: { proposal: UserSkillProposal; se
       </Space>
       <Space style={{ marginTop: 12 }}>
         <Button onClick={() => void tryRun()} loading={phase === 'trying'}
-          disabled={!ready || sessionId === null || phase !== 'edit'}>试运行</Button>
+          disabled={!ready || sessionId === null || phase !== 'edit' || identityPending}>试运行</Button>
         <Button type="primary" onClick={() => void save()} loading={phase === 'saving'}
-          disabled={trial === null || !trial.savable || phase !== 'edit'}>保存</Button>
+          disabled={trial === null || !trial.savable || phase !== 'edit' || identityPending}>保存</Button>
       </Space>
       {!ready ? (
         <Paragraph type="secondary">

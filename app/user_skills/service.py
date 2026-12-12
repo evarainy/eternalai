@@ -183,13 +183,16 @@ def check_skill_texts(name: str, purpose: str | None, *other_texts: str) -> None
             ) from None
 
 
-def _check_shared_sensitive(*texts: str) -> None:
-    if any(
+def _is_sensitive_shared_text(value: str) -> bool:
+    return (
         has_personal_number(value)
         or has_display_text_credential_marker(value)
         or has_credential_assignment(value)
-        for value in texts
-    ):
+    )
+
+
+def _check_shared_sensitive(*texts: str) -> None:
+    if any(_is_sensitive_shared_text(value) for value in texts):
         raise UserSkillFailure(
             "shared_skill_text_sensitive", 422, "公开文字不能包含个人敏感号码或登录凭据"
         )
@@ -272,21 +275,11 @@ class UserSkillService:
     ) -> dict[str, Any]:
         definition = UserSkillDefinition.model_validate(entry.payload.definition)
         temporary = _temporary_source(definition)
-        return {
-            "skill_id": str(entry.skill_id),
-            "name": entry.display_name,
-            "purpose": entry.payload.purpose,
-            "business_rules": entry.payload.business_rules,
-            "published_version": entry.published_version,
-            "author_display_name": entry.author_display_name,
-            "author_department_name": entry.author_department_name,
-            "updated_at": entry.updated_at.isoformat(),
-            "exportable": not temporary and await self._exportable(definition),
-            "temporary": temporary,
-            "form": _form(definition),
-            "is_owner": entry.owner_user_id == ai_user_id,
-            "can_admin_remove": can_admin_remove,
-        }
+        return _shared_item(
+            entry, definition, ai_user_id, can_admin_remove,
+            exportable=not temporary and await self._exportable(definition),
+            temporary=temporary,
+        )
 
     async def publish_shared(
         self,
@@ -296,7 +289,8 @@ class UserSkillService:
         expected_current_version: int,
         expected_display_name: str,
         author_department_name: str | None,
-    ) -> SharedUserSkillEntry:
+        can_admin_remove: bool,
+    ) -> dict[str, Any]:
         shares = self._shares()
         owner = UserSkillOwner(
             tenant_id=principal.org_ctx.tenant_id, ai_user_id=principal.ai_user_id,
@@ -315,6 +309,9 @@ class UserSkillService:
             raise UserSkillFailure(
                 "shared_skill_author_invalid", 422, "当前用户的显示姓名不符合要求"
             )
+        _check_shared_sensitive(principal.display_name)
+        if author_department_name is not None and _is_sensitive_shared_text(author_department_name):
+            author_department_name = None
         payload = current.payload
         definition = UserSkillDefinition.model_validate(payload.definition)
         if any(
@@ -337,6 +334,12 @@ class UserSkillService:
                 "当前账号无权使用功能依赖的查询"
                 if admission.error_code == "policy_denied" else _SHARED_SOURCE_CHANGED,
             )
+        temporary = any(
+            source_retention(leaf.capability_id) == "temporary" for leaf in admission.leaves
+        )
+        exportable = not temporary and all(
+            self._is_exportable_spec(leaf) for leaf in admission.leaves
+        )
         try:
             # The version is immutable. The upsert rechecks the head under its lock.
             entry = await shares.publish(
@@ -353,7 +356,10 @@ class UserSkillService:
             raise UserSkillFailure(*failure) from None
         _LOGGER.info("user_skill.shared op=publish skill=%s version=%d", skill_id,
                      entry.published_version)
-        return entry
+        return _shared_item(
+            entry, definition, principal.ai_user_id, can_admin_remove,
+            exportable=exportable, temporary=temporary,
+        )
 
     async def unpublish_shared(self, owner: UserSkillOwner, skill_id: UUID) -> None:
         result = await self._shares().unpublish(owner.tenant_id, skill_id, owner.ai_user_id)
@@ -400,16 +406,20 @@ class UserSkillService:
     async def _exportable(self, definition: UserSkillDefinition) -> bool:
         for step in definition.steps:
             spec = await self._registry.get(step.capability_id)
-            if (
-                spec is None or spec.status != "active" or spec.type != "query"
-                or source_retention(spec.capability_id) != "normal"
-                or not (
-                    spec.capability_id in self._exportable_local_capabilities
-                    or self._oa_export_enabled and is_oa_export_query(spec)
-                )
-            ):
+            if spec is None or not self._is_exportable_spec(spec):
                 return False
         return True
+
+    def _is_exportable_spec(self, spec: CapabilitySpec) -> bool:
+        return (
+            spec.status == "active"
+            and spec.type == "query"
+            and source_retention(spec.capability_id) == "normal"
+            and (
+                spec.capability_id in self._exportable_local_capabilities
+                or self._oa_export_enabled and is_oa_export_query(spec)
+            )
+        )
 
     async def requires_oa_binding(
         self, owner: UserSkillOwner, skill_id: str, version: int, *,
@@ -887,7 +897,9 @@ class UserSkillService:
             )
             _LOGGER.info("user_skill.paused skill=%s reason=%s", skill_id, outcome.pause)
         result = dict(outcome.result)
-        result["exportable"] = not temporary and await self._exportable(definition)
+        result["exportable"] = (
+            not temporary and not _has_credential(clean) and await self._exportable(definition)
+        )
         if temporary:
             result["temporary"] = True
             result.pop("input", None)
@@ -980,10 +992,11 @@ def is_oa_export_query(spec: CapabilitySpec) -> bool:
 
 def _has_credential(value: Any) -> bool:
     if isinstance(value, str):
-        return has_credential_marker(value)
+        return has_credential_marker(value) or has_credential_assignment(value)
     if isinstance(value, Mapping):
-        return any(has_credential_marker(str(key)) or _has_credential(item)
-                   for key, item in value.items())
+        return any(
+            _has_credential(str(key)) or _has_credential(item) for key, item in value.items()
+        )
     if isinstance(value, (list, tuple)):
         return any(_has_credential(item) for item in value)
     return False
@@ -998,6 +1011,27 @@ def _saved_target(
         definition=UserSkillDefinition.model_validate(payload.definition),
         skill_id=skill_id, version=version,
     )
+
+
+def _shared_item(
+    entry: SharedUserSkillEntry, definition: UserSkillDefinition, ai_user_id: str,
+    can_admin_remove: bool, *, exportable: bool, temporary: bool,
+) -> dict[str, Any]:
+    return {
+        "skill_id": str(entry.skill_id),
+        "name": entry.display_name,
+        "purpose": entry.payload.purpose,
+        "business_rules": entry.payload.business_rules,
+        "published_version": entry.published_version,
+        "author_display_name": entry.author_display_name,
+        "author_department_name": entry.author_department_name,
+        "updated_at": entry.updated_at.isoformat(),
+        "exportable": exportable,
+        "temporary": temporary,
+        "form": _form(definition),
+        "is_owner": entry.owner_user_id == ai_user_id,
+        "can_admin_remove": can_admin_remove,
+    }
 
 
 def _temporary_source(definition: UserSkillDefinition) -> bool:

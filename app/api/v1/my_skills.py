@@ -86,7 +86,6 @@ class SkillShareSummary(BaseModel):
     has_newer_version: bool
     has_name_change: bool
     removed_reason: str | None = None
-    updated_at: str
 
 
 class SkillListItem(BaseModel):
@@ -286,7 +285,6 @@ def make_router(
                         has_newer_version=item.current_version > share.published_version,
                         has_name_change=item.name != share.display_name,
                         removed_reason=share.removed_reason,
-                        updated_at=share.updated_at.isoformat(),
                     )
         response.headers.update(_NO_STORE)
         return SkillListResponse(items=items)

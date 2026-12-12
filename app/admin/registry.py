@@ -490,6 +490,9 @@ class AdminRegistryService:
         decision = await self._management_decision("shared_skill_remove", context)
         return decision.decision == "allow"
 
+    async def authorize_shared_skill_removal(self, context: AdminRequestContext) -> None:
+        await self._authorize("shared_skill_remove", context)
+
     async def record_shared_skill_removal(
         self, context: AdminRequestContext, skill_id: UUID,
         published_version: int, reason_length: int,

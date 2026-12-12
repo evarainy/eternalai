@@ -1,5 +1,7 @@
 import { customInstance } from './mutator';
-import type { UserSkillPayload, UserSkillResult, UserSkillSource } from '../contracts/userSkill';
+import type {
+  UserSkillForm, UserSkillPayload, UserSkillResult, UserSkillSource,
+} from '../contracts/userSkill';
 
 /**
  * 「我的功能」与「功能广场」接口：身份只来自会话；试运行、保存、运行都要带当前对话的 session_id，
@@ -48,14 +50,13 @@ export interface SkillShareSummary {
   has_newer_version: boolean;
   has_name_change: boolean;
   removed_reason: string | null;
-  updated_at: string;
 }
 
 export interface SkillListItem {
   skill_id: string;
   name: string;
   purpose: string;
-  business_rules?: string;
+  business_rules: string;
   state: 'usable' | 'paused' | 'disabled';
   pause_reason_label: string | null;
   /** 已暂停且叶子还在：可按新合同重新生成。 */
@@ -63,8 +64,7 @@ export interface SkillListItem {
   current_version: number;
   updated_at: string | null;
   exportable: boolean;
-  form: { schema: { properties?: Record<string, Record<string, unknown>>; required?: string[] };
-    labels: Record<string, string> };
+  form: UserSkillForm;
   share?: SkillShareSummary | null;
 }
 
@@ -79,10 +79,7 @@ export interface SharedSkillItem {
   updated_at: string;
   exportable: boolean;
   temporary: boolean;
-  form: {
-    schema: { properties?: Record<string, Record<string, unknown>>; required?: string[] };
-    labels: Record<string, string>;
-  };
+  form: UserSkillForm;
   is_owner: boolean;
   can_admin_remove: boolean;
 }
