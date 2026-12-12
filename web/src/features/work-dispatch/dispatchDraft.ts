@@ -141,7 +141,11 @@ if (import.meta.hot) import.meta.hot.dispose(() => slot.dispose());
 
 export function draftFromMessage(messageDraftId: string, text: string): DispatchDraft {
   const firstLine = text.trim().split(/[\r\n\u2028\u2029]/u, 1)[0]!;
-  return parseDraft({ messageDraftId, kind: '工作任务', title: Array.from(firstLine).slice(0, 60).join(''), requirement: text });
+  return parseDraft({ messageDraftId, brief: text, kind: '工作任务', title: Array.from(firstLine).slice(0, 60).join(''), requirement: text });
+}
+
+export function readSavedDraft(token: DraftSessionToken | null): DispatchDraft | null {
+  return slot.read(token);
 }
 
 export function loadDraft(token: DraftSessionToken | null): DispatchDraft {

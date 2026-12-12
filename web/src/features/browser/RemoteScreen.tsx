@@ -67,21 +67,43 @@ function socketUrl(taskId: string, runId: string): string {
     + `/${encodeURIComponent(runId)}/screen`;
 }
 
-function stateLine(phase: Phase | null, control: Control): string {
+type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'lost';
+
+function stateLine(
+  phase: Phase | null,
+  control: Control,
+  attached: boolean,
+  hasFrame: boolean,
+  connection: Exclude<ConnectionState, 'lost'>,
+): string {
+  if (connection === 'reconnecting') return '与 OA 窗口的连接已断开，正在重新连接…';
+  if (connection === 'connecting' || phase === null) return '正在连接 OA 窗口，请稍候…';
   if (control === 'self') return '您正在操作 OA 窗口，提交前请核对内容。';
   if (control === 'other') return '另一个页面正在操作 OA 窗口，这里只能查看。';
   if (control === 'pending') return '正在让机器停下，做完当前这一步后交给您操作…';
   if (phase === 'filling') return '机器正在填写报修单。需要时可点“接管操作”，机器做完当前一步就停下。';
   if (phase === 'handoff') return '报修单已交给您。点“接管操作”后可在这里直接操作 OA 窗口。';
-  return '正在登录 OA、打开报修单，此时只能查看，登录完成后可接管。';
+  if (!attached || !hasFrame) return 'OA 窗口准备中，正在等待画面载入，此时暂不可接管。';
+  return 'OA 窗口准备中，此时只能查看，准备完成后可接管。';
 }
 
 const takeFailures: Record<string, string> = {
   busy: '已有其他页面在操作 OA 窗口。',
-  not_ready: 'OA 登录和打开报修单期间不能接管，请稍候再试。',
+  not_ready: 'OA 窗口准备期间不能接管，请稍候再试。',
 };
 
 export function RemoteScreen({ taskId, runId, sessionId }: RemoteScreenProps) {
+  return (
+    <RemoteScreenSession
+      key={JSON.stringify([taskId, runId, sessionId])}
+      taskId={taskId}
+      runId={runId}
+      sessionId={sessionId}
+    />
+  );
+}
+
+function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
@@ -94,10 +116,28 @@ export function RemoteScreen({ taskId, runId, sessionId }: RemoteScreenProps) {
   const [phase, setPhase] = useState<Phase | null>(null);
   const [control, setControl] = useState<Control>('none');
   const [attached, setAttached] = useState(false);
+  const [hasFrame, setHasFrame] = useState(false);
   const [dialog, setDialog] = useState<ScreenDialog | null>(null);
   const [prompt, setPrompt] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
-  const [lost, setLost] = useState(false);
+  const [connection, setConnection] = useState<ConnectionState>('connecting');
+
+  const clearTransient = useCallback(() => {
+    if (moveTimerRef.current !== undefined) {
+      window.clearTimeout(moveTimerRef.current);
+      moveTimerRef.current = undefined;
+    }
+    moveRef.current = null;
+    pressedRef.current = false;
+    composingRef.current = false;
+    if (inputRef.current !== null) inputRef.current.value = '';
+    const canvas = canvasRef.current;
+    if (canvas !== null) {
+      if (canvas.width !== 0) canvas.width = 0;
+      if (canvas.height !== 0) canvas.height = 0;
+    }
+    viewportRef.current = null;
+  }, []);
 
   const send = useCallback((message: Record<string, unknown>) => {
     const socket = socketRef.current;
@@ -108,42 +148,26 @@ export function RemoteScreen({ taskId, runId, sessionId }: RemoteScreenProps) {
     let disposed = false;
     let reconnects = 0;
     let timer: number | undefined;
-    let drawing = Promise.resolve();
 
-    const draw = (data: ArrayBuffer) => {
-      if (data.byteLength <= 8) return;
-      const header = new DataView(data, 0, 8);
-      const width = header.getUint32(0);
-      const height = header.getUint32(4);
-      const blob = new Blob([data.slice(8)], { type: 'image/jpeg' });
-      // Frames draw in arrival order; the viewport travels with its own frame.
-      drawing = drawing.then(async () => {
-        const bitmap = await createImageBitmap(blob);
-        const canvas = canvasRef.current;
-        if (disposed || canvas === null) { bitmap.close(); return; }
-        if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
-        if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
-        canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
-        bitmap.close();
-        viewportRef.current = { width, height };
-      }).catch(() => undefined);
-    };
-
-    const onMessage = (text: string) => {
+    const onMessage = (text: string, onDetach: () => void) => {
       let data: unknown;
       try { data = JSON.parse(text); } catch { return; }
       if (typeof data !== 'object' || data === null) return;
       const item = data as Record<string, unknown>;
       if (item.type === 'state') {
+        const nextAttached = item.attached === true;
         if (item.phase === 'preparing' || item.phase === 'filling' || item.phase === 'handoff') {
           // Only a state from the server proves the connection was really admitted.
           reconnects = 0;
-          setLost(false);
           setPhase(item.phase);
+          setConnection('connected');
         }
         if (item.control === 'self' || item.control === 'other' || item.control === 'none'
-            || item.control === 'pending') setControl(item.control);
-        setAttached(item.attached === true);
+            || item.control === 'pending') {
+          setControl(item.control);
+        }
+        setAttached(nextAttached);
+        if (!nextAttached) onDetach();
       } else if (item.type === 'take_result') {
         if (item.ok === true) setNotice(null);
         else setNotice(takeFailures[String(item.reason)] ?? '接管没有成功，请稍后再试。');
@@ -161,39 +185,115 @@ export function RemoteScreen({ taskId, runId, sessionId }: RemoteScreenProps) {
     };
 
     const connect = () => {
+      timer = undefined;
+      if (disposed) return;
+      clearTransient();
       const socket = new WebSocket(socketUrl(taskId, runId));
       socket.binaryType = 'arraybuffer';
       socketRef.current = socket;
+      let busy = false;
+      let latest: ArrayBuffer | null = null;
+      let hasFrameSent = false;
+      let frameGen = 0;
+      const isCurrent = (): boolean => !disposed && socketRef.current === socket;
+      const takeLatest = (): ArrayBuffer | null => {
+        const next = latest;
+        latest = null;
+        return next;
+      };
+      const invalidateFrames = () => {
+        frameGen += 1;
+        latest = null;
+        hasFrameSent = false;
+        clearTransient();
+        setHasFrame(false);
+      };
+
+      const drain = async (): Promise<void> => {
+        if (busy) return;
+        busy = true;
+        try {
+          for (let frame = takeLatest(); frame !== null && isCurrent(); frame = takeLatest()) {
+            const gen = frameGen;
+            const header = new DataView(frame, 0, 8);
+            const width = header.getUint32(0);
+            const height = header.getUint32(4);
+            const blob = new Blob([frame.slice(8)], { type: 'image/jpeg' });
+            let bitmap: ImageBitmap | null = null;
+            try {
+              bitmap = await createImageBitmap(blob);
+              if (!isCurrent()) break;
+              const canvas = canvasRef.current;
+              if (gen === frameGen && canvas !== null) {
+                if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
+                if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
+                canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
+                viewportRef.current = { width, height };
+                if (!hasFrameSent) {
+                  hasFrameSent = true;
+                  setHasFrame(true);
+                }
+              }
+            } catch {
+              if (!isCurrent()) break;
+            } finally {
+              bitmap?.close();
+            }
+          }
+        } finally {
+          busy = false;
+          if (!isCurrent()) latest = null;
+        }
+      };
+
+      const enqueue = (data: ArrayBuffer) => {
+        if (data.byteLength <= 8) return;
+        latest = data;
+        void drain();
+      };
+
       socket.onopen = () => {
+        if (!isCurrent()) return;
         socket.send(JSON.stringify({ type: 'init', session_id: sessionId }));
       };
       socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
-        if (typeof event.data === 'string') onMessage(event.data);
-        else draw(event.data);
+        if (!isCurrent()) return;
+        if (typeof event.data === 'string') onMessage(event.data, invalidateFrames);
+        else enqueue(event.data);
       };
       socket.onclose = (event: CloseEvent) => {
-        if (socketRef.current === socket) socketRef.current = null;
+        latest = null;
+        if (!isCurrent()) return;
+        socketRef.current = null;
+        clearTransient();
         // A new connection always starts view-only; nothing typed earlier is replayed.
+        const retry = event.code !== CLOSE_DENIED && reconnects < MAX_RECONNECTS;
+        setPhase(null);
         setControl('none');
+        setAttached(false);
+        setHasFrame(false);
         setDialog(null);
-        pressedRef.current = false;
-        if (disposed) return;
-        if (event.code !== CLOSE_DENIED && reconnects < MAX_RECONNECTS) {
+        setPrompt('');
+        setConnection(retry ? 'reconnecting' : 'lost');
+        if (retry) {
           reconnects += 1;
           timer = window.setTimeout(connect, RECONNECT_MS);
-        } else {
-          setLost(true);
         }
       };
     };
     connect();
     return () => {
       disposed = true;
-      if (timer !== undefined) window.clearTimeout(timer);
-      socketRef.current?.close();
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+      const active = socketRef.current;
       socketRef.current = null;
+      active?.close();
+      clearTransient();
     };
-  }, [taskId, runId, sessionId]);
+  }, [taskId, runId, sessionId, clearTransient]);
 
   const controlling = control === 'self';
   const pagePoint = (event: { clientX: number; clientY: number }) =>
@@ -218,10 +318,6 @@ export function RemoteScreen({ taskId, runId, sessionId }: RemoteScreenProps) {
       moveTimerRef.current = window.setTimeout(flushMove, MOVE_INTERVAL_MS);
     }
   };
-
-  useEffect(() => () => {
-    if (moveTimerRef.current !== undefined) window.clearTimeout(moveTimerRef.current);
-  }, []);
 
   useEffect(() => {
     if (!controlling) return undefined;
@@ -250,9 +346,12 @@ export function RemoteScreen({ taskId, runId, sessionId }: RemoteScreenProps) {
   const canTake = attached && control === 'none' && (phase === 'filling' || phase === 'handoff');
   return (
     <div aria-label="OA 窗口画面">
-      <p>{stateLine(phase, control)}</p>
+      {connection === 'lost' ? null : <p>{stateLine(phase, control, attached, hasFrame, connection)}</p>}
+      {connection === 'connected' && phase !== null && phase !== 'preparing' && !hasFrame
+        ? <p>{attached ? '正在等待 OA 窗口画面…' : '正在等待 OA 窗口画面连接…'}</p>
+        : null}
       {notice !== null ? <Alert type="info" showIcon title={notice} /> : null}
-      {lost ? <Alert type="warning" showIcon title="与 OA 窗口的连接已断开，请收起后重新打开。" /> : null}
+      {connection === 'lost' ? <Alert type="warning" showIcon title="与 OA 窗口的连接已断开，请收起后重新打开。" /> : null}
       <Space>
         {controlling ? (
           <Button onClick={() => send({ type: 'release' })}>交还</Button>

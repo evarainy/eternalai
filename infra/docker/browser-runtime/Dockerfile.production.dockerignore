@@ -586,3 +586,5 @@ app/ai_schedules/*
 !app/ports/ai_schedules.py
 !app/infra/persistence/ai_schedules.py
 !app/infra/jobs/ai_schedules.py
+!app/work_dispatch/notice_parser.py
+!app/work_dispatch/notice_time.py

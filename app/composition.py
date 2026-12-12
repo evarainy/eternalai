@@ -275,6 +275,7 @@ from app.user_skills.runner import UserSkillRunner
 from app.user_skills.service import UserSkillService
 from app.work_dispatch.attachments import WorkObjectAttachmentService
 from app.work_dispatch.desk_summary import query_desk_work
+from app.work_dispatch.notice_parser import WorkDispatchNoticeParser
 from app.work_dispatch.recurrence import WorkObjectSeriesScheduler, WorkObjectSeriesService
 from app.work_dispatch.service import WorkDispatchService
 from app.workflow.definitions import production_workflow_definitions
@@ -1586,6 +1587,9 @@ def build_production_components(
         leader_roster=leader_roster,
         directory_max_age_s=settings.organization_directory_max_age_s,
         trace_port=resolved_trace_port,
+        notice_parser=WorkDispatchNoticeParser(
+            resolved_llm, resolved_structured_output, settings.llm_model
+        ),
     )
     leader_roster_admin_service = AdminLeaderRosterService(
         roster=leader_roster,

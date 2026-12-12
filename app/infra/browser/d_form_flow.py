@@ -144,10 +144,8 @@ function categoryWidgets(){
 """
 )
 
-FIND = (
-    "(field)=>{"
-    + DOM
-    + r"""
+FIND_FIELD = r"""
+function findField(field){
 const native=[...document.querySelectorAll('input,textarea,select')]
   .filter(e=>visible(e)&&!['password','file'].includes((e.type||'').toLowerCase())&&label(e)===field);
 if(field!=='报修类别')return native;
@@ -159,7 +157,8 @@ if(selects.length===1){
 }
 return custom.length?custom:native;
 }"""
-)
+FIND = "field=>{" + DOM + FIND_FIELD + "return findField(field);}"
+COUNT_FIELDS = "fields=>{" + DOM + FIND_FIELD + "return fields.map(f=>findField(f).length);}"
 
 # Installed only after the existing D field finder identifies the actual nodes.
 # No URL/method guesses: unrelated homepage requests keep their normal route.
@@ -979,6 +978,17 @@ class Flow:
             frames.setdefault(frame, []).append(node)
         for frame, nodes in frames.items():
             self.submit_guards.append(await frame.evaluate_handle(SUBMIT_GUARD, nodes))
+
+    async def field_counts(self, page: Page) -> dict[str, int]:
+        counts = dict.fromkeys(FIELDS, 0)
+        for frame in page.frames:
+            if not self.scan_frame(frame, page):
+                continue
+            self.allowed_origin(frame.url, "frame")
+            observed = cast(list[int], await frame.evaluate(COUNT_FIELDS, FIELDS))
+            for field, count in zip(FIELDS, observed, strict=True):
+                counts[field] += count
+        return counts
 
     async def fields(self) -> dict[str, FieldHandle]:
         await self.check()

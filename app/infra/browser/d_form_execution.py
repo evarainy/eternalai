@@ -70,6 +70,8 @@ from app.ports.credential_vault import BrowserAuthFact, BrowserBindingFact
 # verified EternalAI session expiry, so a start needs this window plus settlement.
 _D_WINDOW_SECONDS = 300
 _D_SETTLE_SECONDS = 30
+_PORTAL_FENCE_INTERVAL = 20.0
+_PORTAL_FENCE_MARGIN = 5.0
 # Receipt action -> the form field it completes; CATEGORY_OPEN only opens the list.
 _ACTION_FIELDS: tuple[tuple[str, FillStopField], ...] = (
     ("CATEGORY_SELECT", "category"),
@@ -134,6 +136,7 @@ class _State:
     claim: BrowserLeaseClaim | None = None
     owned_browser: OwnedDFormBrowser | None = None
     fence_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_fence_started: float = 0.0
     cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     lease_quarantined: bool = False
     attachment_cleanup_proven: bool = False
@@ -389,6 +392,7 @@ class DFormRuntime:
             async with state.fence_lock:
                 trace("control_fence_lock", "success")
                 trace("control_fence_refresh", "started")
+                started = time.monotonic()
                 state.run = await checkpoint.refresh()
                 trace("control_fence_refresh", "success")
                 assert self._leases is not None
@@ -396,6 +400,7 @@ class DFormRuntime:
                     trace("control_fence_lease", "started")
                     state.claim = await self._leases.renew(state.claim, ttl_seconds=120)
                     trace("control_fence_lease", "success")
+                state.last_fence_started = started
         except Exception as error:
             log_d_form_fence_failure(step, error, state.began)
             raise
@@ -671,7 +676,6 @@ class DFormRuntime:
             state.run = await checkpoint.reserve_fill_stop()
             state.claim = await self._leases.start_acquisition(state.claim)
             state.initial_validation = await self._assert_publication(state.run) is True
-            await self._fence(state, checkpoint)
             assert self.options.chromium is not None and self.options.owned_runs_root is not None
             log_d_form_stage(current_stage, "success", "OK", began)
             current_stage = "page"
@@ -686,9 +690,27 @@ class DFormRuntime:
             async def fence() -> None:
                 await self._fence(state, checkpoint, trace_control=True)
 
+            async def keep_portal_alive(budget_seconds: float | None) -> None:
+                now = datetime.now(UTC)
+                deadline = state.run.worker_deadline
+                assert state.claim is not None
+                remaining = min(deadline, state.claim.deadline) if deadline is not None else now
+                if (
+                    budget_seconds is None
+                    or time.monotonic() - state.last_fence_started >= _PORTAL_FENCE_INTERVAL
+                    or (remaining - now).total_seconds() <= budget_seconds + _PORTAL_FENCE_MARGIN
+                ):
+                    started = time.monotonic()
+                    try:
+                        await self._fence(state, checkpoint)
+                    except TimeoutError as error:
+                        # A refresh timeout is a fence failure, not a portal DOM timeout.
+                        raise BrowserReadExecutionError("timeout") from error
+                    log_d_form_stage("portal_keepalive", "success", "OK", started)
+
             await state.owned_browser.create_and_login(self._login_vault(state.run), fence)
             current_stage = "portal"
-            await state.owned_browser.prepare_portal(fence)
+            await state.owned_browser.prepare_portal(keep_portal_alive)
             native = cast(dict[str, object], state.owned_browser.native)
             state.target = DFormTarget(run.owner, run.task_id, run.run_id, binding, dict(native))
             state.resource_ref = canonical_json(
@@ -858,7 +880,7 @@ class DFormRuntime:
                     state.owned_browser is not None
                     and state.owned_browser.preparation_error in CODES
                 ):
-                    state.report = FillStopReport(
+                    report = FillStopReport(
                         execution_status="failed",
                         verification="incomplete",
                         field_checks=FillStopChecks(),
@@ -868,7 +890,8 @@ class DFormRuntime:
                         error_code=cast(FillStopCode, state.owned_browser.preparation_error),
                         cleanup_confirmed=False,
                     )
-                    await checkpoint.record_fill_stop(state.report)
+                    await checkpoint.record_fill_stop(report)
+                    state.report = report
                     return BrowserReadOutcome(
                         "not_sent", "incomplete", dispatch_failure_code="invalid_response"
                     )
@@ -913,8 +936,10 @@ class DFormRuntime:
             )
             log_d_form_stage(failed_stage, "failed", getattr(error, "code", "error"), began)
             await self._stop(state)
+            if not state.input_sent:
+                raise BrowserReadExecutionError("invalid_response") from None
             return BrowserReadOutcome(
-                "unknown" if state.input_sent else "not_sent",
+                "unknown",
                 None,
                 dispatch_failure_code="invalid_response",
             )
