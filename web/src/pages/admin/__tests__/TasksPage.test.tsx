@@ -278,7 +278,7 @@ describe('TasksPage', () => {
     renderPage();
     expect(await screen.findByText('OA 待办总览查询')).toBeInTheDocument();
 
-    // 打开抽屉后，在带筛选条件的再次查询中遇到 403，必须立即收起抽屉且不残留旧任务证据
+    // 打开抽屉后，在带筛选条件的再次查询中遇到 403，必须立即进入拒绝态并收起全部旧证据
     fireEvent.click(screen.getAllByRole('button', { name: '查看证据' })[0]!);
     expect(await screen.findByText('任务执行证据详情')).toBeInTheDocument();
 
@@ -293,12 +293,15 @@ describe('TasksPage', () => {
     expect(
       await screen.findByText('role_not_allowed: Management role is required.'),
     ).toBeInTheDocument();
+    expect(screen.getByText('无权限查看任务执行证据')).toBeInTheDocument();
     expect(screen.getByText(/audit_reader/)).toBeInTheDocument();
     expect(screen.queryByText('OA 待办总览查询')).not.toBeInTheDocument();
+    expect(screen.queryByText('匹配任务总数')).not.toBeInTheDocument();
     expect(screen.queryByText('租户下暂无任务执行记录')).not.toBeInTheDocument();
     expect(screen.queryByText('任务摘要')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /查\s*询/ }));
+    // 点击错误提示条里的真实「重试」按钮，恢复查询并携带原精确筛选参数
+    fireEvent.click(screen.getByRole('button', { name: /重\s*试/ }));
 
     expect(await screen.findByText('OA 待办总览查询')).toBeInTheDocument();
     expect(evidenceApiMocks.listTaskEvidenceTasks).toHaveBeenCalledTimes(3);
@@ -307,6 +310,29 @@ describe('TasksPage', () => {
       { session_id: 'session-1' },
       expect.any(AbortSignal),
     );
+    expect(evidenceApiMocks.listTaskEvidenceAccounts).toHaveBeenCalledTimes(2);
+
+    // 事件接口单独返回 403 时，整页进入统一拒绝态并清除旧列表与抽屉摘要，直到重试重新校验通过
+    generatedAdminMocks.listTaskEvents.mockRejectedValueOnce(
+      new ApiError(403, 'role_not_allowed', 'Audit reader role is required.'),
+    );
+    fireEvent.click(screen.getAllByRole('button', { name: '查看证据' })[0]!);
+
+    expect(
+      await screen.findByText('role_not_allowed: Audit reader role is required.'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('无权限查看任务执行证据')).toBeInTheDocument();
+    expect(screen.queryByText('OA 待办总览查询')).not.toBeInTheDocument();
+    expect(screen.queryByText('任务摘要')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /重\s*试/ }));
+    expect(await screen.findByText('OA 待办总览查询')).toBeInTheDocument();
+    expect(evidenceApiMocks.listTaskEvidenceTasks).toHaveBeenNthCalledWith(
+      4,
+      { session_id: 'session-1' },
+      expect.any(AbortSignal),
+    );
+    expect(evidenceApiMocks.listTaskEvidenceAccounts).toHaveBeenCalledTimes(3);
   });
 
   it.each([
@@ -326,12 +352,16 @@ describe('TasksPage', () => {
     expect(generatedAdminMocks.listTaskEvents).toHaveBeenCalledWith(taskId);
   });
 
-  it('shows a real Task event request error without the empty state', async () => {
+  it('shows a real Task event request error without the empty state even if accounts query fails with 503', async () => {
+    evidenceApiMocks.listTaskEvidenceAccounts.mockRejectedValueOnce(
+      new ApiError(503, 'task_browse_unavailable', 'Task accounts browse unavailable.'),
+    );
     generatedAdminMocks.listTaskEvents.mockRejectedValueOnce(
       new ApiError(503, 'admin_registry_unavailable', 'Admin Registry provider is not configured.'),
     );
     renderPage();
     await screen.findByText('OA 待办总览查询');
+    expect(await screen.findByText('近期活跃账号列表暂不可用')).toBeInTheDocument();
 
     const viewEvidenceButton = screen.getAllByRole('button', { name: '查看证据' })[0];
     if (!viewEvidenceButton) {

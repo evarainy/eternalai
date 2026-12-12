@@ -353,7 +353,7 @@ class AdminRegistryService:
         account = account.strip() if account else None
         candidates: set[str] = set()
         if account:
-            if account.startswith("usr_v1_"):
+            if _SURROGATE_AI_USER_ID_PATTERN.fullmatch(account):
                 candidates.add(account)
             else:
                 if self._account_user_id_resolver is None:
@@ -1053,6 +1053,7 @@ __all__ = (
 )
 
 
+_SURROGATE_AI_USER_ID_PATTERN = re.compile(r"^usr_v1_[A-Za-z0-9_-]{43}$")
 _OA_BINDING_ID_PATTERN = re.compile(r"^oa-session-v1:usr_v1_[A-Za-z0-9_-]{43}$")
 
 

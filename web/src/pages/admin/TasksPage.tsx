@@ -126,13 +126,11 @@ const EVENT_TYPE_META: Record<string, StatusMeta> = {
   workflow_started: { label: '流程启动', tone: 'info' },
   workflow_step_started: { label: '步骤开始执行', tone: 'info' },
   workflow_step_completed: { label: '步骤执行完成', tone: 'ok' },
-  workflow_step_finished: { label: '步骤执行结束', tone: 'mute' },
   workflow_step_failed: { label: '步骤执行失败', tone: 'hot' },
   workflow_waiting_user: { label: '等待用户确认', tone: 'warn' },
   workflow_waiting_confirm: { label: '等待用户确认', tone: 'warn' },
   waiting_user: { label: '等待用户确认', tone: 'warn' },
   workflow_resumed: { label: '流程恢复执行', tone: 'info' },
-  workflow_completed: { label: '流程执行完成', tone: 'ok' },
   workflow_failed: { label: '流程执行失败', tone: 'hot' },
   user_confirmed: { label: '用户已确认', tone: 'ok' },
   user_action: { label: '用户交互操作', tone: 'info' },
@@ -303,6 +301,10 @@ function formatAccountOptionLabel(option: AdminTaskAccountOption): string {
 
 function errorCodeLabel(code: string): string {
   return ERROR_CODE_LABELS[code] ?? '执行异常';
+}
+
+function isForbiddenError(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 403;
 }
 
 function describeApiError(error: unknown): { summary: string; raw: string } {
@@ -602,6 +604,8 @@ export default function TasksPage() {
 
   const [selectedTask, setSelectedTask] = useState<AdminTaskEvidenceItem | null>(null);
   const [showRawFieldNames, setShowRawFieldNames] = useState(false);
+  const [authDeniedError, setAuthDeniedError] = useState<ApiError | null>(null);
+  const [isRetryingAuth, setIsRetryingAuth] = useState(false);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -615,10 +619,12 @@ export default function TasksPage() {
   }, []);
 
   useEffect(() => {
-    if (paused) {
-      void queryClient.cancelQueries({ queryKey: ['admin', 'task-evidence'] });
-    }
-  }, [paused, queryClient]);
+    if (!paused) return;
+    setSelectedTask(null);
+    setIsRetryingAuth(false);
+    void queryClient.cancelQueries({ queryKey: ['admin', 'task-evidence', generation] });
+    void queryClient.cancelQueries({ queryKey: ['admin', 'task-events', generation] });
+  }, [generation, paused, queryClient]);
 
   const handleCopy = (key: string, value: string) => {
     void copyText(value).then((ok) => {
@@ -633,29 +639,90 @@ export default function TasksPage() {
     });
   };
 
+  const shouldQueryBrowse = !paused && (authDeniedError === null || isRetryingAuth);
+
   const accountsQuery = useQuery({
-    queryKey: ['admin', 'task-evidence', 'accounts', generation],
+    queryKey: ['admin', 'task-evidence', generation, 'accounts'],
     queryFn: ({ signal }) => listTaskEvidenceAccounts(signal),
-    enabled: !paused,
+    enabled: shouldQueryBrowse,
     refetchOnWindowFocus: false,
   });
 
   const taskQuery = useQuery({
-    queryKey: ['admin', 'task-evidence', 'tasks', generation, appliedFilter, queryRevision],
+    queryKey: ['admin', 'task-evidence', generation, 'tasks', appliedFilter, queryRevision],
     queryFn: ({ signal }) => listTaskEvidenceTasks(appliedFilter, signal),
-    enabled: !paused,
+    enabled: shouldQueryBrowse,
     refetchOnWindowFocus: false,
   });
 
-  const hasAuthDenied =
-    (taskQuery.error instanceof ApiError && taskQuery.error.status === 403) ||
-    (accountsQuery.error instanceof ApiError && accountsQuery.error.status === 403);
+  const browseForbiddenError = isForbiddenError(taskQuery.error)
+    ? taskQuery.error
+    : isForbiddenError(accountsQuery.error)
+      ? accountsQuery.error
+      : null;
+  const browseBlocked = paused || authDeniedError !== null || browseForbiddenError !== null;
 
+  const eventQueryTaskId =
+    !browseBlocked && !taskQuery.isError ? (selectedTask?.task_id ?? null) : null;
+
+  const eventQuery = useQuery({
+    queryKey: ['admin', 'task-events', generation, eventQueryTaskId],
+    queryFn: () => listTaskEvents(eventQueryTaskId as string),
+    enabled: eventQueryTaskId !== null,
+    refetchOnWindowFocus: false,
+  });
+
+  const latestForbiddenError =
+    browseForbiddenError ?? (isForbiddenError(eventQuery.error) ? eventQuery.error : null);
+  const activeAuthDeniedError = authDeniedError ?? latestForbiddenError;
+  const hasAuthDenied = activeAuthDeniedError !== null;
+
+  // 任一接口（任务/账号/事件）返回 403 时立即锁定页面级拒绝态并关闭抽屉。
   useEffect(() => {
-    if (paused || taskQuery.isError || accountsQuery.isError) {
+    if (latestForbiddenError === null) return;
+    setAuthDeniedError(latestForbiddenError);
+    setIsRetryingAuth(false);
+    setSelectedTask(null);
+  }, [isRetryingAuth, latestForbiddenError]);
+
+  // 锁定拒绝态且全部查询已停用后，移除当前代次缓存的受保护数据，防止任何旧证据残留。
+  useEffect(() => {
+    if (authDeniedError === null || isRetryingAuth) return;
+    void queryClient.cancelQueries({ queryKey: ['admin', 'task-evidence', generation] });
+    void queryClient.cancelQueries({ queryKey: ['admin', 'task-events', generation] });
+    queryClient.removeQueries({ queryKey: ['admin', 'task-evidence', generation] });
+    queryClient.removeQueries({ queryKey: ['admin', 'task-events', generation] });
+  }, [authDeniedError, generation, isRetryingAuth, queryClient]);
+
+  // 仅当显式重试且任务与账号查询均已落定且无 403 时，才解除 403 拒绝态。
+  useEffect(() => {
+    if (!isRetryingAuth) return;
+    if (
+      taskQuery.isPending ||
+      accountsQuery.isPending ||
+      taskQuery.isFetching ||
+      accountsQuery.isFetching
+    ) {
+      return;
+    }
+    if (latestForbiddenError !== null) return;
+    setAuthDeniedError(null);
+    setIsRetryingAuth(false);
+  }, [
+    accountsQuery.isFetching,
+    accountsQuery.isPending,
+    isRetryingAuth,
+    latestForbiddenError,
+    taskQuery.isFetching,
+    taskQuery.isPending,
+  ]);
+
+  // 任务列表本身出错时收起抽屉；账号选项非 403 报错（如 503）不阻断查看任务详情。
+  useEffect(() => {
+    if (taskQuery.isError) {
       setSelectedTask(null);
     }
-  }, [accountsQuery.isError, paused, taskQuery.isError]);
+  }, [taskQuery.isError]);
 
   const tasks =
     !paused && !taskQuery.isError && !hasAuthDenied
@@ -673,18 +740,11 @@ export default function TasksPage() {
       : null;
 
   const activeSelectedTask = useMemo(() => {
-    if (paused || taskQuery.isError || accountsQuery.isError || selectedTask === null) return null;
+    if (paused || hasAuthDenied || taskQuery.isError || selectedTask === null) return null;
     return tasks.find((item) => item.task_id === selectedTask.task_id) ?? selectedTask;
-  }, [accountsQuery.isError, paused, selectedTask, taskQuery.isError, tasks]);
+  }, [hasAuthDenied, paused, selectedTask, taskQuery.isError, tasks]);
 
   const selectedTaskId = activeSelectedTask?.task_id ?? null;
-
-  const eventQuery = useQuery({
-    queryKey: ['admin', 'task-evidence', 'events', generation, selectedTaskId],
-    queryFn: () => listTaskEvents(selectedTaskId as string),
-    enabled: !paused && selectedTaskId !== null,
-    refetchOnWindowFocus: false,
-  });
 
   const events =
     !paused && !eventQuery.isError && !hasAuthDenied
@@ -804,8 +864,28 @@ export default function TasksPage() {
     applyFilter({});
   };
 
+  const handleRetryFailedQueries = () => {
+    if (paused) return;
+    if (hasAuthDenied) {
+      setIsRetryingAuth(true);
+      setQueryRevision((rev) => rev + 1);
+      return;
+    }
+    if (taskQuery.isError) {
+      void taskQuery.refetch();
+    }
+    if (accountsQuery.isError) {
+      void accountsQuery.refetch();
+    }
+  };
+
   const handleRefreshAll = () => {
     if (paused) return;
+    if (hasAuthDenied) {
+      setIsRetryingAuth(true);
+      setQueryRevision((rev) => rev + 1);
+      return;
+    }
     void accountsQuery.refetch();
     void taskQuery.refetch();
     if (selectedTaskId !== null) {
@@ -828,12 +908,12 @@ export default function TasksPage() {
     handleStatusChange(appliedFilter.status === target ? undefined : target);
   };
 
-  const taskErrorInfo = taskQuery.error
-    ? describeApiError(taskQuery.error)
-    : accountsQuery.error instanceof ApiError && accountsQuery.error.status === 403
-      ? describeApiError(accountsQuery.error)
-      : null;
-  const eventErrorInfo = eventQuery.error ? describeApiError(eventQuery.error) : null;
+  const authDeniedErrorInfo = activeAuthDeniedError
+    ? describeApiError(activeAuthDeniedError)
+    : null;
+  const taskErrorInfo = !hasAuthDenied && taskQuery.error ? describeApiError(taskQuery.error) : null;
+  const eventErrorInfo =
+    !hasAuthDenied && eventQuery.error ? describeApiError(eventQuery.error) : null;
   const showTaskData = !paused && taskQuery.isSuccess && !hasAuthDenied;
   const canExpandLimit =
     showTaskData && totalTasks > tasks.length && (appliedFilter.limit ?? 50) < 100;
@@ -850,7 +930,7 @@ export default function TasksPage() {
           <Button
             disabled={paused}
             icon={<Icon name="retry" size={15} />}
-            loading={taskQuery.isFetching || accountsQuery.isFetching}
+            loading={taskQuery.isFetching || accountsQuery.isFetching || isRetryingAuth}
             onClick={handleRefreshAll}
           >
             刷新
@@ -868,6 +948,23 @@ export default function TasksPage() {
           <div className={styles.identityNotice} role="status">
             正在核对登录身份，确认后再显示任务执行证据。
           </div>
+        ) : authDeniedErrorInfo ? (
+          <Alert
+            action={
+              <Button loading={isRetryingAuth} onClick={handleRetryFailedQueries} size="small">
+                重试
+              </Button>
+            }
+            description={
+              <div className={styles.errorBox}>
+                <span>{authDeniedErrorInfo.summary}</span>
+                <code className={styles.errorCodeLine}>{authDeniedErrorInfo.raw}</code>
+              </div>
+            }
+            showIcon
+            title="无权限查看任务执行证据"
+            type="error"
+          />
         ) : (
           <>
             {/* 轻量概览统计条：基于当前查询结果实时汇总，单状态卡精确联动筛选 */}
@@ -1094,11 +1191,11 @@ export default function TasksPage() {
               </div>
             </form>
 
-            {/* 任务列表请求报错：中文解释 + 保留原始 error.code: error.message */}
+            {/* 任务列表非 403 报错：中文解释 + 保留原始 error.code: error.message，同时重试失败查询 */}
             {taskErrorInfo ? (
               <Alert
                 action={
-                  <Button onClick={() => void taskQuery.refetch()} size="small">
+                  <Button onClick={handleRetryFailedQueries} size="small">
                     重试
                   </Button>
                 }
