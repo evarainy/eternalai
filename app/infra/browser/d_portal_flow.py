@@ -1,8 +1,11 @@
 """Finite approved portal preparation, reusing D's local browser guards."""
 
 import asyncio
+import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from enum import IntEnum
 from typing import TypedDict, cast
 
 from playwright.async_api import (
@@ -17,13 +20,25 @@ from playwright.async_api import Error as PWError
 
 from .d_form_flow import (
     FIELDS,
-    FIND,
     Flow,
     FlowEmit,
     FrameTree,
     Stop,
     need,
 )
+
+_logger = logging.getLogger("uvicorn.error.d_form")
+PortalFence = Callable[[float | None], Awaitable[None]]
+
+
+class PortalStep(IntEnum):
+    CONNECT = 3
+    ENTRY = 4
+    CLOSE_INFORMATION = 9
+    OPEN_MENU = 12
+    MAXIMIZE = 13
+    WAIT_READY = 14
+    FIELDS = 15
 
 
 class TargetInfo(TypedDict):
@@ -78,8 +93,17 @@ INFORMATION_FLAGS = (
 
 
 class PortalFlow(Flow):
-    def __init__(self, request: object, emit: FlowEmit, cancel: asyncio.Event) -> None:
+    def __init__(
+        self,
+        request: object,
+        emit: FlowEmit,
+        cancel: asyncio.Event,
+        keepalive: PortalFence,
+        publish_target: Callable[[str], None],
+    ) -> None:
         super().__init__(request, emit, cancel)
+        self.keepalive = keepalive
+        self.publish_target = publish_target
         self.menu_pending = False
         # One-shot fixed portal entry after verified login; independent of menu_pending.
         self.entry_attempted = False
@@ -90,6 +114,18 @@ class PortalFlow(Flow):
         self.summary["timings"].update(
             popup_locate=0.0, popup_click=0.0, popup_disappear=0.0, menu_ready=0.0
         )
+
+    async def measure(self, step: PortalStep, work: Awaitable[None]) -> None:
+        started = time.perf_counter()
+        try:
+            await work
+        except Stop as error:
+            self.emit(step, "FAIL", time.perf_counter() - started, error.code or "PREP_FAILED")
+            raise
+        except BaseException:
+            self.emit(step, "FAIL", time.perf_counter() - started, "PREP_FAILED")
+            raise
+        self.emit(step, "PASS", time.perf_counter() - started, "OK")
 
     def page_changed(
         self, code: str, frame: Frame | None = None, page: Page | None = None
@@ -125,12 +161,11 @@ class PortalFlow(Flow):
 
         self.event(page, "download", download)
 
-    async def sources(self, page: Page, cdp: CDPSession) -> tuple[TargetInfo, FrameTree]:
+    async def sources(self, page: Page, cdp: CDPSession) -> TargetInfo:
         need(self.violation is None, self.violation or "PAGE_CHANGED")
         need(not self.cancel.is_set(), "CANCELLED")
         need(not page.is_closed(), "PAGE_TARGET_CLOSED")
         info = cast(TargetInfo, (await cdp.send("Target.getTargetInfo"))["targetInfo"])
-        self.binding = replace(self.binding, target_id=info["targetId"])
         tree = cast(FrameTree, (await cdp.send("Page.getFrameTree"))["frameTree"])
         self.tree_origins(tree, locked=True)
         for frame in page.frames:
@@ -138,7 +173,7 @@ class PortalFlow(Flow):
                 continue
             self.allowed_origin(frame.url, "frame")
             need(await frame.locator('input[type="password"]').count() == 0, "LOGIN_REQUIRED")
-        return info, tree
+        return info
 
     async def close_information(self) -> None:
         locate_started = time.perf_counter()
@@ -160,7 +195,6 @@ class PortalFlow(Flow):
         self.summary["popup_modal_count"] = len(outer)
         if not outer:
             self.summary["timings"]["popup_locate"] = time.perf_counter() - locate_started
-            self.emit(9, "PASS", self.summary["timings"]["popup_locate"], "OK")
             return
         need(len(outer) == 1, "UNEXPECTED_DIALOG")
         modal = outer[0]
@@ -176,7 +210,9 @@ class PortalFlow(Flow):
             checked_node = cast(ElementHandle, node)
             if not any([await checked_node.evaluate("(e,p)=>e===p", prior) for prior in close]):
                 close.append(checked_node)
-        need(len(close) == 1, "CONTROL_MISSING" if not close else "CONTROL_AMBIGUOUS")
+        if len(close) != 1:
+            _logger.info("d_form_portal control=information_close visible=%d", len(close))
+            raise Stop("CONTROL_AMBIGUOUS" if close else "CONTROL_MISSING")
         target = close[0]
         need(
             await target.evaluate(SAFE)
@@ -185,17 +221,14 @@ class PortalFlow(Flow):
             "CONTROL_CHANGED",
         )
         self.summary["timings"]["popup_locate"] = time.perf_counter() - locate_started
-        self.emit(9, "PASS", self.summary["timings"]["popup_locate"], "OK")
         self.summary["action_attempts"] += 1
         stamp = time.perf_counter()
         try:
             await target.click(timeout=10000)
             self.summary["timings"]["popup_click"] = time.perf_counter() - stamp
-            self.emit(10, "PASS", self.summary["timings"]["popup_click"], "OK")
             hidden_started = time.perf_counter()
             await modal.wait_for_element_state("hidden", timeout=10000)
             self.summary["timings"]["popup_disappear"] = time.perf_counter() - hidden_started
-            self.emit(11, "PASS", self.summary["timings"]["popup_disappear"], "OK")
         finally:
             self.summary["timings"]["action_wait"] += time.perf_counter() - stamp
         self.summary["actions_completed"] += 1
@@ -203,6 +236,7 @@ class PortalFlow(Flow):
         self.summary["popup_closed"] = True
 
     async def open_menu(self) -> None:
+        await self.keepalive(10)
         await self.check()
         candidates: list[tuple[Frame, ElementHandle]] = []
         for frame in cast(Page, self.page).frames:
@@ -211,7 +245,9 @@ class PortalFlow(Flow):
             for candidate in await frame.get_by_text("运维管理", exact=True).element_handles():
                 if await candidate.is_visible():
                     candidates.append((frame, candidate))
-        need(len(candidates) == 1, "CONTROL_MISSING" if not candidates else "CONTROL_AMBIGUOUS")
+        if len(candidates) != 1:
+            _logger.info("d_form_portal control=menu visible=%d", len(candidates))
+            raise Stop("CONTROL_AMBIGUOUS" if candidates else "CONTROL_MISSING")
         target_frame, target = candidates[0]
         self.allowed_origin(target_frame.url, "frame")
         need(
@@ -229,56 +265,65 @@ class PortalFlow(Flow):
         self.summary["action_attempts"] += 1
         stamp = time.perf_counter()
         self.menu_pending = True
+        rounds = pages_scanned = frames_seen = 0
         try:
             await target.click(timeout=10000)
             chosen = None
             cdps: dict[Page, CDPSession] = {
                 cast(Page, self.page): cast(CDPSession, self.cdp)
             }
+            counts = dict.fromkeys(FIELDS, 0)
             for _ in range(60):
+                await self.keepalive(0)
+                rounds += 1
                 need(self.violation is None, self.violation or "PAGE_CHANGED")
-                found: list[tuple[Page, CDPSession, TargetInfo, FrameTree]] = []
+                found: list[tuple[Page, CDPSession, TargetInfo]] = []
                 for page in cast(BrowserContext, self.context).pages:
                     if page is not self.page and not self.source_in_scope(page.url):
                         continue
+                    pages_scanned += 1
+                    frames_seen += len(page.frames)
                     if page not in cdps:
                         cdps[page] = await cast(BrowserContext, self.context).new_cdp_session(page)
                         self.sessions.append(cdps[page])
                     cdp = cdps[page]
-                    info, tree = await self.sources(page, cdp)
-                    counts = {name: 0 for name in FIELDS}
-                    for frame in page.frames:
-                        if not self.scan_frame(frame, page):
-                            continue
-                        for name in FIELDS:
-                            array = await frame.evaluate_handle(FIND, name)
-                            try:
-                                counts[name] += await array.evaluate("a=>a.length")
-                            finally:
-                                await array.dispose()
-                    need(all(v <= 1 for v in counts.values()), "CONTROL_AMBIGUOUS")
+                    info = await self.sources(page, cdp)
+                    counts = await self.field_counts(page)
+                    if any(v > 1 for v in counts.values()):
+                        self.log_field_counts("menu_target", counts)
+                        raise Stop("CONTROL_AMBIGUOUS")
                     if all(v == 1 for v in counts.values()):
-                        found.append((page, cdp, info, tree))
-                need(len(found) <= 1, "CONTROL_AMBIGUOUS")
+                        found.append((page, cdp, info))
+                if len(found) > 1:
+                    _logger.info("d_form_portal control=menu_target matching_pages=%d", len(found))
+                    raise Stop("CONTROL_AMBIGUOUS")
                 if found:
                     chosen = found[0]
                     break
                 await asyncio.sleep(0.25)
-            need(chosen is not None, "CONTROL_MISSING")
-            self.page, self.cdp, info, _ = cast(
-                tuple[Page, CDPSession, TargetInfo, FrameTree], chosen
-            )
+            if chosen is None:
+                self.log_field_counts("menu_target_last_page", counts)
+                raise Stop("CONTROL_MISSING")
+            self.page, self.cdp, info = chosen
             self.binding = replace(self.binding, target_id=info["targetId"])
             self.pages = set(cast(BrowserContext, self.context).pages)
             self.frame_urls = {frame: frame.url for frame in self.page.frames}
+            self.menu_pending = False
+            await self.check()
+            self.publish_target(self.binding.target_id)
         finally:
             self.menu_pending = False
             self.summary["timings"]["action_wait"] += time.perf_counter() - stamp
+            _logger.info(
+                "d_form_portal control=menu_target rounds=%d pages_scanned=%d frames_seen=%d",
+                rounds,
+                pages_scanned,
+                frames_seen,
+            )
         self.summary["actions_completed"] += 1
         self.summary["executed_actions"].append("MENU_OPEN")
         self.summary["menu_opened"] = True
         self.summary["timings"]["menu_ready"] = time.perf_counter() - stamp
-        self.emit(12, "PASS", self.summary["timings"]["menu_ready"], "OK")
 
     async def prepare_page(self) -> None:
         await self.prepare()
@@ -289,37 +334,70 @@ class PortalFlow(Flow):
         Bounded wait only; a page that never shows either is judged by the steps below.
         """
         page = cast(Page, self.page)
-        for _ in range(60):
-            need(self.violation is None, self.violation or "PAGE_CHANGED")
-            need(not self.cancel.is_set(), "CANCELLED")
-            for frame in page.frames:
-                if not self.scan_frame(frame, page):
-                    continue
+        rounds = 0
+        ready = "none"
+        try:
+            for _ in range(60):
+                await self.keepalive(0)
+                rounds += 1
+                need(self.violation is None, self.violation or "PAGE_CHANGED")
+                need(not self.cancel.is_set(), "CANCELLED")
                 try:
-                    if await frame.get_by_text("运维管理", exact=True).count():
+                    for frame in page.frames:
+                        if not self.scan_frame(frame, page):
+                            continue
+                        self.allowed_origin(frame.url, "frame")
+                        menu = frame.get_by_text("运维管理", exact=True)
+                        for index in range(await menu.count()):
+                            if await menu.nth(index).is_visible():
+                                ready = "menu"
+                                return
+                    counts = await self.field_counts(page)
+                    if all(count == 1 for count in counts.values()):
+                        ready = "form"
                         return
-                    array = await frame.evaluate_handle(FIND, FIELDS[1])
-                    try:
-                        if await array.evaluate("a=>a.length"):
-                            return
-                    finally:
-                        await array.dispose()
                 except PWError:
-                    continue  # A frame replaced while the page is still loading.
-            await asyncio.sleep(0.25)
+                    pass  # A frame replaced while the page is still loading.
+                await asyncio.sleep(0.25)
+        finally:
+            _logger.info(
+                "d_form_portal control=ready result=%s rounds=%d frames=%d",
+                ready,
+                rounds,
+                len(page.frames),
+            )
+
+    @staticmethod
+    def log_field_counts(stage: str, counts: dict[str, int]) -> None:
+        _logger.info(
+            "d_form_portal control=%s category=%d position=%d description=%d",
+            stage,
+            *(counts[field] for field in FIELDS),
+        )
+
+    async def check_fields(self) -> None:
+        await self.check()
+        counts = await self.field_counts(cast(Page, self.page))
+        if any(count != 1 for count in counts.values()):
+            self.log_field_counts("fields", counts)
+        for count in counts.values():
+            need(count == 1, "CONTROL_AMBIGUOUS" if count else "CONTROL_MISSING")
 
     async def prepare(self) -> None:
         self.phase = "PORTAL_PREP"
         for page in cast(BrowserContext, self.context).pages:
             self.watch(page)
-        await self.maximize()
-        await self.wait_ready()
-        await self.close_information()
+        await self.measure(PortalStep.MAXIMIZE, self.maximize())
+        await self.measure(PortalStep.WAIT_READY, self.wait_ready())
+        await self.keepalive(20)
+        await self.measure(PortalStep.CLOSE_INFORMATION, self.close_information())
+        await self.keepalive(0)
         try:
-            await self.fields()
+            await self.measure(PortalStep.FIELDS, self.check_fields())
         except Stop as error:
             if error.code != "CONTROL_MISSING":
                 raise
-            await self.open_menu()
-        await self.fields()
+            await self.measure(PortalStep.OPEN_MENU, self.open_menu())
+            await self.keepalive(0)
+            await self.measure(PortalStep.FIELDS, self.check_fields())
         self.summary["form_ready"] = True

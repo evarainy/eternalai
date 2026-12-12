@@ -38,7 +38,7 @@ from app.ports.browser_screen import (
 )
 
 _logger = logging.getLogger("uvicorn.error.remote_screen")
-_STAGES = frozenset({"open", "attach", "take", "release", "dialog", "close", "follow"})
+_STAGES = frozenset({"open", "attach", "take", "release", "dialog", "close", "follow", "cast"})
 _CODES = frozenset(
     {
         "OK",
@@ -172,6 +172,8 @@ class _RunScreen:
         self.driver_start: asyncio.Task[Any] | None = None
         self.driver_stop: asyncio.Task[None] | None = None
         self.cast_session: Any = None
+        self.cast_started = self.cast_last_frame = self.cast_max_gap = 0.0
+        self.cast_frames = 0
         self.browser: Any = None
         self.context: Any = None
         self.page: Any = None
@@ -247,6 +249,9 @@ class _RunScreen:
         # Bound to its own session: a late frame of a replaced cast is ignored.
         session.on("Page.screencastFrame", lambda params: self._on_cast_frame(session, params))
         self.cast_session = session
+        self.cast_started = time.monotonic()
+        self.cast_last_frame = self.cast_max_gap = 0.0
+        self.cast_frames = 0
         await session.send(
             "Page.startScreencast", {"format": "jpeg", "quality": _FRAME_QUALITY, **_FRAME_SIZE}
         )
@@ -254,6 +259,8 @@ class _RunScreen:
     def _on_cast_frame(self, session: Any, params: Mapping[str, Any]) -> None:
         if self.closed or session is not self.cast_session:
             return
+        received = time.monotonic()
+        previous_seq = self.frame_seq
         metadata = params.get("metadata") or {}
         self.on_frame(
             {
@@ -264,6 +271,18 @@ class _RunScreen:
         )
         # Acked after the slot holds it: Chromium sends the next frame only then.
         self.service.spawn(self._ack_cast(session, params["sessionId"]))
+        if self.frame_seq == previous_seq:
+            return
+        if self.cast_frames == 0:
+            _log(
+                "cast", "ok", "OK", len(self.viewers),
+                first_frame_ms=int((received - self.cast_started) * 1000),
+                first_process_ms=int((time.monotonic() - received) * 1000),
+            )
+        else:
+            self.cast_max_gap = max(self.cast_max_gap, received - self.cast_last_frame)
+        self.cast_last_frame = received
+        self.cast_frames += 1
 
     async def _ack_cast(self, session: Any, cast_id: int) -> None:
         try:
@@ -275,6 +294,12 @@ class _RunScreen:
         session, self.cast_session = self.cast_session, None
         if session is None:
             return
+        _log(
+            "cast", "ok", "OK", len(self.viewers),
+            duration_ms=int((time.monotonic() - self.cast_started) * 1000),
+            frames=self.cast_frames,
+            max_frame_gap_ms=int(self.cast_max_gap * 1000),
+        )
         try:
             await asyncio.wait_for(session.send("Page.stopScreencast"), 2)
         except Exception:
@@ -376,6 +401,7 @@ class _RunScreen:
         target_id = None if target.browser is None else target.browser.target_id
         if self.page is None or target_id is None or target_id == self.target_id:
             return
+        started = time.monotonic()
         try:
             await self._stop_cast()
             found = await find_target_page(self.browser, target_id)
@@ -385,13 +411,17 @@ class _RunScreen:
             self.target_id = target_id
             self._listen(*found)
             await self._start_cast(*found)
-            _log("follow", "ok", "OK", len(self.viewers))
+            _log(
+                "follow", "ok", "OK", len(self.viewers),
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
         except Exception as error:
             _log(
                 "follow",
                 "failed",
                 "target_missing" if isinstance(error, LookupError) else "driver_failed",
                 len(self.viewers),
+                elapsed_ms=int((time.monotonic() - started) * 1000),
             )
             await self.detach()
 

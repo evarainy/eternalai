@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -29,6 +29,9 @@ from app.infra.browser.d_linux_job import _OwnedLinuxJob, _verify_root
 from app.infra.browser.oa_browser_login import RunBoundOACredentialVault
 from app.ports.browser_read_execution import BrowserReadExecutionError
 from app.ports.credential_binding import PasswordBindingCredential
+
+if TYPE_CHECKING:
+    from app.infra.browser.d_portal_flow import PortalFence
 
 _logger = logging.getLogger("uvicorn.error.d_form")
 _D_FORM_LOG_STAGES = frozenset(
@@ -63,6 +66,7 @@ _D_FORM_LOG_STAGES = frozenset(
         "control_guard_denied",
         "portal_stop",
         "portal_entry",
+        "portal_keepalive",
         "management_caller",
         "management_binding",
         "management_grant",
@@ -964,18 +968,34 @@ class OwnedDFormBrowser:
             self._stage("identity", "failed", "AUTOMATION_STOP_FAILED")
             raise BrowserReadExecutionError("denied")
 
-    async def prepare_portal(self, fence: Fence) -> None:
+    async def prepare_portal(self, fence: PortalFence) -> None:
         """Reuse the approved information/menu/unique-form contract, never fill.
 
         Its navigation actions are independent of the later three-field receipt.
         An exact preparation failure stops the worker before any field input.
         """
+        from playwright.async_api import Error as PlaywrightError
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
         from app.infra.browser.d_form_flow import Stop
-        from app.infra.browser.d_portal_flow import PortalFlow
+        from app.infra.browser.d_portal_flow import PortalFlow, PortalStep
 
         assert self.native is not None
         self._stage("portal")
         site = urlsplit(self.origin)
+
+        def emit(step: int, status: str, seconds: float, code: str) -> None:
+            _logger.info(
+                "d_form_portal step=%s status=%s code=%s elapsed_ms=%d",
+                PortalStep(step).name.lower(),
+                status,
+                code if code in CODES else "PREP_FAILED",
+                int(seconds * 1000),
+            )
+
+        def publish_target(target_id: str) -> None:
+            self.target_id = target_id
+
         self.portal = PortalFlow(
             {
                 "mode": "READ_REPORTER",
@@ -986,45 +1006,56 @@ class OwnedDFormBrowser:
                     "source_port": site.port or (443 if site.scheme == "https" else 80),
                 },
             },
-            lambda *_: None,
+            emit,
             asyncio.Event(),
+            fence,
+            publish_target,
         )
         self.attachment_cleanup_proven = False
+        preparation_error: str | None = None
+        failure: Literal["invalid_response", "timeout"] = "invalid_response"
         try:
-            await fence()
-            await asyncio.wait_for(self.portal.connect(), 20)
-            self.browser, self.context, self.page = (
-                self.portal.browser,
-                self.portal.context,
-                self.portal.page,
-            )
-            protection = await self.protect_context(self.browser, self.context)
-            self.portal.sessions.append(protection)
-            await asyncio.wait_for(self.enter_portal_once(), 45)
-            await asyncio.wait_for(self.portal.prepare_page(), 60)
-            await fence()
-            self.native = {**self.native, "target_id": self.portal.binding.target_id}
-            self.target_id = self.portal.binding.target_id
-        except Stop as error:
-            self.preparation_error = error.code
-            code = error.code
-            log_d_form_stage(
-                "portal_stop",
-                "failed",
-                code if type(code) is str and code in _D_FORM_PORTAL_STOP_CODES else "PREP_FAILED",
-                self.began,
-            )
-            raise BrowserReadExecutionError("invalid_response") from None
-        except TimeoutError:
-            self.preparation_error = "PREP_FAILED"
-            raise BrowserReadExecutionError("timeout") from None
+            try:
+                await fence(None)
+                await self.portal.measure(
+                    PortalStep.CONNECT, asyncio.wait_for(self.portal.connect(), 20)
+                )
+                self.browser, self.context, self.page = (
+                    self.portal.browser,
+                    self.portal.context,
+                    self.portal.page,
+                )
+                protection = await self.protect_context(self.browser, self.context)
+                self.portal.sessions.append(protection)
+                await fence(45)
+                await self.portal.measure(
+                    PortalStep.ENTRY, asyncio.wait_for(self.enter_portal_once(), 45)
+                )
+                await fence(0)
+                await asyncio.wait_for(self.portal.prepare_page(), 60)
+            except Stop as error:
+                code = error.code
+                preparation_error = code if code in _D_FORM_PORTAL_STOP_CODES else "PREP_FAILED"
+            except (TimeoutError, PlaywrightTimeoutError):
+                preparation_error, failure = "PREP_FAILED", "timeout"
+            except PlaywrightError:
+                preparation_error = "PREP_FAILED"
+            # Attempted while still in this worker, before potentially slow driver shutdown.
+            # An authority error here propagates before preparation_error can be published.
+            await fence(20)
         finally:
             # The portal's own driver is stopped by its cleanup; nothing stays attached.
             self.attachment_cleanup_proven = await self.portal.cleanup()
+        if preparation_error is not None:
+            self.preparation_error = preparation_error
+            self._stage("portal_stop", "failed", preparation_error)
+            raise BrowserReadExecutionError(failure)
         if not self.attachment_cleanup_proven:
             self.preparation_error = "CLEANUP_FAILED"
             self._stage("portal", "failed", "CLEANUP_FAILED")
             raise BrowserReadExecutionError("denied")
+        self.native = {**self.native, "target_id": self.portal.binding.target_id}
+        self.target_id = self.portal.binding.target_id
         self._stage("portal", "success")
 
     async def enter_portal_once(self) -> None:
