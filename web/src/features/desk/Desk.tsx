@@ -3,6 +3,7 @@ import type { CSSProperties, DragEvent, ReactNode } from 'react';
 import { Modal } from 'antd';
 import { Link } from 'react-router-dom';
 import { useIdentityUnconfirmed } from '../../app/identity';
+import { flushUserPreferences } from '../../app/preferencesSyncBridge';
 import { buildDeskChatContext, type DeskContextInput } from '../../contracts/deskContext';
 import { subscribeZhzxBindingChanged } from '../../shared/systems/passwordAccounts';
 import { Icon } from '../../shared/ui/Icon';
@@ -937,6 +938,35 @@ export function HomeCustomizeBar() {
   const applyPreset = useHomeLayoutStore((state) => state.applyPreset);
   const reset = useHomeLayoutStore((state) => state.reset);
   const finish = useHomeLayoutStore((state) => state.finishCustomizing);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleFinish = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const ok = await flushUserPreferences();
+      if (!mountedRef.current) return;
+      if (ok) {
+        finish();
+      }
+    } finally {
+      savingRef.current = false;
+      if (mountedRef.current) {
+        setSaving(false);
+      }
+    }
+  };
+
   return (
     <div aria-label="自定义首页" className={styles.customizeBar} role="toolbar">
       <Icon name="grid" size={18} />
@@ -945,6 +975,7 @@ export function HomeCustomizeBar() {
         {HOME_PRESETS.map((preset) => (
           <button
             className="wb-btn wb-btn-sm"
+            disabled={saving}
             key={preset.id}
             onClick={() => applyPreset(preset.id)}
             type="button"
@@ -953,10 +984,15 @@ export function HomeCustomizeBar() {
           </button>
         ))}
       </div>
-      <button className="wb-btn wb-btn-sm" onClick={reset} type="button">恢复默认</button>
-      <button className="wb-btn wb-btn-primary wb-btn-sm" onClick={finish} type="button">
+      <button className="wb-btn wb-btn-sm" disabled={saving} onClick={reset} type="button">恢复默认</button>
+      <button
+        className="wb-btn wb-btn-primary wb-btn-sm"
+        disabled={saving}
+        onClick={() => { void handleFinish(); }}
+        type="button"
+      >
         <Icon name="check" size={16} strokeWidth={2.2} />
-        完成
+        {saving ? '保存中…' : '完成'}
       </button>
     </div>
   );

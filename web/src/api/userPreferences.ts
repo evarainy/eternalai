@@ -9,12 +9,31 @@ export interface UserPreferencesDocument {
   home_layout: Record<string, unknown> | null;
 }
 
+export interface PutUserPreferencesOptions {
+  restoreScope?: string | null;
+  keepalive?: boolean;
+  signal?: AbortSignal;
+}
+
 const PATH = '/api/v1/preferences';
+const RESTORE_SCOPE_HEADER = 'X-EternalAI-Restore-Scope';
 
 export function getUserPreferences(): Promise<UserPreferencesDocument> {
   return customInstance({ url: PATH, method: 'GET' });
 }
 
-export function putUserPreferences(document: UserPreferencesDocument): Promise<null> {
-  return customInstance({ url: PATH, method: 'PUT', data: document });
+export function putUserPreferences(
+  document: UserPreferencesDocument,
+  options?: PutUserPreferencesOptions,
+): Promise<null> {
+  const restoreScope = options?.restoreScope;
+  const headers = restoreScope ? { [RESTORE_SCOPE_HEADER]: restoreScope } : undefined;
+  return customInstance({
+    url: PATH,
+    method: 'PUT',
+    data: document,
+    headers,
+    keepalive: options?.keepalive,
+    signal: options?.signal,
+  });
 }

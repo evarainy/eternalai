@@ -2,36 +2,72 @@ import type { AppearanceChoices } from '../stores/appearanceStore';
 
 /**
  * Zero-side-effect coordination between `userPreferencesSync`, `homeLayout`,
- * `appearanceStore`, and `AppShell`. Kept out of the persisted stores so
+ * `appearanceStore`, `identity`, `Desk`, and `AppShell`. Kept out of the persisted stores so
  * `main.tsx` can start sync without eagerly reading `localStorage` before login.
  */
 type Listener = () => void;
 type AppearanceEditListener = (patch: Partial<AppearanceChoices>) => void;
+type IdentityConfirmedListener = (generation: number, scope: string | null) => void;
 
-let pendingHomeLayoutGeneration: number | null = null;
+export type HomeLayoutSyncStatus = 'ready' | 'pending' | 'failed';
+
+export interface PreferencesSyncHandlers {
+  flush: () => Promise<boolean>;
+  retry: () => Promise<boolean>;
+}
+
+let homeLayoutSyncGeneration: number | null = null;
+let homeLayoutSyncStatus: HomeLayoutSyncStatus = 'ready';
+let activeHandlersGeneration: number | null = null;
+let activeHandlers: PreferencesSyncHandlers | null = null;
+let confirmedScopeEntry: { generation: number; scope: string | null } | null = null;
+let identityRecheckHandler: (() => void) | null = null;
+
 const homeLayoutSyncListeners = new Set<Listener>();
 const customizingCloseListeners = new Set<Listener>();
 const appearanceEditListeners = new Set<AppearanceEditListener>();
+const identityConfirmedListeners = new Set<IdentityConfirmedListener>();
 
 function notify(listeners: ReadonlySet<Listener>): void {
   for (const listener of listeners) listener();
 }
 
+export function normalizeRestoreScope(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+export function isQuotaExceededError(error: unknown): boolean {
+  return (error instanceof DOMException || error instanceof Error)
+    && (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+}
+
 export function beginHomeLayoutSync(generation: number): void {
-  const changed = pendingHomeLayoutGeneration !== generation;
-  pendingHomeLayoutGeneration = generation;
+  const changed = homeLayoutSyncGeneration !== generation || homeLayoutSyncStatus !== 'pending';
+  homeLayoutSyncGeneration = generation;
+  homeLayoutSyncStatus = 'pending';
   notify(customizingCloseListeners);
   if (changed) notify(homeLayoutSyncListeners);
 }
 
-export function endHomeLayoutSync(generation: number): void {
-  if (pendingHomeLayoutGeneration !== generation) return;
-  pendingHomeLayoutGeneration = null;
+export function failHomeLayoutSync(generation: number): void {
+  if (homeLayoutSyncGeneration !== generation) return;
+  homeLayoutSyncStatus = 'failed';
   notify(homeLayoutSyncListeners);
 }
 
-export function isHomeLayoutSyncPending(): boolean {
-  return pendingHomeLayoutGeneration !== null;
+export function endHomeLayoutSync(generation: number): void {
+  if (homeLayoutSyncGeneration !== generation) return;
+  homeLayoutSyncGeneration = null;
+  homeLayoutSyncStatus = 'ready';
+  notify(homeLayoutSyncListeners);
+}
+
+export function getHomeLayoutSyncStatus(): HomeLayoutSyncStatus {
+  return homeLayoutSyncStatus;
+}
+
+export function isHomeLayoutSyncBlocked(): boolean {
+  return homeLayoutSyncStatus !== 'ready';
 }
 
 export function subscribeHomeLayoutSync(listener: Listener): () => void {
@@ -39,6 +75,60 @@ export function subscribeHomeLayoutSync(listener: Listener): () => void {
   return () => {
     homeLayoutSyncListeners.delete(listener);
   };
+}
+
+export function registerPreferencesSyncHandlers(
+  generation: number,
+  handlers: PreferencesSyncHandlers,
+): void {
+  activeHandlersGeneration = generation;
+  activeHandlers = handlers;
+}
+
+export function unregisterPreferencesSyncHandlers(generation: number): void {
+  if (activeHandlersGeneration !== generation) return;
+  activeHandlersGeneration = null;
+  activeHandlers = null;
+}
+
+export function flushUserPreferences(): Promise<boolean> {
+  return activeHandlers === null ? Promise.resolve(true) : activeHandlers.flush();
+}
+
+export function retryPreferencesSync(): Promise<boolean> {
+  return activeHandlers === null ? Promise.resolve(true) : activeHandlers.retry();
+}
+
+export function recordConfirmedRestoreScope(generation: number, scope: string | null): void {
+  confirmedScopeEntry = { generation, scope };
+  for (const listener of identityConfirmedListeners) listener(generation, scope);
+}
+
+export function clearConfirmedRestoreScope(): void {
+  confirmedScopeEntry = null;
+}
+
+export function getConfirmedRestoreScope(
+  generation: number,
+): { known: true; scope: string | null } | { known: false } {
+  return confirmedScopeEntry !== null && confirmedScopeEntry.generation === generation
+    ? { known: true, scope: confirmedScopeEntry.scope }
+    : { known: false };
+}
+
+export function subscribeIdentityConfirmed(listener: IdentityConfirmedListener): () => void {
+  identityConfirmedListeners.add(listener);
+  return () => {
+    identityConfirmedListeners.delete(listener);
+  };
+}
+
+export function registerIdentityRecheckHandler(handler: () => void): void {
+  identityRecheckHandler = handler;
+}
+
+export function triggerIdentityRecheck(): void {
+  identityRecheckHandler?.();
 }
 
 export function requestCloseHomeCustomizing(): void {
