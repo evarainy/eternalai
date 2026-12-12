@@ -932,17 +932,17 @@ LOGOUT-002 测试里，空身份查询只在以下条件同时成立时豁免：
 | 环节 | 执行方 |
 |---|---|
 | 主控、调度、结果判断、真实验收判断 | Claude Code（Opus 5.5） |
-| plan | Claude Code 写，粒度与人工停点按 `AGENTS.md` 分档表；Goal 要求或主控判断需要独立计划评审时，由 codex `gpt-6.2-astra` high 只读评审。评审结论不代替任何人工授权 |
+| plan | Claude Code 写，粒度与人工停点按 `AGENTS.md` 分档表；Goal 要求或主控判断需要独立计划评审时，由 codex `gpt-6.3-astra` high 只读评审。评审结论不代替任何人工授权 |
 | 全部前端代码；主要框架代码（Runtime、核心框架、跨层合同与公共 ports） | Claude Code（Opus 5.5） |
 | 其他常规后端实现 | Claude 按复杂度自写，或派 codex `gpt-6.2-sol`（雨爷 2026-10-25「核心、复杂任务你用opus5.5去完成，其他的工作可以直接安排codex」） |
-| 生产改动跨模型静态评审 | 按实际作者分配，评审模型不同于作者模型，且独立于对应施工上下文：Claude 写的由 codex `gpt-6.2-sol` 审（雨爷 2026-10-22「代码评审用 Sol」）；codex `gpt-6.2-sol` 写的由 codex `gpt-6.2-astra` 审（雨爷 2026-11-19「sol写代码 review是astra 所以算是跨模型评审」）；`gpt-6.2-astra` 写的由 `gpt-6.2-sol` 或 Claude 审。混合作者的候选按作者划定评审范围，各评审方绑定同一最终 base/head 并核对相关接缝 |
+| 生产改动跨模型静态评审 | 按实际作者分配，评审模型不同于作者模型，且独立于对应施工上下文：Claude 写的由 codex `gpt-6.2-sol` 审（雨爷 2026-10-22「代码评审用 Sol」）；codex `gpt-6.2-sol` 写的由 codex `gpt-6.3-astra` 审（雨爷 2026-11-19「sol写代码 review是astra 所以算是跨模型评审」）；`gpt-6.3-astra` 写的由 `gpt-6.2-sol` 或 Claude 审。混合作者的候选按作者划定评审范围，各评审方绑定同一最终 base/head 并核对相关接缝 |
 | 杂活与机械活（commit/push/PR/CI 核查、测试迁移、环境排查、原文搬运与核对） | codex `gpt-6.2-sol`；effort 按任务 |
 | 给人读、会反复加载的文字（DECISIONS、STATUS、PLAN、AGENTS、PR 说明、汇报） | Claude Code 亲自写；codex 只做机械搬运、核对与评审（雨爷 2026-11-19「这几个文件你亲自改，sol模型不说人话」） |
 | 联网搜索与调研 | codex `gpt-6.2-sol` |
-| 反复未达验收的根因分析 | 主控判断需要时可派 codex `gpt-6.2-astra` max 只读分析（雨爷 2026-10-27）；不是自动门禁 |
+| 反复未达验收的根因分析 | 主控判断需要时可派 codex `gpt-6.3-astra` max 只读分析（雨爷 2026-10-27）；不是自动门禁 |
 | Monitor | 仅 Goal 明确要求时，codex `gpt-6.2-sol` 独立会话 |
 
-此前的 6.1 型号一律改用 6.2。不再使用 Fable 主控、GPT Pro 浏览器 plan 通道、外部评审桥、Luna 和新上下文自审；常用工具只有 Claude Code 与 codex 及其模型。历史记录中的旧型号、实得模型与原授权措辞不改写。2026-11-04 IM 机会层「执行交 codex、主控只派发与检查」只描述当时的执行事实，其「Sol 写、Astra 审」的做法已由本表常设化；此后 IM 前端与主要框架的执行和评审按本表，IM 产品范围仍按原条款。
+此前的 6.1 型号一律改用 6.2；**2026-12-12 起 Astra 由 `gpt-6.2-astra` 升级为 `gpt-6.3-astra`（此后提到 Astra 均指 `gpt-6.3-astra`，Sol 保持 `gpt-6.2-sol`；见 `docs/phase3/DECISIONS.md` 同日裁决）**。不再使用 Fable 主控、GPT Pro 浏览器 plan 通道、外部评审桥、Luna 和新上下文自审；常用工具只有 Claude Code 与 codex 及其模型。历史记录中的旧型号、实得模型与原授权措辞不改写。2026-11-04 IM 机会层「执行交 codex、主控只派发与检查」只描述当时的执行事实，其「Sol 写、Astra 审」的做法已由本表常设化；此后 IM 前端与主要框架的执行和评审按本表，IM 产品范围仍按原条款。
 
 **2. 常设授权**（严格限于下列范围，不外推）
 
