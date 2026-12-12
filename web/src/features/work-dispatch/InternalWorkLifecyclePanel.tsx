@@ -306,31 +306,96 @@ function LifecyclePanel({ id, token, refreshSignal, onAccessLost, onChanged }: {
   </section>;
 }
 
+const SEARCH_DEBOUNCE_MS = 250;
+
 function DirectoryTargets({ token, departmentId, onlyUsers = false, value, onChange, max, disabled, onAccessLost }: {
   token: DraftSessionToken; departmentId?: string; onlyUsers?: boolean; value: DispatchOption[]; onChange: (items: DispatchOption[]) => void; max: number; disabled: boolean; onAccessLost: () => void;
 }) {
   const [page, setPage] = useState<DispatchOptionsResponse | null>(null);
   const [scope, setScope] = useState<OptionScope>({ kind: 'user', ...(departmentId ? { department_id: departmentId } : {}) });
   const [query, setQuery] = useState('');
+  const [loadedQuery, setLoadedQuery] = useState('');
   const [error, setError] = useState('');
-  const alive = useRef(true); const sequence = useRef(0);
-  const load = async (next: OptionScope, cursor?: string) => {
-    const request = ++sequence.current; setScope(next); setError('');
-    if (!cursor) setPage(null);
-    try {
-      const response = await readOptions(next, cursor, query);
-      if (!alive.current || !isCurrentDraftSession(token) || request !== sequence.current) return;
-      setPage((old) => cursor && old ? { ...response, items: [...old.items, ...response.items] as DispatchOptionsResponse['items'] } : response);
-    } catch (readError) {
-      if (!alive.current || !isCurrentDraftSession(token) || request !== sequence.current) return;
-      logDispatchFailure('handling_directory', readError); setPage(null); setError(lifecycleErrorText(readError)); if (accessLost(readError)) onAccessLost();
+  const alive = useRef(true);
+  const sequence = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const searchTimerRef = useRef<number | null>(null);
+  const composingRef = useRef(false);
+  const clearSearchTimer = () => {
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
     }
   };
-  useEffect(() => { alive.current = true; void load(scope); return () => { alive.current = false; sequence.current += 1; }; }, [departmentId, onlyUsers]); // eslint-disable-line react-hooks/exhaustive-deps
+  const cancelPendingLoad = () => {
+    clearSearchTimer();
+    abortRef.current?.abort();
+    abortRef.current = null;
+    sequence.current += 1;
+  };
+  const load = async (next: OptionScope, cursor?: string, search = query) => {
+    cancelPendingLoad();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const request = sequence.current; setScope(next); setError('');
+    if (!cursor) setPage(null);
+    try {
+      const response = await readOptions(next, cursor, search, controller.signal);
+      if (!alive.current || !isCurrentDraftSession(token) || request !== sequence.current || controller.signal.aborted) return;
+      setPage((old) => cursor && old ? { ...response, items: [...old.items, ...response.items] as DispatchOptionsResponse['items'] } : response);
+      setLoadedQuery(search);
+    } catch (readError) {
+      if (!alive.current || !isCurrentDraftSession(token) || request !== sequence.current || controller.signal.aborted) return;
+      logDispatchFailure('handling_directory', readError); setPage(null); setError(lifecycleErrorText(readError)); if (accessLost(readError)) onAccessLost();
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+    }
+  };
+  const switchScope = (next: OptionScope) => {
+    setQuery('');
+    void load(next, undefined, '');
+  };
+  const scheduleSearch = (nextScope: OptionScope, nextValue: string) => {
+    cancelPendingLoad();
+    searchTimerRef.current = window.setTimeout(() => {
+      void load(nextScope, undefined, nextValue);
+    }, SEARCH_DEBOUNCE_MS);
+  };
+  useEffect(() => {
+    alive.current = true;
+    const initialScope: OptionScope = { kind: 'user', ...(departmentId ? { department_id: departmentId } : {}) };
+    setQuery('');
+    void load(initialScope, undefined, '');
+    return () => {
+      alive.current = false;
+      cancelPendingLoad();
+    };
+  }, [departmentId, onlyUsers]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (disabled) cancelPendingLoad();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [disabled]);
   return <div className={styles.targets}>
-    <Space wrap><Button disabled={disabled} onClick={() => void load({ kind: 'user', ...(departmentId ? { department_id: departmentId } : {}) })}>选择人员</Button>
-      {!onlyUsers ? <Button disabled={disabled} onClick={() => void load({ kind: 'department' })}>选择部门</Button> : null}
-      <Input.Search aria-label="搜索承办目录" value={query} onChange={(event) => setQuery(event.target.value)} onSearch={() => void load(scope)} disabled={disabled} /></Space>
+    <Space wrap><Button disabled={disabled} onClick={() => switchScope({ kind: 'user', ...(departmentId ? { department_id: departmentId } : {}) })}>选择人员</Button>
+      {!onlyUsers ? <Button disabled={disabled} onClick={() => switchScope({ kind: 'department' })}>选择部门</Button> : null}
+      <Input.Search
+        aria-label="搜索承办目录"
+        value={query}
+        onChange={(event) => {
+          const nextValue = event.target.value;
+          setQuery(nextValue);
+          if (!composingRef.current) scheduleSearch(scope, nextValue);
+        }}
+        onCompositionStart={() => { composingRef.current = true; clearSearchTimer(); }}
+        onCompositionEnd={(event) => {
+          composingRef.current = false;
+          const nextValue = event.currentTarget.value;
+          setQuery(nextValue);
+          scheduleSearch(scope, nextValue);
+        }}
+        onSearch={(nextValue) => { if (!composingRef.current) void load(scope, undefined, nextValue); }}
+        disabled={disabled}
+      /></Space>
     {error ? <p role="alert">{error}</p> : null}
     <Select mode={max === 1 ? undefined : 'multiple'} placeholder="从服务端候选中明确选择" disabled={disabled}
       value={max === 1 ? value[0] ? optionKey(value[0]) : undefined : value.map(optionKey)}
@@ -340,7 +405,7 @@ function DirectoryTargets({ token, departmentId, onlyUsers = false, value, onCha
         const options = [...value, ...(page?.items ?? [])];
         onChange(selectedKeys.slice(0, max).map((key) => options.find((item) => optionKey(item) === key)!));
       }} />
-    {page?.has_more ? <Button disabled={disabled} onClick={() => void load(scope, page.next_cursor!)}>加载更多目录</Button> : null}
+    {page?.has_more && query === loadedQuery ? <Button disabled={disabled} onClick={() => void load(scope, page.next_cursor!)}>加载更多目录</Button> : null}
     {value.length ? <p>已明确选择 {value.length} 个对象。</p> : null}
   </div>;
 }
