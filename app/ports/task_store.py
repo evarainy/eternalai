@@ -50,6 +50,57 @@ class TaskEventRecord(BaseModel):
     payload: dict[str, Any]
 
 
+class TaskBrowseRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    task_id: str
+    session_id: str
+    ai_user_id: str
+    tenant_id: str
+    status: TaskStatus
+    capability_id: str | None = None
+    error_code: str | None = None
+    event_count: int = 0
+    last_event_at: datetime | None = None
+
+
+class TaskAccountSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ai_user_id: str
+    task_count: int
+    last_event_at: datetime | None = None
+
+
+class TaskBrowsePage(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    items: list[TaskBrowseRecord]
+    total: int
+
+
+class TaskBrowseStoreError(RuntimeError):
+    """A task browse query failed without exposing storage details."""
+
+
+class AdminTaskBrowseStorePort(Protocol):
+    """Tenant-scoped read queries for Admin task evidence that can raise TaskBrowseStoreError."""
+
+    async def list_recent_tasks(
+        self,
+        *,
+        tenant_id: str,
+        ai_user_ids: tuple[str, ...] | None = None,
+        session_id: str | None = None,
+        status: TaskStatus | None = None,
+        limit: int = 50,
+    ) -> TaskBrowsePage: ...
+
+    async def list_task_accounts(
+        self, *, tenant_id: str, limit: int = TASK_STORE_QUERY_LIMIT,
+    ) -> list[TaskAccountSummary]: ...
+
+
 class SessionRecord(BaseModel):
     tenant_id: str
     session_id: str

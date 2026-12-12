@@ -16,7 +16,10 @@ from app.admin.d_form import (
 )
 from app.admin.evidence import (
     AdminBindingListResponse,
+    AdminTaskAccountListResponse,
     AdminTaskEventListResponse,
+    AdminTaskEvidenceListResponse,
+    AdminTaskEvidenceQueryRequest,
     AdminTaskListResponse,
     AdminTraceListResponse,
 )
@@ -42,6 +45,7 @@ from app.admin.registry import (
     AdminRegistryServiceWithBindingMutations,
     AdminRequestContext,
     AdminRoleNotAllowedError,
+    AdminTaskBrowseUnavailableError,
     AdminTaskFilterRequiredError,
     AdminTaskNotFoundError,
     AdminTraceFilterRequiredError,
@@ -65,6 +69,7 @@ def _request_context(principal: Principal) -> AdminRequestContext:
         roles=principal.roles,
         org_ctx=principal.org_ctx,
         principal_authenticated=True,
+        display_name=principal.display_name,
     )
 
 
@@ -134,6 +139,15 @@ def _raise_http(error: RuntimeError) -> NoReturn:
                 "code": "task_filter_required",
                 "message": "session_id or ai_user_id is required.",
             },
+        ) from None
+    if isinstance(error, AdminTaskBrowseUnavailableError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "task_browse_unavailable",
+                "message": "Task evidence query is temporarily unavailable.",
+            },
+            headers=_NO_STORE,
         ) from None
     if isinstance(error, AdminBindingQueryInvalidError):
         raise HTTPException(
@@ -465,6 +479,32 @@ def make_router(
         except RuntimeError as error:
             _raise_http(error)
         return AdminTaskEventListResponse(items=events)
+
+    @router.post("/task-evidence/tasks/query", response_model=AdminTaskEvidenceListResponse)
+    async def list_task_evidence(
+        body: AdminTaskEvidenceQueryRequest,
+        response: Response,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> AdminTaskEvidenceListResponse:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).list_task_evidence(
+                context, account=body.account, session_id=body.session_id,
+                status=body.status, limit=body.limit,
+            )
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.get("/task-evidence/accounts", response_model=AdminTaskAccountListResponse)
+    async def list_task_accounts(
+        response: Response,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> AdminTaskAccountListResponse:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).list_task_accounts(context)
+        except RuntimeError as error:
+            _raise_http(error)
 
     @router.get("/bindings", response_model=AdminBindingListResponse)
     async def list_bindings(

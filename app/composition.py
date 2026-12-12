@@ -109,7 +109,7 @@ from app.infra.adapters.u8.desk_u8 import DeskU8Reader
 from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
 from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader
 from app.infra.auth.background import OAPasswordCredentialAcquirer
-from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder
+from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder, identity_surrogate
 from app.infra.auth.oa import (
     OACredentialVerifier,
     PrincipalRoleReader,
@@ -251,7 +251,12 @@ from app.ports.response_projection_contract import ApprovedResponseProjection
 from app.ports.runtime import RuntimePort
 from app.ports.structured_output import StructuredOutputPort
 from app.ports.system_entry import SystemEntryError
-from app.ports.task_store import DFormCollectionStorePort, SessionStorePort, TaskStorePort
+from app.ports.task_store import (
+    AdminTaskBrowseStorePort,
+    DFormCollectionStorePort,
+    SessionStorePort,
+    TaskStorePort,
+)
 from app.ports.trace import TracePort, TraceQueryPort
 from app.ports.user_memories import UserMemoryStore
 from app.ports.user_preferences import UserPreferencesPort
@@ -588,6 +593,8 @@ def build_admin_registry_service(
     identity_mapping: IdentityMappingPort,
     trace_port: TracePort,
     trace_query: TraceQueryPort,
+    task_browse_store: AdminTaskBrowseStorePort | None = None,
+    account_user_id_resolver: Callable[[str], str] | None = None,
 ) -> AdminRegistryService:
     """Wire Admin Lite with the closed management-action allowlist."""
     policy_guard = MinimalPolicyGuard(
@@ -607,6 +614,8 @@ def build_admin_registry_service(
         trace_port=trace_port,
         trace_query=trace_query,
         binding_mutations=binding_mutations,
+        task_browse_store=task_browse_store,
+        account_user_id_resolver=account_user_id_resolver,
     )
 
 
@@ -1501,6 +1510,7 @@ def build_production_components(
         renew_min_interval_seconds=settings.session_renew_min_interval_seconds,
     )
     session_binder = build_session_binder(binding_key=settings.session_binding_key)
+    identity_hmac_key = settings.identity_hmac_key
     admin_registry_service = build_admin_registry_service(
         capability_registry=(
             FixedReadCapabilityRegistry(capability_registry, mcp_store, fixed_read)
@@ -1511,6 +1521,10 @@ def build_production_components(
         identity_mapping=resolved_identity_mapping,
         trace_port=resolved_trace_port,
         trace_query=trace_query,
+        task_browse_store=task_store,
+        account_user_id_resolver=lambda login_id: identity_surrogate(
+            login_id, key=identity_hmac_key,
+        ),
     )
     directory_source_factory = BoundOrganizationDirectorySourceFactory(
         ai_user_id=settings.organization_directory_sync_source_ai_user_id,
