@@ -12,6 +12,7 @@ export interface UserPreferencesDocument {
 export interface PutUserPreferencesOptions {
   restoreScope?: string | null;
   keepalive?: boolean;
+  signal?: AbortSignal;
 }
 
 const PATH = '/api/v1/preferences';
@@ -33,5 +34,6 @@ export function putUserPreferences(
     data: document,
     headers,
     keepalive: options?.keepalive,
+    signal: options?.signal,
   });
 }

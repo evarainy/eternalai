@@ -175,14 +175,13 @@ export const requestWithResponse = async <T>(
   // URLSearchParams.size only exists from Chrome 113; the field browser is Chrome 101.
   const queryString = query.toString();
   const suffix = queryString ? '?' + queryString : '';
-  const fetchInit: RequestInit = {
+  const response = await fetch(url + suffix, {
     method,
     headers: requestHeaders,
     body: rawBody ?? (data instanceof Blob ? data : data === undefined ? undefined : JSON.stringify(data)),
     signal,
-  };
-  if (keepalive !== undefined) fetchInit.keepalive = keepalive;
-  const response = await fetch(url + suffix, fetchInit);
+    ...(keepalive !== undefined ? { keepalive } : {}),
+  });
   if (response.status === 401) {
     useAuthStore.getState().markUnauthenticated(authGeneration);
     throw new ApiError(401, 'authentication_required', 'Authentication is required.');

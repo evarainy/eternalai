@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import {
   isHomeLayoutSyncBlocked,
+  isQuotaExceededError,
   subscribeCloseHomeCustomizing,
 } from '../../app/preferencesSyncBridge';
 
@@ -172,60 +173,72 @@ interface HomeLayoutState {
   reset: () => void;
 }
 
+function ignoreQuotaError(apply: () => void, committed: () => boolean): void {
+  try {
+    apply();
+  } catch (error) {
+    if (!isQuotaExceededError(error) || !committed()) throw error;
+  }
+}
+
 export const useHomeLayoutStore = create<HomeLayoutState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       columns: DEFAULT_COLUMNS,
       customizing: false,
       startCustomizing: () => {
         if (isHomeLayoutSyncBlocked()) return;
-        set({ customizing: true });
+        ignoreQuotaError(() => set({ customizing: true }), () => get().customizing);
       },
       finishCustomizing: () => {
-        try {
-          set({ customizing: false });
-        } catch (error) {
-          if (!isQuotaExceededError(error) || useHomeLayoutStore.getState().customizing) throw error;
-        }
+        ignoreQuotaError(() => set({ customizing: false }), () => !get().customizing);
       },
       place: (id, column, index, size) => {
         if (isHomeLayoutSyncBlocked()) return;
-        set((state) => {
-          const current = state.columns.flat().find((slot) => slot.id === id);
-          const from = state.columns.findIndex((slots) => slots.some((slot) => slot.id === id));
-          const fromIndex = from < 0 ? -1 : state.columns[from]!.findIndex((slot) => slot.id === id);
-          const next = without(state.columns, id);
-          const target = next[column];
-          if (target === undefined) return state;
-          // 在同一列里往后挪时，抽走自己以后目标位置要前移一格。
-          const at = from === column && fromIndex >= 0 && fromIndex < index ? index - 1 : index;
-          target.splice(Math.max(0, Math.min(at, target.length)), 0, {
-            id,
-            size: size ?? current?.size ?? 'M',
-          });
-          return { columns: next };
+        const state = get();
+        const current = state.columns.flat().find((slot) => slot.id === id);
+        const from = state.columns.findIndex((slots) => slots.some((slot) => slot.id === id));
+        const fromIndex = from < 0 ? -1 : state.columns[from]!.findIndex((slot) => slot.id === id);
+        const next = without(state.columns, id);
+        const target = next[column];
+        if (target === undefined) return;
+        // 在同一列里往后挪时，抽走自己以后目标位置要前移一格。
+        const at = from === column && fromIndex >= 0 && fromIndex < index ? index - 1 : index;
+        target.splice(Math.max(0, Math.min(at, target.length)), 0, {
+          id,
+          size: size ?? current?.size ?? 'M',
         });
+        ignoreQuotaError(() => set({ columns: next }), () => get().columns === next);
       },
       resize: (id, size) => {
         if (isHomeLayoutSyncBlocked()) return;
-        set((state) => ({
-          columns: state.columns.map((column) =>
-            column.map((slot) => (slot.id === id ? { ...slot, size } : slot))),
-        }));
+        const state = get();
+        const current = state.columns.flat().find((slot) => slot.id === id);
+        if (current === undefined || current.size === size) return;
+        const next = state.columns.map((column) =>
+          column.map((slot) => (slot.id === id ? { ...slot, size } : slot)));
+        ignoreQuotaError(() => set({ columns: next }), () => get().columns === next);
       },
       remove: (id) => {
         if (isHomeLayoutSyncBlocked()) return;
-        set((state) => ({ columns: without(state.columns, id) }));
+        const state = get();
+        if (!state.columns.some((column) => column.some((slot) => slot.id === id))) return;
+        const next = without(state.columns, id);
+        ignoreQuotaError(() => set({ columns: next }), () => get().columns === next);
       },
       applyPreset: (presetId) => {
         if (isHomeLayoutSyncBlocked()) return;
         const preset = HOME_PRESETS.find((item) => item.id === presetId);
         if (preset === undefined) return;
-        set({ columns: cloneColumns(preset.columns) });
+        const next = cloneColumns(preset.columns);
+        ignoreQuotaError(() => set({ columns: next }), () => get().columns === next);
       },
       reset: () => {
         if (isHomeLayoutSyncBlocked()) return;
-        set({ columns: DEFAULT_COLUMNS });
+        ignoreQuotaError(
+          () => set({ columns: DEFAULT_COLUMNS }),
+          () => get().columns === DEFAULT_COLUMNS,
+        );
       },
     }),
     {
@@ -259,18 +272,9 @@ export function adoptHomeLayout(value: unknown): void {
   useHomeLayoutStore.setState({ columns: columns ?? DEFAULT_COLUMNS });
 }
 
-function isQuotaExceededError(error: unknown): boolean {
-  return (error instanceof DOMException || error instanceof Error)
-    && (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED');
-}
-
 /** 给外壳的设置菜单用：进入自定义首页；首读尚未成功时返回 false。 */
 export function startCustomizingHome(): boolean {
   if (isHomeLayoutSyncBlocked()) return false;
-  try {
-    useHomeLayoutStore.getState().startCustomizing();
-  } catch (error) {
-    if (!isQuotaExceededError(error) || !useHomeLayoutStore.getState().customizing) throw error;
-  }
+  useHomeLayoutStore.getState().startCustomizing();
   return true;
 }

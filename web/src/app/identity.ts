@@ -6,6 +6,12 @@ import { readMeApiV1MeGet } from '../generated/me/me';
 import type { MeResponse } from '../generated/me/me.schemas';
 import { useAuthStore } from '../stores/authStore';
 import { clearLogoutNotice } from './logoutNotice';
+import {
+  clearConfirmedRestoreScope,
+  normalizeRestoreScope,
+  recordConfirmedRestoreScope,
+  registerIdentityRecheckHandler,
+} from './preferencesSyncBridge';
 import { withAuthCookieLock } from './sessionKeepalive';
 import {
   beginIMLogin, imBridgeBlocked, imLogoutInProgress, suspendIMIdentity,
@@ -157,8 +163,11 @@ function restartStartupCheck(): void {
   setIdentityPending(null);
 }
 
-// Logged out: nothing private is shown; a later login or startup check starts unheld.
+// Logged out or generation changed: clear per-generation confirmed scope and unauthenticated hold.
 useAuthStore.subscribe((state, previous) => {
+  if (state.generation !== previous.generation || state.status === 'unauthenticated') {
+    clearConfirmedRestoreScope();
+  }
   if (state.status === 'unauthenticated' && previous.status !== 'unauthenticated') {
     setIdentityPending(null);
   }
@@ -168,7 +177,9 @@ export function currentIdentityPending(): IdentityPending | null { return identi
 
 /** 在 `markAuthenticated()` 之后调用：把已确认的身份写进当前代次，并结束待确认。 */
 export function seedConfirmedIdentity(queryClient: QueryClient, identity: MeResponse): void {
-  queryClient.setQueryData(identityQueryKey(useAuthStore.getState().generation), identity);
+  const generation = useAuthStore.getState().generation;
+  queryClient.setQueryData(identityQueryKey(generation), identity);
+  recordConfirmedRestoreScope(generation, normalizeRestoreScope(identity.restore_scope));
   setIdentityPending(null);
 }
 
@@ -176,6 +187,8 @@ let recheckNow: (() => void) | null = null;
 
 /** 「重试核对」：按普通复核再问一次后端。 */
 export function requestIdentityRecheck(): void { recheckNow?.(); }
+
+registerIdentityRecheckHandler(requestIdentityRecheck);
 
 export function useIdentityRevalidation(): boolean {
   const queryClient = useQueryClient();

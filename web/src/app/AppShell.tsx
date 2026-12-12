@@ -279,14 +279,16 @@ export function AppShell() {
   );
   const popoverRef = useRef<HTMLElement | null>(null);
   const railFootRef = useRef<HTMLDivElement | null>(null);
-  const mountedRef = useRef(true);
+  const customizeRetryTokenRef = useRef(0);
 
   useEffect(() => {
-    mountedRef.current = true;
+    if (openPanel !== 'user') {
+      customizeRetryTokenRef.current += 1;
+    }
     return () => {
-      mountedRef.current = false;
+      customizeRetryTokenRef.current += 1;
     };
-  }, []);
+  }, [openPanel, location.pathname, authGeneration]);
 
   const identity = useCurrentIdentity();
   const [avatarBroken, setAvatarBroken] = useState(false);
@@ -591,29 +593,23 @@ export function AppShell() {
                 className={styles.menuRow}
                 data-testid="user-menu-customize-home"
                 onClick={() => {
-                  const status = getHomeLayoutSyncStatus();
-                  if (status === 'pending') {
-                    void message.info('正在读取您的首页摆法，请稍候');
-                    return;
-                  }
-                  if (status === 'failed') {
-                    const clickedGeneration = useAuthStore.getState().generation;
+                  const enterCustomizingHome = () => {
+                    if (!startCustomizingHome()) {
+                      void message.info('正在读取您的首页摆法，请稍候');
+                      return;
+                    }
+                    setOpenPanel(null);
+                    navigate(AI_ASSISTANT_PATH);
+                  };
+                  if (getHomeLayoutSyncStatus() === 'failed') {
+                    const token = customizeRetryTokenRef.current;
                     void retryPreferencesSync().then((ok) => {
-                      if (!ok || !mountedRef.current || useAuthStore.getState().generation !== clickedGeneration) {
-                        return;
-                      }
-                      if (!startCustomizingHome()) return;
-                      setOpenPanel(null);
-                      navigate(AI_ASSISTANT_PATH);
+                      if (!ok || customizeRetryTokenRef.current !== token) return;
+                      enterCustomizingHome();
                     });
                     return;
                   }
-                  if (!startCustomizingHome()) {
-                    void message.info('正在读取您的首页摆法，请稍候');
-                    return;
-                  }
-                  setOpenPanel(null);
-                  navigate(AI_ASSISTANT_PATH);
+                  enterCustomizingHome();
                 }}
                 type="button"
               >
