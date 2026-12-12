@@ -180,16 +180,15 @@ def check_skill_texts(name: str, purpose: str | None) -> None:
 
 
 def _check_shared_public_texts(business_rules: str, slots: Sequence[str]) -> None:
-    rules = business_rules.replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized = business_rules.replace("\r\n", "\n").replace("\r", "\n")
+    rules = normalized.strip()
     try:
-        if not 1 <= len(rules) <= RULES_MAX or not all(
-            ch == "\n" or ch.isprintable() for ch in rules
+        if (
+            not 1 <= len(rules) <= RULES_MAX
+            or not all(ch == "\n" or ch.isprintable() for ch in normalized)
         ):
             raise ToolDefinitionRejected("unsafe_text")
-        for line in rules.split("\n"):
-            line = line.strip()
-            if line:
-                validate_tool_text(line, max_chars=RULES_MAX)
+        validate_tool_text(rules, max_chars=RULES_MAX)
         for slot in slots:
             if not slot.isprintable():
                 raise ToolDefinitionRejected("unsafe_text")
