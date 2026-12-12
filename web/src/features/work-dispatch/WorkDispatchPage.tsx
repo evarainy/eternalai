@@ -94,6 +94,7 @@ const DISPATCH_MODE_OPTIONS = (['independent', 'collaborative'] as const).map((v
 const COMPLETION_MODE_OPTIONS = (['submit_completes', 'confirm_required'] as const).map((value) => ({ value, text: COMPLETION_MODE_LABELS[value] }));
 
 const STATUS_HREF = '/work-dispatch';
+const SEARCH_DEBOUNCE_MS = 250;
 
 function draftInZone(draft: DispatchDraft, zone: string): DispatchDraft {
   return draft.dueInstant ? { ...draft, dueAt: localTime(draft.dueInstant, zone) } : draft;
@@ -227,6 +228,9 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const alive = useRef(true);
   const requestSequence = useRef(0);
   const snapshotVersion = useRef<number | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const searchTimerRef = useRef<number | null>(null);
+  const composingRef = useRef(false);
   useEffect(() => {
     // 仅在表单已挂载后消费；若已挂载的表单收到新的交接编号，一次性切换草稿并清空旧对象、发布与附件状态。
     if (!messageDraftId) return;
@@ -315,13 +319,23 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     setSelected([]); setAttachments([]); setPage(null); setLeadKey(''); frozen.current = null;
     onAccessLost?.();
   };
+  const clearSearchTimer = () => {
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+  };
   const load = async (nextScope: OptionScope, cursor?: string, search = query) => {
+    clearSearchTimer();
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     const sequence = ++requestSequence.current;
     setScope(nextScope); setDirectoryState('loading'); setDirectoryError(null);
     if (!cursor) setPage(null);
     try {
-      const result = await readOptions(nextScope, cursor, search);
-      if (!current() || sequence !== requestSequence.current) return;
+      const result = await readOptions(nextScope, cursor, search, controller.signal);
+      if (!current() || sequence !== requestSequence.current || controller.signal.aborted) return;
       const changed = snapshotVersion.current !== null && snapshotVersion.current !== result.snapshot_version;
       if (changed) {
         invalidateSelection(); setDirectoryError('目录已更新，请重新选择或确认所有对象。');
@@ -332,16 +346,38 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
         ? { ...result, items: [...previous.items, ...result.items] as DispatchOptionsResponse['items'] } : result);
       setDirectoryState('ready');
     } catch (error) {
-      if (!current() || sequence !== requestSequence.current) return;
+      if (!current() || sequence !== requestSequence.current
+        || controller.signal.aborted
+        || (error instanceof DOMException && error.name === 'AbortError')) return;
       logDispatchFailure('directory_read', error);
       if (accessLost(error)) clearPrivate(); else invalidateSelection();
       setPage(null); setDirectoryState('failed'); setDirectoryError(dispatchFailure('GET', error).text);
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
     }
+  };
+  const switchScope = (nextScope: OptionScope) => {
+    setQuery('');
+    void load(nextScope, undefined, '');
+  };
+  const scheduleSearch = (nextScope: OptionScope, nextValue: string) => {
+    clearSearchTimer();
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
+      void load(nextScope, undefined, nextValue);
+    }, SEARCH_DEBOUNCE_MS);
   };
   useEffect(() => {
     alive.current = true;
     void load({ kind: 'user' }, undefined, '');
-    return () => { alive.current = false; requestSequence.current += 1; frozen.current = null; };
+    return () => {
+      alive.current = false;
+      requestSequence.current += 1;
+      clearSearchTimer();
+      abortRef.current?.abort();
+      abortRef.current = null;
+      frozen.current = null;
+    };
     // A fresh authenticated composer starts one directory chain.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -465,16 +501,37 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
           {pickerOpen ? <div className={styles.picker}>
             <div className={styles.pickerBar}>
               <div aria-label="目录范围" className="wb-seg" role="group">
-                <button aria-pressed={scope.kind === 'user'} disabled={locked} onClick={() => void load({ kind: 'user' }, undefined, '')} type="button">人员</button>
-                <button aria-pressed={scope.kind === 'department'} disabled={locked} onClick={() => void load({ kind: 'department' }, undefined, '')} type="button">部门</button>
+                <button aria-pressed={scope.kind === 'user'} disabled={locked} onClick={() => switchScope({ kind: 'user' })} type="button">人员</button>
+                <button aria-pressed={scope.kind === 'department'} disabled={locked} onClick={() => switchScope({ kind: 'department' })} type="button">部门</button>
               </div>
               <label className={`wb-field ${styles.pickerSearch}`} data-focus-ring="host">
                 <Icon name="search" size={16} />
-                <input aria-label="搜索目录对象" disabled={locked} onChange={(event) => setQuery(event.target.value)}
-                  onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void load(scope); } }}
-                  placeholder="搜索，回车查找" value={query} />
+                <input
+                  aria-label="搜索目录对象"
+                  disabled={locked}
+                  onChange={(event) => {
+                    const nextValue = event.target.value;
+                    setQuery(nextValue);
+                    if (!composingRef.current) scheduleSearch(scope, nextValue);
+                  }}
+                  onCompositionStart={() => { composingRef.current = true; }}
+                  onCompositionEnd={(event) => {
+                    composingRef.current = false;
+                    const nextValue = event.currentTarget.value;
+                    setQuery(nextValue);
+                    void load(scope, undefined, nextValue);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !composingRef.current && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      void load(scope, undefined, query);
+                    }
+                  }}
+                  placeholder={scope.kind === 'user' ? '搜索姓名或部门' : '搜索部门名称'}
+                  value={query}
+                />
               </label>
-              <button className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked} onClick={() => void load(scope)} type="button">
+              <button className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked} onClick={() => void load(scope, undefined, query)} type="button">
                 <Icon name="retry" size={15} />重新读取
               </button>
             </div>
@@ -486,13 +543,13 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
               <ul className={styles.options}>{page.items.map((option) => <li key={optionKey(option)}>
                 <span>{labelOf(option)}</span>
                 {option.kind === 'department' ? <button aria-label={`查看 ${option.department_display_name} 人员`} className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked}
-                  onClick={() => void load({ kind: 'user', department_id: option.department_id }, undefined, '')} type="button">查看人员</button> : null}
+                  onClick={() => switchScope({ kind: 'user', department_id: option.department_id })} type="button">查看人员</button> : null}
                 <button aria-label={`选择 ${labelOf(option)}`} className="wb-btn wb-btn-sm" data-on={isSelected(option) ? 'true' : 'false'}
                   disabled={locked || selected.length >= 100 && !isSelected(option)} onClick={() => addTarget(option)} type="button">
                   {isSelected(option) ? '重新确认' : '选择'}
                 </button>
               </li>)}</ul>
-              {page.has_more ? <button className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked} onClick={() => void load(scope, page.next_cursor!)} type="button">加载下一页</button> : null}
+              {page.has_more ? <button className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked} onClick={() => void load(scope, page.next_cursor!, query)} type="button">加载下一页</button> : null}
             </> : null}
           </div> : null}
         </div>

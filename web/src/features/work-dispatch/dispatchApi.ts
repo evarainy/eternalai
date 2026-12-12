@@ -36,9 +36,19 @@ export function validOptions(value: unknown, scope: OptionScope, limit: number):
       && id(item.directory_user_id) && typeof item.display_name === 'string')));
 }
 
-export async function readOptions(scope: OptionScope, cursor?: string, query = ''): Promise<DispatchOptionsResponse> {
+export async function readOptions(
+  scope: OptionScope,
+  cursor?: string,
+  query = '',
+  signal?: AbortSignal,
+): Promise<DispatchOptionsResponse> {
   const params = { ...scope, query, limit: 50, ...(cursor === undefined ? {} : { cursor }) };
-  const { data: value } = await requestWorkDispatch<DispatchOptionsResponse>({ url: '/api/v1/work-objects/dispatch-options', method: 'GET', params });
+  const { data: value } = await requestWorkDispatch<DispatchOptionsResponse>({
+    url: '/api/v1/work-objects/dispatch-options',
+    method: 'GET',
+    params,
+    signal,
+  });
   if (!validOptions(value, scope, params.limit)) throw new Error('invalid_dispatch_options');
   return value;
 }

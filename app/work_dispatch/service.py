@@ -479,6 +479,7 @@ class WorkDispatchService:
                 )
             if department_id not in fresh.departments:
                 raise WorkDispatchError("dispatch_target_department_missing")
+        needle = query.strip().casefold()
         options = []
         unselectable: set[str] = set()
         if kind == "user":
@@ -493,15 +494,15 @@ class WorkDispatchService:
                     target_directory_user_id=member.user_id,
                 ):
                     continue
+                display_name = member.display_name or member.user_id
+                dept = fresh.departments.get(member.department_id)
                 if (
-                    query
-                    and query.casefold() not in (member.display_name or member.user_id).casefold()
+                    needle
+                    and needle not in display_name.casefold()
+                    and (dept is None or needle not in dept.display_name.casefold())
                 ):
                     continue
-                if (
-                    len(fresh.memberships[member.user_id]) != 1
-                    or member.department_id not in fresh.departments
-                ):
+                if len(fresh.memberships[member.user_id]) != 1 or dept is None:
                     unselectable.add(member.user_id)
                     continue
                 options.append(
@@ -509,10 +510,8 @@ class WorkDispatchService:
                         "kind": "user",
                         "directory_user_id": member.user_id,
                         "department_id": member.department_id,
-                        "display_name": member.display_name or member.user_id,
-                        "department_display_name": fresh.departments[
-                            member.department_id
-                        ].display_name,
+                        "display_name": display_name,
+                        "department_display_name": dept.display_name,
                     }
                 )
         else:
@@ -524,7 +523,7 @@ class WorkDispatchService:
                     target_department_id=department.department_id,
                 ):
                     continue
-                if query and query.casefold() not in department.display_name.casefold():
+                if needle and needle not in department.display_name.casefold():
                     continue
                 heads = [
                     m
@@ -541,12 +540,6 @@ class WorkDispatchService:
                         "department_display_name": department.display_name,
                     }
                 )
-        options = [
-            o
-            for o in options
-            if not query
-            or query.casefold() in o.get("display_name", o["department_display_name"]).casefold()
-        ]
         options.sort(key=lambda o: (o["department_id"], o.get("directory_user_id", "")))
         offset = 0
         if cursor:
