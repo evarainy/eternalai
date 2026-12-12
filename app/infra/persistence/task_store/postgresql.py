@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, get_args
 from uuid import uuid4
 
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError, StatementError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.infra.persistence.task_store.errors import DuplicateTaskError, TaskNotFoundError
@@ -28,6 +28,7 @@ from app.ports.task_store import (
     TaskAccountSummary,
     TaskBrowsePage,
     TaskBrowseRecord,
+    TaskBrowseStoreError,
     TaskEventRecord,
     TaskRecord,
     TaskStatus,
@@ -328,8 +329,6 @@ class PostgreSQLTaskStore:
     ) -> TaskBrowsePage:
         if not tenant_id.strip():
             raise ValueError("tenant_id must not be blank")
-        if ai_user_ids == ():
-            return TaskBrowsePage(items=[], total=0)
 
         filters = ["t.tenant_id = :tenant_id"]
         parameters: dict[str, str | int | list[str]] = {
@@ -360,15 +359,21 @@ class PostgreSQLTaskStore:
             " GROUP BY t.task_id, t.session_id, t.ai_user_id, t.tenant_id,"
             " t.status, t.capability_id, t.error_code"
             " ORDER BY last_event_at DESC NULLS LAST, t.task_id DESC LIMIT :limit"
-            ") SELECT r.*, task_total.total FROM task_total LEFT JOIN recent_tasks r ON TRUE"
+            ") SELECT r.task_id, r.session_id, r.ai_user_id, r.tenant_id, r.status,"
+            " COALESCE(r.capability_id, ("
+            " SELECT e2.payload->>'capability_id' FROM task_events e2"
+            " WHERE e2.task_id = r.task_id AND e2.event_type = 'capability_selected'"
+            " AND e2.payload->>'capability_id' IS NOT NULL"
+            " ORDER BY e2.timestamp DESC LIMIT 1"
+            " )) AS capability_id, r.error_code, r.event_count, r.last_event_at, task_total.total"
+            " FROM task_total LEFT JOIN recent_tasks r ON TRUE"
             " ORDER BY r.last_event_at DESC NULLS LAST, r.task_id DESC"
         )
         try:
             async with self._session_factory() as session:
                 rows = (await session.execute(text(query), parameters)).mappings().all()
-        except StatementError:
-            # Driver errors can include the raw account supplied in the bound parameters.
-            raise RuntimeError("task_browse_query_failed") from None
+        except SQLAlchemyError:
+            raise TaskBrowseStoreError("task_browse_query_failed") from None
 
         items = []
         for row in rows:
@@ -383,20 +388,20 @@ class PostgreSQLTaskStore:
     ) -> list[TaskAccountSummary]:
         if not tenant_id.strip():
             raise ValueError("tenant_id must not be blank")
-        async with self._session_factory() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT t.ai_user_id, COUNT(DISTINCT t.task_id) AS task_count,"
-                        " MAX(e.timestamp) AS last_event_at"
-                        " FROM tasks t LEFT JOIN task_events e ON e.task_id = t.task_id"
-                        " WHERE t.tenant_id = :tenant_id GROUP BY t.ai_user_id"
-                        " ORDER BY last_event_at DESC NULLS LAST, task_count DESC, t.ai_user_id ASC"
-                        " LIMIT :limit"
-                    ),
-                    {"tenant_id": tenant_id, "limit": min(max(limit, 1), TASK_STORE_QUERY_LIMIT)},
-                )
-            ).mappings().all()
+        query = text(
+            "SELECT t.ai_user_id, COUNT(DISTINCT t.task_id) AS task_count,"
+            " MAX(e.timestamp) AS last_event_at"
+            " FROM tasks t LEFT JOIN task_events e ON e.task_id = t.task_id"
+            " WHERE t.tenant_id = :tenant_id GROUP BY t.ai_user_id"
+            " ORDER BY last_event_at DESC NULLS LAST, task_count DESC, t.ai_user_id ASC"
+            " LIMIT :limit"
+        )
+        parameters = {"tenant_id": tenant_id, "limit": min(max(limit, 1), TASK_STORE_QUERY_LIMIT)}
+        try:
+            async with self._session_factory() as session:
+                rows = (await session.execute(query, parameters)).mappings().all()
+        except SQLAlchemyError:
+            raise TaskBrowseStoreError("task_browse_query_failed") from None
         return [TaskAccountSummary.model_validate(row) for row in rows]
 
     async def list_events(self, task_id: str) -> list[TaskEventRecord]:

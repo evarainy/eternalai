@@ -24,6 +24,25 @@
   line-height: 1.55;
 }
 
+.identityNotice {
+  padding: 1rem 1.2rem;
+  color: var(--text-2);
+  font-size: 0.933rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-card);
+}
+
+.truncationBanner {
+  padding: 0.55rem 0.8rem;
+  color: var(--warn);
+  font-size: 0.82rem;
+  font-weight: 600;
+  background: var(--warn-soft);
+  border: 1px solid rgb(201 138 10 / 28%);
+  border-radius: var(--r-ctl);
+}
+
 /* ── 轻量概览统计条 ── */
 .statsStrip {
   display: grid;

@@ -361,7 +361,7 @@ export default function App({ routes = lazyRouteComponents }: AppProps) {
                   path="/admin/tasks"
                   element={(
                     <RouteLoadBoundary label="正在打开页面">
-                      <LazyTasksPage />
+                      <GenerationKeyed><LazyTasksPage /></GenerationKeyed>
                     </RouteLoadBoundary>
                   )}
                 />

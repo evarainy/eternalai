@@ -592,7 +592,7 @@ def build_admin_registry_service(
     trace_port: TracePort,
     trace_query: TraceQueryPort,
     task_browse_store: AdminTaskBrowseStorePort | None = None,
-    identity_hmac_key: bytes | None = None,
+    account_user_id_resolver: Callable[[str], str] | None = None,
 ) -> AdminRegistryService:
     """Wire Admin Lite with the closed management-action allowlist."""
     policy_guard = MinimalPolicyGuard(
@@ -613,8 +613,7 @@ def build_admin_registry_service(
         trace_query=trace_query,
         binding_mutations=binding_mutations,
         task_browse_store=task_browse_store,
-        identity_hmac_key=identity_hmac_key,
-        task_account_surrogate=lambda account, key: identity_surrogate(account, key=key),
+        account_user_id_resolver=account_user_id_resolver,
     )
 
 
@@ -1509,6 +1508,7 @@ def build_production_components(
         renew_min_interval_seconds=settings.session_renew_min_interval_seconds,
     )
     session_binder = build_session_binder(binding_key=settings.session_binding_key)
+    identity_hmac_key = settings.identity_hmac_key
     admin_registry_service = build_admin_registry_service(
         capability_registry=(
             FixedReadCapabilityRegistry(capability_registry, mcp_store, fixed_read)
@@ -1520,7 +1520,9 @@ def build_production_components(
         trace_port=resolved_trace_port,
         trace_query=trace_query,
         task_browse_store=task_store,
-        identity_hmac_key=settings.identity_hmac_key,
+        account_user_id_resolver=lambda login_id: identity_surrogate(
+            login_id, key=identity_hmac_key,
+        ),
     )
     directory_source_factory = BoundOrganizationDirectorySourceFactory(
         ai_user_id=settings.organization_directory_sync_source_ai_user_id,

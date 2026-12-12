@@ -79,8 +79,12 @@ class TaskBrowsePage(BaseModel):
     total: int
 
 
+class TaskBrowseStoreError(RuntimeError):
+    """A task browse query failed without exposing storage details."""
+
+
 class AdminTaskBrowseStorePort(Protocol):
-    """Tenant-scoped read queries for Admin task evidence."""
+    """Tenant-scoped read queries for Admin task evidence that can raise TaskBrowseStoreError."""
 
     async def list_recent_tasks(
         self,

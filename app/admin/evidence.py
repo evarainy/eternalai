@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.ports.identity_mapping import (
     ExecutionIdentity,
@@ -174,6 +174,15 @@ class AdminTaskListResponse(BaseModel):
     items: list[AdminTaskView]
 
 
+class AdminTaskEvidenceQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account: str | None = Field(default=None, max_length=128)
+    session_id: str | None = Field(default=None, max_length=128)
+    status: TaskStatus | None = None
+    limit: int = Field(default=50, ge=1, le=TASK_STORE_QUERY_LIMIT)
+
+
 class AdminTaskEvidenceItemView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -207,10 +216,18 @@ class AdminTaskAccountView(BaseModel):
     last_event_at: datetime | None
 
 
+class AdminTaskAccountCurrentUser(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ai_user_id: str
+    account_label: str | None
+
+
 class AdminTaskAccountListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     items: list[AdminTaskAccountView]
+    current_user: AdminTaskAccountCurrentUser
 
 
 class AdminTaskEventListResponse(BaseModel):
@@ -236,6 +253,7 @@ __all__ = (
     "TASK_STORE_QUERY_LIMIT",
     "AdminBindingListResponse",
     "AdminBindingView",
+    "AdminTaskAccountCurrentUser",
     "AdminTaskAccountListResponse",
     "AdminTaskAccountView",
     "AdminTaskEventEvidence",
@@ -243,6 +261,7 @@ __all__ = (
     "AdminTaskEventView",
     "AdminTaskEvidenceItemView",
     "AdminTaskEvidenceListResponse",
+    "AdminTaskEvidenceQueryRequest",
     "AdminTaskListResponse",
     "AdminTaskView",
     "AdminTraceListResponse",

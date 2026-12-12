@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App as AntApp, ConfigProvider } from 'antd';
 import type {
   AdminTaskAccountOption,
+  AdminTaskCurrentUser,
   AdminTaskEvidenceItem,
 } from '../../../api/adminTaskEvidence';
 import { ApiError } from '../../../api/mutator';
@@ -18,8 +19,20 @@ const generatedAdminMocks = vi.hoisted(() => ({
   listTaskEvents: vi.fn(),
 }));
 
-vi.mock('../../../api/adminTaskEvidence', () => evidenceApiMocks);
+vi.mock('../../../api/adminTaskEvidence', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../api/adminTaskEvidence')>();
+  return {
+    ...actual,
+    listTaskEvidenceTasks: evidenceApiMocks.listTaskEvidenceTasks,
+    listTaskEvidenceAccounts: evidenceApiMocks.listTaskEvidenceAccounts,
+  };
+});
 vi.mock('../../../generated/admin/admin', () => generatedAdminMocks);
+
+const currentUser: AdminTaskCurrentUser = {
+  ai_user_id: 'usr_v1_current_admin_0001',
+  account_label: '张明',
+};
 
 const sampleAccounts: AdminTaskAccountOption[] = [
   {
@@ -84,6 +97,15 @@ function renderPage() {
   );
 }
 
+function getEvidenceRowByLabel(label: string): HTMLElement {
+  const labelNode = screen.getByText(label);
+  const row = labelNode.closest('[data-evidence-field]');
+  if (!(row instanceof HTMLElement)) {
+    throw new Error(`Missing evidence row container for label: ${label}`);
+  }
+  return row;
+}
+
 describe('TasksPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -93,6 +115,7 @@ describe('TasksPage', () => {
     });
     evidenceApiMocks.listTaskEvidenceAccounts.mockResolvedValue({
       items: sampleAccounts,
+      current_user: currentUser,
     });
     generatedAdminMocks.listTaskEvents.mockResolvedValue({ items: [] });
   });
@@ -137,7 +160,12 @@ describe('TasksPage', () => {
     });
   });
 
-  it('supports one-click only-self toggle, KPI status filtering, and reset', async () => {
+  it('supports one-click only-self toggle (independent of top-100 list), KPI status filtering, and reset', async () => {
+    // 即使本人不在前 100 活跃账号列表内，只要 current_user 存在，只看本人仍可使用
+    evidenceApiMocks.listTaskEvidenceAccounts.mockResolvedValueOnce({
+      items: [sampleAccounts[1]!],
+      current_user: currentUser,
+    });
     renderPage();
     await screen.findByText('OA 待办总览查询');
 
@@ -151,10 +179,18 @@ describe('TasksPage', () => {
       );
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /异常 \/ 失败/ }));
+    fireEvent.click(screen.getByRole('button', { name: /执行失败/ }));
     await waitFor(() => {
       expect(evidenceApiMocks.listTaskEvidenceTasks).toHaveBeenLastCalledWith(
         { account: 'usr_v1_current_admin_0001', status: 'failed' },
+        expect.any(AbortSignal),
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /等待确认/ }));
+    await waitFor(() => {
+      expect(evidenceApiMocks.listTaskEvidenceTasks).toHaveBeenLastCalledWith(
+        { account: 'usr_v1_current_admin_0001', status: 'waiting_user' },
         expect.any(AbortSignal),
       );
     });
@@ -185,6 +221,15 @@ describe('TasksPage', () => {
             credential: 'must-not-render-either',
           },
         },
+        {
+          event_id: 'event-2',
+          task_id: 'task-1',
+          event_type: 'workflow_completed',
+          timestamp: '2026-07-23T01:02:04Z',
+          evidence: {
+            workflow_status: 'denied',
+          },
+        },
       ],
     });
     renderPage();
@@ -200,11 +245,16 @@ describe('TasksPage', () => {
       expect(generatedAdminMocks.listTaskEvents).toHaveBeenCalledWith('task-1');
     });
     expect(await screen.findByText('步骤执行完成')).toBeInTheDocument();
-    expect(screen.getByText('流程编号')).toBeInTheDocument();
-    expect(screen.getByText('workflow-1')).toBeInTheDocument();
-    expect(screen.getByText('步骤输出字段键')).toBeInTheDocument();
-    expect(screen.getByText('document_id')).toBeInTheDocument();
-    expect(screen.getAllByText('step-1').length).toBeGreaterThanOrEqual(2);
+    // 精确按各自白名单字段行分别验证（防止删掉任一字段仍通过）
+    expect(within(getEvidenceRowByLabel('流程编号')).getByText('workflow-1')).toBeInTheDocument();
+    expect(within(getEvidenceRowByLabel('步骤标识')).getByText('step-1')).toBeInTheDocument();
+    expect(within(getEvidenceRowByLabel('已完成步骤')).getByText('step-1')).toBeInTheDocument();
+    const outputKeysRow = getEvidenceRowByLabel('步骤输出字段键');
+    expect(within(outputKeysRow).getByText('step-1')).toBeInTheDocument();
+    expect(within(outputKeysRow).getByText('document_id')).toBeInTheDocument();
+    // P2-01 & P2-09：非成功态 workflow_completed 不得标成成功完成，超过已返回数时提示截断
+    expect(screen.getByText('流程被策略拒绝')).toBeInTheDocument();
+    expect(screen.getByText('当前展示最早 2 条事件（该任务共 4 条）')).toBeInTheDocument();
 
     // 严格白名单校验：默认中文视图不渲染任何非白名单字段
     expect(screen.queryByText('raw_payload')).not.toBeInTheDocument();
@@ -215,7 +265,8 @@ describe('TasksPage', () => {
     // 打开「显示原始字段名」开关后展示白名单英文键，但非白名单字段仍严禁出现
     fireEvent.click(screen.getByRole('switch'));
     expect(await screen.findByText('workflow_step_completed')).toBeInTheDocument();
-    expect(screen.getByText('workflow_id')).toBeInTheDocument();
+    expect(within(getEvidenceRowByLabel('流程编号')).getByText('workflow_id')).toBeInTheDocument();
+    expect(within(getEvidenceRowByLabel('步骤标识')).getByText('step_id')).toBeInTheDocument();
     expect(screen.getByText('event-1')).toBeInTheDocument();
     expect(screen.queryByText('raw_payload')).not.toBeInTheDocument();
     expect(screen.queryByText('must-not-render')).not.toBeInTheDocument();
@@ -223,21 +274,39 @@ describe('TasksPage', () => {
     expect(screen.queryByText('must-not-render-either')).not.toBeInTheDocument();
   });
 
-  it('shows the backend 403 code and message for the Task list without false empty state', async () => {
+  it('shows the backend 403 code and message, clears stale evidence, and retries with exact filters', async () => {
+    renderPage();
+    expect(await screen.findByText('OA 待办总览查询')).toBeInTheDocument();
+
+    // 打开抽屉后，在带筛选条件的再次查询中遇到 403，必须立即收起抽屉且不残留旧任务证据
+    fireEvent.click(screen.getAllByRole('button', { name: '查看证据' })[0]!);
+    expect(await screen.findByText('任务执行证据详情')).toBeInTheDocument();
+
     evidenceApiMocks.listTaskEvidenceTasks.mockRejectedValueOnce(
       new ApiError(403, 'role_not_allowed', 'Management role is required.'),
     );
-    renderPage();
+    fireEvent.change(screen.getByLabelText('会话编号'), {
+      target: { value: 'session-1' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /查\s*询/ }));
 
     expect(
       await screen.findByText('role_not_allowed: Management role is required.'),
     ).toBeInTheDocument();
+    expect(screen.getByText(/audit_reader/)).toBeInTheDocument();
+    expect(screen.queryByText('OA 待办总览查询')).not.toBeInTheDocument();
     expect(screen.queryByText('租户下暂无任务执行记录')).not.toBeInTheDocument();
+    expect(screen.queryByText('任务摘要')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /重\s*试/ }));
+    fireEvent.click(screen.getByRole('button', { name: /查\s*询/ }));
 
     expect(await screen.findByText('OA 待办总览查询')).toBeInTheDocument();
-    expect(evidenceApiMocks.listTaskEvidenceTasks).toHaveBeenCalledTimes(2);
+    expect(evidenceApiMocks.listTaskEvidenceTasks).toHaveBeenCalledTimes(3);
+    expect(evidenceApiMocks.listTaskEvidenceTasks).toHaveBeenNthCalledWith(
+      3,
+      { session_id: 'session-1' },
+      expect.any(AbortSignal),
+    );
   });
 
   it.each([

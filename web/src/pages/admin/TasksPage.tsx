@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Button, Drawer, Input, Select, Spin, Switch } from 'antd';
 import {
   listTaskEvidenceAccounts,
   listTaskEvidenceTasks,
+  normalizeTaskEvidenceQuery,
 } from '../../api/adminTaskEvidence';
 import type {
   AdminTaskAccountOption,
@@ -12,9 +13,11 @@ import type {
   AdminTaskEvidenceQuery,
 } from '../../api/adminTaskEvidence';
 import { ApiError } from '../../api/mutator';
+import { useIdentityUnconfirmed } from '../../app/identity';
 import { listTaskEvents } from '../../generated/admin/admin';
 import type {
   AdminTaskEventEvidence,
+  AdminTaskEventView,
   TaskStatus,
 } from '../../generated/admin/admin.schemas';
 import { Icon } from '../../shared/ui/Icon';
@@ -102,7 +105,7 @@ const EVIDENCE_FIELD_LABELS: Record<keyof AdminTaskEventEvidence, string> = {
   recovery_input_keys: '恢复输入字段键',
 };
 
-const EVENT_TYPE_META: Record<string, { label: string; tone: StatusTone }> = {
+const EVENT_TYPE_META: Record<string, StatusMeta> = {
   task_created: { label: '任务创建', tone: 'info' },
   intent_parsed: { label: '意图解析完成', tone: 'info' },
   capability_selected: { label: '能力路由选定', tone: 'ok' },
@@ -123,7 +126,7 @@ const EVENT_TYPE_META: Record<string, { label: string; tone: StatusTone }> = {
   workflow_started: { label: '流程启动', tone: 'info' },
   workflow_step_started: { label: '步骤开始执行', tone: 'info' },
   workflow_step_completed: { label: '步骤执行完成', tone: 'ok' },
-  workflow_step_finished: { label: '步骤执行结束', tone: 'ok' },
+  workflow_step_finished: { label: '步骤执行结束', tone: 'mute' },
   workflow_step_failed: { label: '步骤执行失败', tone: 'hot' },
   workflow_waiting_user: { label: '等待用户确认', tone: 'warn' },
   workflow_waiting_confirm: { label: '等待用户确认', tone: 'warn' },
@@ -141,6 +144,31 @@ const EVENT_TYPE_META: Record<string, { label: string; tone: StatusTone }> = {
   task_confirmation_invalidated: { label: '确认已失效', tone: 'warn' },
   confirmation_invalidated: { label: '确认已失效', tone: 'warn' },
   recovery_started: { label: '恢复执行', tone: 'info' },
+};
+
+const WORKFLOW_COMPLETED_BY_STATUS: Record<string, StatusMeta> = {
+  completed: { label: '流程执行完成', tone: 'ok' },
+  succeeded: { label: '流程执行完成', tone: 'ok' },
+  denied: { label: '流程被策略拒绝', tone: 'hot' },
+  failed: { label: '流程执行失败', tone: 'hot' },
+  timeout: { label: '流程执行超时', tone: 'hot' },
+  timed_out: { label: '流程执行超时', tone: 'hot' },
+  cancelled: { label: '流程已取消', tone: 'mute' },
+  waiting_confirm: { label: '流程等待确认', tone: 'warn' },
+  waiting_user: { label: '流程等待确认', tone: 'warn' },
+};
+
+const WORKFLOW_STEP_FINISHED_BY_STATUS: Record<string, StatusMeta> = {
+  completed: { label: '步骤执行完成', tone: 'ok' },
+  succeeded: { label: '步骤执行完成', tone: 'ok' },
+  denied: { label: '步骤被策略拒绝', tone: 'hot' },
+  failed: { label: '步骤执行失败', tone: 'hot' },
+  timeout: { label: '步骤执行超时', tone: 'hot' },
+  timed_out: { label: '步骤执行超时', tone: 'hot' },
+  waiting_confirm: { label: '步骤等待用户确认', tone: 'warn' },
+  waiting_user: { label: '步骤等待用户确认', tone: 'warn' },
+  skipped: { label: '步骤已跳过', tone: 'mute' },
+  cancelled: { label: '步骤已取消', tone: 'mute' },
 };
 
 const ERROR_CODE_LABELS: Record<string, string> = {
@@ -184,10 +212,14 @@ const SUB_STATUS_META: Record<string, StatusMeta> = {
   completed: { label: '已完成', tone: 'ok' },
   succeeded: { label: '已完成', tone: 'ok' },
   ok: { label: '正常', tone: 'ok' },
+  denied: { label: '已拒绝', tone: 'hot' },
   failed: { label: '失败', tone: 'hot' },
   error: { label: '异常', tone: 'hot' },
+  timeout: { label: '超时', tone: 'hot' },
+  timed_out: { label: '超时', tone: 'hot' },
   running: { label: '执行中', tone: 'info' },
   in_progress: { label: '执行中', tone: 'info' },
+  retrying: { label: '重试中', tone: 'warn' },
   waiting_user: { label: '等待用户确认', tone: 'warn' },
   waiting_confirm: { label: '等待用户确认', tone: 'warn' },
   blocked: { label: '已拦截', tone: 'hot' },
@@ -197,26 +229,21 @@ const SUB_STATUS_META: Record<string, StatusMeta> = {
 };
 
 const SELECTION_RULE_LABELS: Record<string, string> = {
-  direct_match: '精确匹配',
-  intent_router: '意图路由',
-  workflow_step: '流程步骤编排',
-  user_selected: '用户指定能力',
-  single_candidate: '唯一候选匹配',
-  llm_tool_call: '模型工具选择',
-  fallback: '兜底匹配',
+  exact_id: '精确能力标识匹配',
+  unique_intent_tag: '唯一意图标签匹配',
 };
 
 const ADMIN_API_ERROR_LABELS: Record<string, string> = {
-  role_not_allowed: '当前账号无管理权限，需要具备系统管理员或审计角色才能查看任务证据。',
+  role_not_allowed: '当前账号缺少审计查看权限（audit_reader），请联系管理员授权。',
   admin_registry_unavailable: '任务证据服务暂不可用，请稍后重试或联系系统管理员。',
-  task_filter_required: '请先指定筛选条件后再查询。',
-  task_not_found: '未找到对应的任务记录。',
+  task_browse_unavailable: '任务证据查询暂不可用，请稍后重试或联系系统管理员。',
   identity_changed: '当前登录身份已变化，请刷新页面后重试。',
   authentication_required: '登录状态已失效，请重新登录。',
 };
 
 const EMPTY_TASKS: AdminTaskEvidenceItem[] = [];
 const EMPTY_ACCOUNTS: AdminTaskAccountOption[] = [];
+const EMPTY_EVENTS: AdminTaskEventView[] = [];
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
@@ -254,8 +281,7 @@ function formatRelativeTime(iso: string | null): string | null {
   if (diffHours < 24) return `${diffHours} 小时前`;
   const diffDays = Math.floor(diffHours / 24);
   if (diffDays < 30) return `${diffDays} 天前`;
-  const diffMonths = Math.floor(diffDays / 30);
-  if (diffMonths < 12) return `${diffMonths} 个月前`;
+  if (diffDays < 365) return `${Math.min(11, Math.floor(diffDays / 30))} 个月前`;
   return `${Math.floor(diffDays / 365)} 年前`;
 }
 
@@ -296,19 +322,6 @@ function describeApiError(error: unknown): { summary: string; raw: string } {
     summary: '请求发生未知错误，请稍后重试。',
     raw: 'unknown_error: 请求失败',
   };
-}
-
-function normalizeQuery(input: AdminTaskEvidenceQuery): AdminTaskEvidenceQuery {
-  const next: AdminTaskEvidenceQuery = {};
-  const account = input.account?.trim();
-  const sessionId = input.session_id?.trim();
-  if (account) next.account = account;
-  if (sessionId) next.session_id = sessionId;
-  if (input.status) next.status = input.status;
-  if (typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0) {
-    next.limit = input.limit;
-  }
-  return next;
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -381,13 +394,9 @@ function renderTaskResult(task: AdminTaskEvidenceItem): ReactNode {
 
 function renderEvidenceValue(
   field: keyof AdminTaskEventEvidence,
-  value: AdminTaskEventEvidence[keyof AdminTaskEventEvidence],
+  value: NonNullable<AdminTaskEventEvidence[keyof AdminTaskEventEvidence]>,
   showRawFieldNames: boolean,
 ): ReactNode {
-  if (value === undefined || value === null) {
-    return <span className={styles.mutedText}>—</span>;
-  }
-
   if (field === 'error_code' && typeof value === 'string') {
     return (
       <>
@@ -489,30 +498,109 @@ function renderEvidenceValue(
   return <span className={styles.codeChip}>{String(value)}</span>;
 }
 
-function resolveEventMeta(eventType: string, stepStatus?: string): { label: string; tone: StatusTone } {
-  const mapped = EVENT_TYPE_META[eventType];
-  if (mapped) {
-    if (eventType === 'workflow_step_finished' && stepStatus === 'failed') {
-      return { label: '步骤执行失败', tone: 'hot' };
+function resolveEventMeta(eventType: string, evidence?: AdminTaskEventEvidence): StatusMeta {
+  if (eventType === 'workflow_completed') {
+    const workflowStatus =
+      typeof evidence?.workflow_status === 'string' ? evidence.workflow_status : undefined;
+    if (workflowStatus) {
+      return WORKFLOW_COMPLETED_BY_STATUS[workflowStatus] ?? { label: '流程执行结束', tone: 'mute' };
     }
-    if (eventType === 'workflow_step_finished' && stepStatus === 'completed') {
-      return { label: '步骤执行完成', tone: 'ok' };
-    }
-    return mapped;
+    return { label: '流程执行完成', tone: 'ok' };
   }
-  return { label: eventType, tone: 'mute' };
+
+  if (eventType === 'workflow_step_finished') {
+    const stepStatus = typeof evidence?.step_status === 'string' ? evidence.step_status : undefined;
+    if (stepStatus) {
+      return WORKFLOW_STEP_FINISHED_BY_STATUS[stepStatus] ?? { label: '步骤执行结束', tone: 'mute' };
+    }
+    return { label: '步骤执行结束', tone: 'mute' };
+  }
+
+  return EVENT_TYPE_META[eventType] ?? { label: eventType, tone: 'mute' };
+}
+
+function AccountIdentity({
+  aiUserId,
+  accountLabel,
+  isCurrentUser,
+  copied,
+  inline = false,
+  onCopy,
+}: {
+  aiUserId: string;
+  accountLabel: string | null;
+  isCurrentUser: boolean;
+  copied: boolean;
+  inline?: boolean;
+  onCopy: () => void;
+}) {
+  const shortId = compactUserId(aiUserId);
+  const hasTopLine = isCurrentUser || Boolean(accountLabel);
+
+  if (inline) {
+    return (
+      <div className={styles.summaryCellValue}>
+        {isCurrentUser ? <span className={styles.selfBadge}>本人</span> : null}
+        {accountLabel ? <span>{accountLabel}</span> : null}
+        <span className={styles.codeChip} title={aiUserId}>
+          {shortId}
+        </span>
+        <button
+          aria-label="复制触发账号标识"
+          className={styles.copyBtn}
+          data-copied={copied ? 'true' : 'false'}
+          onClick={onCopy}
+          type="button"
+        >
+          <Icon name={copied ? 'check' : 'copy'} size={13} />
+          <span>{copied ? '已复制' : '复制'}</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className={styles.accountCell}>
+      {hasTopLine ? (
+        <div className={styles.accountTop}>
+          {isCurrentUser ? <span className={styles.selfBadge}>本人</span> : null}
+          <span className={styles.accountName}>{accountLabel || shortId}</span>
+        </div>
+      ) : null}
+      <div className={styles.accountIdRow}>
+        <span className={hasTopLine ? styles.monoSub : styles.accountPill} title={aiUserId}>
+          {shortId}
+        </span>
+        <button
+          aria-label={`复制账号标识 ${aiUserId}`}
+          className={styles.copyBtn}
+          data-copied={copied ? 'true' : 'false'}
+          onClick={(event) => {
+            event.stopPropagation();
+            onCopy();
+          }}
+          title="复制完整账号标识"
+          type="button"
+        >
+          <Icon name={copied ? 'check' : 'copy'} size={13} />
+          {copied ? <span>已复制</span> : null}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export default function TasksPage() {
   const generation = useAuthStore((state) => state.generation);
+  const paused = useIdentityUnconfirmed();
+  const queryClient = useQueryClient();
 
   const [accountInput, setAccountInput] = useState('');
   const [sessionInput, setSessionInput] = useState('');
   const [appliedFilter, setAppliedFilter] = useState<AdminTaskEvidenceQuery>({});
   const [queryRevision, setQueryRevision] = useState(0);
 
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [selectedTaskSnapshot, setSelectedTaskSnapshot] = useState<AdminTaskEvidenceItem | null>(null);
+  const [selectedTask, setSelectedTask] = useState<AdminTaskEvidenceItem | null>(null);
   const [showRawFieldNames, setShowRawFieldNames] = useState(false);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -525,6 +613,12 @@ export default function TasksPage() {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (paused) {
+      void queryClient.cancelQueries({ queryKey: ['admin', 'task-evidence'] });
+    }
+  }, [paused, queryClient]);
 
   const handleCopy = (key: string, value: string) => {
     void copyText(value).then((ok) => {
@@ -542,34 +636,62 @@ export default function TasksPage() {
   const accountsQuery = useQuery({
     queryKey: ['admin', 'task-evidence', 'accounts', generation],
     queryFn: ({ signal }) => listTaskEvidenceAccounts(signal),
+    enabled: !paused,
     refetchOnWindowFocus: false,
   });
 
   const taskQuery = useQuery({
     queryKey: ['admin', 'task-evidence', 'tasks', generation, appliedFilter, queryRevision],
     queryFn: ({ signal }) => listTaskEvidenceTasks(appliedFilter, signal),
+    enabled: !paused,
     refetchOnWindowFocus: false,
   });
+
+  const hasAuthDenied =
+    (taskQuery.error instanceof ApiError && taskQuery.error.status === 403) ||
+    (accountsQuery.error instanceof ApiError && accountsQuery.error.status === 403);
+
+  useEffect(() => {
+    if (paused || taskQuery.isError || accountsQuery.isError) {
+      setSelectedTask(null);
+    }
+  }, [accountsQuery.isError, paused, taskQuery.isError]);
+
+  const tasks =
+    !paused && !taskQuery.isError && !hasAuthDenied
+      ? (taskQuery.data?.items ?? EMPTY_TASKS)
+      : EMPTY_TASKS;
+  const totalTasks =
+    !paused && !taskQuery.isError && !hasAuthDenied ? (taskQuery.data?.total ?? 0) : 0;
+  const accounts =
+    !paused && !accountsQuery.isError && !hasAuthDenied
+      ? (accountsQuery.data?.items ?? EMPTY_ACCOUNTS)
+      : EMPTY_ACCOUNTS;
+  const currentUser =
+    !paused && !accountsQuery.isError && !hasAuthDenied
+      ? (accountsQuery.data?.current_user ?? null)
+      : null;
+
+  const activeSelectedTask = useMemo(() => {
+    if (paused || taskQuery.isError || accountsQuery.isError || selectedTask === null) return null;
+    return tasks.find((item) => item.task_id === selectedTask.task_id) ?? selectedTask;
+  }, [accountsQuery.isError, paused, selectedTask, taskQuery.isError, tasks]);
+
+  const selectedTaskId = activeSelectedTask?.task_id ?? null;
 
   const eventQuery = useQuery({
     queryKey: ['admin', 'task-evidence', 'events', generation, selectedTaskId],
     queryFn: () => listTaskEvents(selectedTaskId as string),
-    enabled: selectedTaskId !== null,
+    enabled: !paused && selectedTaskId !== null,
     refetchOnWindowFocus: false,
   });
 
-  const tasks = taskQuery.data?.items ?? EMPTY_TASKS;
-  const totalTasks = taskQuery.data?.total ?? tasks.length;
-  const accounts = accountsQuery.data?.items ?? EMPTY_ACCOUNTS;
+  const events =
+    !paused && !eventQuery.isError && !hasAuthDenied
+      ? (eventQuery.data?.items ?? EMPTY_EVENTS)
+      : EMPTY_EVENTS;
 
-  const currentUserAccount = useMemo(
-    () => accounts.find((item) => item.is_current_user) ?? null,
-    [accounts],
-  );
-
-  const isOnlySelf = Boolean(
-    currentUserAccount && appliedFilter.account === currentUserAccount.ai_user_id,
-  );
+  const isOnlySelf = Boolean(currentUser && appliedFilter.account === currentUser.ai_user_id);
 
   const selectedAccountOptionValue = useMemo(() => {
     if (!appliedFilter.account) return undefined;
@@ -591,29 +713,20 @@ export default function TasksPage() {
     let completed = 0;
     let failed = 0;
     let waiting = 0;
-    let running = 0;
     const uniqueUsers = new Set<string>();
     for (const item of tasks) {
       uniqueUsers.add(item.ai_user_id);
       if (item.status === 'completed') completed += 1;
       else if (item.status === 'failed') failed += 1;
       else if (item.status === 'waiting_user') waiting += 1;
-      else if (item.status === 'running' || item.status === 'created') running += 1;
     }
     return {
       completed,
       failed,
       waiting,
-      running,
-      inProgress: waiting + running,
       distinctAccounts: uniqueUsers.size,
     };
   }, [tasks]);
-
-  const selectedTask = useMemo(() => {
-    if (selectedTaskId === null) return null;
-    return tasks.find((item) => item.task_id === selectedTaskId) ?? selectedTaskSnapshot;
-  }, [selectedTaskId, selectedTaskSnapshot, tasks]);
 
   const hasActiveFilters = Boolean(
     appliedFilter.account || appliedFilter.session_id || appliedFilter.status,
@@ -623,7 +736,7 @@ export default function TasksPage() {
   );
 
   const applyFilter = (next: AdminTaskEvidenceQuery) => {
-    setAppliedFilter(normalizeQuery(next));
+    setAppliedFilter(normalizeTaskEvidenceQuery(next));
     setQueryRevision((rev) => rev + 1);
   };
 
@@ -647,8 +760,8 @@ export default function TasksPage() {
   };
 
   const handleToggleOnlySelf = () => {
-    if (!currentUserAccount) return;
-    const nextAccount = isOnlySelf ? '' : currentUserAccount.ai_user_id;
+    if (!currentUser) return;
+    const nextAccount = isOnlySelf ? '' : currentUser.ai_user_id;
     setAccountInput(nextAccount);
     applyFilter({
       account: nextAccount,
@@ -692,6 +805,7 @@ export default function TasksPage() {
   };
 
   const handleRefreshAll = () => {
+    if (paused) return;
     void accountsQuery.refetch();
     void taskQuery.refetch();
     if (selectedTaskId !== null) {
@@ -706,48 +820,35 @@ export default function TasksPage() {
     });
   };
 
-  const handleStatStatusClick = (target: 'all' | 'completed' | 'failed' | 'in_progress') => {
+  const handleStatStatusClick = (target: 'all' | 'completed' | 'failed' | 'waiting_user') => {
     if (target === 'all') {
       handleStatusChange(undefined);
-      return;
-    }
-    if (target === 'in_progress') {
-      if (appliedFilter.status === 'waiting_user' || appliedFilter.status === 'running') {
-        handleStatusChange(undefined);
-      } else if (stats.waiting > 0) {
-        handleStatusChange('waiting_user');
-      } else if (stats.running > 0) {
-        handleStatusChange('running');
-      } else {
-        handleStatusChange('waiting_user');
-      }
       return;
     }
     handleStatusChange(appliedFilter.status === target ? undefined : target);
   };
 
-  const openTaskDrawer = (task: AdminTaskEvidenceItem) => {
-    setSelectedTaskId(task.task_id);
-    setSelectedTaskSnapshot(task);
-  };
-
-  const closeTaskDrawer = () => {
-    setSelectedTaskId(null);
-    setSelectedTaskSnapshot(null);
-  };
-
-  const taskErrorInfo = taskQuery.error ? describeApiError(taskQuery.error) : null;
+  const taskErrorInfo = taskQuery.error
+    ? describeApiError(taskQuery.error)
+    : accountsQuery.error instanceof ApiError && accountsQuery.error.status === 403
+      ? describeApiError(accountsQuery.error)
+      : null;
   const eventErrorInfo = eventQuery.error ? describeApiError(eventQuery.error) : null;
-  const isInProgressStatActive =
-    appliedFilter.status === 'waiting_user' || appliedFilter.status === 'running';
+  const showTaskData = !paused && taskQuery.isSuccess && !hasAuthDenied;
   const canExpandLimit =
-    taskQuery.isSuccess && totalTasks > tasks.length && (appliedFilter.limit ?? 50) < 100;
+    showTaskData && totalTasks > tasks.length && (appliedFilter.limit ?? 50) < 100;
+  const eventsTruncated =
+    activeSelectedTask !== null &&
+    eventQuery.isSuccess &&
+    events.length > 0 &&
+    activeSelectedTask.event_count > events.length;
 
   return (
     <PageFrame
       actions={
         <div className={styles.headerActions}>
           <Button
+            disabled={paused}
             icon={<Icon name="retry" size={15} />}
             loading={taskQuery.isFetching || accountsQuery.isFetching}
             onClick={handleRefreshAll}
@@ -760,483 +861,426 @@ export default function TasksPage() {
     >
       <div className={styles.page}>
         <p className={styles.subtitle}>
-          默认展示当前租户近期任务，支持按登录账号、姓名、活跃账号或状态筛选排查；详情仅展示后端脱敏后的白名单审计证据，不含任何明文凭据。
+          默认按最近任务事件时间倒序展示（无事件任务排在后方），支持按登录账号、账号标识或本人姓名筛选排查；详情仅展示后端脱敏后的白名单审计证据，不含任何明文凭据。
         </p>
 
-        {/* 轻量概览统计条：基于当前查询结果实时汇总，点击状态卡直接联动筛选 */}
-        <section aria-label="任务执行概览" className={styles.statsStrip}>
-          <button
-            aria-pressed={!appliedFilter.status}
-            className={`${styles.statItem} ${styles.statButton}`}
-            data-active={!appliedFilter.status ? 'true' : 'false'}
-            onClick={() => handleStatStatusClick('all')}
-            type="button"
-          >
-            <span className={styles.statHead}>
-              <span className={styles.statLabel}>匹配任务总数</span>
-              {appliedFilter.status ? <span className={styles.statActionHint}>查全部</span> : null}
-            </span>
-            <strong className={`${styles.statValue} wb-num`}>
-              {taskQuery.isSuccess ? totalTasks : '—'}
-            </strong>
-            <span className={styles.statSub}>
-              {taskQuery.isSuccess
-                ? totalTasks > tasks.length
-                  ? `当前显示 ${tasks.length} 条`
-                  : `已显示全部 ${tasks.length} 条`
-                : taskErrorInfo
-                  ? '加载失败'
-                  : '按最近事件倒序'}
-            </span>
-          </button>
-
-          <button
-            aria-pressed={appliedFilter.status === 'completed'}
-            className={`${styles.statItem} ${styles.statButton}`}
-            data-active={appliedFilter.status === 'completed' ? 'true' : 'false'}
-            data-tone="ok"
-            onClick={() => handleStatStatusClick('completed')}
-            type="button"
-          >
-            <span className={styles.statHead}>
-              <span className={styles.statLabel}>
-                <span aria-hidden="true" className="wb-dot" />
-                已完成
-              </span>
-              <span className={styles.statActionHint}>
-                {appliedFilter.status === 'completed' ? '取消筛选' : '仅看'}
-              </span>
-            </span>
-            <strong className={`${styles.statValue} wb-num`}>
-              {taskQuery.isSuccess ? stats.completed : '—'}
-            </strong>
-            <span className={styles.statSub}>当前列表正常办结</span>
-          </button>
-
-          <button
-            aria-pressed={appliedFilter.status === 'failed'}
-            className={`${styles.statItem} ${styles.statButton}`}
-            data-active={appliedFilter.status === 'failed' ? 'true' : 'false'}
-            data-tone="hot"
-            onClick={() => handleStatStatusClick('failed')}
-            type="button"
-          >
-            <span className={styles.statHead}>
-              <span className={styles.statLabel}>
-                <span aria-hidden="true" className="wb-dot" data-tone="hot" />
-                异常 / 失败
-              </span>
-              <span className={styles.statActionHint}>
-                {appliedFilter.status === 'failed' ? '取消筛选' : '排查'}
-              </span>
-            </span>
-            <strong className={`${styles.statValue} wb-num`}>
-              {taskQuery.isSuccess ? stats.failed : '—'}
-            </strong>
-            <span className={styles.statSub}>需核查错误原因</span>
-          </button>
-
-          <button
-            aria-pressed={isInProgressStatActive}
-            className={`${styles.statItem} ${styles.statButton}`}
-            data-active={isInProgressStatActive ? 'true' : 'false'}
-            data-tone="warn"
-            onClick={() => handleStatStatusClick('in_progress')}
-            type="button"
-          >
-            <span className={styles.statHead}>
-              <span className={styles.statLabel}>
-                <span aria-hidden="true" className="wb-dot" data-tone="warn" />
-                待确认 / 执行中
-              </span>
-              <span className={styles.statActionHint}>
-                {isInProgressStatActive ? '取消筛选' : '筛选'}
-              </span>
-            </span>
-            <strong className={`${styles.statValue} wb-num`}>
-              {taskQuery.isSuccess ? stats.inProgress : '—'}
-            </strong>
-            <span className={styles.statSub}>
-              {taskQuery.isSuccess
-                ? `待确认 ${stats.waiting} · 执行中 ${stats.running}`
-                : '状态待加载'}
-            </span>
-          </button>
-
-          <div className={styles.statItem}>
-            <span className={styles.statHead}>
-              <span className={styles.statLabel}>涉及账号数</span>
-            </span>
-            <strong className={`${styles.statValue} wb-num`}>
-              {taskQuery.isSuccess ? stats.distinctAccounts : '—'}
-            </strong>
-            <span className={styles.statSub}>
-              {accountsQuery.isSuccess
-                ? `租户活跃账号 ${accounts.length} 个`
-                : '基于当前列表统计'}
-            </span>
+        {paused ? (
+          <div className={styles.identityNotice} role="status">
+            正在核对登录身份，确认后再显示任务执行证据。
           </div>
-        </section>
-
-        {/* 账号核心筛选区 */}
-        <form aria-label="任务筛选条件" className={styles.filterCard} onSubmit={handleSubmitFilters}>
-          <div className={styles.filterPrimary}>
-            <div className={`${styles.fieldGroup} ${styles.accountField}`}>
-              <label className={styles.fieldLabel} htmlFor="task-evidence-account">
-                账号查询
-              </label>
-              <Input
-                allowClear
-                id="task-evidence-account"
-                onChange={(event) => setAccountInput(event.target.value)}
-                onClear={handleClearAccountInput}
-                placeholder="输入 OA 登录账号、姓名或账号标识（ai_user_id）"
-                prefix={<Icon name="search" size={16} />}
-                value={accountInput}
-              />
-            </div>
-
-            <div className={`${styles.fieldGroup} ${styles.accountSelectField}`}>
-              <label className={styles.fieldLabel} htmlFor="task-evidence-active-account">
-                活跃账号快选
-              </label>
-              <Select<string>
-                allowClear
-                aria-label="活跃账号快选"
-                id="task-evidence-active-account"
-                loading={accountsQuery.isFetching}
-                notFoundContent={accountsQuery.isError ? '活跃账号列表读取失败' : '暂无活跃账号'}
-                onChange={handleSelectActiveAccount}
-                optionFilterProp="label"
-                options={accountSelectOptions}
-                placeholder="从近期活跃账号中快捷筛选"
-                showSearch
-                value={selectedAccountOptionValue}
-              />
-            </div>
-
-            {currentUserAccount ? (
+        ) : (
+          <>
+            {/* 轻量概览统计条：基于当前查询结果实时汇总，单状态卡精确联动筛选 */}
+            <section aria-label="任务执行概览" className={styles.statsStrip}>
               <button
-                aria-pressed={isOnlySelf}
-                className={styles.selfToggle}
-                onClick={handleToggleOnlySelf}
+                aria-pressed={!appliedFilter.status}
+                className={`${styles.statItem} ${styles.statButton}`}
+                data-active={!appliedFilter.status ? 'true' : 'false'}
+                onClick={() => handleStatStatusClick('all')}
                 type="button"
               >
-                <Icon name="user" size={15} />
-                <span>{isOnlySelf ? '已只看本人' : '只看本人'}</span>
+                <span className={styles.statHead}>
+                  <span className={styles.statLabel}>匹配任务总数</span>
+                  {appliedFilter.status ? (
+                    <span className={styles.statActionHint}>查全部</span>
+                  ) : null}
+                </span>
+                <strong className={`${styles.statValue} wb-num`}>
+                  {showTaskData ? totalTasks : '—'}
+                </strong>
+                <span className={styles.statSub}>
+                  {showTaskData
+                    ? totalTasks > tasks.length
+                      ? `当前显示 ${tasks.length} 条`
+                      : `已显示全部 ${tasks.length} 条`
+                    : taskErrorInfo
+                      ? '加载失败'
+                      : '按最近事件倒序'}
+                </span>
               </button>
-            ) : null}
 
-            <div className={styles.filterActions}>
-              <Button htmlType="submit" loading={taskQuery.isFetching} type="primary">
-                查询
-              </Button>
-            </div>
-          </div>
+              <button
+                aria-pressed={appliedFilter.status === 'completed'}
+                className={`${styles.statItem} ${styles.statButton}`}
+                data-active={appliedFilter.status === 'completed' ? 'true' : 'false'}
+                data-tone="ok"
+                onClick={() => handleStatStatusClick('completed')}
+                type="button"
+              >
+                <span className={styles.statHead}>
+                  <span className={styles.statLabel}>
+                    <span aria-hidden="true" className="wb-dot" />
+                    已完成
+                  </span>
+                  <span className={styles.statActionHint}>
+                    {appliedFilter.status === 'completed' ? '取消筛选' : '仅看'}
+                  </span>
+                </span>
+                <strong className={`${styles.statValue} wb-num`}>
+                  {showTaskData ? stats.completed : '—'}
+                </strong>
+                <span className={styles.statSub}>当前列表正常办结</span>
+              </button>
 
-          <div className={styles.filterSecondary}>
-            <div className={styles.inlineField}>
-              <label className={styles.inlineLabel} htmlFor="task-evidence-status">
-                执行状态
-              </label>
-              <Select<TaskStatus>
-                allowClear
-                aria-label="执行状态"
-                className={styles.statusSelect}
-                id="task-evidence-status"
-                onChange={handleStatusChange}
-                options={STATUS_FILTER_OPTIONS}
-                placeholder="全部状态"
-                value={appliedFilter.status}
-              />
-            </div>
+              <button
+                aria-pressed={appliedFilter.status === 'failed'}
+                className={`${styles.statItem} ${styles.statButton}`}
+                data-active={appliedFilter.status === 'failed' ? 'true' : 'false'}
+                data-tone="hot"
+                onClick={() => handleStatStatusClick('failed')}
+                type="button"
+              >
+                <span className={styles.statHead}>
+                  <span className={styles.statLabel}>
+                    <span aria-hidden="true" className="wb-dot" data-tone="hot" />
+                    执行失败
+                  </span>
+                  <span className={styles.statActionHint}>
+                    {appliedFilter.status === 'failed' ? '取消筛选' : '排查'}
+                  </span>
+                </span>
+                <strong className={`${styles.statValue} wb-num`}>
+                  {showTaskData ? stats.failed : '—'}
+                </strong>
+                <span className={styles.statSub}>需核查错误原因</span>
+              </button>
 
-            <div className={styles.inlineField}>
-              <label className={styles.inlineLabel} htmlFor="task-evidence-session">
-                会话编号
-              </label>
-              <Input
-                allowClear
-                className={styles.sessionInput}
-                id="task-evidence-session"
-                onChange={(event) => setSessionInput(event.target.value)}
-                onClear={handleClearSessionInput}
-                placeholder="可选，精确匹配会话编号"
-                value={sessionInput}
-              />
-            </div>
+              <button
+                aria-pressed={appliedFilter.status === 'waiting_user'}
+                className={`${styles.statItem} ${styles.statButton}`}
+                data-active={appliedFilter.status === 'waiting_user' ? 'true' : 'false'}
+                data-tone="warn"
+                onClick={() => handleStatStatusClick('waiting_user')}
+                type="button"
+              >
+                <span className={styles.statHead}>
+                  <span className={styles.statLabel}>
+                    <span aria-hidden="true" className="wb-dot" data-tone="warn" />
+                    等待确认
+                  </span>
+                  <span className={styles.statActionHint}>
+                    {appliedFilter.status === 'waiting_user' ? '取消筛选' : '筛选'}
+                  </span>
+                </span>
+                <strong className={`${styles.statValue} wb-num`}>
+                  {showTaskData ? stats.waiting : '—'}
+                </strong>
+                <span className={styles.statSub}>待用户确认后继续</span>
+              </button>
 
-            <Button disabled={!hasAnyInputOrFilter} onClick={handleResetFilters} size="small">
-              重置
-            </Button>
-
-            {accountsQuery.isError && !taskErrorInfo ? (
-              <span className={styles.accountsHint}>
-                <span>活跃账号列表暂不可用</span>
-                <button
-                  className={styles.textLinkBtn}
-                  onClick={() => void accountsQuery.refetch()}
-                  type="button"
-                >
-                  重试
-                </button>
-              </span>
-            ) : null}
-          </div>
-        </form>
-
-        {/* 任务列表请求报错：中文解释 + 保留原始 error.code: error.message */}
-        {taskErrorInfo ? (
-          <Alert
-            action={
-              <Button onClick={() => void taskQuery.refetch()} size="small">
-                重试
-              </Button>
-            }
-            description={
-              <div className={styles.errorBox}>
-                <span>{taskErrorInfo.summary}</span>
-                <code className={styles.errorCodeLine}>{taskErrorInfo.raw}</code>
+              <div className={styles.statItem}>
+                <span className={styles.statHead}>
+                  <span className={styles.statLabel}>近期活跃账号</span>
+                </span>
+                <strong className={`${styles.statValue} wb-num`}>
+                  {accountsQuery.isSuccess && !hasAuthDenied ? accounts.length : '—'}
+                </strong>
+                <span className={styles.statSub}>
+                  最多统计 100 个{showTaskData ? ` · 本页涉及 ${stats.distinctAccounts} 个` : ''}
+                </span>
               </div>
-            }
-            showIcon
-            title="任务列表加载失败"
-            type="error"
-          />
-        ) : null}
+            </section>
 
-        {/* 任务列表主视图：报错且无数据时不退化为空态 */}
-        {!(taskErrorInfo && tasks.length === 0) ? (
-          <section aria-label="任务执行列表" className={styles.tableCard}>
-            <div className={styles.tableHeader}>
-              <div className={styles.tableTitleGroup}>
-                <h2 className={styles.tableTitle}>任务执行记录</h2>
-                {taskQuery.isSuccess ? (
-                  <span className={`${styles.tableCount} wb-num`}>
-                    {totalTasks > tasks.length
-                      ? `显示 ${tasks.length} / 共 ${totalTasks} 条`
-                      : `共 ${totalTasks} 条`}
+            {/* 账号核心筛选区 */}
+            <form
+              aria-label="任务筛选条件"
+              className={styles.filterCard}
+              onSubmit={handleSubmitFilters}
+            >
+              <div className={styles.filterPrimary}>
+                <div className={`${styles.fieldGroup} ${styles.accountField}`}>
+                  <label className={styles.fieldLabel} htmlFor="task-evidence-account">
+                    账号查询
+                  </label>
+                  <Input
+                    allowClear
+                    id="task-evidence-account"
+                    onChange={(event) => setAccountInput(event.target.value)}
+                    onClear={handleClearAccountInput}
+                    placeholder="输入登录账号、账号标识（ai_user_id）或本人姓名"
+                    prefix={<Icon name="search" size={16} />}
+                    value={accountInput}
+                  />
+                </div>
+
+                <div className={`${styles.fieldGroup} ${styles.accountSelectField}`}>
+                  <label className={styles.fieldLabel} htmlFor="task-evidence-active-account">
+                    近期活跃账号（最多 100 个）
+                  </label>
+                  <Select<string>
+                    allowClear
+                    aria-label="近期活跃账号（最多 100 个）"
+                    id="task-evidence-active-account"
+                    loading={accountsQuery.isFetching}
+                    notFoundContent={
+                      accountsQuery.isError ? '活跃账号列表读取失败' : '暂无近期活跃账号'
+                    }
+                    onChange={handleSelectActiveAccount}
+                    optionFilterProp="label"
+                    options={accountSelectOptions}
+                    placeholder="选择近期活跃账号快捷筛选"
+                    showSearch
+                    value={selectedAccountOptionValue}
+                  />
+                </div>
+
+                {currentUser ? (
+                  <button
+                    aria-pressed={isOnlySelf}
+                    className={styles.selfToggle}
+                    onClick={handleToggleOnlySelf}
+                    type="button"
+                  >
+                    <Icon name="user" size={15} />
+                    <span>{isOnlySelf ? '已只看本人' : '只看本人'}</span>
+                  </button>
+                ) : null}
+
+                <div className={styles.filterActions}>
+                  <Button htmlType="submit" loading={taskQuery.isFetching} type="primary">
+                    查询
+                  </Button>
+                </div>
+              </div>
+
+              <div className={styles.filterSecondary}>
+                <div className={styles.inlineField}>
+                  <label className={styles.inlineLabel} htmlFor="task-evidence-status">
+                    执行状态
+                  </label>
+                  <Select<TaskStatus>
+                    allowClear
+                    aria-label="执行状态"
+                    className={styles.statusSelect}
+                    id="task-evidence-status"
+                    onChange={handleStatusChange}
+                    options={STATUS_FILTER_OPTIONS}
+                    placeholder="全部状态"
+                    value={appliedFilter.status}
+                  />
+                </div>
+
+                <div className={styles.inlineField}>
+                  <label className={styles.inlineLabel} htmlFor="task-evidence-session">
+                    会话编号
+                  </label>
+                  <Input
+                    allowClear
+                    className={styles.sessionInput}
+                    id="task-evidence-session"
+                    onChange={(event) => setSessionInput(event.target.value)}
+                    onClear={handleClearSessionInput}
+                    placeholder="可选，精确匹配会话编号"
+                    value={sessionInput}
+                  />
+                </div>
+
+                <Button disabled={!hasAnyInputOrFilter} onClick={handleResetFilters} size="small">
+                  重置
+                </Button>
+
+                {accountsQuery.isError && !taskErrorInfo ? (
+                  <span className={styles.accountsHint}>
+                    <span>近期活跃账号列表暂不可用</span>
+                    <button
+                      className={styles.textLinkBtn}
+                      onClick={() => void accountsQuery.refetch()}
+                      type="button"
+                    >
+                      重试
+                    </button>
                   </span>
                 ) : null}
               </div>
-              <span className={styles.tableHint}>点击任意任务行或「查看证据」打开时间线详情</span>
-            </div>
+            </form>
 
-            {taskQuery.isLoading ? (
-              <div className={styles.loadingBox} role="status">
-                <Spin />
-                <span>正在加载任务执行记录…</span>
-              </div>
-            ) : tasks.length === 0 ? (
-              <div className={styles.emptyBox}>
-                <div aria-hidden="true" className={styles.emptyIconWrap}>
-                  <Icon name="file" size={22} />
-                </div>
-                <h3 className={styles.emptyTitle}>
-                  {hasActiveFilters ? '当前筛选条件下没有匹配的任务' : '租户下暂无任务执行记录'}
-                </h3>
-                <p className={styles.emptyDesc}>
-                  {hasActiveFilters
-                    ? '请检查账号关键词、执行状态或会话编号，也可以一键清空筛选恢复查看最近任务。'
-                    : '当成员通过 AI 助手发起业务查询或操作后，脱敏的任务审计证据会自动汇总在此处。'}
-                </p>
-                <div className={styles.emptyActions}>
-                  {hasActiveFilters ? (
-                    <Button onClick={handleResetFilters} type="primary">
-                      清空筛选
-                    </Button>
-                  ) : (
-                    <Button onClick={handleRefreshAll}>重新加载</Button>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <>
-                <div className={styles.tableWrap}>
-                  <table className={styles.table}>
-                    <thead>
-                      <tr>
-                        <th>执行时间</th>
-                        <th>触发账号</th>
-                        <th>调用能力</th>
-                        <th>执行状态</th>
-                        <th>结果 / 错误说明</th>
-                        <th>事件数</th>
-                        <th className={styles.actionCell}>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {tasks.map((task) => {
-                        const relative = formatRelativeTime(task.last_event_at);
-                        const shortUserId = compactUserId(task.ai_user_id);
-                        const isRowSelected = task.task_id === selectedTaskId;
-                        const accountCopyKey = `row-user-${task.task_id}`;
-                        const isAccountCopied = copiedKey === accountCopyKey;
+            {/* 任务列表请求报错：中文解释 + 保留原始 error.code: error.message */}
+            {taskErrorInfo ? (
+              <Alert
+                action={
+                  <Button onClick={() => void taskQuery.refetch()} size="small">
+                    重试
+                  </Button>
+                }
+                description={
+                  <div className={styles.errorBox}>
+                    <span>{taskErrorInfo.summary}</span>
+                    <code className={styles.errorCodeLine}>{taskErrorInfo.raw}</code>
+                  </div>
+                }
+                showIcon
+                title="任务列表加载失败"
+                type="error"
+              />
+            ) : null}
 
-                        return (
-                          <tr
-                            className={`${styles.taskRow} ${isRowSelected ? styles.taskRowSelected : ''}`}
-                            key={task.task_id}
-                            onClick={() => openTaskDrawer(task)}
-                          >
-                            <td>
-                              <div
-                                className={styles.timeCell}
-                                title={formatFullDateTime(task.last_event_at)}
-                              >
-                                <span className={`${styles.timePrimary} wb-num`}>
-                                  {formatCompactDateTime(task.last_event_at)}
-                                </span>
-                                {relative ? (
-                                  <span className={styles.timeRelative}>{relative}</span>
-                                ) : null}
-                              </div>
-                            </td>
-
-                            <td>
-                              <div className={styles.accountCell}>
-                                {task.is_current_user ? (
-                                  <>
-                                    <div className={styles.accountTop}>
-                                      <span className={styles.selfBadge}>本人</span>
-                                      <span className={styles.accountName}>
-                                        {task.account_label || shortUserId}
-                                      </span>
-                                    </div>
-                                    <div className={styles.accountIdRow}>
-                                      <span className={styles.monoSub} title={task.ai_user_id}>
-                                        {shortUserId}
-                                      </span>
-                                      <button
-                                        aria-label={`复制账号标识 ${task.ai_user_id}`}
-                                        className={styles.copyBtn}
-                                        data-copied={isAccountCopied ? 'true' : 'false'}
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          handleCopy(accountCopyKey, task.ai_user_id);
-                                        }}
-                                        title="复制完整账号标识"
-                                        type="button"
-                                      >
-                                        <Icon name={isAccountCopied ? 'check' : 'copy'} size={13} />
-                                        {isAccountCopied ? <span>已复制</span> : null}
-                                      </button>
-                                    </div>
-                                  </>
-                                ) : task.account_label ? (
-                                  <>
-                                    <div className={styles.accountTop}>
-                                      <span className={styles.accountName}>{task.account_label}</span>
-                                    </div>
-                                    <div className={styles.accountIdRow}>
-                                      <span className={styles.monoSub} title={task.ai_user_id}>
-                                        {shortUserId}
-                                      </span>
-                                      <button
-                                        aria-label={`复制账号标识 ${task.ai_user_id}`}
-                                        className={styles.copyBtn}
-                                        data-copied={isAccountCopied ? 'true' : 'false'}
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          handleCopy(accountCopyKey, task.ai_user_id);
-                                        }}
-                                        title="复制完整账号标识"
-                                        type="button"
-                                      >
-                                        <Icon name={isAccountCopied ? 'check' : 'copy'} size={13} />
-                                        {isAccountCopied ? <span>已复制</span> : null}
-                                      </button>
-                                    </div>
-                                  </>
-                                ) : (
-                                  <div className={styles.accountIdRow}>
-                                    <span className={styles.accountPill} title={task.ai_user_id}>
-                                      {shortUserId}
-                                    </span>
-                                    <button
-                                      aria-label={`复制账号标识 ${task.ai_user_id}`}
-                                      className={styles.copyBtn}
-                                      data-copied={isAccountCopied ? 'true' : 'false'}
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        handleCopy(accountCopyKey, task.ai_user_id);
-                                      }}
-                                      title="复制完整账号标识"
-                                      type="button"
-                                    >
-                                      <Icon name={isAccountCopied ? 'check' : 'copy'} size={13} />
-                                      {isAccountCopied ? <span>已复制</span> : null}
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            </td>
-
-                            <td>
-                              <div className={styles.capabilityCell}>
-                                {task.capability_name ? (
-                                  <>
-                                    <span className={styles.capabilityName}>
-                                      {task.capability_name}
-                                    </span>
-                                    {task.capability_id ? (
-                                      <span className={styles.monoSub}>{task.capability_id}</span>
-                                    ) : null}
-                                  </>
-                                ) : task.capability_id ? (
-                                  <span className={styles.codeChip}>{task.capability_id}</span>
-                                ) : (
-                                  <span className={styles.mutedText}>未指定能力</span>
-                                )}
-                              </div>
-                            </td>
-
-                            <td>{renderStatusBadge(task.status)}</td>
-
-                            <td>{renderTaskResult(task)}</td>
-
-                            <td>
-                              <span className={`${styles.eventCountBadge} wb-num`}>
-                                {task.event_count} 条
-                              </span>
-                            </td>
-
-                            <td className={styles.actionCell}>
-                              <Button
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  openTaskDrawer(task);
-                                }}
-                                size="small"
-                              >
-                                查看证据
-                              </Button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-
-                {totalTasks > tasks.length ? (
-                  <div className={styles.tableFooter}>
-                    <span>
-                      当前展示最近 {tasks.length} 条（共匹配 {totalTasks} 条）；可通过账号、状态或会话编号缩小范围。
-                    </span>
-                    {canExpandLimit ? (
-                      <Button onClick={handleExpandLimit} size="small">
-                        展开至最近 100 条
-                      </Button>
+            {/* 任务列表主视图：报错时不展示旧缓存也不退化为空态 */}
+            {!taskErrorInfo && !hasAuthDenied ? (
+              <section aria-label="任务执行列表" className={styles.tableCard}>
+                <div className={styles.tableHeader}>
+                  <div className={styles.tableTitleGroup}>
+                    <h2 className={styles.tableTitle}>任务执行记录</h2>
+                    {showTaskData ? (
+                      <span className={`${styles.tableCount} wb-num`}>
+                        {totalTasks > tasks.length
+                          ? `显示 ${tasks.length} / 共 ${totalTasks} 条`
+                          : `共 ${totalTasks} 条`}
+                      </span>
                     ) : null}
                   </div>
-                ) : null}
-              </>
-            )}
-          </section>
-        ) : null}
+                  <span className={styles.tableHint}>
+                    按最近任务事件时间倒序 · 点击任意行或「查看证据」打开时间线
+                  </span>
+                </div>
 
-        {/* 任务证据详情抽屉：顶部结构化摘要卡 + 竖向白名单时间线 */}
+                {taskQuery.isLoading ? (
+                  <div className={styles.loadingBox} role="status">
+                    <Spin />
+                    <span>正在加载任务执行记录…</span>
+                  </div>
+                ) : tasks.length === 0 ? (
+                  <div className={styles.emptyBox}>
+                    <div aria-hidden="true" className={styles.emptyIconWrap}>
+                      <Icon name="file" size={22} />
+                    </div>
+                    <h3 className={styles.emptyTitle}>
+                      {hasActiveFilters ? '当前筛选条件下没有匹配的任务' : '租户下暂无任务执行记录'}
+                    </h3>
+                    <p className={styles.emptyDesc}>
+                      {hasActiveFilters
+                        ? '请检查账号关键词、执行状态或会话编号，也可以一键清空筛选恢复查看最近任务。'
+                        : '当成员通过 AI 助手发起业务查询或操作后，脱敏的任务审计证据会自动汇总在此处。'}
+                    </p>
+                    <div className={styles.emptyActions}>
+                      {hasActiveFilters ? (
+                        <Button onClick={handleResetFilters} type="primary">
+                          清空筛选
+                        </Button>
+                      ) : (
+                        <Button onClick={handleRefreshAll}>重新加载</Button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className={styles.tableWrap}>
+                      <table className={styles.table}>
+                        <thead>
+                          <tr>
+                            <th>执行时间</th>
+                            <th>触发账号</th>
+                            <th>调用能力</th>
+                            <th>执行状态</th>
+                            <th>结果 / 错误说明</th>
+                            <th>事件数</th>
+                            <th className={styles.actionCell}>操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {tasks.map((task) => {
+                            const relative = formatRelativeTime(task.last_event_at);
+                            const isRowSelected = task.task_id === selectedTaskId;
+                            const accountCopyKey = `row-user-${task.task_id}`;
+
+                            return (
+                              <tr
+                                className={`${styles.taskRow} ${isRowSelected ? styles.taskRowSelected : ''}`}
+                                key={task.task_id}
+                                onClick={() => setSelectedTask(task)}
+                              >
+                                <td>
+                                  <div
+                                    className={styles.timeCell}
+                                    title={formatFullDateTime(task.last_event_at)}
+                                  >
+                                    <span className={`${styles.timePrimary} wb-num`}>
+                                      {formatCompactDateTime(task.last_event_at)}
+                                    </span>
+                                    {relative ? (
+                                      <span className={styles.timeRelative}>{relative}</span>
+                                    ) : null}
+                                  </div>
+                                </td>
+
+                                <td>
+                                  <AccountIdentity
+                                    accountLabel={task.account_label}
+                                    aiUserId={task.ai_user_id}
+                                    copied={copiedKey === accountCopyKey}
+                                    isCurrentUser={task.is_current_user}
+                                    onCopy={() => handleCopy(accountCopyKey, task.ai_user_id)}
+                                  />
+                                </td>
+
+                                <td>
+                                  <div className={styles.capabilityCell}>
+                                    {task.capability_name ? (
+                                      <>
+                                        <span className={styles.capabilityName}>
+                                          {task.capability_name}
+                                        </span>
+                                        {task.capability_id ? (
+                                          <span className={styles.monoSub}>
+                                            {task.capability_id}
+                                          </span>
+                                        ) : null}
+                                      </>
+                                    ) : task.capability_id ? (
+                                      <span className={styles.codeChip}>{task.capability_id}</span>
+                                    ) : (
+                                      <span className={styles.mutedText}>未指定能力</span>
+                                    )}
+                                  </div>
+                                </td>
+
+                                <td>{renderStatusBadge(task.status)}</td>
+
+                                <td>{renderTaskResult(task)}</td>
+
+                                <td>
+                                  <span className={`${styles.eventCountBadge} wb-num`}>
+                                    {task.event_count} 条
+                                  </span>
+                                </td>
+
+                                <td className={styles.actionCell}>
+                                  <Button
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      setSelectedTask(task);
+                                    }}
+                                    size="small"
+                                  >
+                                    查看证据
+                                  </Button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {totalTasks > tasks.length ? (
+                      <div className={styles.tableFooter}>
+                        <span>
+                          当前展示最近 {tasks.length} 条（共匹配 {totalTasks} 条）；可通过账号、状态或会话编号缩小范围。
+                        </span>
+                        {canExpandLimit ? (
+                          <Button onClick={handleExpandLimit} size="small">
+                            展开至最近 100 条
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            ) : null}
+          </>
+        )}
+
+        {/* 任务证据详情抽屉：身份待确认或列表权限报错时自动收起，不残留旧证据 */}
         <Drawer
           destroyOnHidden
           extra={
@@ -1250,71 +1294,60 @@ export default function TasksPage() {
               <label htmlFor="task-evidence-raw-keys">显示原始字段名</label>
             </div>
           }
-          onClose={closeTaskDrawer}
-          open={selectedTaskId !== null}
+          onClose={() => setSelectedTask(null)}
+          open={activeSelectedTask !== null}
           size={760}
           title="任务执行证据详情"
         >
           <div className={styles.drawerBody}>
-            {selectedTask ? (
+            {activeSelectedTask ? (
               <section aria-label="任务摘要" className={styles.summaryCard}>
                 <div className={styles.summaryTop}>
                   <div className={styles.summaryHeadline}>
                     <h3 className={styles.summaryCapName}>
-                      {selectedTask.capability_name ??
-                        selectedTask.capability_id ??
+                      {activeSelectedTask.capability_name ??
+                        activeSelectedTask.capability_id ??
                         '未指定业务能力'}
                     </h3>
-                    {selectedTask.capability_name && selectedTask.capability_id ? (
-                      <span className={styles.monoSub}>{selectedTask.capability_id}</span>
+                    {activeSelectedTask.capability_name && activeSelectedTask.capability_id ? (
+                      <span className={styles.monoSub}>{activeSelectedTask.capability_id}</span>
                     ) : null}
                   </div>
-                  {renderStatusBadge(selectedTask.status, true)}
+                  {renderStatusBadge(activeSelectedTask.status, true)}
                 </div>
 
                 <div className={styles.summaryGrid}>
                   <div className={styles.summaryCell}>
                     <span className={styles.summaryCellLabel}>触发账号</span>
-                    <div className={styles.summaryCellValue}>
-                      {selectedTask.is_current_user ? (
-                        <span className={styles.selfBadge}>本人</span>
-                      ) : null}
-                      {selectedTask.account_label ? (
-                        <span>{selectedTask.account_label}</span>
-                      ) : null}
-                      <span className={styles.codeChip} title={selectedTask.ai_user_id}>
-                        {compactUserId(selectedTask.ai_user_id)}
-                      </span>
-                      <button
-                        aria-label="复制触发账号标识"
-                        className={styles.copyBtn}
-                        data-copied={copiedKey === 'drawer-user' ? 'true' : 'false'}
-                        onClick={() => handleCopy('drawer-user', selectedTask.ai_user_id)}
-                        type="button"
-                      >
-                        <Icon name={copiedKey === 'drawer-user' ? 'check' : 'copy'} size={13} />
-                        <span>{copiedKey === 'drawer-user' ? '已复制' : '复制'}</span>
-                      </button>
-                    </div>
+                    <AccountIdentity
+                      accountLabel={activeSelectedTask.account_label}
+                      aiUserId={activeSelectedTask.ai_user_id}
+                      copied={copiedKey === 'drawer-user'}
+                      inline
+                      isCurrentUser={activeSelectedTask.is_current_user}
+                      onCopy={() => handleCopy('drawer-user', activeSelectedTask.ai_user_id)}
+                    />
                   </div>
 
                   <div className={styles.summaryCell}>
                     <span className={styles.summaryCellLabel}>最近事件时间</span>
                     <div className={`${styles.summaryCellValue} wb-num`}>
-                      <span>{formatFullDateTime(selectedTask.last_event_at)}</span>
-                      <span className={styles.mutedText}>（共 {selectedTask.event_count} 条）</span>
+                      <span>{formatFullDateTime(activeSelectedTask.last_event_at)}</span>
+                      <span className={styles.mutedText}>
+                        （共 {activeSelectedTask.event_count} 条）
+                      </span>
                     </div>
                   </div>
 
                   <div className={styles.summaryCell}>
                     <span className={styles.summaryCellLabel}>任务编号</span>
                     <div className={styles.summaryCellValue}>
-                      <span className={styles.codeChip}>{selectedTask.task_id}</span>
+                      <span className={styles.codeChip}>{activeSelectedTask.task_id}</span>
                       <button
                         aria-label="复制任务编号"
                         className={styles.copyBtn}
                         data-copied={copiedKey === 'drawer-task' ? 'true' : 'false'}
-                        onClick={() => handleCopy('drawer-task', selectedTask.task_id)}
+                        onClick={() => handleCopy('drawer-task', activeSelectedTask.task_id)}
                         type="button"
                       >
                         <Icon name={copiedKey === 'drawer-task' ? 'check' : 'copy'} size={13} />
@@ -1326,12 +1359,12 @@ export default function TasksPage() {
                   <div className={styles.summaryCell}>
                     <span className={styles.summaryCellLabel}>会话编号</span>
                     <div className={styles.summaryCellValue}>
-                      <span className={styles.codeChip}>{selectedTask.session_id}</span>
+                      <span className={styles.codeChip}>{activeSelectedTask.session_id}</span>
                       <button
                         aria-label="复制会话编号"
                         className={styles.copyBtn}
                         data-copied={copiedKey === 'drawer-session' ? 'true' : 'false'}
-                        onClick={() => handleCopy('drawer-session', selectedTask.session_id)}
+                        onClick={() => handleCopy('drawer-session', activeSelectedTask.session_id)}
                         type="button"
                       >
                         <Icon name={copiedKey === 'drawer-session' ? 'check' : 'copy'} size={13} />
@@ -1340,15 +1373,15 @@ export default function TasksPage() {
                     </div>
                   </div>
 
-                  {selectedTask.error_code ? (
+                  {activeSelectedTask.error_code ? (
                     <div className={`${styles.summaryCell} ${styles.summaryCellFull}`}>
                       <span className={styles.summaryCellLabel}>错误说明</span>
                       <div className={styles.summaryCellValue}>
                         <span className={styles.errorReason}>
-                          {errorCodeLabel(selectedTask.error_code)}
+                          {errorCodeLabel(activeSelectedTask.error_code)}
                         </span>
                         <span className={`${styles.codeChip} ${styles.codeChipError}`}>
-                          {selectedTask.error_code}
+                          {activeSelectedTask.error_code}
                         </span>
                       </div>
                     </div>
@@ -1381,20 +1414,25 @@ export default function TasksPage() {
                 <Spin />
                 <span>正在加载脱敏证据事件…</span>
               </div>
-            ) : eventQuery.data?.items.length ? (
+            ) : events.length > 0 ? (
               <section aria-label="执行证据时间线" className={styles.timelineSection}>
                 <div className={styles.timelineSectionHead}>
                   <h3 className={styles.timelineSectionTitle}>
                     <span>执行证据时间线</span>
-                    <span className={`${styles.tableCount} wb-num`}>
-                      {eventQuery.data.items.length} 条事件
-                    </span>
+                    <span className={`${styles.tableCount} wb-num`}>{events.length} 条事件</span>
                   </h3>
                   <span className={styles.whitelistNote}>严格仅展示 18 项后端白名单字段</span>
                 </div>
 
+                {eventsTruncated && activeSelectedTask ? (
+                  <div className={styles.truncationBanner} role="status">
+                    当前展示最早 {events.length} 条事件（该任务共 {activeSelectedTask.event_count}{' '}
+                    条）
+                  </div>
+                ) : null}
+
                 <ol className={styles.timelineList}>
-                  {eventQuery.data.items.map((event, index) => {
+                  {events.map((event, index) => {
                     const visibleEvidence = EVIDENCE_FIELDS.filter(
                       (field) =>
                         event.evidence != null &&
@@ -1402,11 +1440,7 @@ export default function TasksPage() {
                         event.evidence[field] !== undefined &&
                         event.evidence[field] !== null,
                     );
-                    const stepStatus =
-                      typeof event.evidence?.step_status === 'string'
-                        ? event.evidence.step_status
-                        : undefined;
-                    const eventMeta = resolveEventMeta(event.event_type, stepStatus);
+                    const eventMeta = resolveEventMeta(event.event_type, event.evidence);
 
                     return (
                       <li className={styles.timelineItem} key={event.event_id}>
@@ -1430,25 +1464,28 @@ export default function TasksPage() {
 
                           <div className={styles.eventCardBody}>
                             {visibleEvidence.length > 0 ? (
-                              visibleEvidence.map((field) => (
-                                <div className={styles.evidenceRow} key={field}>
-                                  <div className={styles.evidenceLabelWrap}>
-                                    <span className={styles.evidenceLabel}>
-                                      {EVIDENCE_FIELD_LABELS[field]}
-                                    </span>
-                                    {showRawFieldNames ? (
-                                      <span className={styles.evidenceRawKey}>{field}</span>
-                                    ) : null}
+                              visibleEvidence.map((field) => {
+                                const fieldValue = event.evidence[field]!;
+                                return (
+                                  <div
+                                    className={styles.evidenceRow}
+                                    data-evidence-field={field}
+                                    key={field}
+                                  >
+                                    <div className={styles.evidenceLabelWrap}>
+                                      <span className={styles.evidenceLabel}>
+                                        {EVIDENCE_FIELD_LABELS[field]}
+                                      </span>
+                                      {showRawFieldNames ? (
+                                        <span className={styles.evidenceRawKey}>{field}</span>
+                                      ) : null}
+                                    </div>
+                                    <div className={styles.evidenceValueWrap}>
+                                      {renderEvidenceValue(field, fieldValue, showRawFieldNames)}
+                                    </div>
                                   </div>
-                                  <div className={styles.evidenceValueWrap}>
-                                    {renderEvidenceValue(
-                                      field,
-                                      event.evidence[field],
-                                      showRawFieldNames,
-                                    )}
-                                  </div>
-                                </div>
-                              ))
+                                );
+                              })
                             ) : (
                               <span className={styles.eventEmptyMeta}>无附加白名单证据字段</span>
                             )}
