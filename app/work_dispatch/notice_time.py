@@ -18,7 +18,7 @@ _DIGIT_CHARS = "0123456789零〇一二两三四五六七八九十"
 _NUMBER = rf"[{_DIGIT_CHARS}]+"
 _YEAR = r"[0-9零〇一二三四五六七八九]{4}"
 _EXPLICIT_DATE = (
-    rf"(?:(?P<year>{_YEAR})年|(?P<relative_year>今年|明年))?"
+    rf"(?:(?P<year>{_YEAR})年|(?P<relative_year>今年|明年|去年|前年|后年))?"
     rf"(?P<month>{_NUMBER})月(?P<day>{_NUMBER})[日号]"
 )
 _NUMERIC_DATE = rf"(?P<year>{_YEAR})[-/](?P<month>{_NUMBER})[-/](?P<day>{_NUMBER})"
@@ -39,10 +39,10 @@ _CLOCK = (
 _SUFFIX = r"以前|之前|截止|前(?!后)"
 # Keep incomplete qualifiers attached, so a shorter model excerpt cannot bypass them.
 _VAGUE = (
-    rf"{_YEAR}年(?:{_NUMBER}月)?|{_NUMBER}月|今年|明年|"
+    rf"{_YEAR}年(?:{_NUMBER}月)?|{_NUMBER}月|今年|明年|去年|前年|后年|"
     rf"[本这下上]个?(?:周|星期|礼拜|月)|"
     rf"[本这下上](?=[本这下上]+个?(?:周|星期|礼拜|月)|[{_DIGIT_CHARS}]|"
-    rf"{'|'.join(_DAY)}|今年|明年)|{_PERIOD}|大后天|近期|尽快"
+    rf"{'|'.join(_DAY)}|今年|明年|去年|前年|后年)|{_PERIOD}|大后天|近期|尽快"
 )
 _AFTER = r"前后|左右|以后|之后|后"
 _TOKENS = {
@@ -125,8 +125,10 @@ def _resolve(
                 year = today.year
                 if match["year"]:
                     year = _number(match["year"])
-                elif kind == "calendar" and match["relative_year"] == "明年":
-                    year += 1
+                elif kind == "calendar" and match["relative_year"]:
+                    year += {"今年": 0, "明年": 1, "去年": -1, "前年": -2, "后年": 2}[
+                        match["relative_year"]
+                    ]
                 dates.add(date(year, _number(match["month"]), _number(match["day"])))
             elif kind == "day":
                 if match[0] == "当天":
@@ -173,7 +175,7 @@ def _resolve(
     if day < today or (at is not None and at <= now):
         if at is None:
             return NoticeDue(
-                "past", raw, beijing_display=f"{date_text} 00:00", resolved_date=date_text,
+                "past", raw, beijing_display=date_text, resolved_date=date_text,
                 message=f"识别到截止日期 {date_text} 已过，原文未明确具体时分，请人工确认。",
             )
         return NoticeDue(

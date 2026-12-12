@@ -10,10 +10,10 @@ import { isCurrentDraftSession, useDraftSession } from '../../stores/sessionDraf
 import type { DraftSessionToken } from '../../stores/sessionDraftStore';
 import { readOptions, postDispatch, importArtifactAttachment, parseDispatchNotice, validReceipt, optionKey, targetOf, trimDispatchText } from './dispatchApi';
 import type { DispatchOption, DispatchOptionsResponse, DispatchRequest, OptionScope, ParseDispatchNoticeResponse } from './dispatchApi';
-import { accessLost, dispatchFailure, logDispatchFailure, parseFailure } from './dispatchErrors';
+import { accessLost, dispatchFailure, logDispatchFailure, parseAccessLost, parseFailure } from './dispatchErrors';
 import { browserZone, localTime, timeChoices } from './dispatchTime';
 import { DISPATCH_KINDS, EMPTY_DRAFT, REMINDER_CHOICES,
-  loadDraft, readSavedDraft, saveDraft, clearDraft, draftFromMessage, otherSavedDraft, parseDraft } from './dispatchDraft';
+  readSavedDraft, saveDraft, clearDraft, draftFromMessage, otherSavedDraft, parseDraft } from './dispatchDraft';
 import type { DispatchDraft } from './dispatchDraft';
 import AttachmentsPanel from './AttachmentsPanel';
 import type { AttachmentView } from './AttachmentsPanel';
@@ -160,7 +160,7 @@ function resolveInitialDraft(
     };
   }
   return {
-    draft: draftInZone(loadDraft(token), zone),
+    draft: draftInZone(parseDraft(null), zone),
     protectedFields: new Set(),
     handoffPristine: false,
   };
@@ -277,7 +277,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const [moreOpen, setMoreOpen] = useState(false);
   const parseAbortRef = useRef<AbortController | null>(null);
   const parseRequestIdRef = useRef(0);
-  const draftInstanceIdRef = useRef(0);
   const protectedFieldsRef = useRef<ReadonlySet<ProtectedField>>(initialState.protectedFields);
   const handoffPristineRef = useRef(initialState.handoffPristine);
   const phaseRef = useRef(phase);
@@ -336,7 +335,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     isPristine: () => JSON.stringify(draft) === JSON.stringify(initialDraft),
     apply: (restored) => {
       const next = draftInZone(restored, zone);
-      draftInstanceIdRef.current += 1;
       cancelPendingParse();
       clearParseUiState();
       protectedFieldsRef.current = new Set(ALL_PROTECTED_FIELDS);
@@ -364,7 +362,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     if (!incoming || incoming.id !== messageDraftId) return;
     if (!initialRequest && !series && draftMessageIdRef.current !== incoming.id) {
       const next = draftFromMessage(incoming.id, incoming.text);
-      draftInstanceIdRef.current += 1;
       cancelPendingParse();
       clearParseUiState();
       protectedFieldsRef.current = new Set();
@@ -588,7 +585,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     const matchedKeys = new Set<string>();
     for (const option of result.targets.matched) {
       const key = optionKey(option);
-      if (!matchedKeys.has(key) && dedupedMatched.length < 100) {
+      if (!matchedKeys.has(key)) {
         matchedKeys.add(key);
         dedupedMatched.push(option);
       }
@@ -750,7 +747,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     const controller = new AbortController();
     parseAbortRef.current = controller;
     const reqId = ++parseRequestIdRef.current;
-    const draftId = draftInstanceIdRef.current;
 
     setParsing(true);
     clearParseUiState();
@@ -760,7 +756,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       if (
         !current()
         || reqId !== parseRequestIdRef.current
-        || draftId !== draftInstanceIdRef.current
         || phaseRef.current !== 'editing'
         || controller.signal.aborted
         || trimDispatchText(latestDraftRef.current.brief) !== submittedText
@@ -780,7 +775,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
       if (
         !current()
         || reqId !== parseRequestIdRef.current
-        || draftId !== draftInstanceIdRef.current
         || phaseRef.current !== 'editing'
         || controller.signal.aborted
         || trimDispatchText(latestDraftRef.current.brief) !== submittedText
@@ -788,7 +782,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
         return;
       }
       logDispatchFailure('parse_notice', error);
-      if (accessLost(error)) clearPrivate();
+      if (parseAccessLost(error)) clearPrivate();
       setParseError(parseFailure(error));
     } finally {
       if (parseAbortRef.current === controller) parseAbortRef.current = null;
@@ -831,7 +825,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     }
     let remainingTargets = conflicts.targets;
     if (remainingTargets && remainingTargets.length > 0 && latestSelectedRef.current.length === 0 && !parseCandidatesStale) {
-      const appliedTargets: Selected[] = remainingTargets.slice(0, 100).map((option) => ({ option, confirmed: true }));
+      const appliedTargets: Selected[] = remainingTargets.map((option) => ({ option, confirmed: true }));
       latestSelectedRef.current = appliedTargets;
       setSelected(appliedTargets);
       nextProtected.add('targets');
@@ -876,7 +870,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const handleReplaceTargets = () => {
     const conflictTargets = pendingConflicts?.targets;
     if (!conflictTargets || conflictTargets.length === 0 || locked || parseCandidatesStale) return;
-    const replaced: Selected[] = conflictTargets.slice(0, 100).map((option) => ({ option, confirmed: true }));
+    const replaced: Selected[] = conflictTargets.map((option) => ({ option, confirmed: true }));
     latestSelectedRef.current = replaced;
     setSelected(replaced);
     markFieldProtected('targets');
@@ -890,12 +884,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     if (locked) return;
     applyParsedInstant(instantUtc);
     markFieldProtected('dueAt');
-    setPendingConflicts((prev) => {
-      if (!prev || prev.dueAt === undefined) return prev;
-      const rest: ParsePendingConflicts = { ...prev };
-      delete rest.dueAt;
-      return Object.keys(rest).length > 0 ? rest : null;
-    });
   };
   const handleClearSource = () => {
     if (locked || parsing) return;
@@ -974,7 +962,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
   const reset = () => {
     const saved = otherSavedDraft(token, draft.messageDraftId);
     const next = draftInZone(saved ?? { ...EMPTY_DRAFT }, zone);
-    draftInstanceIdRef.current += 1;
     cancelPendingParse();
     clearParseUiState();
     protectedFieldsRef.current = saved ? new Set(ALL_PROTECTED_FIELDS) : new Set();
@@ -1015,6 +1002,11 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
         onSearchDirectory={searchDirectoryForIssue}
         onSourceChange={(value) => {
           setNotice(null);
+          if (value !== latestDraftRef.current.brief) {
+            cancelPendingParse();
+            clearParseUiState();
+            handoffPristineRef.current = false;
+          }
           latestDraftRef.current = { ...latestDraftRef.current, brief: value };
           setDraft((old) => ({ ...old, brief: value }));
         }}

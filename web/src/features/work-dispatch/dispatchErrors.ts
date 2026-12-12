@@ -72,8 +72,19 @@ export function seriesFailure(error: unknown): string {
   return '请求未确认成功，请主动重试原请求或重新读取核对。';
 }
 
+const PARSE_AUTH_LOSS_CODES = new Set([
+  'directory_scope_denied',
+  'directory_membership_missing',
+  'directory_membership_ambiguous',
+]);
+
+export function parseAccessLost(error: unknown): boolean {
+  return error instanceof ApiError
+    && (error.status === 401 || (error.status === 403 && PARSE_AUTH_LOSS_CODES.has(error.code)));
+}
+
 const parseErrors: Record<string, string> = {
-  '401:authentication_required': shared['401:authentication_required']!.text,
+  '403:directory_scope_denied': getErrors['403:directory_scope_denied']!.text,
   '403:directory_membership_missing': shared['403:directory_membership_missing']!.text,
   '403:directory_membership_ambiguous': shared['403:directory_membership_ambiguous']!.text,
   '403:not_department_head': shared['403:not_department_head']!.text,
@@ -82,7 +93,6 @@ const parseErrors: Record<string, string> = {
   '503:organization_directory_stale': shared['503:organization_directory_stale']!.text,
   '503:organization_directory_unavailable': shared['503:organization_directory_unavailable']!.text,
   '503:work_object_unavailable': shared['503:work_object_unavailable']!.text,
-  '422:dispatch_parse_request_invalid': '通知原文不能为空且需在 10000 字以内，请检查后重试。',
   '503:dispatch_parse_timeout': 'AI 解析超时，本次未修改表单内容，请重试或手工填写。',
   '503:dispatch_parse_unavailable': '智能解析服务暂不可用，请稍后重试或手工填写。',
   '502:dispatch_parse_invalid': '未能从模型获得有效解析结果，请调整原文重试或手工填写。',

@@ -1028,6 +1028,7 @@ def _match_notice_users(
             if not department_ids:
                 department_ids = {key for key, name in department_names.items() if hint in name}
             members = [member for member in members if member.department_id in department_ids]
+        distinct_user_ids = {member.user_id for member in members}
         options = []
         multi_member = False
         for member in members:
@@ -1041,10 +1042,10 @@ def _match_notice_users(
                     "display_name": cast(str, member.display_name),
                     "department_display_name": department.display_name,
                 })
-        if len(options) == 1:
-            matched.append(options[0])
-        elif len(options) > 1:
+        if len(distinct_user_ids) > 1:
             issues.append(_target_issue("user", target.name, "ambiguous", options))
+        elif len(options) == 1:
+            matched.append(options[0])
         else:
             status = "unselectable" if multi_member else (
                 "unmatched" if can_dispatch_others else "unauthorized"
@@ -1094,8 +1095,9 @@ def _match_notice_targets(
 
     def department_issue(mention: str, status: str, found: list[OrganizationDepartment]) -> None:
         candidates = (
-            _department_option(dept) for dept in found
-            if status == "ambiguous" and dept.department_id in selectable
+            (_department_option(dept) for dept in found if dept.department_id in selectable)
+            if status == "ambiguous"
+            else ()
         )
         issues.append(_target_issue("department", mention, status, candidates))
 
@@ -1134,7 +1136,16 @@ def _match_notice_targets(
                 if status in {"matched", "unselectable"} and len(found) == 1:
                     excluded.add(found[0].department_id)
                 else:
-                    department_issue(mention, status, found)
+                    issues.append({
+                        **_target_issue("department", mention, status),
+                        "message": (
+                            f"原文要求排除的部门「{mention}」存在多个候选，"
+                            "已停止全选，请人工选择承办部门。"
+                            if status == "ambiguous"
+                            else f"原文要求排除的部门「{mention}」无法唯一确定，"
+                            "已停止全选，请人工选择承办部门。"
+                        ),
+                    })
                     scope = "none"
             if scope == "all_departments":
                 destination_ids = set()
@@ -1156,7 +1167,7 @@ def _match_notice_targets(
                         )
                 excluded.update(destination_ids)
                 remaining = selectable - excluded
-                matched = [_department_option(departments[key]) for key in sorted(remaining)]
+                matched = [_department_option(departments[key]) for key in remaining]
                 unselectable_count = len(departments.keys() - selectable - excluded)
                 if not matched:
                     warnings.append("排除报送目的地或指定范围后无剩余可交办部门，请人工选择。")

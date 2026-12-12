@@ -55,18 +55,7 @@ const UNRECOGNIZED_FIELD_LABELS: Record<ParsedFieldKey, string> = {
   targets: '交办对象',
 };
 
-function parseBeijingTimestamp(raw: string): number {
-  const trimmed = raw.trim();
-  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/.test(trimmed)) {
-    const normalized = trimmed.replace(' ', 'T');
-    return Date.parse(normalized.length === 16 ? `${normalized}:00+08:00` : `${normalized}+08:00`);
-  }
-  return Date.parse(trimmed);
-}
-
 function formatBeijingReference(raw: string): string {
-  const ms = parseBeijingTimestamp(raw);
-  if (!Number.isFinite(ms)) return raw;
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
     year: 'numeric',
@@ -75,44 +64,57 @@ function formatBeijingReference(raw: string): string {
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
-  }).formatToParts(ms);
+  }).formatToParts(Date.parse(raw));
   const get = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
   return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
-}
-
-function beijingWallToUtc(resolvedDate: string, hhmm: '17:00' | '18:00'): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(resolvedDate)) return null;
-  const ms = Date.parse(`${resolvedDate}T${hhmm}:00+08:00`);
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms).toISOString().replace('.000Z', 'Z');
 }
 
 function quickDueOptions(
   result: ParseDispatchNoticeResponse,
 ): Array<{ label: string; instantUtc: string }> {
   if (result.due.status !== 'date_only' || !result.due.resolved_date) return [];
-  const refMs = parseBeijingTimestamp(result.reference_time_beijing);
-  const cutoffMs = Number.isFinite(refMs) ? Math.max(refMs, Date.now()) : Date.now();
+  const cutoffMs = Math.max(Date.parse(result.reference_time_beijing), Date.now());
   const choices: Array<{ label: string; instantUtc: string }> = [];
   for (const hhmm of ['17:00', '18:00'] as const) {
-    const instantUtc = beijingWallToUtc(result.due.resolved_date, hhmm);
-    if (instantUtc !== null && Date.parse(instantUtc) > cutoffMs) {
-      choices.push({ label: `填入当日 ${hhmm}（北京时间）`, instantUtc });
+    const ms = Date.parse(`${result.due.resolved_date}T${hhmm}:00+08:00`);
+    if (ms > cutoffMs) {
+      choices.push({
+        label: `填入当日 ${hhmm}（北京时间）`,
+        instantUtc: new Date(ms).toISOString().replace('.000Z', 'Z'),
+      });
     }
   }
   return choices;
 }
 
-function candidateShortLabel(option: DispatchOption): string {
-  return option.kind === 'user'
-    ? `${option.display_name}（${option.department_display_name}）`
+function duplicateDepartmentNames(candidates: readonly DispatchOption[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const option of candidates) {
+    if (option.kind !== 'department') continue;
+    counts.set(option.department_display_name, (counts.get(option.department_display_name) ?? 0) + 1);
+  }
+  return new Set(Array.from(counts.entries()).filter(([, n]) => n > 1).map(([name]) => name));
+}
+
+function candidateShortLabel(option: DispatchOption, duplicateDepts: ReadonlySet<string>): string {
+  if (option.kind === 'user') return `${option.display_name}（${option.department_display_name}）`;
+  return duplicateDepts.has(option.department_display_name)
+    ? `${option.department_display_name}（目录编号 ${option.department_id}）`
     : option.department_display_name;
 }
 
-function candidateFullLabel(option: DispatchOption): string {
-  return option.kind === 'user'
-    ? `${option.display_name}（${option.department_display_name}，目录编号 ${option.directory_user_id}）`
+function candidateFullLabel(option: DispatchOption, duplicateDepts: ReadonlySet<string>): string {
+  if (option.kind === 'user') {
+    return `${option.display_name}（${option.department_display_name}，目录编号 ${option.directory_user_id}）`;
+  }
+  return duplicateDepts.has(option.department_display_name)
+    ? `${option.department_display_name}（目录编号 ${option.department_id}）`
     : option.department_display_name;
+}
+
+function formatIssueMessage(mention: string, message: string): string {
+  const trimmed = mention.trim();
+  return trimmed && !message.includes(trimmed) ? `「${trimmed}」：${message}` : message;
 }
 
 function conflictFieldLabels(conflicts: ParsePendingConflicts): string[] {
@@ -168,7 +170,7 @@ export default function NoticeParsePanel({
 }: NoticeParsePanelProps) {
   const trimmedSource = trimDispatchText(sourceText);
   const emptySource = trimmedSource.length === 0;
-  const overLength = sourceText.length > 10000 && Array.from(trimmedSource).length > 10000;
+  const overLength = Array.from(trimmedSource).length > 10000;
   const hasFeedback = parseError !== null || parseResult !== null || mergeTargetNotice !== null;
 
   const conflictLabels = pendingConflicts ? conflictFieldLabels(pendingConflicts) : [];
@@ -198,7 +200,6 @@ export default function NoticeParsePanel({
           className={styles.box}
           disabled={locked}
           id="dispatch-notice-source"
-          maxLength={10000}
           onChange={(event) => onSourceChange(event.target.value)}
           placeholder="粘贴通知原文、会议纪要或安排说明，自动提取标题、类型、交办对象、截止时间与要求"
           rows={3}
@@ -375,7 +376,7 @@ export default function NoticeParsePanel({
                 </p>
               ) : null}
 
-              {parseResult.targets.truncated ? (
+              {parseResult.targets.scope === 'all_departments' && parseResult.targets.truncated ? (
                 <p className={styles.parseWarn}>
                   可选部门超过 100 个上限（共 {parseResult.targets.total_selectable_department_count} 个），已按顺序保留前 100 个。
                 </p>
@@ -383,14 +384,19 @@ export default function NoticeParsePanel({
 
               {parseResult.targets.issues.length > 0 ? (
                 <ul className={styles.parseIssues}>
-                  {parseResult.targets.issues.map((issue, index) => (
+                  {parseResult.targets.issues.map((issue, index) => {
+                    const issueText = formatIssueMessage(issue.mention, issue.message);
+                    const duplicateDepts = issue.status === 'ambiguous'
+                      ? duplicateDepartmentNames(issue.candidates)
+                      : new Set<string>();
+                    return (
                     <li
                       className={styles.parseIssue}
                       key={`${issue.status}:${issue.target_kind}:${issue.mention}:${index}`}
                     >
                       {issue.status === 'ambiguous' ? (
                         <div className={styles.parseIssueBlock}>
-                          <p className={styles.parseIssueText}>{issue.message}</p>
+                          <p className={styles.parseIssueText}>{issueText}</p>
                           {parseCandidatesStale ? (
                             <p className={styles.parseHint}>
                               目录已更新，以下候选已失效，请重新解析或在下方目录选择。
@@ -411,10 +417,10 @@ export default function NoticeParsePanel({
                                     disabled={disabled}
                                     key={optionKey(candidate)}
                                     onClick={() => onPickCandidate(candidate)}
-                                    title={candidateFullLabel(candidate)}
+                                    title={candidateFullLabel(candidate, duplicateDepts)}
                                     type="button"
                                   >
-                                    {candidateShortLabel(candidate)}
+                                    {candidateShortLabel(candidate, duplicateDepts)}
                                     {picked ? '（已选）' : ''}
                                   </button>
                                 );
@@ -424,7 +430,7 @@ export default function NoticeParsePanel({
                         </div>
                       ) : issue.status === 'unmatched' ? (
                         <div className={styles.parseIssueRow}>
-                          <span className={styles.parseIssueText}>{issue.message}</span>
+                          <span className={styles.parseIssueText}>{issueText}</span>
                           <button
                             className="wb-btn wb-btn-quiet wb-btn-sm"
                             disabled={locked}
@@ -435,10 +441,11 @@ export default function NoticeParsePanel({
                           </button>
                         </div>
                       ) : (
-                        <p className={styles.parseIssueText}>{issue.message}</p>
+                        <p className={styles.parseIssueText}>{issueText}</p>
                       )}
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
               ) : null}
 

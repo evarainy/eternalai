@@ -348,16 +348,14 @@ class ParsedTargetIssue(BaseModel):
     mention: str
     status: Literal["ambiguous", "unmatched", "unauthorized", "unselectable"]
     message: str
-    candidates: list[DepartmentDispatchOption | UserDispatchOption] = Field(
-        max_length=10, repr=False
-    )
+    candidates: list[DepartmentDispatchOption | UserDispatchOption] = Field(max_length=10)
 
 
 class ParsedDispatchTargets(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     scope: Literal["none", "explicit", "all_departments"]
-    matched: list[DepartmentDispatchOption | UserDispatchOption] = Field(max_length=100, repr=False)
+    matched: list[DepartmentDispatchOption | UserDispatchOption] = Field(max_length=100)
     issues: list[ParsedTargetIssue]
     reporting_destinations: list[str]
     excluded_destinations: list[str]
