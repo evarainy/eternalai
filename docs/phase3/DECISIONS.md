@@ -29,3 +29,10 @@
 
 1. **AgentScope 固定参数例外**：`AGENTS.md` 项目不变量第 2 条中「URL、model 与采样参数可由 env 覆盖」继续适用于通用 OpenAI 兼容 provider（`app/composition.py`）；默认 AgentScope 运行时构造器（`app/infra/llm/agentscope_chat.py`）沿用 `PLAN.v1.3` §4.1.1 选定配置，固定 `temperature=0.0`、`top_p=1.0`、`MAX_OUTPUT_TOKENS=2048`、单次模型调用超时 60 秒、整轮超时 120 秒、单次模型响应最多 2 个工具调用与整轮最多 5 次模型调用 / 4 次工具执行，仅接入环境变量覆盖的 URL 与 model，不顺手透传 `LLM_MAX_TOKENS` / `LLM_TIMEOUT_S` 或采样参数，避免线上运行偏离已评基线。后续若确有业务需要放开，须另行裁决并重评。
 2. **系统提示补齐单次工具调用上限**：在 `M1_SYSTEM_PROMPT` 补写「每次模型响应最多发起两个工具调用。需要分步时，等前一步结果返回后再继续。要求单独调用的工具仍单独调用。」，并将 `M1_PROMPT_VERSION` 升为 `m2-3`，确保版本绑定反映提示词变更。真实内网 vLLM（`glm-4.7`）实测确认 1 项与 2 项多步查询零回归；对显式要求 3 项的请求，当前模型仍可能单轮发起 3 个工具调用并由运行守卫按 `max_tool_calls_per_response=2` 拦截，提示词补齐作为明确行为约束而非替代硬守卫。
+
+## 2026-12-12 — 裁决：Astra 型号更新为 GPT-6.3 Astra
+
+**来源**：雨爷 2026-12-12 原话：「astra模型现在从6.2更新为6.3astra了，你帮我把相关.md文件里的6.2要求换为6.3，后提到astra就是6.3」。本条更新 [P2 DECISIONS 2026-11-19](../phase2/DECISIONS.md#2026-11-19--裁决开发助手分工型号更新与常设授权) 第 1 节与 `AGENTS.md` 开发与真实验收约定第 6 条中的 Astra 型号要求，其余分工、effort 与常设授权不变。
+
+- **现役 Astra 型号**：所有原要求 `gpt-6.2-astra` 的环节（plan 独立评审、Sol 产出的跨模型静态评审、反复未达验收的根因分析等）统一更新为 `gpt-6.3-astra`。此后凡提到 Astra，均默认指 `gpt-6.3-astra`。
+- **其余型号不变**：Claude Code（Opus 5.5）与 codex `gpt-6.2-sol` 保持不变；历史记录中的旧型号、实得模型与原授权措辞不改写。
