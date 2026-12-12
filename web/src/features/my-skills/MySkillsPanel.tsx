@@ -9,7 +9,7 @@ import { useMySkills } from './useMySkills';
 import styles from './MySkills.module.css';
 
 const { Text } = Typography;
-const MANAGE = '/apps';
+const MANAGE = '/apps?tab=mine';
 
 export function MySkillsPanel({ open, onClose, onUse }: {
   open: boolean;

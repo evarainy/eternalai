@@ -5,6 +5,7 @@
  */
 
 export type UserSkillRowStatus = 'ok' | 'not_found' | 'failed' | 'not_executed';
+export type UserSkillSource = 'personal' | 'shared';
 
 export type UserSkillCandidateKind = 'param' | 'fixed' | 'omit' | 'step_output' | 'loop_item';
 export interface UserSkillBindingCandidate {
@@ -58,6 +59,7 @@ export interface UserSkillNeedsInput {
   missing: string[];
   notice_label?: string;
   temporary?: boolean;
+  skill_source?: UserSkillSource;
 }
 export interface UserSkillChoice {
   kind: 'choice';
@@ -91,6 +93,7 @@ export interface UserSkillResult {
   check_failed?: boolean;
   temporary?: boolean;
   trial_id?: string;
+  skill_source?: UserSkillSource;
 }
 
 /** 聊天里用 `$` 指定的本人功能：id 加标签上的名称；名称已变服务端即拒绝，否则按本人当前版本执行。 */
@@ -112,6 +115,8 @@ const listOf = (value: unknown, check: (item: Record<string, unknown>) => boolea
   Array.isArray(value) && value.every((item) => isRecord(item) && check(item));
 const ROW_STATUSES = new Set(['ok', 'not_found', 'failed', 'not_executed']);
 const CANDIDATE_KINDS = new Set(['param', 'fixed', 'omit', 'step_output', 'loop_item']);
+const isSkillSource = (value: unknown): value is UserSkillSource =>
+  value === 'personal' || value === 'shared';
 
 const isForm = (form: unknown) => isRecord(form) && isRecord(form.schema) && isRecord(form.labels)
   && Object.values(form.labels).every(isString)
@@ -157,7 +162,7 @@ function isResult(value: Record<string, unknown>): boolean {
     && optional(value.input, isRecord) && optional(value.reason_label, isString)
     && optional(value.notice_label, isString) && optional(value.exportable, isBool)
     && optional(value.takeover_allowed, isBool) && optional(value.check_failed, isBool)
-    && optional(value.temporary, isBool)
+    && optional(value.temporary, isBool) && optional(value.skill_source, isSkillSource)
     && listOf(value.tables, isTable);
 }
 
@@ -172,6 +177,7 @@ export function parseUserSkillPayload(value: unknown): UserSkillPayload | null {
         && isForm(value.form) && Array.isArray(value.missing)
         && optional(value.notice_label, isString)
         && optional(value.temporary, isBool)
+        && optional(value.skill_source, isSkillSource)
         ? (value as unknown as UserSkillNeedsInput) : null;
     case 'choice':
       return listOf(value.options, (item) => isString(item.skill_id) && isNumber(item.version)

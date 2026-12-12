@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from hashlib import sha256
@@ -15,6 +14,7 @@ from sqlalchemy import RowMapping, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.credential_markers import mask_credential_assignments
 from app.infra.sdui.response_envelope_builder import (
     sanitize_display_text,
     sanitize_response_data,
@@ -35,13 +35,6 @@ from app.ports.response_envelope import ResponseEnvelope
 from app.ports.user_skills import UserSkillOwner
 
 _LOG = logging.getLogger("uvicorn.error.chat_history")
-_HORIZONTAL_SPACE = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]*"
-_CREDENTIAL_ASSIGNMENT = re.compile(
-    rf"((?:密码|口令|验证码|(?<![A-Za-z0-9_])PIN){_HORIZONTAL_SPACE}"
-    rf"(?>[是为]{_HORIZONTAL_SPACE}(?:[:：]{_HORIZONTAL_SPACE})?|[:：]{_HORIZONTAL_SPACE}))"
-    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|“[^”\r\n]*”|‘[^’\r\n]*’|[^\s，。；、！？]+)""",
-    re.IGNORECASE,
-)
 _OWNER = "c.tenant_id = :tenant_id AND c.ai_user_id = :ai_user_id"
 _SESSION = _OWNER + " AND c.session_id = :session_id"
 _LIVE = "c.deleted_at IS NULL"
@@ -64,7 +57,7 @@ def _summary(row: RowMapping) -> ConversationSummary:
 
 
 def _sanitize_history_text(value: str) -> str:
-    return cast(str, sanitize_display_text(_CREDENTIAL_ASSIGNMENT.sub(r"\g<1>***", value)))
+    return cast(str, sanitize_display_text(mask_credential_assignments(value)))
 
 
 def _display_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -96,7 +89,7 @@ def _display_envelope(envelope: ResponseEnvelope) -> dict[str, Any]:
 
 def _mask_assignments(value: Any) -> Any:
     if isinstance(value, str):
-        return _CREDENTIAL_ASSIGNMENT.sub(r"\g<1>***", value)
+        return mask_credential_assignments(value)
     if isinstance(value, dict):
         return {key: _mask_assignments(item) for key, item in value.items()}
     if isinstance(value, list):

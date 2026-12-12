@@ -6,17 +6,18 @@ import {
   Alert, Button, Card, Checkbox, Flex, Input, InputNumber, Radio, Select, Space, Switch, Table,
   Tag, Typography,
 } from 'antd';
-import { ApiError } from '../../api/mutator';
 import { randomUuid } from '../../shared/lib/randomUuid';
 import type {
   UserSkillChoice, UserSkillForm, UserSkillNeedsInput, UserSkillPayload, UserSkillProposal,
   UserSkillResult, UserSkillRowStatus,
 } from '../../contracts/userSkill';
 import {
-  requestTakeover, runSkill, saveSkill, submitExport, trialSkill, type TrialCheck,
+  requestTakeover, runSharedSkill, runSkill, saveSkill, submitExport, trialSkill, type TrialCheck,
   type TrialResponse,
 } from '../../api/userSkills';
+import { skillErrorText } from './skillState';
 import { useRefreshMySkills } from './useMySkills';
+import { useRefreshSharedSkills } from './useSharedSkills';
 
 const { Text, Title, Paragraph } = Typography;
 
@@ -28,13 +29,6 @@ const ROW_STATUS: Record<UserSkillRowStatus, { label: string; color: string }> =
   failed: { label: '失败', color: 'red' },
   not_executed: { label: '未执行', color: 'orange' },
 };
-
-function errorText(error: unknown): string {
-  if (error instanceof ApiError && typeof error.message === 'string' && error.message) {
-    return error.message;
-  }
-  return '操作没有成功，请稍后再试。';
-}
 
 interface CardProps {
   payload: UserSkillPayload;
@@ -48,13 +42,18 @@ interface CardProps {
 export function UserSkillCard(props: CardProps) {
   const [current, setCurrent] = useState<UserSkillPayload>(props.payload);
   const next = (payload: UserSkillPayload) => setCurrent(payload);
-  const refresh = useRefreshMySkills();
+  const refreshMySkills = useRefreshMySkills();
+  const refreshSharedSkills = useRefreshSharedSkills();
   const failed = current.kind === 'result' && current.status === 'failed'
     && current.check_failed !== true;
+  const isShared = (current.kind === 'result' || current.kind === 'needs_input')
+    && current.skill_source === 'shared';
   useEffect(() => {
     // A failed run may have paused or lost the flow: let the lists read its state again.
-    if (failed) refresh();
-  }, [failed, refresh]);
+    if (!failed) return;
+    if (isShared) refreshSharedSkills();
+    else refreshMySkills();
+  }, [failed, isShared, refreshMySkills, refreshSharedSkills]);
   switch (current.kind) {
     case 'proposal':
       return <ProposalView proposal={current} sessionId={props.sessionId} />;
@@ -157,13 +156,19 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
     if (sessionId === null || result.skill_id === null || result.version === null) return;
     setPhase('busy');
     try {
-      const accepted = await submitExport(sessionId, exportKey, result.skill_id, result.version,
-        result.input ?? {});
+      const accepted = await submitExport(
+        sessionId,
+        exportKey,
+        result.skill_id,
+        result.version,
+        result.input ?? {},
+        result.skill_source === 'shared' ? 'shared' : undefined,
+      );
       setPhase('done');
       onExportAccepted?.(accepted.job_id);
     } catch (error) {
       setPhase('idle');
-      setNotice(errorText(error));
+      setNotice(skillErrorText(error));
     }
   };
   const takeover = async () => {
@@ -172,7 +177,7 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
       await requestTakeover(sessionId, result.run_id);
       onAsk?.('请接手处理刚才失败的查询');
     } catch (error) {
-      setNotice(errorText(error));
+      setNotice(skillErrorText(error));
     }
   };
 
@@ -236,7 +241,7 @@ function ResultView({ result, sessionId, onExportAccepted, onAsk }: {
               : '这个功能暂不支持导出 Excel。'}
           </Text>
         ) : null}
-        {onAsk && result.takeover_allowed ? (
+        {onAsk && result.takeover_allowed && result.skill_source !== 'shared' ? (
           <Button onClick={() => void takeover()} disabled={sessionId === null}>让 AI 接手</Button>
         ) : null}
       </Space>
@@ -253,12 +258,16 @@ function NeedsInputView({ payload, sessionId, onResult }: {
   const [values, setValues] = useState<Record<string, unknown>>(payload.form.prefill ?? {});
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const refreshMySkills = useRefreshMySkills();
+  const refreshSharedSkills = useRefreshSharedSkills();
   const run = async () => {
     if (sessionId === null) return;
     setBusy(true);
     setNotice('');
     try {
-      const response = await runSkill(sessionId, payload.skill_id, payload.version, values);
+      const response = payload.skill_source === 'shared'
+        ? await runSharedSkill(sessionId, payload.skill_id, payload.version, values)
+        : await runSkill(sessionId, payload.skill_id, payload.version, values);
       const next = response.user_skill;
       if (next.kind === 'needs_input' && !next.notice_label) {
         setNotice('请先填写完整必填项后再查询。');
@@ -267,7 +276,9 @@ function NeedsInputView({ payload, sessionId, onResult }: {
         onResult(next);
       }
     } catch (error) {
-      setNotice(errorText(error));
+      setNotice(skillErrorText(error));
+      if (payload.skill_source === 'shared') refreshSharedSkills();
+      else refreshMySkills();
     } finally {
       setBusy(false);
     }
@@ -299,7 +310,7 @@ function ChoiceView({ payload, sessionId, onResult }: {
       const response = await runSkill(sessionId, skillId, version, {});
       onResult(response.user_skill);
     } catch (error) {
-      setNotice(errorText(error));
+      setNotice(skillErrorText(error));
     } finally {
       setBusy(null);
     }
@@ -422,7 +433,7 @@ function ProposalView({ proposal, sessionId }: { proposal: UserSkillProposal; se
       }
       setPhase('edit');
     } catch (error) {
-      if (version === editVersion.current) setNotice(errorText(error));
+      if (version === editVersion.current) setNotice(skillErrorText(error));
       setPhase('edit');
     }
   };
@@ -434,7 +445,7 @@ function ProposalView({ proposal, sessionId }: { proposal: UserSkillProposal; se
       setPhase('saved');
       refresh();
     } catch (error) {
-      setNotice(errorText(error));
+      setNotice(skillErrorText(error));
       setPhase('edit');
     }
   };

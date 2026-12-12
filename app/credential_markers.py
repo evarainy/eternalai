@@ -11,6 +11,14 @@ _CREDENTIAL_MARKER = re.compile(
 )
 
 
+_HORIZONTAL_SPACE = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]*"
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    rf"((?:密码|口令|验证码|(?<![A-Za-z0-9_])PIN){_HORIZONTAL_SPACE}"
+    rf"(?>[是为]{_HORIZONTAL_SPACE}(?:[:：]{_HORIZONTAL_SPACE})?|[:：]{_HORIZONTAL_SPACE}))"
+    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|“[^”\r\n]*”|‘[^’\r\n]*’|[^\s，。；、！？]+)""",
+    re.IGNORECASE,
+)
+
 _H = r"[ \t\u00a0\u3000]"
 _TOKEN_PREFIX = (
     r"(?:模型|大模型|本轮|本次|单次|当前|系统|输入|输出|上下文|回复|回答|"
@@ -39,6 +47,14 @@ _BENIGN_TOKEN_METERING_TEXT = re.compile(
     rf")"
     rf"{_H}*+(?:[。.!！?？]{_H}*+)?\Z"
 )
+
+
+def has_credential_assignment(value: str) -> bool:
+    return _CREDENTIAL_ASSIGNMENT.search(value) is not None
+
+
+def mask_credential_assignments(value: str) -> str:
+    return _CREDENTIAL_ASSIGNMENT.sub(r"\g<1>***", value)
 
 
 def has_credential_marker(value: str) -> bool:

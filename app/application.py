@@ -49,6 +49,7 @@ from app.api.v1.memories import make_router as make_memories_router
 from app.api.v1.my_skills import make_router as make_my_skills_router
 from app.api.v1.personal_agents import make_router as make_personal_agents_router
 from app.api.v1.runtime import make_router as make_runtime_router
+from app.api.v1.shared_skills import make_router as make_shared_skills_router
 from app.api.v1.system_entry import make_router as make_system_entry_router
 from app.api.v1.user_preferences import make_router as make_user_preferences_router
 from app.api.v1.work_object_series import make_router as make_work_object_series_router
@@ -117,13 +118,18 @@ _EMPTY_CSRF_ALLOWED_ORIGINS: frozenset[str] = frozenset()
 _DESK_PREFIX = "/api/v1/desk"
 
 
-def _desk_headers(request: Request) -> dict[str, str]:
+def _response_headers(request: Request) -> dict[str, str]:
     path = request.scope["path"]
     root_path = request.scope.get("root_path", "")
     if root_path and path.startswith(f"{root_path}/"):
         path = path.removeprefix(root_path)
     if path == _DESK_PREFIX or path.startswith(f"{_DESK_PREFIX}/"):
         return DESK_RESPONSE_HEADERS
+    if any(
+        path == prefix or path.startswith(f"{prefix}/")
+        for prefix in ("/api/v1/my-skills", "/api/v1/shared-skills")
+    ):
+        return {"Cache-Control": "no-store"}
     return {}
 
 
@@ -276,18 +282,18 @@ def create_app(
     application = FastAPI(title="EternalAI", version="0.1.0", lifespan=lifespan)
 
     @application.middleware("http")
-    async def desk_response_headers(
+    async def private_response_headers(
         request: Request, call_next: RequestResponseEndpoint,
     ) -> Response:
         response = await call_next(request)
-        response.headers.update(_desk_headers(request))
+        response.headers.update(_response_headers(request))
         return response
 
     @application.exception_handler(500)
     async def server_error(request: Request, _exc: Exception) -> Response:
         # Starlette renders unhandled 500s outside user middleware.
         return PlainTextResponse(
-            "Internal Server Error", status_code=500, headers=_desk_headers(request),
+            "Internal Server Error", status_code=500, headers=_response_headers(request),
         )
 
     @application.exception_handler(BrowserChatError)
@@ -468,6 +474,14 @@ def create_app(
             session_revocations=session_revocations,
         ),
         prefix="/api/v1/my-skills",
+    )
+    application.include_router(
+        make_shared_skills_router(
+            user_skills, csrf_protected_principal, admin=admin_registry_service,
+            user_profile=user_profile, session_binder=session_binder,
+            session_revocations=session_revocations,
+        ),
+        prefix="/api/v1",
     )
     application.include_router(
         make_conversations_router(chat_history, csrf_protected_principal, session_binder),
