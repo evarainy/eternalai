@@ -19,35 +19,37 @@ import { RecipientPicker } from './RecipientPicker';
 import { useImStore } from './zulip/imStore';
 import styles from './personalAgent.module.css';
 
-interface ScopePropertyRule {
-  pattern?: string;
-  minLength?: number;
-  maxLength?: number;
-}
-
-interface ScopeFieldMeta {
+interface ScopeFieldConfig {
+  key: 'fiscal_year' | 'dept';
   label: string;
   placeholder: string;
   hint: string;
   formatLabel: string;
-  patternError: string;
+  validate: (trimmed: string) => string | null;
 }
 
-const SCOPE_FIELD_META: Record<string, ScopeFieldMeta> = {
-  fiscal_year: {
+const SOURCE_SCOPE_FIELD: Partial<Record<AgentQuerySource['source_system'], ScopeFieldConfig>> = {
+  u8: {
+    key: 'fiscal_year',
     label: '限定预算年度（选填）',
     placeholder: '例如 2026',
     hint: '填写 4 位年份数字；留空表示不额外限定年度。',
     formatLabel: '预算年度',
-    patternError: '预算年度须为 4 位数字，例如 2026。',
+    validate: (v) => (/^\d{4}$/.test(v) ? null : '预算年度须为 4 位数字，例如 2026。'),
   },
-  dept: {
+  erp: {
+    key: 'dept',
     label: '限定分公司名称（选填）',
     placeholder: '例如 一分公司',
     hint: '填写 1 至 32 个字符的分公司名称；留空表示不额外限定。',
     formatLabel: '分公司',
-    patternError: '分公司名称格式无效，请检查后重试。',
+    validate: (v) => (v.length <= 32 ? null : '最多不超过 32 个字符。'),
   },
+};
+
+const SCOPE_LABELS: Record<string, string> = {
+  fiscal_year: '预算年度',
+  dept: '分公司',
 };
 
 const SOURCE_STATUS_COLORS: Record<QuerySourceViewOwnerStatus, string> = {
@@ -106,48 +108,11 @@ function sortQuerySources(sources: AgentQuerySource[]): AgentQuerySource[] {
   });
 }
 
-function readScopeProperties(
-  schema: AgentQuerySource['scope_constraint_schema'] | undefined,
-): Array<[string, ScopePropertyRule]> {
-  if (!schema || typeof schema !== 'object') return [];
-  const rawProps = schema.properties;
-  if (!rawProps || typeof rawProps !== 'object' || Array.isArray(rawProps)) return [];
-  const entries: Array<[string, ScopePropertyRule]> = [];
-  for (const [key, value] of Object.entries(rawProps as Record<string, unknown>)) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      entries.push([key, {}]);
-      continue;
-    }
-    const spec = value as Record<string, unknown>;
-    entries.push([key, {
-      pattern: typeof spec.pattern === 'string' ? spec.pattern : undefined,
-      minLength: typeof spec.minLength === 'number' ? spec.minLength : undefined,
-      maxLength: typeof spec.maxLength === 'number' ? spec.maxLength : undefined,
-    }]);
-  }
-  return entries;
-}
-
-function validateScopeEntry(key: string, raw: string, rule: ScopePropertyRule): string | null {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  if (rule.pattern && !new RegExp(rule.pattern).test(trimmed)) {
-    return SCOPE_FIELD_META[key]?.patternError ?? '输入格式不符合要求，请检查后重试。';
-  }
-  if (rule.minLength !== undefined && trimmed.length < rule.minLength) {
-    return `至少需要 ${rule.minLength} 个字符。`;
-  }
-  if (rule.maxLength !== undefined && trimmed.length > rule.maxLength) {
-    return `最多不超过 ${rule.maxLength} 个字符。`;
-  }
-  return null;
-}
-
 function formatScopeSummary(constraints: Record<string, string> | undefined): string {
   if (!constraints) return '不额外限定';
   const parts = Object.entries(constraints)
     .filter(([, value]) => value.trim().length > 0)
-    .map(([key, value]) => `${SCOPE_FIELD_META[key]?.formatLabel ?? key}：${value}`);
+    .map(([key, value]) => `${SCOPE_LABELS[key] ?? key}：${value}`);
   return parts.length > 0 ? parts.join(' · ') : '不额外限定';
 }
 
@@ -258,19 +223,22 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
     return map;
   }, [sources]);
 
-  const scopeProperties = useMemo(
-    () => readScopeProperties(selectedSource?.scope_constraint_schema),
-    [selectedSource],
-  );
+  const scopeField = selectedSource ? SOURCE_SCOPE_FIELD[selectedSource.source_system] : undefined;
+  const scopeError = useMemo(() => {
+    if (!scopeField) return null;
+    const trimmed = (draft.scopeValues[scopeField.key] ?? '').trim();
+    return trimmed.length === 0 ? null : scopeField.validate(trimmed);
+  }, [scopeField, draft.scopeValues]);
 
-  const scopeErrors = useMemo(() => {
-    const result: Record<string, string> = {};
-    for (const [key, rule] of scopeProperties) {
-      const msg = validateScopeEntry(key, draft.scopeValues[key] ?? '', rule);
-      if (msg) result[key] = msg;
-    }
-    return result;
-  }, [scopeProperties, draft.scopeValues]);
+  const peerGrantees = useMemo(
+    () => grants.map((entry) => ({
+      aiUserId: entry.grantee_ai_user_id,
+      displayName: entry.grantee_display_name,
+      departmentName: entry.grantee_department_name,
+      imUserId: entry.grantee_im_user_id,
+    })),
+    [grants],
+  );
 
   const handleSelectSource = (source: AgentQuerySource) => {
     setDraft((prev) => (
@@ -297,7 +265,7 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
     && selectedSource.owner_status !== 'unbound'
     && selectedSource.owner_status !== 'not_configured';
   const expiryMs = Date.parse(deadline);
-  const scopeValid = Object.keys(scopeErrors).length === 0;
+  const scopeValid = scopeError === null;
   const canPreview = agent.status === 'active'
     && !busy
     && granteeId !== undefined
@@ -311,9 +279,9 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
   const openConfirmModal = () => {
     if (!canPreview || !selectedSource || !granteeId) return;
     const constraints: Record<string, string> = {};
-    for (const [key] of scopeProperties) {
-      const trimmed = (draft.scopeValues[key] ?? '').trim();
-      if (trimmed.length > 0) constraints[key] = trimmed;
+    if (scopeField) {
+      const trimmed = (draft.scopeValues[scopeField.key] ?? '').trim();
+      if (trimmed.length > 0) constraints[scopeField.key] = trimmed;
     }
     const orderedCaps = selectedSource.capabilities
       .map((cap) => cap.capability_id)
@@ -507,34 +475,29 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
                   ) : null}
                 </div>
 
-                {scopeProperties.map(([key]) => {
-                  const meta = SCOPE_FIELD_META[key];
-                  const inputId = `live-query-scope-${key}`;
-                  const errMsg = scopeErrors[key];
-                  return (
-                    <div key={key} className={styles.field}>
-                      <label htmlFor={inputId}>{meta?.label ?? `限定 ${key}（选填）`}</label>
-                      <Input
-                        id={inputId}
-                        allowClear
-                        disabled={busy || agent.status !== 'active'}
-                        placeholder={meta?.placeholder ?? '留空表示不额外限定'}
-                        value={draft.scopeValues[key] ?? ''}
-                        status={errMsg ? 'error' : undefined}
-                        onChange={(event) => setDraft((prev) => ({
-                          ...prev,
-                          scopeValues: {
-                            ...prev.scopeValues,
-                            [key]: event.target.value,
-                          },
-                        }))}
-                      />
-                      <p className={errMsg ? styles.fieldError : styles.hint}>
-                        {errMsg ?? meta?.hint ?? '留空表示不额外限定。'}
-                      </p>
-                    </div>
-                  );
-                })}
+                {scopeField ? (
+                  <div className={styles.field}>
+                    <label htmlFor={`live-query-scope-${scopeField.key}`}>{scopeField.label}</label>
+                    <Input
+                      id={`live-query-scope-${scopeField.key}`}
+                      allowClear
+                      disabled={busy || agent.status !== 'active'}
+                      placeholder={scopeField.placeholder}
+                      value={draft.scopeValues[scopeField.key] ?? ''}
+                      status={scopeError ? 'error' : undefined}
+                      onChange={(event) => setDraft((prev) => ({
+                        ...prev,
+                        scopeValues: {
+                          ...prev.scopeValues,
+                          [scopeField.key]: event.target.value,
+                        },
+                      }))}
+                    />
+                    <p className={scopeError ? styles.fieldError : styles.hint}>
+                      {scopeError ?? scopeField.hint}
+                    </p>
+                  </div>
+                ) : null}
               </>
             ) : null}
 
@@ -589,12 +552,6 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
 
             <ul className={styles.records} aria-label="实时查询授权列表">
               {grants.map((item) => {
-                const peerGrantees = grants.map((entry) => ({
-                  aiUserId: entry.grantee_ai_user_id,
-                  displayName: entry.grantee_display_name,
-                  departmentName: entry.grantee_department_name,
-                  imUserId: entry.grantee_im_user_id,
-                }));
                 const colleague = formatGranteeLabel({
                   aiUserId: item.grantee_ai_user_id,
                   displayName: item.grantee_display_name,
@@ -760,6 +717,16 @@ function AgentMaterials({ agent }: { agent: PersonalAgent }) {
 
   useEffect(() => { void run(refresh); }, [refresh, run]);
 
+  const materialPeerGrantees = useMemo(
+    () => grants.map((entry) => ({
+      aiUserId: entry.grantee_ai_user_id,
+      displayName: entry.grantee_display_name,
+      departmentName: entry.grantee_department_name,
+      imUserId: entry.grantee_im_user_id,
+    })),
+    [grants],
+  );
+
   const materialExpiry = Date.parse(materialDeadline);
   const grantExpiry = Date.parse(grantDeadline);
   const selectedMaterial = materials.find((material) => material.version === version);
@@ -891,18 +858,12 @@ function AgentMaterials({ agent }: { agent: PersonalAgent }) {
           const material = materials.find((entry) => entry.version === item.material_version);
           const materialAvailable = material !== undefined && material.withdrawn_at === null
             && Date.parse(material.expires_at) > Date.now();
-          const peerGrantees = grants.map((entry) => ({
-            aiUserId: entry.grantee_ai_user_id,
-            displayName: entry.grantee_display_name,
-            departmentName: entry.grantee_department_name,
-            imUserId: entry.grantee_im_user_id,
-          }));
           const colleague = formatGranteeLabel({
             aiUserId: item.grantee_ai_user_id,
             displayName: item.grantee_display_name,
             departmentName: item.grantee_department_name,
             imUserId: item.grantee_im_user_id,
-          }, recipients, imState, peerGrantees);
+          }, recipients, imState, materialPeerGrantees);
           return <li key={item.grant_id} className={styles.record}>
             <Space wrap><strong>{colleague}</strong>
               <Tag>{item.revoked_at !== null ? '已撤回' : Date.parse(item.expires_at) <= Date.now()

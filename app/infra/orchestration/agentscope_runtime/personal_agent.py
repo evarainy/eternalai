@@ -25,7 +25,7 @@ from app.infra.llm.agentscope_chat import (
     reserve_tool_execution,
     run_bounded_turn,
 )
-from app.personal_agent_live_query import LIVE_QUERY_SOURCES, mask_actual_credentials
+from app.personal_agent_live_query import LIVE_QUERY_SOURCES
 from app.ports.personal_agent_runtime import (
     LiveQueryAnswer,
     LiveQueryGrantSpec,
@@ -64,27 +64,15 @@ _LIVE_PROMPT = (
 )
 _QUERY_ERRORS = {
     "query_grant_unavailable": "当前授权已失效。",
-    "query_capability_unavailable": "此查询能力暂不可用。",
-    "capability_not_found": "此查询能力当前未启用。",
     "query_scope_conflict": "所问范围与授权或上游实际返回的范围不符。",
     "query_arguments_invalid": "查询条件不符合此能力的参数要求。",
-    "work_object_series_request_invalid": "续页位置无效，请重新提问。",
-    "erp_invalid_dept": "所问分公司不在 ERP 有效范围内。",
-    "erp_invalid_query": "ERP 查询参数无效。",
-    "source_not_configured": "当前环境未配置此来源。",
     "identity_unbound": "经办人的账号绑定已失效或发生变更。",
-    "identity_expired": "经办人的来源会话已过期，需要重新验证。",
-    "needs_binding_scope": "经办人尚未在工作台选择绑定的查询范围。",
     "source_account_mismatch": "经办人的账号已换绑或与授权不一致。",
     "source_session_required": "经办人需要重新验证来源会话。",
+    "identity_expired": "经办人的来源会话已过期，需要重新验证。",
     "u8_captcha_required": "U8 会话已失效，请经办人在工作台完成验证码验证后再试。",
     "u8_fiscal_year_unavailable": "当前 U8 账套未返回所问的预算年度。",
     "u8_budget_no_scheme": "当前 U8 账套及年度未返回预算方案。",
-    "tijian_not_found": "未找到指定的体检活动。",
-    "tijian_rate_limited": "体检系统触发限流，请稍后再试。",
-    "upstream_permission_denied": "源系统拒绝此范围的查询。",
-    "adapter_payload_invalid": "源系统返回的数据不符合查询合同。",
-    "adapter_timeout": "源系统查询超时。",
 }
 
 
@@ -185,8 +173,7 @@ class AgentScopePersonalAgentRuntime:
             request.target_agent_id, request.org_context.channel,
         )
         text = await self.answer_material(
-            mask_actual_credentials(request.question),
-            mask_actual_credentials(request.material),
+            request.question, request.material,
             deadline=new_turn_deadline(M1_TURN_LIMITS),
         )
         _LOGGER.info("personal_agent_model_completed inbox_id=%s", request.inbox_id)
@@ -227,9 +214,9 @@ class AgentScopePersonalAgentRuntime:
                 if not authorized:
                     return _tool_response(code=code)
                 return _tool_response(data={
-                    "title": mask_actual_credentials(material.material.title),
+                    "title": material.material.title,
                     "version": material.material.version,
-                    "body": mask_actual_credentials(material.material.body),
+                    "body": material.material.body,
                 })
 
             tools.append(_read_tool(
@@ -250,9 +237,7 @@ class AgentScopePersonalAgentRuntime:
         )
         try:
             result = await run_bounded_turn(
-                agent, UserMsg(
-                    name="requester", content=mask_actual_credentials(request.question),
-                ), deadline=deadline,
+                agent, UserMsg(name="requester", content=request.question), deadline=deadline,
             )
         except AgentScopeModelError as error:
             if not ledger.calls:

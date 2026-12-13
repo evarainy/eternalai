@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from app.personal_agent_live_query import (
     LIVE_QUERY_SOURCES,
-    has_actual_credential_leak,
+    has_credential_leak,
     validate_live_query_grant_input,
 )
 from app.ports.auth import Principal, PrincipalOrgContext
@@ -274,7 +274,7 @@ class PersonalAgentService:
                 used_material = authorized.grant_id
                 answer_mode = "material"
                 code = result.result_code
-            if text and has_actual_credential_leak(text):
+            if text and has_credential_leak(text):
                 text = "回复包含凭据信息，已停止代答。"
                 answer_mode = None
                 code = "personal_agent_reply_contains_credential"
