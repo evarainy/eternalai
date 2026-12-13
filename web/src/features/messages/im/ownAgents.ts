@@ -19,7 +19,7 @@ const useOwnAgentsStore = create<OwnAgentsState>()(() => INITIAL);
 
 let inflight: Promise<void> | null = null;
 
-onImReset(() => {
+function clearOwnAgents(): void {
   inflight = null;
   useOwnAgentsStore.setState((state) => ({
     bots: new Set(),
@@ -27,7 +27,17 @@ onImReset(() => {
     failed: false,
     epoch: state.epoch + 1,
   }));
+}
+
+onImReset(clearOwnAgents);
+useImStore.subscribe((state, previous) => {
+  if (state.phase === 'failed' && previous.phase !== 'failed') clearOwnAgents();
 });
+
+export function getOwnAgentsState(): { bots: Set<number>; settled: boolean; failed: boolean } {
+  const { bots, settled, failed } = useOwnAgentsStore.getState();
+  return { bots, settled, failed };
+}
 
 function load(expectedEpoch: number, force = false): void {
   const current = useOwnAgentsStore.getState();
