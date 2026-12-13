@@ -1594,7 +1594,7 @@ _LOCAL_READ_DATA_SCHEMAS = {
         items=_array_schema(_object_schema(
             id=_INTEGER, name=_STRING, gender=_STRING, age=_INTEGER,
             department_name=_STRING, institution_name=_STRING, id_card_masked=_STRING,
-            phone_masked=_STRING, source=_STRING, created_at=_STRING,
+            phone=_STRING, source=_STRING, created_at=_STRING,
         )),
     ),
     "oa.list_pending_documents": _items_schema(_model_schema(
@@ -1663,7 +1663,11 @@ _SOURCE_SCOPE_FIELDS = {
         "business_date": _STRING, "window_days": _INTEGER, "source": _STRING,
         "from": _STRING, "to": _STRING,
     },
-    "u8": {"unit": _STRING},
+    "u8": {
+        "unit": _STRING, "company_code": _STRING, "company_name": _STRING,
+        "account_set_code": _STRING, "account_set_name": _STRING,
+        "departments": _array_schema(_STRING),
+    },
     "zhyw": {"unit": _STRING, "label": _nullable_schema(_STRING), "metric_key": _STRING},
 }
 

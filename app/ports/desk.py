@@ -260,6 +260,10 @@ class U8BudgetSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     fiscal_year: str
+    company_code: str | None = None
+    company_name: str | None = None
+    account_set_code: str | None = None
+    account_set_name: str | None = None
     unit: Literal["万元"] = "万元"
     schemes: list[str] = Field(default_factory=list)
     summary: U8BudgetSummary
@@ -285,7 +289,9 @@ class U8SessionCreateResult(BaseModel):
 
 
 class DeskU8ReaderPort(Protocol):
-    async def get_budget(self, principal: Principal) -> U8BudgetResult: ...
+    async def get_budget(
+        self, principal: Principal, *, expected_binding_version: str | None = None,
+    ) -> U8BudgetResult: ...
 
     async def create_session(
         self, principal: Principal, *, captcha: U8CaptchaAnswer,

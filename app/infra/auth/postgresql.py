@@ -391,11 +391,34 @@ class PostgreSQLCredentialStore:
     async def load(
         self, ai_user_id: str, target_system: str, *, tenant_id: str
     ) -> OASessionCredential | None:
+        return await self._load_oa_credential(ai_user_id, target_system, tenant_id=tenant_id)
+
+    async def load_for_expected_binding(
+        self, ai_user_id: str, target_system: str, *, tenant_id: str,
+        binding_id: str, binding_revision: int,
+    ) -> OASessionCredential | None:
+        return await self._load_oa_credential(
+            ai_user_id, target_system, tenant_id=tenant_id,
+            expected_binding=(binding_id, binding_revision),
+        )
+
+    async def _load_oa_credential(
+        self, ai_user_id: str, target_system: str, *, tenant_id: str,
+        expected_binding: tuple[str, int] | None = None,
+    ) -> OASessionCredential | None:
         """Decrypt one OA Session row or fail with a context-free safe error."""
 
         if not ai_user_id or target_system != "oa":
             raise CredentialStoreError("OA session credential cannot be loaded")
 
+        params = _key(tenant_id, ai_user_id, target_system)
+        where = _KEY_WHERE
+        if expected_binding is not None:
+            params.update(binding_id=expected_binding[0], binding_revision=expected_binding[1])
+            where += (
+                " AND binding_id=:binding_id AND binding_revision=:binding_revision"
+                " AND binding_state='active' AND revoked_at IS NULL"
+            )
         credential: OASessionCredential | None = None
         load_failed = False
         try:
@@ -406,15 +429,9 @@ class PostgreSQLCredentialStore:
                             text(
                                 "SELECT cipher_version, nonce, encrypted_payload, expires_at,"
                                 " revoked_at, tenant_id, target_system, binding_id"
-                                " FROM oa_session_credentials"
-                                " WHERE tenant_id = :tenant_id AND ai_user_id = :ai_user_id"
-                                " AND target_system = :target_system"
+                                f" FROM oa_session_credentials WHERE {where}"
                             ),
-                            {
-                                "tenant_id": tenant_id,
-                                "ai_user_id": ai_user_id,
-                                "target_system": target_system,
-                            },
+                            params,
                         )
                     )
                     .mappings()

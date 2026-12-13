@@ -104,6 +104,7 @@ from app.infra.adapters.oa.profile import (
     OAUserProfileAdapter,
 )
 from app.infra.adapters.oa.provider import OASessionHeartbeat
+from app.infra.adapters.personal_agent_live_query import OwnerSourceBindingInspector
 from app.infra.adapters.tijian.desk_tijian import DeskTijianReader
 from app.infra.adapters.u8.desk_u8 import DeskU8Reader
 from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
@@ -162,7 +163,10 @@ from app.infra.persistence.file_artifacts import build_file_artifact_service
 from app.infra.persistence.im_context import PostgreSQLIMAccountBindingStore
 from app.infra.persistence.mcp.repository import PostgreSQLMcpStore
 from app.infra.persistence.mcp.workflow_repository import PostgreSQLWorkflowStore
-from app.infra.persistence.personal_agents import PostgreSQLPersonalAgentStore
+from app.infra.persistence.personal_agents import (
+    PersonalAgentQueryProofCipher,
+    PostgreSQLPersonalAgentStore,
+)
 from app.infra.persistence.task_store.postgresql import (
     PostgreSQLSessionStore,
     PostgreSQLTaskStore,
@@ -245,6 +249,7 @@ from app.ports.organization_directory import (
     OrganizationDirectorySourcePort,
 )
 from app.ports.organization_directory_sync import DirectorySourceError
+from app.ports.personal_agents import LiveQuerySourceSystem
 from app.ports.policy_guard import CapabilityCandidatePolicyPort
 from app.ports.request_context import RequestOrgContext
 from app.ports.response_projection_contract import ApprovedResponseProjection
@@ -1902,12 +1907,36 @@ def build_production_components(
     im_deliveries, delivery_client = build_im_delivery(
         settings.im_delivery, session_factory, settings.personal_agents, files=file_artifacts,
     )
-    personal_agents = build_personal_agents(
-        settings.personal_agents, session_factory, im_deliveries.sender,
-    ) if im_deliveries is not None else None
+    personal_store = PostgreSQLPersonalAgentStore(
+        session_factory, proof_cipher=(
+            PersonalAgentQueryProofCipher(settings.credential_encryption_key)
+            if settings.personal_agents is not None else None
+        ),
+    )
+    personal_agents = None
+    if im_deliveries is not None and settings.personal_agents is not None:
+        configured_sources: dict[LiveQuerySourceSystem, bool] = {
+            "u8": u8_session_store is not None,
+            "oa": (
+                settings.oa_read_adapter_mode == "live" and settings.source_tenant_id == "default"
+            ),
+            "zhyw": zhyw_entry is not None,
+            "zhzx": True,
+            "menjin": desk_menjin is not None,
+            "erp": desk_erp is not None,
+            "tijian": desk_tijian is not None,
+        }
+        query_inspector = OwnerSourceBindingInspector(
+            credentials=credential_store, u8_sessions=u8_session_store, zhyw=zhyw_entry,
+            configured_sources=frozenset(system for system, enabled in configured_sources.items()
+                                         if enabled),
+        )
+        personal_agents = build_personal_agents(
+            settings.personal_agents, personal_store, im_deliveries.sender,
+            query_catalog=query_inspector, owner_bindings=query_inspector,
+        )
     if im_deliveries is not None:
         im_deliveries.set_agent_replies(personal_agents)
-    personal_store = PostgreSQLPersonalAgentStore(session_factory)
 
     async def read_personal_material(
         principal: Principal, agent_id: UUID | None, question: str | None, label: str | None,

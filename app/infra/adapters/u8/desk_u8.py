@@ -13,7 +13,7 @@ from typing import Any
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.infra.auth.u8 import U8CardApiError, U8Login
+from app.infra.auth.u8 import U8CardApiError, U8Context, U8Login
 from app.infra.system_entry.u8_session import U8BindingScope, U8CardSessionStore
 from app.ports.auth import CredentialStoreError, Principal
 from app.ports.desk import (
@@ -44,10 +44,12 @@ class DeskU8Reader:
         self._password_reader = password_reader
         self._u8_login = u8_login
 
-    async def get_budget(self, principal: Principal) -> U8BudgetResult:
+    async def get_budget(
+        self, principal: Principal, *, expected_binding_version: str | None = None,
+    ) -> U8BudgetResult:
         started = time.monotonic()
         try:
-            result = await self._get_budget(principal)
+            result = await self._get_budget(principal, expected_binding_version)
         except _STORAGE_ERRORS:
             _LOG.warning("op=budget status=unavailable stage=cache_or_binding")
             result = U8BudgetResult(status="upstream_error")
@@ -55,15 +57,20 @@ class DeskU8Reader:
                   result.status, (time.monotonic() - started) * 1000)
         return result
 
-    async def _get_budget(self, principal: Principal) -> U8BudgetResult:
+    async def _get_budget(
+        self, principal: Principal, expected_binding_version: str | None,
+    ) -> U8BudgetResult:
         tenant_id = principal.org_ctx.tenant_id
         user_id = principal.ai_user_id
         scope = await self._sessions.current_scope(tenant_id, user_id)
-        if scope is None:
+        if scope is None or (
+            expected_binding_version is not None
+            and scope.binding_version != expected_binding_version
+        ):
             return U8BudgetResult(status="unbound")
         session = await self._sessions.get_session(scope)
         if session is None:
-            return await self._captcha_result(scope)
+            return await self._captcha_result(scope, expected_binding_version)
 
         retried = False
         while True:
@@ -86,9 +93,9 @@ class DeskU8Reader:
                         ),
                     )
                     stage = "normalization"
-                    snapshot = _normalize(ctx.kjnd, schemes, chart, table)
+                    snapshot = _normalize(ctx, schemes, chart, table)
                 else:
-                    snapshot = _empty_budget(ctx.kjnd)
+                    snapshot = _empty_budget(ctx)
                 break
             except U8CardApiError as exc:
                 _LOG.info("op=budget status=%s stage=%s", exc.kind, stage)
@@ -105,7 +112,7 @@ class DeskU8Reader:
                     session = expiry[1]
                     retried = True
                     continue
-                return await self._captcha_result(scope)
+                return await self._captcha_result(scope, expected_binding_version)
 
         try:
             await self._sessions.publish_snapshot(scope, session.token_generation, snapshot)
@@ -113,9 +120,15 @@ class DeskU8Reader:
             _LOG.warning("op=budget status=unavailable stage=cache_publish")
         return await self._for_current_scope(scope, U8BudgetResult(
             status="live", data=snapshot, synced_at=snapshot.synced_at,
-        ))
+        ), expected_binding_version)
 
-    async def _captcha_result(self, scope: U8BindingScope) -> U8BudgetResult:
+    async def _captcha_result(
+        self, scope: U8BindingScope, expected_binding_version: str | None,
+    ) -> U8BudgetResult:
+        if expected_binding_version is not None:
+            return await self._for_current_scope(
+                scope, U8BudgetResult(status="captcha_required"), expected_binding_version,
+            )
         try:
             snapshot = await self._sessions.get_snapshot(scope)
         except RedisError:
@@ -126,16 +139,18 @@ class DeskU8Reader:
                 status="stale_captcha_required", data=snapshot, synced_at=snapshot.synced_at,
             )
         )
-        return await self._for_current_scope(scope, result)
+        return await self._for_current_scope(scope, result, expected_binding_version)
 
     async def _for_current_scope(
-        self, scope: U8BindingScope, result: U8BudgetResult,
+        self, scope: U8BindingScope, result: U8BudgetResult, expected_binding_version: str | None,
     ) -> U8BudgetResult:
         current = await self._sessions.current_scope(scope.tenant_id, scope.ai_user_id)
         if current is None:
             return U8BudgetResult(status="unbound")
         if current != scope:
-            return U8BudgetResult(status="captcha_required")
+            return U8BudgetResult(
+                status="unbound" if expected_binding_version is not None else "captcha_required",
+            )
         return result
 
     async def create_session(
@@ -166,9 +181,11 @@ class DeskU8Reader:
         return U8SessionCreateResult()
 
 
-def _empty_budget(fiscal_year: str) -> U8BudgetSnapshot:
+def _empty_budget(ctx: U8Context) -> U8BudgetSnapshot:
     return U8BudgetSnapshot(
-        fiscal_year=fiscal_year, schemes=[], months=[], rows=[],
+        fiscal_year=ctx.kjnd, schemes=[], months=[], rows=[],
+        company_code=ctx.gsdm, company_name=ctx.gsmc,
+        account_set_code=ctx.ztbh, account_set_name=ctx.ztmc,
         summary=U8BudgetSummary(
             total_amount=0.0, exec_amount=0.0, remaining_amount=0.0,
             exec_rate=0.0, remaining_rate=0.0,
@@ -222,7 +239,7 @@ def _project_name(item: dict[str, Any]) -> tuple[str, U8BudgetNameSource]:
 
 
 def _normalize(
-    fiscal_year: str, schemes: list[str], chart: dict[str, Any], table: dict[str, Any],
+    ctx: U8Context, schemes: list[str], chart: dict[str, Any], table: dict[str, Any],
 ) -> U8BudgetSnapshot:
     try:
         total = chart["TOTAL"]
@@ -279,6 +296,8 @@ def _normalize(
     except (DecimalException, KeyError, TypeError, ValueError, OverflowError):
         raise U8CardApiError("protocol_error") from None
     return U8BudgetSnapshot(
-        fiscal_year=fiscal_year, schemes=schemes, summary=summary, months=months, rows=rows,
+        fiscal_year=ctx.kjnd, schemes=schemes, summary=summary, months=months, rows=rows,
+        company_code=ctx.gsdm, company_name=ctx.gsmc,
+        account_set_code=ctx.ztbh, account_set_name=ctx.ztmc,
         total_row=total_row, synced_at=datetime.now(UTC).isoformat(),
     )

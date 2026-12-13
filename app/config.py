@@ -1751,7 +1751,7 @@ def _worker_document_qa_settings(source: Mapping[str, str]) -> WorkerDocumentQAS
 
 @dataclass(frozen=True)
 class WorkerSettings:
-    """Queue values plus optional IM Bot, reader and tool-free model settings."""
+    """Queue values plus optional IM Bot, live reader and model settings."""
 
     database_url: str = field(repr=False)
     redis_url: RedisConnectionURL
@@ -1773,10 +1773,17 @@ class WorkerSettings:
     menjin: MenjinSettings | None = field(default=None, repr=False)
     erp: ErpSettings | None = field(default=None, repr=False)
     tijian: TijianSettings | None = field(default=None, repr=False)
+    u8_base_url: str | None = None
+    u8_rsa_public_key_path: Path | None = None
+    zhyw_base_url: str | None = None
+    zhyw_sso_key: bytes | None = field(default=None, repr=False)
+    identity_hmac_key: bytes | None = field(default=None, repr=False)
+    oa_timeout_seconds: float = _DEFAULT_OA_TIMEOUT_SECONDS
 
     @classmethod
     def from_env(cls, environment: Mapping[str, str] | None = None) -> WorkerSettings:
         source = os.environ if environment is None else environment
+        oa_report = _oa_report_worker_settings(source)
         return cls(
             database_url=get_database_url(source),
             redis_url=_redis_url(source),
@@ -1796,7 +1803,7 @@ class WorkerSettings:
             file_artifacts=_file_artifact_settings(source),
             im_delivery=IMDeliverySettings.from_env(source),
             personal_agents=PersonalAgentSettings.from_env(source),
-            oa_report=_oa_report_worker_settings(source),
+            oa_report=oa_report,
             document_qa=_worker_document_qa_settings(source),
             credential_encryption_key=(
                 _base64_key(source, "ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64", exact_bytes=32)
@@ -1806,6 +1813,27 @@ class WorkerSettings:
                 source, "ZHZX_BASE_URL", default="http://34.74.11.41:40110",
             ),
             zhzx_timeout_seconds=_positive_float(source, "ZHZX_TIMEOUT_SECONDS", 15.0),
+            u8_base_url=(
+                _http_base_url(source, "U8_BASE_URL", default="http://34.64.8.70:8188")
+                if source.get("U8_BASE_URL") or source.get("U8_RSA_PUBLIC_KEY_PATH") else None
+            ),
+            u8_rsa_public_key_path=(
+                Path(source["U8_RSA_PUBLIC_KEY_PATH"])
+                if source.get("U8_RSA_PUBLIC_KEY_PATH") else None
+            ),
+            zhyw_base_url=_http_base_url(source, "ZHYW_BASE_URL")
+            if source.get("ZHYW_BASE_URL") else None,
+            zhyw_sso_key=_base64_key(source, "ZHYW_SSO_KEY_B64", minimum_bytes=32)
+            if source.get("ZHYW_SSO_KEY_B64") else None,
+            identity_hmac_key=(
+                oa_report.identity_hmac_key if oa_report is not None
+                else _base64_key(source, "ETERNALAI_IDENTITY_HMAC_KEY_B64", minimum_bytes=32)
+                if source.get("ETERNALAI_IDENTITY_HMAC_KEY_B64") else None
+            ),
+            oa_timeout_seconds=(
+                oa_report.oa_read.oa_timeout_seconds if oa_report is not None
+                else _positive_float(source, "OA_TIMEOUT_S", _DEFAULT_OA_TIMEOUT_SECONDS)
+            ),
             source_tenant_id=source.get("OA_TENANT_ID", ""),
             menjin=MenjinSettings.from_env(source),
             erp=ErpSettings.from_env(source),
@@ -1849,6 +1877,10 @@ WORKER_ENVIRONMENT_KEYS: tuple[str, ...] = (
     "ETERNALAI_CREDENTIAL_ENCRYPTION_KEY_B64",
     "ETERNALAI_IDENTITY_HMAC_KEY_B64",
     "OA_CREDENTIAL_TTL_S",
+    "U8_BASE_URL",
+    "U8_RSA_PUBLIC_KEY_PATH",
+    "ZHYW_BASE_URL",
+    "ZHYW_SSO_KEY_B64",
     "ZHZX_BASE_URL",
     "ZHZX_TIMEOUT_SECONDS",
     "menjin_service_ip",

@@ -460,9 +460,11 @@ services/decision/*
 !app/server.py
 !app/im_deliveries.py
 !app/personal_agents.py
+!app/personal_agent_live_query.py
 !app/api/v1/im_deliveries.py
 !app/api/v1/personal_agents.py
 !app/api/v1/im_inbound.py
+!app/infra/adapters/personal_agent_live_query.py
 !app/infra/communication/__init__.py
 !app/infra/communication/composition.py
 !app/infra/persistence/im_deliveries.py

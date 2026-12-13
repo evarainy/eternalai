@@ -18,11 +18,14 @@ from app.ports.im_context import IMContextError
 from app.ports.personal_agents import (
     AgentView,
     GranteeView,
+    GrantLiveQuery,
     GrantMaterial,
     GrantView,
     MaterialView,
     PersonalAgentError,
     PublishMaterial,
+    QueryGrantView,
+    QuerySourceView,
     RequestView,
 )
 
@@ -38,11 +41,11 @@ class PersonalAgentRoute(APIRoute):
                 response = await original(request)
             except RequestValidationError:
                 raise HTTPException(422, detail={"code": "personal_agent_request_invalid",
-                                                "message": "助手资料请求格式无效。"},
+                                                "message": "助手请求格式无效。"},
                                     headers=_NO_STORE) from None
             except PersonalAgentError as error:
                 raise HTTPException(error.status_code, detail={"code": error.code,
-                                                             "message": "助手资料请求未完成。"},
+                                                             "message": "助手请求未完成。"},
                                     headers=_NO_STORE) from None
             except IMContextError as error:
                 raise HTTPException(error.http_status, detail={"code": error.code,
@@ -64,6 +67,14 @@ class MaterialList(BaseModel):
 
 class GrantList(BaseModel):
     grants: list[GrantView]
+
+
+class QuerySourceList(BaseModel):
+    sources: list[QuerySourceView]
+
+
+class QueryGrantList(BaseModel):
+    grants: list[QueryGrantView]
 
 
 class GranteeList(BaseModel):
@@ -116,9 +127,40 @@ def make_router(
     @router.get("/{agent_id}/recipients", response_model=GranteeList,
                 operation_id="listPersonalAgentRecipients")
     async def recipients(
-        agent_id: UUID, principal: Principal = Depends(require_principal),
+        agent_id: UUID, query: str | None = None, department_id: str | None = None,
+        principal: Principal = Depends(require_principal),
     ) -> GranteeList:
-        return GranteeList(recipients=await configured().store.recipients(principal, agent_id))
+        return GranteeList(recipients=await configured().store.recipients(
+            principal, agent_id, query=query, department_id=department_id,
+        ))
+
+    @router.get("/{agent_id}/query-sources", response_model=QuerySourceList,
+                operation_id="listPersonalAgentQuerySources")
+    async def query_sources(
+        agent_id: UUID, principal: Principal = Depends(require_principal),
+    ) -> QuerySourceList:
+        return QuerySourceList(sources=await configured().query_sources(principal, agent_id))
+
+    @router.get("/{agent_id}/query-grants", response_model=QueryGrantList,
+                operation_id="listPersonalAgentQueryGrants")
+    async def query_grants(
+        agent_id: UUID, principal: Principal = Depends(require_principal),
+    ) -> QueryGrantList:
+        return QueryGrantList(grants=await configured().query_grants(principal, agent_id))
+
+    @router.post("/{agent_id}/query-grants", response_model=QueryGrantView,
+                 operation_id="grantPersonalAgentLiveQuery")
+    async def grant_live_query(
+        agent_id: UUID, body: GrantLiveQuery, principal: Principal = Depends(require_principal),
+    ) -> QueryGrantView:
+        return await configured().grant_live_query(principal, agent_id, body)
+
+    @router.post("/{agent_id}/query-grants/{grant_id}/revoke", response_model=QueryGrantView,
+                 operation_id="revokePersonalAgentQueryGrant")
+    async def revoke_query_grant(
+        agent_id: UUID, grant_id: UUID, principal: Principal = Depends(require_principal),
+    ) -> QueryGrantView:
+        return await configured().revoke_query_grant(principal, agent_id, grant_id)
 
     @router.post("/{agent_id}/grants", response_model=GrantView,
                  operation_id="grantPersonalAgentMaterial")

@@ -3,8 +3,8 @@
 A separate process from the 18005 API with no HTTP listener. It loads only
 ``WorkerSettings`` (database, Redis, health timeout, directory age, concurrency, self-check
 hold limit, file artifact root and MAC key), plus optional IM Bot and reader configuration.
-When personal agents are enabled it also loads the tool-free published-material model seam, without
-the production composition, ordinary chat, OA or browser stacks. When an OA read mode is
+When personal agents are enabled it loads the published-material and live-query runtime with
+its dedicated readers. When an OA read mode is
 configured it registers the OA pending-workflow report kind over a minimal read-only OA
 Gateway and one shared keeper for verified-expiry recovery of eligible active bindings.
 With file artifacts it registers sheet filling from query snapshots and configured legacy
@@ -27,11 +27,17 @@ from app.config import WorkerSettings
 from app.db.session import make_async_engine, make_async_session_factory
 from app.dependency_checks import build_readonly_checks
 from app.event_loop import make_event_loop
+from app.infra.adapters.chat_reads import DeskChatReadAdapter, erp_chat_handlers
 from app.infra.adapters.erp.reader import DeskErpReader
 from app.infra.adapters.menjin.desk_menjin import DeskMenjinReader
+from app.infra.adapters.oa.factory import build_live_oa_read_provider
+from app.infra.adapters.personal_agent_live_query import PersonalAgentLiveQueryAdapter
 from app.infra.adapters.tijian.desk_tijian import DeskTijianReader
+from app.infra.adapters.u8.desk_u8 import DeskU8Reader
+from app.infra.adapters.zhyw.desk_zhyw import DeskZhywReader
 from app.infra.adapters.zhzx.desk_zhzx import DeskZhzxReader
 from app.infra.auth.postgresql import PostgreSQLCredentialStore
+from app.infra.auth.u8 import U8Login
 from app.infra.communication.composition import build_im_delivery, build_personal_agents
 from app.infra.jobs.execution import BackgroundJobRunner
 from app.infra.jobs.ledger import PostgreSQLBackgroundJobLedger
@@ -48,8 +54,16 @@ from app.infra.jobs.procrastinate_app import (
 from app.infra.jobs.queue_sql import GENERAL_QUEUE, MAINTENANCE_QUEUE
 from app.infra.organization_directory.postgresql import PostgreSQLOrganizationDirectory
 from app.infra.organization_directory.sync_state import PostgreSQLOrganizationDirectorySync
+from app.infra.persistence.capability_registry.repository import PostgreSQLCapabilityRegistry
 from app.infra.persistence.desk_memos import PostgreSQLDeskMemoStore
 from app.infra.persistence.file_artifacts import build_file_artifact_service
+from app.infra.persistence.personal_agents import (
+    PersonalAgentQueryProofCipher,
+    PostgreSQLPersonalAgentStore,
+)
+from app.infra.system_entry.tickets import make_entry_redis
+from app.infra.system_entry.u8_session import U8CardSessionStore
+from app.infra.system_entry.zhyw import ZhywEntry
 from app.organization_directory_sync import OrganizationDirectorySyncService
 from app.ports.organization_directory import (
     OrganizationDirectorySnapshot,
@@ -87,22 +101,6 @@ async def run_worker(settings: WorkerSettings) -> None:
         )
         if delivery_client is not None:
             resources.push_async_callback(delivery_client.aclose)
-        personal_runtime = None
-        if settings.personal_agents is not None:
-            from app.infra.llm.agentscope_chat import build_chat_model
-            from app.infra.orchestration.agentscope_runtime.personal_agent import (
-                AgentScopePersonalAgentRuntime,
-            )
-
-            personal_runtime = AgentScopePersonalAgentRuntime(partial(
-                build_chat_model, base_url=settings.personal_agents.llm_base_url,
-                model=settings.personal_agents.llm_model,
-            ))
-        personal_service = build_personal_agents(
-            settings.personal_agents, sessions, delivery_service.sender, personal_runtime,
-        ) if delivery_service is not None else None
-        if delivery_service is not None:
-            delivery_service.set_agent_replies(personal_service)
         checks = build_readonly_checks(
             database_url=database_url,
             redis_url=settings.redis_url,
@@ -132,9 +130,11 @@ async def run_worker(settings: WorkerSettings) -> None:
             kinds[report.name] = report
 
         zhzx = None
-        if settings.credential_encryption_key is not None:
+        credentials = None
+        encryption_key = settings.credential_encryption_key
+        if encryption_key is not None:
             credentials = PostgreSQLCredentialStore(
-                session_factory=sessions, encryption_key=settings.credential_encryption_key,
+                session_factory=sessions, encryption_key=encryption_key,
             )
             zhzx = DeskZhzxReader(
                 base_url=settings.zhzx_base_url, timeout_seconds=settings.zhzx_timeout_seconds,
@@ -155,6 +155,85 @@ async def run_worker(settings: WorkerSettings) -> None:
             resources.push_async_callback(tijian.close)
         memos = PostgreSQLDeskMemoStore(sessions)
 
+        personal_service = None
+        if settings.personal_agents is not None and delivery_service is not None:
+            from app.infra.llm.agentscope_chat import build_chat_model
+            from app.infra.orchestration.agentscope_runtime.personal_agent import (
+                AgentScopePersonalAgentRuntime,
+            )
+
+            u8 = None
+            zhyw = None
+            u8_enabled = (
+                settings.u8_base_url is not None and settings.u8_rsa_public_key_path is not None
+            )
+            zhyw_enabled = (
+                settings.zhyw_base_url is not None and settings.zhyw_sso_key is not None
+                and settings.identity_hmac_key is not None
+            )
+            if (
+                credentials is not None and encryption_key is not None
+                and (u8_enabled or zhyw_enabled)
+            ):
+                source_redis = make_entry_redis(settings.redis_url)
+                resources.push_async_callback(source_redis.aclose)
+                if settings.u8_base_url is not None and settings.u8_rsa_public_key_path is not None:
+                    u8_login = U8Login(
+                        base_url=settings.u8_base_url,
+                        public_key_path=settings.u8_rsa_public_key_path,
+                        timeout=settings.oa_timeout_seconds,
+                    )
+                    u8 = DeskU8Reader(
+                        sessions=U8CardSessionStore(
+                            redis=source_redis, encryption_key=encryption_key,
+                            binding_store=credentials, u8_login=u8_login,
+                        ),
+                        password_reader=credentials, u8_login=u8_login,
+                    )
+                if (
+                    settings.zhyw_base_url is not None and settings.zhyw_sso_key is not None
+                    and settings.identity_hmac_key is not None
+                ):
+                    zhyw = DeskZhywReader(
+                        entry=ZhywEntry(
+                            redis=source_redis, base_url=settings.zhyw_base_url,
+                            signing_key=settings.zhyw_sso_key,
+                            identity_key=settings.identity_hmac_key,
+                            encryption_key=encryption_key,
+                        ),
+                        timeout_seconds=settings.oa_timeout_seconds,
+                    )
+            oa = (
+                build_live_oa_read_provider(settings.oa_report.oa_read)
+                if settings.oa_report is not None and oa_session_keeper is not None
+                and settings.oa_report.oa_read.source_tenant_id == "default" else None
+            )
+            proof_cipher = (
+                PersonalAgentQueryProofCipher(encryption_key)
+                if encryption_key is not None else None
+            )
+            personal_store = PostgreSQLPersonalAgentStore(sessions, proof_cipher=proof_cipher)
+            query_adapter = PersonalAgentLiveQueryAdapter(
+                registry=PostgreSQLCapabilityRegistry(sessions), credentials=credentials,
+                reads=DeskChatReadAdapter(
+                    oa=None, zhyw=zhyw, menjin=menjin, u8=None, zhzx=zhzx, tijian=tijian,
+                    memos=memos, additional=erp_chat_handlers(erp),
+                ),
+                u8=u8, oa=oa, oa_keeper=oa_session_keeper, proof_cipher=proof_cipher,
+            )
+            personal_runtime = AgentScopePersonalAgentRuntime(
+                partial(
+                    build_chat_model, base_url=settings.personal_agents.llm_base_url,
+                    model=settings.personal_agents.llm_model,
+                ),
+                live_queries=query_adapter, store=personal_store,
+            )
+            personal_service = build_personal_agents(
+                settings.personal_agents, personal_store, delivery_service.sender, personal_runtime,
+            )
+        if delivery_service is not None:
+            delivery_service.set_agent_replies(personal_service)
+
         if settings.source_tenant_id:
             from app.infra.jobs.user_skill_report import (
                 build_worker_user_skill_report_kind,
@@ -170,7 +249,6 @@ async def run_worker(settings: WorkerSettings) -> None:
             kinds[export.name] = export
         if file_artifacts is not None:
             from app.infra.jobs.sheet_fill import build_worker_sheet_fill_kind
-            from app.infra.system_entry.tickets import make_entry_redis
             from app.sheet_fill import RedisSheetFillDatasetStore
 
             assert settings.file_artifacts is not None

@@ -1,10 +1,10 @@
-"""Published-text grants and the dedicated IM Inbox; no owner session delegation."""
+"""Authorization and inbox contracts for personal-agent IM answers."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -14,6 +14,12 @@ from app.ports.communication import DeliveryMessage, InboundEvent
 from app.ports.im_deliveries import DeliveryBinding, DeliveryRecord, DeliveryState
 
 REFUSAL_TEXT = "不具备有效授权或资料已失效，无法代答"
+
+LiveQuerySourceSystem = Literal["u8", "oa", "zhyw", "zhzx", "menjin", "erp", "tijian"]
+QuerySourceStatus = Literal["ready", "bound", "session_required", "unbound", "not_configured"]
+QuerySourceScopeKind = Literal["owner_binding", "system_scope"]
+AnswerMode = Literal["material", "live_query", "hybrid"]
+QueryGrantStatus = Literal["active", "expired", "revoked", "binding_changed"]
 
 
 class PersonalAgentError(Exception):
@@ -57,6 +63,11 @@ class MaterialView(BaseModel):
 class GranteeView(BaseModel):
     ai_user_id: str
     display_name: str
+    im_user_id: str | None = None
+    department_ids: list[str] = Field(default_factory=list)
+    department_names: list[str] = Field(default_factory=list)
+    department_name: str | None = None
+    job_title: str | None = None
 
 
 class GrantView(BaseModel):
@@ -66,6 +77,76 @@ class GrantView(BaseModel):
     grantee_display_name: str
     expires_at: datetime
     revoked_at: datetime | None
+    grantee_department_name: str | None = None
+    grantee_im_user_id: str | None = None
+
+
+class QueryCapabilityOption(BaseModel):
+    capability_id: str
+    name: str
+    description: str
+
+
+class QuerySourceView(BaseModel):
+    source_system: LiveQuerySourceSystem
+    name: str
+    description: str
+    binding_required: bool
+    scope_kind: QuerySourceScopeKind
+    owner_status: QuerySourceStatus
+    capabilities: list[QueryCapabilityOption]
+    scope_constraint_schema: dict[str, Any]
+
+
+class GrantLiveQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    grantee_ai_user_id: str = Field(min_length=1)
+    source_system: LiveQuerySourceSystem
+    allowed_capabilities: list[str] = Field(min_length=1)
+    scope_constraints: dict[str, str] = Field(default_factory=dict)
+    expires_at: AwareDatetime
+
+
+class QueryGrantView(BaseModel):
+    grant_id: UUID
+    grantee_ai_user_id: str
+    grantee_display_name: str
+    grantee_department_name: str | None = None
+    grantee_im_user_id: str | None = None
+    source_system: LiveQuerySourceSystem
+    allowed_capabilities: list[str]
+    scope_constraints: dict[str, str]
+    status: QueryGrantStatus
+    created_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerSourceBindingSnapshot:
+    owner_source_binding_version: str
+    oa_login_id_proof: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizedQueryGrant:
+    grant_id: UUID
+    agent_id: UUID
+    source_system: LiveQuerySourceSystem
+    allowed_capabilities: tuple[str, ...]
+    scope_constraints: dict[str, str]
+    owner_source_binding_version: str = field(repr=False)
+    owner_binding_proof_encrypted: bytes | None = field(repr=False)
+
+
+class QuerySourceCatalogPort(Protocol):
+    async def list_sources(self, principal: Principal) -> list[QuerySourceView]: ...
+
+
+class OwnerSourceBindingPort(Protocol):
+    async def resolve_owner_binding_for_grant(
+        self, principal: Principal, source_system: LiveQuerySourceSystem,
+    ) -> OwnerSourceBindingSnapshot: ...
 
 
 class ReplyView(BaseModel):
@@ -90,6 +171,7 @@ class RequestView(BaseModel):
     updated_at: datetime
     deliveries: list[ReplyView]
     delegation: DelegationView | None = None
+    answer_mode: AnswerMode | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +205,10 @@ class InboxContext:
     grant_id: UUID | None
     state: str
     delegation: DelegationContext | None = None
+    query_grant_ids: tuple[UUID, ...] = ()
+    used_material_grant_id: UUID | None = None
+    used_query_grant_ids: tuple[UUID, ...] = ()
+    answer_mode: AnswerMode | None = None
 
     @property
     def execution_agent(self) -> PersonalAgent:
@@ -171,7 +257,21 @@ class PersonalAgentStorePort(Protocol):
         self, principal: Principal, agent_id: UUID, request: PublishMaterial,
     ) -> MaterialView: ...
     async def grants(self, principal: Principal, agent_id: UUID) -> list[GrantView]: ...
-    async def recipients(self, principal: Principal, agent_id: UUID) -> list[GranteeView]: ...
+    async def owned_agent(self, principal: Principal, agent_id: UUID) -> PersonalAgent: ...
+    async def recipients(
+        self, principal: Principal, agent_id: UUID, *,
+        query: str | None = None, department_id: str | None = None,
+    ) -> list[GranteeView]: ...
+    async def list_query_grants(
+        self, principal: Principal, agent_id: UUID,
+    ) -> list[QueryGrantView]: ...
+    async def grant_live_query(
+        self, principal: Principal, agent_id: UUID, request: GrantLiveQuery,
+        owner_binding: OwnerSourceBindingSnapshot,
+    ) -> QueryGrantView: ...
+    async def revoke_query_grant(
+        self, principal: Principal, agent_id: UUID, grant_id: UUID,
+    ) -> QueryGrantView: ...
     async def grant(
         self, principal: Principal, agent_id: UUID, request: GrantMaterial,
     ) -> GrantView: ...
@@ -196,12 +296,19 @@ class PersonalAgentStorePort(Protocol):
     ) -> ReceiveResult: ...
     async def claim_inbox(self, inbox_id: UUID) -> InboxContext | None: ...
     async def material(self, context: InboxContext) -> AuthorizedMaterial | None: ...
+    async def authorized_query_grants(
+        self, context: InboxContext,
+    ) -> tuple[AuthorizedQueryGrant, ...]: ...
+    async def is_query_grant_active(self, context: InboxContext, grant_id: UUID) -> bool: ...
     async def enqueue_status(
         self, context: InboxContext, delivery_id: UUID, message: DeliveryMessage,
     ) -> None: ...
     async def complete(
         self, context: InboxContext, delivery_id: UUID, answer: DeliveryMessage | None,
-        refusal: DeliveryMessage, result_code: str,
+        refusal: DeliveryMessage, result_code: str, *,
+        used_material_grant_id: UUID | None = None,
+        used_query_grant_ids: tuple[UUID, ...] = (),
+        answer_mode: AnswerMode | None = None,
     ) -> None: ...
     async def fail(self, inbox_id: UUID, code: str) -> None: ...
     async def reply_context(self, delivery_id: UUID) -> InboxContext | None: ...
