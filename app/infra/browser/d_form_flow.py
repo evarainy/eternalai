@@ -39,6 +39,9 @@ if sys.platform == "linux":
     import fcntl
 
 FIELDS = ("报修类别", "故障位置", "故障描述")
+PASSWORD_CONTROL = 'input[type="password"]'
+MODAL = '[role="dialog"],[role="alertdialog"],.modal,.el-dialog,.ant-modal,.layui-layer,.k-window'
+FORM_BLOCKERS = PASSWORD_CONTROL + "," + MODAL
 MODES = {"READ_REPORTER", "FILL_STOP"}
 CODES = {
     "OK",
@@ -144,11 +147,8 @@ function categoryWidgets(){
 """
 )
 
-FIND_FIELD = r"""
-function findField(field){
-const native=[...document.querySelectorAll('input,textarea,select')]
-  .filter(e=>visible(e)&&!['password','file'].includes((e.type||'').toLowerCase())&&label(e)===field);
-if(field!=='报修类别')return native;
+FIND_FIELDS = r"""
+function categoryCandidates(native){
 const selects=native.filter(e=>e.tagName==='SELECT');const custom=categoryWidgets();
 if(selects.length>1)return selects;
 if(selects.length===1){
@@ -156,9 +156,33 @@ if(selects.length===1){
   return [...selects,...custom];
 }
 return custom.length?custom:native;
-}"""
-FIND = "field=>{" + DOM + FIND_FIELD + "return findField(field);}"
-COUNT_FIELDS = "fields=>{" + DOM + FIND_FIELD + "return fields.map(f=>findField(f).length);}"
+}
+function findFields(fields){
+  const matches=new Map(fields.map(field=>[field,[]]));
+  for(const e of document.querySelectorAll('input,textarea,select')){
+    if(visible(e)&&!['password','file'].includes((e.type||'').toLowerCase()))
+      matches.get(label(e))?.push(e);
+  }
+  return fields.map(field=>{
+    const candidates=matches.get(field);
+    return field==='报修类别'?categoryCandidates(candidates):candidates;
+  });
+}
+function countFields(fields){return findFields(fields).map(matches=>matches.length);}
+"""
+FIND = "field=>{" + DOM + FIND_FIELDS + "return findFields([field])[0];}"
+COUNT_FIELDS = "fields=>{" + DOM + FIND_FIELDS + "return countFields(fields);}"
+FIND_BLOCKER = r"""
+function blocker(nodes){
+  if(nodes.some(e=>e.matches('input[type="password"]')))return 'LOGIN_REQUIRED';
+  return nodes.some(e=>e.isConnected&&e.getClientRects().length>0)?'UNEXPECTED_DIALOG':null;
+}
+"""
+CHECK_BLOCKERS = "nodes=>{" + FIND_BLOCKER + "return blocker(nodes);}"
+CHECK_AND_COUNT_FIELDS = (
+    "(nodes,fields)=>{" + DOM + FIND_FIELDS + FIND_BLOCKER
+    + "const code=blocker(nodes);return {code,counts:code?[]:countFields(fields)};}"
+)
 
 # Installed only after the existing D field finder identifies the actual nodes.
 # No URL/method guesses: unrelated homepage requests keep their normal route.
@@ -446,6 +470,11 @@ class IdentityInfo(TypedDict):
 class ReporterInfo(TypedDict):
     ambiguous: bool
     values: list[str]
+
+
+class FieldObservation(TypedDict):
+    code: str | None
+    counts: list[int]
 
 
 class EventEmitter(Protocol):
@@ -939,28 +968,27 @@ class Flow:
         visit(tree, 0)
         return result
 
-    async def check(self) -> None:
+    async def check_page_source(self, page: Page, cdp: CDPSession) -> None:
         await self.read_submit_actions()
         need(not self.cancel.is_set(), "CANCELLED")
         if self.violation:
             raise Stop(self.violation)
-        if cast(Page, self.page).is_closed():
-            self.page_changed("PAGE_TARGET_CLOSED", page=self.page)
-            raise Stop(self.violation)
-        tree = cast(
-            FrameTree,
-            (await cast(CDPSession, self.cdp).send("Page.getFrameTree"))["frameTree"],
-        )
+        if page.is_closed():
+            self.page_changed("PAGE_TARGET_CLOSED", page=page)
+            raise Stop(self.violation or "PAGE_TARGET_CLOSED")
+        tree = cast(FrameTree, (await cdp.send("Page.getFrameTree"))["frameTree"])
         self.tree_origins(tree, locked=True)
-        for frame in cast(Page, self.page).frames:
-            if not self.scan_frame(frame, cast(Page, self.page)):
+
+    async def check(self) -> None:
+        page = cast(Page, self.page)
+        await self.check_page_source(page, cast(CDPSession, self.cdp))
+        for frame in page.frames:
+            if not self.scan_frame(frame, page):
                 continue
             self.allowed_origin(frame.url, "frame")
-            need(await frame.locator('input[type="password"]').count() == 0, "LOGIN_REQUIRED")
-            modal = await frame.locator(
-                '[role="dialog"],[role="alertdialog"],.modal,.el-dialog,.ant-modal,.layui-layer,.k-window'
-            ).evaluate_all("nodes=>nodes.some(e=>e.isConnected&&e.getClientRects().length>0)")
-            need(not modal, "UNEXPECTED_DIALOG")
+            code = await frame.locator(FORM_BLOCKERS).evaluate_all(CHECK_BLOCKERS)
+            if code is not None:
+                raise Stop(code)
 
     def record_submit_actions(self, count: int) -> None:
         self.summary["submit_actions"] = count
@@ -979,13 +1007,23 @@ class Flow:
         for frame, nodes in frames.items():
             self.submit_guards.append(await frame.evaluate_handle(SUBMIT_GUARD, nodes))
 
-    async def field_counts(self, page: Page) -> dict[str, int]:
+    async def field_counts(self, page: Page, *, blockers: str | None = None) -> dict[str, int]:
         counts = dict.fromkeys(FIELDS, 0)
         for frame in page.frames:
             if not self.scan_frame(frame, page):
                 continue
             self.allowed_origin(frame.url, "frame")
-            observed = cast(list[int], await frame.evaluate(COUNT_FIELDS, FIELDS))
+            if blockers is None:
+                observed = cast(list[int], await frame.evaluate(COUNT_FIELDS, FIELDS))
+            else:
+                # Keep Playwright's selector semantics, including open shadow roots.
+                snapshot = cast(
+                    FieldObservation,
+                    await frame.locator(blockers).evaluate_all(CHECK_AND_COUNT_FIELDS, FIELDS),
+                )
+                if snapshot["code"] is not None:
+                    raise Stop(snapshot["code"])
+                observed = snapshot["counts"]
             for field, count in zip(FIELDS, observed, strict=True):
                 counts[field] += count
         return counts

@@ -52,6 +52,7 @@ _D_FORM_LOG_STAGES = frozenset(
         "cancel_check",
         "failure",
         "browser_start",
+        "chromium_port_wait",
         "login_driver",
         "credential",
         "login_response",
@@ -761,7 +762,8 @@ class OwnedDFormBrowser:
                 job.resume()
             step = "port_file"
             # Chromium writes "<port>\n<browser path>" once its CDP endpoint is listening.
-            deadline = time.monotonic() + 25
+            began_wait = time.monotonic()
+            deadline = began_wait + 25
             active_port = profile / "DevToolsActivePort"
             lines: list[str] = []
             while len(lines) < 2:
@@ -772,6 +774,7 @@ class OwnedDFormBrowser:
                 if active_port.is_file():
                     lines = active_port.read_text(encoding="ascii").splitlines()
             self.port = int(lines[0])
+            log_d_form_stage("chromium_port_wait", "success", "OK", began_wait)
             step = "driver"
             # Chromium and driver cold starts can together consume a worker lease.
             await fence()

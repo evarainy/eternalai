@@ -1,0 +1,183 @@
+.root {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.shell {
+  position: static;
+  display: flex;
+  width: 100%;
+  max-width: none;
+  height: auto;
+  max-height: none;
+  flex-direction: column;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  overflow: visible;
+  background: transparent;
+  color: inherit;
+}
+
+.shellExpanded {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  width: min(92vw, 1680px);
+  max-width: calc(100vw - 32px);
+  height: 90vh;
+  max-height: calc(100vh - 32px);
+  padding: 0;
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.14));
+  border-radius: var(--r-sheet, 16px);
+  margin: auto;
+  overflow: hidden;
+  background: var(--paper, #fff);
+  box-shadow: 0 24px 64px -16px rgba(10, 16, 29, 0.42);
+}
+
+.shellExpanded::backdrop {
+  background: rgba(10, 16, 29, 0.56);
+}
+
+.surface {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  background: transparent;
+}
+
+.surface > :not(.stage) {
+  flex-shrink: 0;
+}
+
+.shellExpanded .surface {
+  box-sizing: border-box;
+  padding: 12px 16px 16px;
+  overflow-y: auto;
+  background: var(--paper, #fff);
+}
+
+.surfaceFullscreen,
+.surface:fullscreen {
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 12px 16px 16px;
+  overflow-y: auto;
+  background: var(--paper, #fff);
+}
+
+.surface:fullscreen::backdrop {
+  background: var(--paper, #fff);
+}
+
+.header {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.headerMain {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 220px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.status {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.controls {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.activeControl {
+  border-color: currentColor;
+  font-weight: 600;
+}
+
+.scaleValue {
+  min-width: 44px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.hint {
+  flex: 0 0 auto;
+  margin: 0;
+  color: rgba(15, 23, 42, 0.62);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.waiting {
+  flex: 0 0 auto;
+  margin: 0;
+  font-size: 13px;
+}
+
+.stage {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  max-height: min(55vh, 520px);
+  box-sizing: border-box;
+  padding: 8px;
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.12));
+  border-radius: 8px;
+  overflow: auto;
+  background: #f3f4f6;
+  outline: none;
+}
+
+.stageFill {
+  flex: 1 1 0;
+  min-height: min(180px, 45vh);
+  max-height: none;
+}
+
+.canvas {
+  display: block;
+  flex: 0 0 auto;
+  margin: auto;
+  background: #f0f0f0;
+  box-shadow: 0 1px 4px rgba(10, 16, 29, 0.14);
+  touch-action: pan-x pan-y;
+}
+
+.textSink {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+  resize: none;
+}
