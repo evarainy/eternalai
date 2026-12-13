@@ -33,9 +33,13 @@ class _SQLTiming:
 def active_diagnostics() -> DFormDiagnostics | None:
     bound = _active.get()
     # A copied asyncio context in a sibling/child Task isn't an execution grant.
-    if bound is not None and bound[0].live and bound[1] is asyncio.current_task():
-        return bound[0]
-    return None
+    if bound is None or not bound[0].live:
+        return None
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return None  # asyncio.to_thread can copy the context without an event loop.
+    return bound[0] if task is bound[1] else None
 
 
 @contextmanager
