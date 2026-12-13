@@ -172,6 +172,12 @@
   text-align: left;
 }
 
+.row[data-pinned='true'] {
+  --dot-ring: #eceff4;
+
+  background: rgba(20, 30, 60, 0.035);
+}
+
 .row:hover {
   --dot-ring: var(--hover);
 
@@ -182,6 +188,17 @@
   --dot-ring: var(--sel);
 
   background: var(--sel);
+}
+
+.pinTag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(22, 119, 255, 0.1);
+  color: var(--blue);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
 }
 
 .main {
