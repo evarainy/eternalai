@@ -5,7 +5,7 @@
  * only maps pointer positions and forwards finished text. Copy is business language only.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Space } from 'antd';
 import { Icon } from '../../shared/ui/Icon';
 import styles from './RemoteScreen.module.css';
@@ -110,6 +110,37 @@ export function RemoteScreen({ taskId, runId, sessionId }: RemoteScreenProps) {
   );
 }
 
+const TABBABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+function getTabbableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR)).filter(
+    (element) => element.tabIndex >= 0
+      && !element.hasAttribute('disabled')
+      && !element.hidden
+      && element.closest('[hidden], [inert]') === null,
+  );
+}
+
+function isFocusableRestoreTarget(
+  element: HTMLElement | null,
+  excludedRoot: Node | null,
+): element is HTMLElement {
+  return element !== null
+    && element.isConnected
+    && element !== document.body
+    && (excludedRoot === null || !excludedRoot.contains(element))
+    && !element.hasAttribute('disabled')
+    && !element.hidden
+    && element.closest('[hidden], [inert]') === null;
+}
+
 function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -127,6 +158,18 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   const pressedRef = useRef(false);
   const autoExpandedRef = useRef(false);
   const restoreFocusRef = useRef(false);
+  const fullscreenButtonRef = useRef<HTMLElement | null>(null);
+  const fullscreenTriggerRef = useRef<HTMLElement | null>(null);
+  const restoreFullscreenFocusRef = useRef(false);
+  const keepInputFocusRef = useRef(false);
+  const keepInputOnFullscreenRef = useRef(false);
+  const wasFullscreenRef = useRef(false);
+  const promptComposingRef = useRef(false);
+  const composingEscapeRef = useRef(false);
+  const unmountRestoreRef = useRef<{ shouldRestore: boolean; fallback: HTMLElement | null }>({
+    shouldRestore: false,
+    fallback: null,
+  });
   const [phase, setPhase] = useState<Phase | null>(null);
   const [control, setControl] = useState<Control>('none');
   const [attached, setAttached] = useState(false);
@@ -372,17 +415,19 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   }, [controlling, send, flushMove]);
 
   useEffect(() => {
+    const stage = stageRef.current;
     const canvas = canvasRef.current;
-    if (canvas === null || !controlling) return undefined;
+    if (stage === null || canvas === null || !controlling) return undefined;
     const onWheel = (event: WheelEvent) => {
       if (event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      if (event.target !== canvas) return;
       const point = toPagePoint(canvas, viewportRef.current, event);
       if (point === null) return;
-      event.preventDefault();
       queueMove(point, true, event.deltaX, event.deltaY);
     };
-    canvas.addEventListener('wheel', onWheel, { passive: false });
-    return () => canvas.removeEventListener('wheel', onWheel);
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', onWheel);
   }, [controlling, queueMove]);
 
   const isOwnFullscreen = useCallback(
@@ -393,22 +438,54 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   const exitOwnFullscreen = useCallback(() => {
     if (!isOwnFullscreen() || typeof document.exitFullscreen !== 'function') return;
     void document.exitFullscreen().catch(() => {
+      keepInputOnFullscreenRef.current = false;
       setNotice('未能退出原生全屏，请按 Esc 重试。');
     });
   }, [isOwnFullscreen]);
 
+  const keepRemoteInputOnMouseDown = useCallback((event: React.MouseEvent<HTMLElement>) => {
+    if (controlling && document.activeElement === inputRef.current) {
+      event.preventDefault();
+    }
+  }, [controlling]);
+
   const openExpanded = useCallback(() => {
-    if (document.activeElement instanceof HTMLElement) {
-      previousFocusRef.current = document.activeElement;
+    if (controlling && document.activeElement === inputRef.current) {
+      keepInputFocusRef.current = true;
+    } else {
+      keepInputFocusRef.current = false;
+      if (document.activeElement instanceof HTMLElement) {
+        previousFocusRef.current = document.activeElement;
+      }
     }
     setExpanded(true);
-  }, []);
+  }, [controlling]);
 
-  const closeExpanded = useCallback(() => {
-    restoreFocusRef.current = true;
+  const closeExpanded = useCallback((preserveRemoteInput = false) => {
+    const keepInput = preserveRemoteInput
+      && inputRef.current !== null
+      && !inputRef.current.disabled
+      && document.activeElement === inputRef.current;
+    if (keepInput) {
+      keepInputFocusRef.current = true;
+      keepInputOnFullscreenRef.current = isOwnFullscreen();
+      restoreFocusRef.current = false;
+      restoreFullscreenFocusRef.current = false;
+    } else {
+      keepInputFocusRef.current = false;
+      keepInputOnFullscreenRef.current = false;
+      restoreFocusRef.current = true;
+      restoreFullscreenFocusRef.current = false;
+    }
     exitOwnFullscreen();
     setExpanded(false);
-  }, [exitOwnFullscreen]);
+  }, [exitOwnFullscreen, isOwnFullscreen]);
+
+  useEffect(() => {
+    if (dialog === null || dialog.kind !== 'prompt' || !controlling) {
+      promptComposingRef.current = false;
+    }
+  }, [controlling, dialog]);
 
   useEffect(() => {
     const dialogEl = dialogRef.current;
@@ -422,37 +499,55 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
           setNotice('浏览器未启用模态层，已改用页内大窗显示。');
         }
       }
-      stageRef.current?.focus({ preventScroll: true });
+      const keepInput = keepInputFocusRef.current;
+      keepInputFocusRef.current = false;
+      if (keepInput && inputRef.current !== null && !inputRef.current.disabled) {
+        inputRef.current.focus({ preventScroll: true });
+      } else {
+        stageRef.current?.focus({ preventScroll: true });
+      }
       return;
     }
     if (dialogEl.open && typeof dialogEl.close === 'function') {
       dialogEl.close();
     }
+    if (keepInputFocusRef.current) {
+      keepInputFocusRef.current = false;
+      restoreFocusRef.current = false;
+      if (inputRef.current !== null && !inputRef.current.disabled) {
+        inputRef.current.focus({ preventScroll: true });
+        return;
+      }
+    }
     if (restoreFocusRef.current) {
       restoreFocusRef.current = false;
       const previous = previousFocusRef.current;
       previousFocusRef.current = null;
-      const canRestorePrevious = previous !== null
-        && previous.isConnected
-        && previous !== document.body
-        && !dialogEl.contains(previous)
-        && !previous.hasAttribute('disabled');
-      const target = canRestorePrevious
+      const target = isFocusableRestoreTarget(previous, dialogEl)
         ? previous
         : (expandButtonRef.current ?? stageRef.current);
       target?.focus({ preventScroll: true });
     }
   }, [expanded, isOwnFullscreen]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const fullscreenEl = fullscreenRef.current;
     const dialogEl = dialogRef.current;
     return () => {
-      if (fullscreenEl !== null && document.fullscreenElement === fullscreenEl
-          && typeof document.exitFullscreen === 'function') {
-        void document.exitFullscreen().catch(() => {
-          setNotice('未能退出原生全屏，请按 Esc 重试。');
-        });
+      const inFullscreen = fullscreenEl !== null && document.fullscreenElement === fullscreenEl;
+      const activeInDialog = dialogEl !== null
+        && document.activeElement instanceof Node
+        && dialogEl.contains(document.activeElement);
+      const shouldRestore = inFullscreen
+        || dialogEl?.open === true
+        || dialogEl?.dataset.expanded === 'true'
+        || activeInDialog;
+      const fallback = shouldRestore
+        ? dialogEl?.closest<HTMLElement>('[data-chat-focus-fallback="true"]') ?? null
+        : null;
+      unmountRestoreRef.current = { shouldRestore, fallback };
+      if (inFullscreen && typeof document.exitFullscreen === 'function') {
+        void document.exitFullscreen().catch(() => {});
       }
       if (dialogEl !== null && dialogEl.open && typeof dialogEl.close === 'function') {
         dialogEl.close();
@@ -461,18 +556,134 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   }, []);
 
   useEffect(() => {
+    const dialogEl = dialogRef.current;
+    return () => {
+      const { shouldRestore, fallback } = unmountRestoreRef.current;
+      unmountRestoreRef.current = { shouldRestore: false, fallback: null };
+      const previous = previousFocusRef.current ?? fullscreenTriggerRef.current;
+      previousFocusRef.current = null;
+      fullscreenTriggerRef.current = null;
+      if (!shouldRestore) return;
+      const active = document.activeElement;
+      const focusLost = active === null
+        || active === document.body
+        || active === document.documentElement
+        || (dialogEl !== null && dialogEl.contains(active));
+      if (!focusLost) return;
+      const target = isFocusableRestoreTarget(previous, dialogEl)
+        ? previous
+        : (isFocusableRestoreTarget(fallback, dialogEl) ? fallback : null);
+      target?.focus({ preventScroll: true });
+    };
+  }, []);
+
+  useEffect(() => {
     const onFullscreenChange = () => {
-      setFullscreen(isOwnFullscreen());
+      const nowFullscreen = isOwnFullscreen();
+      const wasFullscreen = wasFullscreenRef.current;
+      wasFullscreenRef.current = nowFullscreen;
+      setFullscreen(nowFullscreen);
+      if (nowFullscreen && !wasFullscreen) {
+        const keepInput = keepInputOnFullscreenRef.current;
+        keepInputOnFullscreenRef.current = false;
+        if (keepInput && inputRef.current !== null && !inputRef.current.disabled) {
+          inputRef.current.focus({ preventScroll: true });
+          return;
+        }
+        const fullscreenEl = fullscreenRef.current;
+        if (fullscreenEl !== null
+            && !(document.activeElement instanceof Node && fullscreenEl.contains(document.activeElement))) {
+          const target = fullscreenButtonRef.current ?? stageRef.current;
+          target?.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (wasFullscreen && !nowFullscreen) {
+        const keepInput = keepInputOnFullscreenRef.current;
+        keepInputOnFullscreenRef.current = false;
+        const shouldRestore = restoreFullscreenFocusRef.current;
+        restoreFullscreenFocusRef.current = false;
+        const trigger = fullscreenTriggerRef.current;
+        fullscreenTriggerRef.current = null;
+        const inputEl = inputRef.current;
+        if ((keepInput || document.activeElement === inputEl)
+            && inputEl !== null && !inputEl.disabled) {
+          inputEl.focus({ preventScroll: true });
+          return;
+        }
+        if (!shouldRestore) return;
+        const target = isFocusableRestoreTarget(trigger, null)
+          ? trigger
+          : (fullscreenButtonRef.current ?? stageRef.current);
+        target?.focus({ preventScroll: true });
+      }
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
   }, [isOwnFullscreen]);
 
   useEffect(() => {
+    if (!fullscreen) return undefined;
+    const fullscreenEl = fullscreenRef.current;
+    if (fullscreenEl === null) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' || event.defaultPrevented
+          || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (!isOwnFullscreen()) return;
+      const tabbables = getTabbableElements(fullscreenEl);
+      const first = tabbables[0];
+      const last = tabbables[tabbables.length - 1];
+      if (first === undefined || last === undefined) {
+        event.preventDefault();
+        stageRef.current?.focus({ preventScroll: true });
+        return;
+      }
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !fullscreenEl.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus({ preventScroll: true });
+        return;
+      }
+      const index = tabbables.indexOf(active);
+      if (index === -1) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus({ preventScroll: true });
+        return;
+      }
+      if (event.shiftKey && index === 0) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+        return;
+      }
+      if (!event.shiftKey && index === tabbables.length - 1) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+      }
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (!isOwnFullscreen()) return;
+      const target = event.target;
+      if (target instanceof Node && fullscreenEl.contains(target)) return;
+      const tabbables = getTabbableElements(fullscreenEl);
+      (tabbables[0] ?? stageRef.current)?.focus({ preventScroll: true });
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('focusin', onFocusIn);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('focusin', onFocusIn);
+    };
+  }, [fullscreen, isOwnFullscreen]);
+
+  useEffect(() => {
     if (!expanded && !fullscreen) return undefined;
     const dialogEl = dialogRef.current;
     const onCancel = (event: Event) => {
       event.preventDefault();
+      if (composingRef.current || promptComposingRef.current || composingEscapeRef.current) {
+        composingEscapeRef.current = false;
+        return;
+      }
       if (isOwnFullscreen()) {
         exitOwnFullscreen();
         return;
@@ -481,12 +692,25 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
       closeExpanded();
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (composingRef.current || event.isComposing) return;
+      if (event.key !== 'Escape') {
+        if (!event.isComposing) composingEscapeRef.current = false;
+        return;
+      }
+      if (event.defaultPrevented) return;
+      if (composingRef.current || promptComposingRef.current || event.isComposing) {
+        composingEscapeRef.current = true;
+        return;
+      }
+      composingEscapeRef.current = false;
       const target = event.target;
       const insideSelf = target instanceof Node && dialogEl?.contains(target) === true;
       const onBody = target === document.body || target === document.documentElement || target === document;
       if (!insideSelf && !onBody) return;
+      if (event.repeat) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (isOwnFullscreen()) {
         event.preventDefault();
         event.stopPropagation();
@@ -503,6 +727,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
     dialogEl?.addEventListener('cancel', onCancel);
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
+      composingEscapeRef.current = false;
       dialogEl?.removeEventListener('cancel', onCancel);
       document.removeEventListener('keydown', onKeyDown, true);
     };
@@ -556,7 +781,12 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   const toggleFullscreen = () => {
     const element = fullscreenRef.current;
     if (element === null) return;
+    const keepInput = controlling
+      && inputRef.current !== null
+      && !inputRef.current.disabled
+      && document.activeElement === inputRef.current;
     if (isOwnFullscreen()) {
+      keepInputOnFullscreenRef.current = keepInput;
       exitOwnFullscreen();
       return;
     }
@@ -564,8 +794,16 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
       setNotice('当前环境不支持原生全屏，可继续使用大窗查看。');
       return;
     }
+    keepInputOnFullscreenRef.current = keepInput;
+    restoreFullscreenFocusRef.current = true;
+    fullscreenTriggerRef.current = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
     setNotice(null);
     void element.requestFullscreen().catch(() => {
+      keepInputOnFullscreenRef.current = false;
+      restoreFullscreenFocusRef.current = false;
+      fullscreenTriggerRef.current = null;
       setNotice('浏览器未允许全屏，可继续使用大窗查看。');
     });
   };
@@ -611,6 +849,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
     width: displaySize !== null ? `${displaySize.width}px` : '100%',
     height: displaySize !== null ? `${displaySize.height}px` : 'auto',
     cursor: controlling ? 'default' : 'not-allowed',
+    touchAction: controlling ? 'none' : 'pan-x pan-y',
   };
 
   return (
@@ -649,6 +888,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
                 className={zoomMode === 'fit' ? styles.activeControl : undefined}
                 aria-pressed={zoomMode === 'fit'}
                 disabled={!hasFrame}
+                onMouseDown={keepRemoteInputOnMouseDown}
                 onClick={() => setZoomMode('fit')}
               >适配</Button>
               <Button
@@ -656,6 +896,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
                 className={zoomMode === 'manual' && manualScale === 1 ? styles.activeControl : undefined}
                 aria-pressed={zoomMode === 'manual' && manualScale === 1}
                 disabled={!hasFrame}
+                onMouseDown={keepRemoteInputOnMouseDown}
                 onClick={() => {
                   setZoomMode('manual');
                   setManualScale(1);
@@ -666,6 +907,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
                 aria-label="缩小画面"
                 icon={<Icon name="minus" size={16} />}
                 disabled={!canZoomOut}
+                onMouseDown={keepRemoteInputOnMouseDown}
                 onClick={zoomOut}
               />
               <span className={styles.scaleValue}>{scaleLabel}</span>
@@ -674,27 +916,32 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
                 aria-label="放大画面"
                 icon={<Icon name="plus" size={16} />}
                 disabled={!canZoomIn}
+                onMouseDown={keepRemoteInputOnMouseDown}
                 onClick={zoomIn}
               />
               {expanded ? (
                 <Button
                   size="small"
                   icon={<Icon name="close" size={16} />}
-                  onClick={closeExpanded}
+                  onMouseDown={keepRemoteInputOnMouseDown}
+                  onClick={() => closeExpanded(controlling && document.activeElement === inputRef.current)}
                 >退出大窗</Button>
               ) : !fullscreen ? (
                 <Button
                   ref={(node) => { expandButtonRef.current = node; }}
                   size="small"
                   icon={<Icon name="external" size={16} />}
+                  onMouseDown={keepRemoteInputOnMouseDown}
                   onClick={openExpanded}
                 >大窗查看</Button>
               ) : null}
               <Button
+                ref={(node) => { fullscreenButtonRef.current = node; }}
                 size="small"
                 icon={<Icon name="maximize" size={16} />}
                 disabled={!fullscreen && !fullscreenSupported}
                 title={!fullscreen && !fullscreenSupported ? '当前环境不支持原生全屏，可使用大窗查看' : undefined}
+                onMouseDown={keepRemoteInputOnMouseDown}
                 onClick={toggleFullscreen}
               >{fullscreen ? '退出全屏' : '全屏'}</Button>
             </div>
@@ -712,7 +959,22 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
           {dialog !== null ? (
             <Alert type="warning" showIcon title={`OA 窗口弹出提示：${dialog.message}`}
               description={controlling && dialog.kind === 'prompt'
-                ? <Input value={prompt} maxLength={500} onChange={(event) => setPrompt(event.target.value)} />
+                ? (
+                  <Input
+                    value={prompt}
+                    maxLength={500}
+                    onChange={(event) => setPrompt(event.target.value)}
+                    onCompositionStart={() => { promptComposingRef.current = true; }}
+                    onCompositionEnd={() => { promptComposingRef.current = false; }}
+                    onBlur={() => { promptComposingRef.current = false; }}
+                    onKeyDown={(event) => {
+                      if ((promptComposingRef.current || event.nativeEvent.isComposing)
+                          && event.key === 'Escape') {
+                        event.nativeEvent.stopPropagation();
+                      }
+                    }}
+                  />
+                )
                 : controlling ? null : '接管操作后才能回应这个提示。'}
               action={controlling ? (
                 <Space>
@@ -770,7 +1032,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
               if (name === 'Escape' && isOwnFullscreen()) {
                 event.preventDefault();
                 event.nativeEvent.stopPropagation();
-                exitOwnFullscreen();
+                if (!event.repeat) exitOwnFullscreen();
                 return;
               }
               event.preventDefault();

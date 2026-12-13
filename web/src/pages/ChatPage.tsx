@@ -1558,7 +1558,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   useEffect(() => {
     if (!sheetShown) return undefined;
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat) return;
       const target = event.target;
       if (target instanceof Node && target !== document.body
           && pageRef.current?.contains(target) !== true) return;
@@ -1711,6 +1711,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             </header>
             <div
               className={styles.sheetBody}
+              data-chat-focus-fallback="true"
+              tabIndex={-1}
               ref={transcriptRef}
               onScroll={(event) => {
                 const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
