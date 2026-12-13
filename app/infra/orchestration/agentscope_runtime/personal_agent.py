@@ -76,6 +76,14 @@ _QUERY_ERRORS = {
     "u8_captcha_required": "U8 会话已失效，请经办人在工作台完成验证码验证后再试。",
     "u8_fiscal_year_unavailable": "当前 U8 账套未返回所问的预算年度。",
     "u8_budget_no_scheme": "当前 U8 账套及年度未返回预算方案。",
+    "u8_stale_fiscal_year_unavailable": (
+        "U8 实时会话已失效，且上次首页卡片缓存未覆盖所问的预算年度，"
+        "请经办人在工作台完成验证码验证后再试。"
+    ),
+    "u8_stale_budget_no_scheme": (
+        "U8 实时会话已失效，且上次首页卡片缓存未返回预算方案，"
+        "请经办人在工作台完成验证码验证后再试。"
+    ),
 }
 
 
@@ -133,8 +141,9 @@ class LiveQueryTurnLedger:
                 source_name = LIVE_QUERY_SOURCES[call.source].name
                 cutoff = _format_cutoff_time(call.observed_at)
                 notes.append(
-                    f"注：当前 {source_name} 实时会话已失效，以上数据来自工作台首页卡片缓存"
-                    f"（数据截止时间：{cutoff}），如需最新实时数据请经办人在工作台完成验证码验证。"
+                    f"注：当前 {source_name} 实时会话已失效，本次 {source_name} 查询中的缓存结果"
+                    f"来自工作台首页卡片缓存（数据截止时间：{cutoff}），"
+                    "如需最新实时数据请经办人在工作台完成验证码验证。"
                 )
         if self.reached_limit:
             notes.append("本次已达四次工具调用上限，超出范围的项目未查。")
@@ -142,6 +151,9 @@ class LiveQueryTurnLedger:
             call.grant_id for call in self.calls if call.source is not None and call.authorized
         ))
         sources = tuple(dict.fromkeys(call.source for call in successes if call.source is not None))
+        live_sources = tuple(dict.fromkeys(
+            call.source for call in successes if call.source is not None and not call.stale
+        ))
         stale_sources = tuple(dict.fromkeys(
             call.source for call in successes if call.source is not None and call.stale
         ))
@@ -160,7 +172,7 @@ class LiveQueryTurnLedger:
             used_query_grant_ids=used_ids, used_source_systems=sources,
             succeeded_calls=len(successes), failed_calls=len(failures),
             partial_note="\n".join(dict.fromkeys(notes)) or None,
-            stale_source_systems=stale_sources,
+            stale_source_systems=stale_sources, live_source_systems=live_sources,
         )
 
 

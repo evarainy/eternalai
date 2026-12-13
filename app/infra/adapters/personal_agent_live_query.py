@@ -332,7 +332,7 @@ class PersonalAgentLiveQueryAdapter:
             status, view = _u8_view(budget, arguments)
             restriction = (
                 view.data.get("budget_scope_status")
-                if view is not None and isinstance(view.data, dict)
+                if view is not None and view.data is not None
                 else None
             )
             if (
@@ -341,9 +341,16 @@ class PersonalAgentLiveQueryAdapter:
                 or restriction is not None
             ):
                 key = restriction if isinstance(restriction, str) else status
+                stale = budget.status == "stale_captcha_required"
                 code = {
-                    "fiscal_year_unavailable": "u8_fiscal_year_unavailable",
-                    "budget_no_scheme": "u8_budget_no_scheme",
+                    "fiscal_year_unavailable": (
+                        "u8_stale_fiscal_year_unavailable"
+                        if stale
+                        else "u8_fiscal_year_unavailable"
+                    ),
+                    "budget_no_scheme": (
+                        "u8_stale_budget_no_scheme" if stale else "u8_budget_no_scheme"
+                    ),
                 }.get(key, "query_output_invalid")
                 raise _QueryUnavailable(code)
             view.read_at = datetime.now(UTC).isoformat()

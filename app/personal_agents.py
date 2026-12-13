@@ -60,11 +60,12 @@ def _live_reply(
     scope = []
     if answer.used_source_systems:
         stale = set(answer.stale_source_systems)
-        live_names = [
-            LIVE_QUERY_SOURCES[item].name
-            for item in answer.used_source_systems
-            if item not in stale
-        ]
+        live_sources = (
+            answer.live_source_systems
+            if answer.live_source_systems is not None
+            else tuple(item for item in answer.used_source_systems if item not in stale)
+        )
+        live_names = [LIVE_QUERY_SOURCES[item].name for item in live_sources]
         stale_names = [
             LIVE_QUERY_SOURCES[item].name
             for item in answer.used_source_systems
