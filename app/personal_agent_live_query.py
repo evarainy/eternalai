@@ -16,19 +16,25 @@ from app.ports.personal_agents import (
 )
 
 _FISCAL_YEAR = "^[0-9]{4}$"
+_H = r"[ \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
 _CREDENTIAL_KEY = (
     r"(?:password|passwd|secret|token|access[_-]?token|refresh[_-]?token|"
     r"auth[_-]?token|api[_-]?key|session[_-]?id|sessionid|session[_-]?key|"
     r"jsessionid|cookie|authorization|pin|密码|口令|验证码)"
 )
+_VALUE_STOP = r"""(?!\*{3}(?:$|[\s,，。；;！？\]\}\)'"”’]))"""
+_VALUE_ATOM = (
+    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|“[^”\r\n]+”|‘[^’\r\n]+’|"""
+    r"""[^\s,，。；、！？\]\}\)'"”’]+)"""
+)
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_])["'“‘]?{_CREDENTIAL_KEY}["'”’]?[ \t]*+"""
-    r"""(?:[是为][ \t]*+(?:[:：=＝]\s*+)?|[:：=＝]\s*+)"""
-    r"""(?!\*{3}(?:$|[\s,，。；;！？\]\}\)'"”’]))"""
-    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|“[^”\r\n]+”|‘[^’\r\n]+’|[^\s,，。；、！？\]\}\)'"”’]+)"""
+    rf"""(?i)(?<![A-Za-z0-9_])(?:"""
+    rf"""["'“‘]?{_CREDENTIAL_KEY}["'”’]?{_H}*+[:：=＝]\s*+"""
+    rf"""|["'“‘]?(?:密码|口令|验证码|PIN)["'”’]?{_H}*+[是为]{_H}*+(?:[:：=＝]\s*+)?"""
+    rf"""){_VALUE_STOP}{_VALUE_ATOM}"""
 )
 _RAW_TOKEN = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_])bearer[ \t]++"""
+    rf"""(?i)(?<![A-Za-z0-9_])bearer{_H}++"""
     r"""(?!\*{3}(?:$|[\s,，。；;\]\}\)'"”’]))[A-Za-z0-9._~+/=-]+"""
     r"""|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\."""
     r"""[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"""

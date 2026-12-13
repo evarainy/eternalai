@@ -123,16 +123,19 @@ const REQUEST_RESULT_NOTES: Record<string, string> = {
   u8_fiscal_year_unavailable: '当前 U8 账套未返回所问年度的预算数据。',
   u8_budget_no_scheme: '当前 U8 账套及所问年度未返回预算方案。',
   query_scope_conflict: '提问范围与已授权的限定范围或源系统返回范围不符。',
+  query_not_used: '本次提问未命中已授权的实时查询范围，未能生成实时查询答复。',
   query_grant_unavailable: '本次实时查询授权已失效或已被撤回。',
   authorization_unavailable: '未具备有效授权或授权已在处理期间失效，无法代答。',
   identity_unbound: '经办人的业务系统账号绑定已失效或发生变更。',
   source_account_mismatch: '经办人的业务系统账号已换绑，与授权时不一致。',
+  mapping_changed: 'IM 身份映射已变化，请在核对后重新提问。',
+  personal_agent_model_response_invalid: '未能生成有效答复，请在 IM 中重新提问。',
   personal_agent_reply_contains_credential: '系统检测到回复包含凭据片段，已自动停止发送。',
 };
 
 export function requestResultNote(code: string | null): string | null {
   if (code === null || code === 'answered') return null;
-  return REQUEST_RESULT_NOTES[code] ?? '目标业务系统暂未返回有效结果，请在 IM 中核对条件或稍后重试。';
+  return REQUEST_RESULT_NOTES[code] ?? '本次代答未能取得有效结果，请在 IM 中核对条件或稍后重试。';
 }
 
 export interface ResolvedPerson {

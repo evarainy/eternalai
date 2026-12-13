@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, SchemaError
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -186,7 +186,20 @@ def _arguments(
         if inputs.get(key, value) != value:
             raise _QueryUnavailable("query_scope_conflict")
         inputs[key] = value
-    if not Draft202012Validator(spec.input_schema).is_valid(inputs):
+    try:
+        Draft202012Validator.check_schema(spec.input_schema)
+        valid = Draft202012Validator(spec.input_schema).is_valid(inputs)
+    except SchemaError:
+        valid = False
+    props = spec.input_schema.get("properties")
+    if not valid or (
+        isinstance(props, dict)
+        and any(
+            isinstance(props.get(key), dict) and props[key].get("type") == "integer"
+            and type(value) is not int
+            for key, value in inputs.items()
+        )
+    ):
         raise _QueryUnavailable("query_arguments_invalid")
     return inputs
 

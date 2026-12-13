@@ -24,7 +24,6 @@ interface ScopeFieldConfig {
   label: string;
   placeholder: string;
   hint: string;
-  formatLabel: string;
   validate: (trimmed: string) => string | null;
 }
 
@@ -34,7 +33,6 @@ const SOURCE_SCOPE_FIELD: Partial<Record<AgentQuerySource['source_system'], Scop
     label: '限定预算年度（选填）',
     placeholder: '例如 2026',
     hint: '填写 4 位年份数字；留空表示不额外限定年度。',
-    formatLabel: '预算年度',
     validate: (v) => (/^\d{4}$/.test(v) ? null : '预算年度须为 4 位数字，例如 2026。'),
   },
   erp: {
@@ -42,7 +40,6 @@ const SOURCE_SCOPE_FIELD: Partial<Record<AgentQuerySource['source_system'], Scop
     label: '限定分公司名称（选填）',
     placeholder: '例如 一分公司',
     hint: '填写 1 至 32 个字符的分公司名称；留空表示不额外限定。',
-    formatLabel: '分公司',
     validate: (v) => (v.length <= 32 ? null : '最多不超过 32 个字符。'),
   },
 };
