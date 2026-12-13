@@ -125,10 +125,6 @@ class DeskU8Reader:
     async def _captcha_result(
         self, scope: U8BindingScope, expected_binding_version: str | None,
     ) -> U8BudgetResult:
-        if expected_binding_version is not None:
-            return await self._for_current_scope(
-                scope, U8BudgetResult(status="captcha_required"), expected_binding_version,
-            )
         try:
             snapshot = await self._sessions.get_snapshot(scope)
         except RedisError:

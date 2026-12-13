@@ -872,6 +872,15 @@ class PostgreSQLPersonalAgentStore:
             now = (await session.execute(text("SELECT clock_timestamp()"))).scalar_one()
             return self._query_authorized(current, row, now)
 
+    @staticmethod
+    async def _u8_binding_version(session: AsyncSession, owner: DeliveryBinding) -> str | None:
+        row = (await session.execute(text(
+            "SELECT binding_id, binding_revision FROM public.oa_session_credentials "
+            "WHERE tenant_id=:tenant AND ai_user_id=:user AND target_system='u8' "
+            "AND encrypted_password_payload IS NOT NULL FOR SHARE"
+        ), {"tenant": owner.tenant_id, "user": owner.ai_user_id})).mappings().one_or_none()
+        return None if row is None else f"{row['binding_id']}:{row['binding_revision']}"
+
     async def _used_authorized(
         self, session: AsyncSession, context: InboxContext, material: RowMapping | None,
         queries: dict[UUID, RowMapping], now: datetime,
@@ -882,10 +891,24 @@ class PostgreSQLPersonalAgentStore:
             or await self._authorized(session, context, material, now) is None
         ):
             return False
-        return (used_material is not None or bool(used_queries)) and all(
+        if not (used_material is not None or bool(used_queries)):
+            return False
+        if not all(
             grant_id in queries and self._query_authorized(context, queries[grant_id], now)
             for grant_id in used_queries
-        )
+        ):
+            return False
+        u8_grants = [
+            queries[grant_id] for grant_id in used_queries
+            if queries[grant_id]["source_system"] == "u8"
+        ]
+        if u8_grants:
+            current_u8_version = await self._u8_binding_version(session, context.owner)
+            if current_u8_version is None or any(
+                row["owner_source_binding_version"] != current_u8_version for row in u8_grants
+            ):
+                return False
+        return True
 
     @staticmethod
     async def _enqueue(

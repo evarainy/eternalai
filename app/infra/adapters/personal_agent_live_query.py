@@ -321,21 +321,37 @@ class PersonalAgentLiveQueryAdapter:
             if self._u8 is None:
                 raise _QueryUnavailable("source_not_configured")
             budget = await self._u8.get_budget(principal, expected_binding_version=version)
-            if budget.status != "live":
+            if budget.status not in {"live", "stale_captcha_required"}:
                 code = {
                     "captcha_required": "u8_captcha_required",
-                    "stale_captcha_required": "u8_captcha_required",
                     "unbound": "identity_unbound",
                     "timeout": "adapter_timeout",
                     "not_configured": "source_not_configured",
                 }.get(budget.status, "adapter_error")
                 raise _QueryUnavailable(code)
             status, view = _u8_view(budget, arguments)
-            if status != "live" or view is None:
+            restriction = (
+                view.data.get("budget_scope_status")
+                if view is not None and view.data is not None
+                else None
+            )
+            if (
+                view is None
+                or status not in {"live", "stale_captcha_required"}
+                or restriction is not None
+            ):
+                key = restriction if isinstance(restriction, str) else status
+                stale = budget.status == "stale_captcha_required"
                 code = {
-                    "fiscal_year_unavailable": "u8_fiscal_year_unavailable",
-                    "budget_no_scheme": "u8_budget_no_scheme",
-                }.get(status, "query_output_invalid")
+                    "fiscal_year_unavailable": (
+                        "u8_stale_fiscal_year_unavailable"
+                        if stale
+                        else "u8_fiscal_year_unavailable"
+                    ),
+                    "budget_no_scheme": (
+                        "u8_stale_budget_no_scheme" if stale else "u8_budget_no_scheme"
+                    ),
+                }.get(key, "query_output_invalid")
                 raise _QueryUnavailable(code)
             view.read_at = datetime.now(UTC).isoformat()
             return view.model_dump(mode="json")

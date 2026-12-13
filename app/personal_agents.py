@@ -59,8 +59,22 @@ def _live_reply(
 ) -> str:
     scope = []
     if answer.used_source_systems:
-        sources = "、".join(LIVE_QUERY_SOURCES[item].name for item in answer.used_source_systems)
-        scope.append(f"实时查询（{sources}）")
+        stale = set(answer.stale_source_systems)
+        live_sources = (
+            answer.live_source_systems
+            if answer.live_source_systems is not None
+            else tuple(item for item in answer.used_source_systems if item not in stale)
+        )
+        live_names = [LIVE_QUERY_SOURCES[item].name for item in live_sources]
+        stale_names = [
+            LIVE_QUERY_SOURCES[item].name
+            for item in answer.used_source_systems
+            if item in stale
+        ]
+        if live_names:
+            scope.append(f"实时查询（{'、'.join(live_names)}）")
+        if stale_names:
+            scope.append(f"历史缓存（{'、'.join(stale_names)}）")
     if answer.used_material:
         scope.append("发布资料")
     basis = f"根据{'和'.join(scope)}" if scope else ""
