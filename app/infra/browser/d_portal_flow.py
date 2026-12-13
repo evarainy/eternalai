@@ -20,9 +20,11 @@ from playwright.async_api import Error as PWError
 
 from .d_form_flow import (
     FIELDS,
+    FORM_BLOCKERS,
+    MODAL,
+    PASSWORD_CONTROL,
     Flow,
     FlowEmit,
-    FrameTree,
     Stop,
     need,
 )
@@ -46,7 +48,6 @@ class TargetInfo(TypedDict):
     browserContextId: str
 
 
-MODAL = '[role="dialog"],[role="alertdialog"],.modal,.el-dialog,.ant-modal,.layui-layer,.k-window'
 CLOSE = (
     ".el-dialog__headerbtn,.ant-modal-close,.layui-layer-close,.k-i-close,.k-svg-i-x,"
     '[aria-label="Close"],[aria-label="关闭"],[title="关闭"],[title="Close"]'
@@ -168,19 +169,13 @@ class PortalFlow(Flow):
 
         self.event(page, "download", download)
 
-    async def sources(self, page: Page, cdp: CDPSession) -> TargetInfo:
-        need(self.violation is None, self.violation or "PAGE_CHANGED")
-        need(not self.cancel.is_set(), "CANCELLED")
-        need(not page.is_closed(), "PAGE_TARGET_CLOSED")
-        info = cast(TargetInfo, (await cdp.send("Target.getTargetInfo"))["targetInfo"])
-        tree = cast(FrameTree, (await cdp.send("Page.getFrameTree"))["frameTree"])
-        self.tree_origins(tree, locked=True)
+    async def sources(self, page: Page, cdp: CDPSession) -> None:
+        await self.check_page_source(page, cdp)
         for frame in page.frames:
             if not self.scan_frame(frame, page):
                 continue
             self.allowed_origin(frame.url, "frame")
-            need(await frame.locator('input[type="password"]').count() == 0, "LOGIN_REQUIRED")
-        return info
+            need(await frame.locator(PASSWORD_CONTROL).count() == 0, "LOGIN_REQUIRED")
 
     async def close_information(self) -> None:
         locate_started = time.perf_counter()
@@ -245,6 +240,7 @@ class PortalFlow(Flow):
     async def open_menu(self) -> None:
         await self.keepalive(10)
         await self.check()
+        context = cast(BrowserContext, self.context)
         candidates: list[tuple[Frame, ElementHandle]] = []
         for frame in cast(Page, self.page).frames:
             if not self.scan_frame(frame, cast(Page, self.page)):
@@ -275,8 +271,12 @@ class PortalFlow(Flow):
         rounds = pages_scanned = frames_seen = 0
         matching_pages = 0
         best_counts = dict.fromkeys(FIELDS, 0)
+        click_seconds = probe_seconds = 0.0
         try:
-            await target.click(timeout=10000)
+            try:
+                await target.click(timeout=10000)
+            finally:
+                click_seconds = time.perf_counter() - stamp
             chosen = None
             cdps: dict[Page, CDPSession] = {
                 cast(Page, self.page): cast(CDPSession, self.cdp)
@@ -287,27 +287,31 @@ class PortalFlow(Flow):
                 matching_pages = best_matches = 0
                 best_counts = dict.fromkeys(FIELDS, 0)
                 need(self.violation is None, self.violation or "PAGE_CHANGED")
-                found: list[tuple[Page, CDPSession, TargetInfo]] = []
-                for page in cast(BrowserContext, self.context).pages:
-                    if page is not self.page and not self.source_in_scope(page.url):
-                        continue
-                    pages_scanned += 1
-                    frames_seen += len(page.frames)
-                    if page not in cdps:
-                        cdps[page] = await cast(BrowserContext, self.context).new_cdp_session(page)
-                        self.sessions.append(cdps[page])
-                    cdp = cdps[page]
-                    info = await self.sources(page, cdp)
-                    counts = await self.field_counts(page)
-                    if any(v > 1 for v in counts.values()):
-                        self.log_field_counts("menu_target", counts)
-                        raise Stop("CONTROL_AMBIGUOUS")
-                    matched = sum(v == 1 for v in counts.values())
-                    matching_pages += int(matched > 0)
-                    if matched > best_matches:
-                        best_matches, best_counts = matched, counts
-                    if matched == len(FIELDS):
-                        found.append((page, cdp, info))
+                found: list[tuple[Page, CDPSession]] = []
+                probe_started = time.perf_counter()
+                try:
+                    for page in context.pages:
+                        if page is not self.page and not self.source_in_scope(page.url):
+                            continue
+                        pages_scanned += 1
+                        frames_seen += len(page.frames)
+                        if page not in cdps:
+                            cdps[page] = await context.new_cdp_session(page)
+                            self.sessions.append(cdps[page])
+                        cdp = cdps[page]
+                        await self.check_page_source(page, cdp)
+                        counts = await self.field_counts(page, blockers=PASSWORD_CONTROL)
+                        if any(v > 1 for v in counts.values()):
+                            self.log_field_counts("menu_target", counts)
+                            raise Stop("CONTROL_AMBIGUOUS")
+                        matched = sum(v == 1 for v in counts.values())
+                        matching_pages += int(matched > 0)
+                        if matched > best_matches:
+                            best_matches, best_counts = matched, counts
+                        if matched == len(FIELDS):
+                            found.append((page, cdp))
+                finally:
+                    probe_seconds += time.perf_counter() - probe_started
                 if len(found) > 1:
                     _logger.info("d_form_portal control=menu_target complete_pages=%d", len(found))
                     raise Stop("CONTROL_AMBIGUOUS")
@@ -317,9 +321,11 @@ class PortalFlow(Flow):
                 await asyncio.sleep(0.25)
             if chosen is None:
                 raise Stop("CONTROL_MISSING")
-            self.page, self.cdp, info = chosen
+            page, cdp = chosen
+            info = cast(TargetInfo, (await cdp.send("Target.getTargetInfo"))["targetInfo"])
+            self.page, self.cdp = page, cdp
             self.binding = replace(self.binding, target_id=info["targetId"])
-            self.pages = set(cast(BrowserContext, self.context).pages)
+            self.pages = set(context.pages)
             self.frame_urls = {frame: frame.url for frame in self.page.frames}
         finally:
             self.menu_pending = False
@@ -327,12 +333,14 @@ class PortalFlow(Flow):
             _logger.info(
                 "d_form_portal control=menu_target rounds=%d pages_scanned=%d frames_seen=%d "
                 "matching_pages=%d best_page_category=%d best_page_position=%d "
-                "best_page_description=%d",
+                "best_page_description=%d click_ms=%d probe_ms=%d",
                 rounds,
                 pages_scanned,
                 frames_seen,
                 matching_pages,
                 *(best_counts[field] for field in FIELDS),
+                int(click_seconds * 1000),
+                int(probe_seconds * 1000),
             )
         self.summary["actions_completed"] += 1
         self.summary["executed_actions"].append("MENU_OPEN")
@@ -390,8 +398,9 @@ class PortalFlow(Flow):
         )
 
     async def check_fields(self) -> None:
-        await self.check()
-        counts = await self.field_counts(cast(Page, self.page))
+        page = cast(Page, self.page)
+        await self.check_page_source(page, cast(CDPSession, self.cdp))
+        counts = await self.field_counts(page, blockers=FORM_BLOCKERS)
         if any(count != 1 for count in counts.values()):
             self.log_field_counts("fields", counts)
             raise Stop(

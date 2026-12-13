@@ -367,6 +367,7 @@ class _RunScreen:
             self.broadcast({"type": "notice", "code": "unavailable"})
             return
         self.browser_owned = owned
+        started = time.monotonic()
         try:
             lines = (
                 (owned.created_dir / "profile" / "DevToolsActivePort")
@@ -394,14 +395,20 @@ class _RunScreen:
         except Exception as error:
             self.attach_failures += 1
             code = "target_missing" if isinstance(error, LookupError) else "driver_failed"
-            _log("attach", "failed", code, len(self.viewers))
+            _log(
+                "attach", "failed", code, len(self.viewers),
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             await self._stop_driver()
             if self.attach_failures >= _ATTACH_ATTEMPTS:
                 self.broadcast({"type": "notice", "code": "unavailable"})
             return
         self.attach_failures = 0
         self.input_task = asyncio.create_task(self._run_inputs())
-        _log("attach", "ok", "OK", len(self.viewers))
+        _log(
+            "attach", "ok", "OK", len(self.viewers),
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
 
     async def follow(self, target: DFormScreenTarget) -> None:
         """Under self.lock: the portal confirmed a new form target; recast that page."""
