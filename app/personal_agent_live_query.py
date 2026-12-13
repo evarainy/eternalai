@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.chat_sources import LOCAL_READS
-from app.credential_markers import has_credential_assignment, has_credential_marker
 from app.ports.personal_agents import (
     LiveQuerySourceSystem,
     PersonalAgentError,
@@ -23,59 +22,28 @@ _CREDENTIAL_KEY = (
     r"auth[_-]?token|api[_-]?key|session[_-]?id|sessionid|session[_-]?key|"
     r"jsessionid|cookie|authorization|pin|密码|口令|验证码)"
 )
-_CREDENTIAL_KEY_RE = re.compile(rf"(?i)(?<![A-Za-z0-9_]){_CREDENTIAL_KEY}(?![A-Za-z0-9_])")
-_CHINESE_CREDENTIAL_ASSIGNMENT = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_])(["'“‘]?(?:密码|口令|验证码|PIN)["'”’]?{_H}*+"""
-    rf"""(?:[是为]{_H}*+(?:[:：=＝]\s*+)?|[:：=＝]\s*+))"""
-    r"""(?!\*{3}(?:$|[\s,，。；;！？\]\}\)'"”’]))"""
-    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|“[^”\r\n]+”|‘[^’\r\n]+’|[^\s,，。；、！？\]\}\)'"”’]+)"""
+_VALUE_STOP = r"""(?!\*{3}(?:$|[\s,，。；;\]\}\)'"”’]))"""
+_VALUE_ATOM = (
+    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|“[^”\r\n]+”|‘[^’\r\n]+’|"""
+    r"""[^\s,，。；;\]\}\)'"”’]+)"""
 )
-_BEARER_TOKEN = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_])(bearer[ \t]++)"""
-    r"""(?!\*{3}(?:$|[\s,，。；;\]\}\)'"”’]))([A-Za-z0-9._~+/=-]+)"""
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_])(?:"""
+    rf"""["'“‘]?{_CREDENTIAL_KEY}["'”’]?{_H}*+[:：=＝]\s*+"""
+    rf"""|["'“‘]?(?:密码|口令|验证码|PIN)["'”’]?{_H}*+[是为]{_H}*+(?:[:：=＝]\s*+)?"""
+    rf"""){_VALUE_STOP}{_VALUE_ATOM}"""
 )
-_AUTH_HEADER = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])((?:authorization|cookie)[ \t]*+[:：][ \t]*+)"
-    r"(?!\*{3}(?:[ \t]*+$|[\r\n]))(\S[^\r\n]*)"
-)
-_CREDENTIAL_KV = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_])(["'“‘]?{_CREDENTIAL_KEY}["'”’]?[ \t]*+[:：=＝]\s*+)"""
-    r"""(?!\*{3}(?:$|[\s,，。；;\]\}\)'"”’]))"""
-    r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|“[^”\r\n]+”|‘[^’\r\n]+’|[^\s,，。；;\]\}\)'"”’]+)"""
-)
-_JWT_TOKEN = re.compile(
-    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"
+_RAW_TOKEN = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_])(?:"""
+    rf"""bearer{_H}++{_VALUE_STOP}[A-Za-z0-9._~+/=-]+"""
+    rf"""|(?:authorization|cookie){_H}*+[:：]{_H}*+(?!\*{{3}}(?:{_H}*+$|[\r\n]))\S[^\r\n]*"""
+    r""")|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\."""
+    r"""[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"""
 )
 
 
-def has_actual_credential_leak(value: str) -> bool:
-    return (
-        _CHINESE_CREDENTIAL_ASSIGNMENT.search(value) is not None
-        or _BEARER_TOKEN.search(value) is not None
-        or _AUTH_HEADER.search(value) is not None
-        or _CREDENTIAL_KV.search(value) is not None
-        or _JWT_TOKEN.search(value) is not None
-    )
-
-
-def mask_actual_credentials(value: str) -> str:
-    masked = _CHINESE_CREDENTIAL_ASSIGNMENT.sub(r"\g<1>***", value)
-    masked = _AUTH_HEADER.sub(r"\g<1>***", masked)
-    masked = _BEARER_TOKEN.sub(r"\g<1>***", masked)
-    masked = _CREDENTIAL_KV.sub(r"\g<1>***", masked)
-    return _JWT_TOKEN.sub("***", masked)
-
-
-def strip_credential_values(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            str(key): strip_credential_values(item)
-            for key, item in value.items()
-            if not (has_credential_marker(str(key)) or _CREDENTIAL_KEY_RE.search(str(key)))
-        }
-    if isinstance(value, list):
-        return [strip_credential_values(item) for item in value]
-    return mask_actual_credentials(value) if isinstance(value, str) else value
+def has_credential_leak(value: str) -> bool:
+    return _CREDENTIAL_ASSIGNMENT.search(value) is not None or _RAW_TOKEN.search(value) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,9 +136,7 @@ def validate_live_query_grant_input(
         raise PersonalAgentError("personal_agent_query_scope_invalid", 422)
     normalized: dict[str, str] = {}
     for key, value in scope_constraints.items():
-        if not isinstance(value, str) or has_credential_marker(value) or (
-            has_credential_assignment(value)
-        ) or (
+        if not isinstance(value, str) or (
             key == "fiscal_year" and re.fullmatch(_FISCAL_YEAR, value) is None
         ) or (key == "dept" and (not value.strip() or len(value.strip()) > 32)):
             raise PersonalAgentError("personal_agent_query_scope_invalid", 422)

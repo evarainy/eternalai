@@ -119,37 +119,23 @@ const REQUEST_RESULT_NOTES: Record<string, string> = {
   partial_answer: '本次已返回部分已授权来源的实时查询结果，未能查到的项目及原因已在私聊回复中注明。',
   u8_captcha_required: '经办人的 U8 会话已失效，请经办人在工作台 U8 卡片完成验证码验证后，再在 IM 中重新提问。',
   source_session_required: '经办人的目标业务系统会话需要重新验证，完成后请在 IM 中重新提问。',
+  identity_expired: '经办人的目标业务系统会话已过期，重新验证后请在 IM 中重新提问。',
   u8_fiscal_year_unavailable: '当前 U8 账套未返回所问年度的预算数据。',
   u8_budget_no_scheme: '当前 U8 账套及所问年度未返回预算方案。',
   query_scope_conflict: '提问范围与已授权的限定范围或源系统返回范围不符。',
-  query_grant_unavailable: '本次实时查询授权已失效或已被撤回。',
-  query_capability_unavailable: '所选只读查询项当前不可用。',
-  capability_not_found: '所选只读查询项当前未启用。',
-  query_arguments_invalid: '提问条件不符合该业务系统的查询要求，请补充具体条件后重新提问。',
-  work_object_series_request_invalid: '续页位置无效，请在 IM 中重新提问。',
-  erp_invalid_dept: '提问的分公司不在 ERP 有效范围内，请核对分公司名称后重新提问。',
-  erp_invalid_query: 'ERP 查询参数无效，请补充具体条件后重新提问。',
   query_not_used: '本次提问未命中已授权的实时查询范围，未能生成实时查询答复。',
-  source_not_configured: '当前环境尚未接入该业务系统。',
-  identity_unbound: '经办人的业务系统账号绑定已失效或发生变更。',
-  identity_expired: '经办人的目标业务系统会话已过期，重新验证后请在 IM 中重新提问。',
-  needs_binding_scope: '经办人尚未在工作台选择本人绑定的查询范围。',
-  source_account_mismatch: '经办人的业务系统账号已换绑，与授权时不一致。',
-  tijian_not_found: '未找到指定的体检活动，请核对后重新提问。',
-  tijian_rate_limited: '体检系统当前限流，请稍后在 IM 中重新提问。',
-  upstream_permission_denied: '目标业务系统拒绝了该范围的只读查询。',
-  adapter_payload_invalid: '目标业务系统返回字段不符合查询合同，未能生成答复。',
-  adapter_timeout: '目标业务系统查询超时，请稍后在 IM 中重新提问。',
-  adapter_error: '目标业务系统暂时返回异常，请稍后在 IM 中重新提问。',
-  query_output_invalid: '目标业务系统返回结果格式异常，未能生成答复。',
-  personal_agent_reply_contains_credential: '系统检测到回复包含凭据片段，已自动停止发送。',
-  personal_agent_model_response_invalid: '未能生成有效答复，请在 IM 中重新提问。',
-  mapping_changed: 'IM 身份映射已变化，请在核对后重新提问。',
+  query_grant_unavailable: '本次实时查询授权已失效或已被撤回。',
   authorization_unavailable: '未具备有效授权或授权已在处理期间失效，无法代答。',
+  identity_unbound: '经办人的业务系统账号绑定已失效或发生变更。',
+  source_account_mismatch: '经办人的业务系统账号已换绑，与授权时不一致。',
+  mapping_changed: 'IM 身份映射已变化，请在核对后重新提问。',
+  personal_agent_model_response_invalid: '未能生成有效答复，请在 IM 中重新提问。',
+  personal_agent_reply_contains_credential: '系统检测到回复包含凭据片段，已自动停止发送。',
 };
 
 export function requestResultNote(code: string | null): string | null {
-  return code === null || code === 'answered' ? null : REQUEST_RESULT_NOTES[code] ?? null;
+  if (code === null || code === 'answered') return null;
+  return REQUEST_RESULT_NOTES[code] ?? '本次代答未能取得有效结果，请在 IM 中核对条件或稍后重试。';
 }
 
 export interface ResolvedPerson {

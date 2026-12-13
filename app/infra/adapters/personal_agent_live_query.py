@@ -10,10 +10,11 @@ from typing import Any
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
+from jsonschema import Draft202012Validator, SchemaError
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.chat_sources import LOCAL_READS, effective_output_schema
+from app.chat_sources import effective_output_schema
 from app.credential_polling import OASessionKeeper, prepare_active_oa_read
 from app.infra.adapters.chat_reads import DeskChatReadAdapter, _oa_documents_view, _u8_view
 from app.infra.adapters.oa.contracts import OAPendingWorkflowCollection, OASystemMessageCollection
@@ -29,16 +30,11 @@ from app.infra.adapters.oa.provider import (
 from app.infra.adapters.zhyw.desk_zhyw import expected_zhyw_binding_digest
 from app.infra.adapters.zhzx.desk_zhzx import expected_zhzx_binding_version
 from app.infra.auth.postgresql import PostgreSQLCredentialStore
-from app.infra.gateway.capability_gateway import _validate_arguments
 from app.infra.persistence.personal_agents import PersonalAgentQueryProofCipher
 from app.infra.sdui.response_projection import project_response_data
 from app.infra.system_entry.u8_session import U8CardSessionStore
 from app.infra.system_entry.zhyw import ZhywEntry
-from app.personal_agent_live_query import (
-    LIVE_QUERY_SOURCES,
-    has_actual_credential_leak,
-    strip_credential_values,
-)
+from app.personal_agent_live_query import LIVE_QUERY_SOURCES
 from app.ports.auth import CredentialStoreError, OASessionCredential, Principal, PrincipalOrgContext
 from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.credential_binding import CredentialRecoveryState
@@ -59,10 +55,7 @@ _OA_OUTPUT = {
     "oa.list_pending_workflows": OAPendingWorkflowCollection.model_json_schema(),
     "oa.list_system_messages": OASystemMessageCollection.model_json_schema(),
 }
-_NAVIGATION_FIELDS = frozenset({
-    "link", "mobile_link", "handle_path", "handle_url", "profile_url", "portal_url",
-    "notification_link", "download_url", "source_page_reference", "actions",
-})
+_NAVIGATION_FIELDS = frozenset({"actions", "link", "mobile_link"})
 _STORAGE_ERRORS = (CredentialStoreError, RedisError, SQLAlchemyError)
 
 
@@ -185,17 +178,6 @@ def _strip_navigation(value: Any) -> Any:
     return value
 
 
-def _argument_error(schema: dict[str, Any], arguments: dict[str, Any]) -> bool:
-    return (
-        _validate_arguments(schema, arguments, binding_derived=False) is not None
-        or _validate_arguments(schema, arguments, binding_derived=True) is not None
-        or any(
-            schema.get("properties", {}).get(key, {}).get("type") == "integer"
-            and type(value) is not int for key, value in arguments.items()
-        )
-    )
-
-
 def _arguments(
     spec: CapabilitySpec, grant: AuthorizedQueryGrant, supplied: dict[str, Any],
 ) -> dict[str, Any]:
@@ -204,14 +186,19 @@ def _arguments(
         if inputs.get(key, value) != value:
             raise _QueryUnavailable("query_scope_conflict")
         inputs[key] = value
-    local = LOCAL_READS.get(spec.capability_id)
-    if _argument_error(spec.input_schema, inputs) or (
-        local is not None and local.spec.input_schema != spec.input_schema
-        and _argument_error(local.spec.input_schema, inputs)
-    ):
-        raise _QueryUnavailable("query_arguments_invalid")
-    if any(
-        isinstance(value, str) and has_actual_credential_leak(value) for value in inputs.values()
+    try:
+        Draft202012Validator.check_schema(spec.input_schema)
+        valid = Draft202012Validator(spec.input_schema).is_valid(inputs)
+    except SchemaError:
+        valid = False
+    props = spec.input_schema.get("properties")
+    if not valid or (
+        isinstance(props, dict)
+        and any(
+            isinstance(props.get(key), dict) and props[key].get("type") == "integer"
+            and type(value) is not int
+            for key, value in inputs.items()
+        )
     ):
         raise _QueryUnavailable("query_arguments_invalid")
     return inputs
@@ -270,9 +257,7 @@ class PersonalAgentLiveQueryAdapter:
             projected = project_response_data(raw, schema)
             if projected is None:
                 raise _QueryUnavailable("query_output_invalid")
-            result = LiveQueryToolResult(
-                "ok", strip_credential_values(_strip_navigation(projected)),
-            )
+            result = LiveQueryToolResult("ok", _strip_navigation(projected))
         except _QueryUnavailable as error:
             result = LiveQueryToolResult(error.code)
         except (OALiveIdentityExpired, OALiveIdentityUnbound):
@@ -306,8 +291,6 @@ class PersonalAgentLiveQueryAdapter:
         return version
 
     def _owner(self, binding: DeliveryBinding, grant: AuthorizedQueryGrant) -> Principal:
-        if binding.tenant_id != "default" or binding.status != "active":
-            raise _QueryUnavailable("identity_unbound")
         proof = None
         if grant.source_system == "zhyw":
             if self._proof_cipher is None:
