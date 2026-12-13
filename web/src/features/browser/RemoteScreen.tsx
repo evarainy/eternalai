@@ -5,12 +5,14 @@
  * only maps pointer positions and forwards finished text. Copy is business language only.
  */
 
+import type { RunTimingCallback } from './useRunTiming';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Alert, Button, Input, Space } from 'antd';
 import { Icon } from '../../shared/ui/Icon';
 import styles from './RemoteScreen.module.css';
 
 export interface RemoteScreenProps {
+  onTimingEvent?: RunTimingCallback | undefined;
   readonly taskId: string;
   readonly runId: string;
   /** The chat session the run belongs to; sent in the first socket message, never in the URL. */
@@ -99,12 +101,13 @@ const takeFailures: Record<string, string> = {
   not_ready: 'OA 窗口准备期间不能接管，请稍候再试。',
 };
 
-export function RemoteScreen({ taskId, runId, sessionId }: RemoteScreenProps) {
+export function RemoteScreen({ taskId, runId, sessionId, onTimingEvent }: RemoteScreenProps) {
   return (
     <RemoteScreenSession
       key={JSON.stringify([taskId, runId, sessionId])}
       taskId={taskId}
       runId={runId}
+      onTimingEvent={onTimingEvent}
       sessionId={sessionId}
     />
   );
@@ -141,7 +144,7 @@ function isFocusableRestoreTarget(
     && element.closest('[hidden], [inert]') === null;
 }
 
-function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
+function RemoteScreenSession({ taskId, runId, sessionId, onTimingEvent }: RemoteScreenProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
@@ -211,6 +214,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   useEffect(() => {
     let disposed = false;
     let reconnects = 0;
+    let timingAdmittedForSocket = false;
     let timer: number | undefined;
 
     const onMessage = (text: string, onDetach: () => void) => {
@@ -221,6 +225,10 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
       if (item.type === 'state') {
         const nextAttached = item.attached === true;
         if (item.phase === 'preparing' || item.phase === 'filling' || item.phase === 'handoff') {
+          if (!timingAdmittedForSocket) {
+            timingAdmittedForSocket = true;
+            onTimingEvent?.('ws_admitted');
+          }
           // Only a state from the server proves the connection was really admitted.
           reconnects = 0;
           setPhase(item.phase);
@@ -264,6 +272,8 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
       if (disposed) return;
       clearTransient();
       const connectStartedAt = performance.now();
+      timingAdmittedForSocket = false;
+      onTimingEvent?.(reconnects > 0 ? 'ws_reconnect' : 'ws_connect');
       const socket = new WebSocket(socketUrl(taskId, runId));
       socket.binaryType = 'arraybuffer';
       socketRef.current = socket;
@@ -294,6 +304,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
         if (hasVisibleFrame) {
           hasVisibleFrame = false;
           clearedAt = performance.now();
+          onTimingEvent?.('screen_cleared_detach');
           console.debug('[RemoteScreen]', { stage: 'screen_cleared', reason: 'detach' });
         }
       };
@@ -340,6 +351,10 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
                     hasFirstDrawn = true;
                     hasVisibleFrame = true;
                     clearedAt = null;
+                    if (receivedAt !== null) {
+                      onTimingEvent?.(isInitialDraw ? 'first_frame_recv' : 'clear_frame_recv', receivedAt);
+                    }
+                    onTimingEvent?.(isInitialDraw ? 'first_frame_draw' : 'clear_frame_draw', drawnAt);
                     console.debug('[RemoteScreen]', {
                       stage: isInitialDraw ? 'first_draw' : 'post_clear_first_draw',
                       elapsedMs: Math.max(0, Math.round(drawnAt - origin)),
@@ -387,6 +402,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
 
       socket.onopen = () => {
         if (!isCurrent()) return;
+        onTimingEvent?.('ws_open');
         socket.send(JSON.stringify({ type: 'init', session_id: sessionId }));
       };
       socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
@@ -405,9 +421,11 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
         clearTransient();
         if (hasVisibleFrame) {
           hasVisibleFrame = false;
+          onTimingEvent?.('screen_cleared_close');
           console.debug('[RemoteScreen]', { stage: 'screen_cleared', reason: 'socket_close' });
         }
         // A new connection always starts view-only; nothing typed earlier is replayed.
+        onTimingEvent?.(event.code === CLOSE_DENIED ? 'ws_denied' : 'ws_close');
         const retry = event.code !== CLOSE_DENIED && reconnects < MAX_RECONNECTS;
         setPhase(null);
         setControl('none');
@@ -432,9 +450,10 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
       const active = socketRef.current;
       socketRef.current = null;
       active?.close();
+      onTimingEvent?.('screen_cleared_unmount');
       clearTransient();
     };
-  }, [taskId, runId, sessionId, clearTransient]);
+  }, [taskId, runId, sessionId, clearTransient, onTimingEvent]);
 
   const controlling = control === 'self';
   const pagePoint = (event: { clientX: number; clientY: number }) =>
@@ -869,6 +888,12 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
   };
 
   const canTake = attached && control === 'none' && (phase === 'filling' || phase === 'handoff');
+  useEffect(() => {
+    if (!onTimingEvent) return;
+    if (phase === 'handoff') onTimingEvent('ws_handoff_phase');
+    if (canTake) onTimingEvent('takeover_available');
+    if (control === 'self') onTimingEvent('takeover_active');
+  }, [canTake, control, onTimingEvent, phase]);
   const fullscreenSupported = document.fullscreenEnabled === true
     && typeof HTMLElement.prototype.requestFullscreen === 'function';
   const availHeight = expanded || fullscreen ? stageSize.height : stageSize.inlineMaxHeight;
@@ -935,6 +960,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
               ) : (
                 <Button size="small" type="primary" disabled={!canTake} onClick={() => {
                   setNotice(null);
+                  onTimingEvent?.('takeover_request');
                   send({ type: 'take' });
                 }}>接管操作</Button>
               )}

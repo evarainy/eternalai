@@ -2,6 +2,7 @@
  * D handoff presentation (M3 §9): business copy only, no status codes, durations or error codes.
  */
 
+import type { RunTimingCallback } from './useRunTiming';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button } from 'antd';
 import type { BrowserResultView, ParsedBrowserRunView } from '../../contracts/browserRunProjection';
@@ -22,6 +23,7 @@ export interface BrowserHandoffPanelProps {
    */
   readonly onEndAssist: () => Promise<void>;
   /** Present when the page can open the live OA window view for this run. */
+  onTimingEvent?: RunTimingCallback | undefined;
   readonly screen?: { readonly taskId: string; readonly runId: string; readonly sessionId: string };
 }
 
@@ -55,7 +57,7 @@ function cleanupLine(cleanup: BrowserResultView['cleanup']): string {
  * Sealed run: replaces the technical fill notice and the run card's own cancel button.
  * Pre-seal (handoff null): only running and cancelled have copy; other failures keep the card as is.
  */
-export function BrowserHandoffPanel({ run, handoff, onEndAssist, screen }: BrowserHandoffPanelProps) {
+export function BrowserHandoffPanel({ run, handoff, onEndAssist, screen, onTimingEvent }: BrowserHandoffPanelProps) {
   const [ending, setEnding] = useState(false);
   const [failed, setFailed] = useState(false);
   const [viewing, setViewing] = useState(false);
@@ -114,12 +116,12 @@ export function BrowserHandoffPanel({ run, handoff, onEndAssist, screen }: Brows
       {body}
       {run.result !== null ? <p>{cleanupLine(run.result.cleanup)}</p> : null}
       {canView ? (
-        <Button type="link" onClick={() => setViewing((value) => !value)}>
+        <Button type="link" onClick={() => { if (!viewing) onTimingEvent?.('view_click');  setViewing((value) => !value); }}>
           {viewing ? '收起 OA 窗口' : '查看 OA 窗口'}
         </Button>
       ) : null}
       {canView && viewing ? (
-        <RemoteScreen taskId={screen.taskId} runId={screen.runId} sessionId={screen.sessionId} />
+        <RemoteScreen taskId={screen.taskId} runId={screen.runId} sessionId={screen.sessionId} onTimingEvent={onTimingEvent} />
       ) : null}
       {canAct ? (
         <Button loading={ending} disabled={ending} onClick={() => {

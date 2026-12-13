@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 
+import { useRunTiming } from '../features/browser/useRunTiming';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import { useMutation } from '@tanstack/react-query';
@@ -225,6 +226,13 @@ function BrowserRunMonitor({
   const currentRead = useRef<BrowserRunRead | null>(null);
   const cancelRequest = useRef<AbortController | null>(null);
   const live = useRef(true);
+  const {
+    armed: timingArmed,
+    setArmed: setTimingArmed,
+    snapshot: timingSnapshot,
+    onDecision: onTimingDecision,
+    record: recordTiming,
+  } = useRunTiming();
 
   const applyRead = useCallback((incoming: BrowserRunRead): boolean | null => {
     if (!live.current) return null;
@@ -242,15 +250,19 @@ function BrowserRunMonitor({
       onHandoff(isActiveHandoff(incoming));
       const terminal = incoming.run.result !== null;
       const cleanupPending = fillStopMode && incoming.run.result?.cleanup === 'pending';
+      if (incoming.handoff && !terminal) recordTiming('handoff_ready');
+      if (cleanupPending) recordTiming('cleanup_pending');
+      if (terminal) recordTiming(cleanupPending ? 'terminal_cleanup_pending' : 'terminal');
       if (terminal && !cleanupPending) onTerminal(true);
       return terminal && !cleanupPending;
     } else if (decision === 'conflict') {
+      recordTiming('state_conflict');
       setRead(null);
       setPollError(true);
       return null;
     }
     return false;
-  }, [target, onTerminal, onHandoff, fillStopMode]);
+  }, [target, onTerminal, onHandoff, fillStopMode, recordTiming]);
 
   useEffect(() => {
     live.current = true;
@@ -309,6 +321,7 @@ function BrowserRunMonitor({
         }
         if (live.current && !controller.signal.aborted) {
           clearTimeout(deadlineTimer);
+          recordTiming('poll_failed');
           setRead(null);
           setPollError(true);
           const code = error instanceof ApiError && [
@@ -332,17 +345,19 @@ function BrowserRunMonitor({
       cancelRequest.current?.abort();
       if (timer !== null) clearTimeout(timer);
     };
-  }, [target, refresh, applyRead, fillStopMode, recoveryRevision]);
+  }, [target, refresh, applyRead, fillStopMode, recoveryRevision, recordTiming]);
 
   const onCancel = async (taskId: string, runId: string) => {
     if (!live.current || taskId !== target.accepted.task_id
         || runId !== target.accepted.run_id) return;
+    recordTiming('cancel_click');
     const controller = new AbortController();
     cancelRequest.current = controller;
     try {
       const response = await cancelBrowserRun(
         taskId, runId, target.conversationId, controller.signal,
       );
+      recordTiming('cancel_response');
       if (live.current && !controller.signal.aborted && applyRead(response) === null) {
         throw new Error('browser_run_update_conflict');
       }
@@ -353,6 +368,7 @@ function BrowserRunMonitor({
 
   const onDecide = async (decision: 'confirmed' | 'rejected') => {
     if (!live.current || deciding || read?.writePreview == null) return;
+    onTimingDecision(decision);
     setDeciding(true);
     const controller = new AbortController();
     cancelRequest.current = controller;
@@ -360,10 +376,14 @@ function BrowserRunMonitor({
       const incoming = await decideBrowserFillStop(target.accepted.task_id, target.accepted.run_id,
         target.conversationId, decision, controller.signal);
       if (live.current && !controller.signal.aborted) {
+        if (decision === 'confirmed') recordTiming('confirm_response');
         applyRead(incoming);
         setRefresh((value) => value + 1);
       }
     } catch {
+      if (decision === 'confirmed') {
+        recordTiming(!live.current || controller.signal.aborted ? 'confirm_aborted' : 'confirm_failed');
+      }
       if (live.current && !controller.signal.aborted) setPollError(true);
     } finally {
       if (cancelRequest.current === controller) cancelRequest.current = null;
@@ -414,6 +434,27 @@ function BrowserRunMonitor({
         <Alert type="warning" showIcon title="确认执行操作吗？即将执行工单报修流程"
           description={<FillConfirmationFields fields={writePreviewFields(read)} />}
           action={<Space>
+            {import.meta.env.DEV ? (
+              <label
+                data-run-timing-toggle="1"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  fontSize: 12,
+                  cursor: deciding ? 'not-allowed' : 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={timingArmed}
+                  disabled={deciding}
+                  onChange={(e) => setTimingArmed(e.target.checked)}
+                />
+                <span>仅本次计时</span>
+              </label>
+            ) : null}
             <Button disabled={deciding} onClick={() => { void onDecide('rejected'); }}>拒绝</Button>
             <Button type="primary" loading={deciding} onClick={() => { void onDecide('confirmed'); }}>确认填写</Button>
           </Space>} />
@@ -433,6 +474,7 @@ function BrowserRunMonitor({
       {panelShown ? (
         // Sealed or pre-seal D card (§9.1); the panel decides what a null handoff shows.
         <BrowserHandoffPanel run={read.run} handoff={handoff}
+          onTimingEvent={import.meta.env.DEV ? recordTiming : undefined}
           screen={{ taskId: target.accepted.task_id, runId: target.accepted.run_id,
             sessionId: target.conversationId }}
           onEndAssist={() => onCancel(target.accepted.task_id, target.accepted.run_id)} />
@@ -450,6 +492,31 @@ function BrowserRunMonitor({
               + `描述：${read.fillStop.field_checks.description === true ? '匹配' : '未核验通过'}。`)
             + `耗时 ${read.fillStop.seconds.toFixed(3)} 秒；状态码 ${read.fillStop.error_code}。`
             + (read.fillStop.cleanup_confirmed ? '' : ' 执行连接清理仍待核验。')} />
+      ) : null}
+      {import.meta.env.DEV && timingSnapshot ? (
+        <details
+          data-run-timing-summary="1"
+          data-timing-status={timingSnapshot.status}
+          data-timing-stop-reason={timingSnapshot.stopReason ?? ''}
+          data-timing-count={String(timingSnapshot.events.length)}
+          data-timing-truncated={timingSnapshot.truncated ? '1' : '0'}
+          style={{ marginTop: 8, fontSize: 12, opacity: 0.88 }}
+        >
+          <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
+            {`仅本次计时(DEV) status=${timingSnapshot.status} stop=${timingSnapshot.stopReason ?? 'none'} count=${timingSnapshot.events.length}${timingSnapshot.truncated ? ' truncated=1' : ''}`}
+          </summary>
+          <ol data-timing-events="1" style={{ margin: '6px 0 0', paddingLeft: 18, fontFamily: 'monospace' }}>
+            {timingSnapshot.events.map((entry, idx) => (
+              <li
+                key={`${idx}-${entry.event}`}
+                data-timing-event={entry.event}
+                data-timing-ms={String(entry.ms)}
+              >
+                {`${entry.event}: ${entry.ms}ms`}
+              </li>
+            ))}
+          </ol>
+        </details>
       ) : null}
       {pollError ? (
         <Alert type="warning" showIcon title="浏览器任务更新暂不可用"
