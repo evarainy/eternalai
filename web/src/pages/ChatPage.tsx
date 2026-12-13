@@ -750,6 +750,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   // 「历史对话」是输入框底栏打开的小面板。
   const [historyOpen, setHistoryOpen] = useState(false);
   const pageRef = useRef<HTMLDivElement>(null);
+  const composerDockRef = useRef<HTMLDivElement>(null);
   // 自定义首页时输入框让位给操作条，对话纸先缩小。
   const customizing = useHomeLayoutStore((state) => state.customizing);
   useEffect(() => {
@@ -1568,6 +1569,27 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     return () => document.removeEventListener('keydown', closeOnEscape);
   }, [sheetShown, setChatSheetOpen]);
 
+  useEffect(() => {
+    const pageEl = pageRef.current;
+    if (!sheetShown || !visibleBrowserTarget || pageEl === null) return undefined;
+    const dockEl = composerDockRef.current;
+    if (dockEl === null) return undefined;
+    const updateClearance = () => {
+      const dockHeight = Math.ceil(dockEl.getBoundingClientRect().height);
+      const clearance = Math.max(260, dockHeight + 72);
+      pageEl.style.setProperty('--sheet-bottom-clearance', `${clearance}px`);
+    };
+    updateClearance();
+    const dockObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(updateClearance) : null;
+    dockObserver?.observe(dockEl);
+    window.addEventListener('resize', updateClearance);
+    return () => {
+      dockObserver?.disconnect();
+      window.removeEventListener('resize', updateClearance);
+      pageEl.style.removeProperty('--sheet-bottom-clearance');
+    };
+  }, [sheetShown, visibleBrowserTarget]);
+
   // 对话纸摊开时，后面的首页既不进读屏的树，也不能被 Tab 到；组件照常挂着。
   useEffect(() => {
     if (deskRef.current !== null) deskRef.current.inert = sheetShown;
@@ -1967,7 +1989,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         输入框浮在页面底部正中：平时收成一行，点进去或有内容时展开。外面那圈缓慢旋转的彩色细边
         是「对 AI 说话」的统一记号。快捷指令在没有对话时排在它上方，一直看得到。
       */}
-      <div className={styles.composerDock}>
+      <div className={styles.composerDock} ref={composerDockRef}>
         <div className={styles.composerNotices}>
           {authStatus === 'authenticated' && !requestMetadataReady ? (
             <Alert type="info" showIcon title="正在核对当前会话信息，核对完成后可发送"
