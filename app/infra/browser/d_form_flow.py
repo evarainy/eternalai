@@ -838,13 +838,13 @@ class Flow:
                     need(False, "SESSION_BUSY")
                 raise
             self.mutex = ("flock", fd)
-        self.pw = await async_playwright().start()
-        # Exact browser endpoint written by this Chromium: no HTTP discovery, so a
-        # host HTTP proxy never sits between the driver and the loopback port.
-        endpoint = (Path(b.profile) / "DevToolsActivePort").read_text(encoding="ascii")
-        self.browser = await self.pw.chromium.connect_over_cdp(
-            f"ws://127.0.0.1:{b.port}{endpoint.splitlines()[1]}"
-        )
+        if self.browser is None:
+            self.pw = await async_playwright().start()
+            # Use Chromium's exact endpoint so a host proxy cannot intercept discovery.
+            endpoint = (Path(b.profile) / "DevToolsActivePort").read_text(encoding="ascii")
+            self.browser = await self.pw.chromium.connect_over_cdp(
+                f"ws://127.0.0.1:{b.port}{endpoint.splitlines()[1]}"
+            )
         root = await self.browser.new_browser_cdp_session()
         self.sessions.append(root)
         targets = []

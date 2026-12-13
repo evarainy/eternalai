@@ -17,7 +17,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from app.infra.browser.d_form_execution import DFormRuntime, DFormScreenTarget
@@ -52,6 +52,8 @@ _CODES = frozenset(
         "driver_failed",
         "driver_stop_failed",
         "input_stuck",
+        "target_changed",
+        "detach",
         "error",
     }
 )
@@ -237,7 +239,13 @@ class _RunScreen:
             for value in (width, height)
         ):
             return
-        self.frame = ScreenFrame(bytes(data), round(width), round(height))
+        previous = self.frame
+        frame_width, frame_height = round(width), round(height)
+        self.frame = ScreenFrame(bytes(data), frame_width, frame_height)
+        if previous is not None and (
+            previous.width != frame_width or previous.height != frame_height
+        ):
+            _log("cast", "ok", "OK", len(self.viewers), width=frame_width, height=frame_height)
         self.frame_seq += 1
         for viewer in self.viewers.values():
             viewer.wake.set()
@@ -275,13 +283,16 @@ class _RunScreen:
         )
         # Acked after the slot holds it: Chromium sends the next frame only then.
         self.service.spawn(self._ack_cast(session, params["sessionId"]))
-        if self.frame_seq == previous_seq:
+        frame = self.frame
+        if self.frame_seq == previous_seq or frame is None:
             return
         if self.cast_frames == 0:
             _log(
                 "cast", "ok", "OK", len(self.viewers),
                 first_frame_ms=int((received - self.cast_started) * 1000),
                 first_process_ms=int((time.monotonic() - received) * 1000),
+                width=frame.width,
+                height=frame.height,
             )
         else:
             self.cast_max_gap = max(self.cast_max_gap, received - self.cast_last_frame)
@@ -294,7 +305,7 @@ class _RunScreen:
         except Exception:
             pass  # A stopped cast or driver has nothing left to acknowledge.
 
-    async def _stop_cast(self) -> None:
+    async def _stop_cast(self, reason: Literal["target_changed", "detach"]) -> None:
         session, self.cast_session = self.cast_session, None
         self.frame = None
         if self.cast_ready:
@@ -303,7 +314,7 @@ class _RunScreen:
         if session is None:
             return
         _log(
-            "cast", "ok", "OK", len(self.viewers),
+            "cast", "ok", reason, len(self.viewers),
             duration_ms=int((time.monotonic() - self.cast_started) * 1000),
             frames=self.cast_frames,
             max_frame_gap_ms=int(self.cast_max_gap * 1000),
@@ -417,7 +428,7 @@ class _RunScreen:
             return
         started = time.monotonic()
         try:
-            await self._stop_cast()
+            await self._stop_cast("target_changed")
             found = await find_target_page(self.browser, target_id)
             if found is None:
                 raise LookupError("target_missing")
@@ -500,7 +511,7 @@ class _RunScreen:
                 self.input_task.cancel()
                 await asyncio.gather(self.input_task, return_exceptions=True)
                 self.input_task = None
-            await self._stop_cast()  # The driver stop below ends the cast in any case.
+            await self._stop_cast("detach")  # The driver stop below also ends the cast.
             attached = self.playwright is not None
             stopped = await self._stop_driver()
             if attached:

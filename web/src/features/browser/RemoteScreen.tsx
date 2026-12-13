@@ -263,12 +263,20 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
       timer = undefined;
       if (disposed) return;
       clearTransient();
+      const connectStartedAt = performance.now();
       const socket = new WebSocket(socketUrl(taskId, runId));
       socket.binaryType = 'arraybuffer';
       socketRef.current = socket;
+      if (reconnects > 0) {
+        console.debug('[RemoteScreen]', { stage: 'reconnect_start' });
+      }
       let busy = false;
       let latest: ArrayBuffer | null = null;
+      let latestReceivedAt: number | null = null;
       let hasFrameSent = false;
+      let hasFirstDrawn = false;
+      let hasVisibleFrame = false;
+      let clearedAt: number | null = null;
       let frameGen = 0;
       const isCurrent = (): boolean => !disposed && socketRef.current === socket;
       const takeLatest = (): ArrayBuffer | null => {
@@ -279,9 +287,15 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
       const invalidateFrames = () => {
         frameGen += 1;
         latest = null;
+        latestReceivedAt = null;
         hasFrameSent = false;
         clearTransient();
         setHasFrame(false);
+        if (hasVisibleFrame) {
+          hasVisibleFrame = false;
+          clearedAt = performance.now();
+          console.debug('[RemoteScreen]', { stage: 'screen_cleared', reason: 'detach' });
+        }
       };
 
       const drain = async (): Promise<void> => {
@@ -289,6 +303,7 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
         busy = true;
         try {
           for (let frame = takeLatest(); frame !== null && isCurrent(); frame = takeLatest()) {
+            const receivedAt = latestReceivedAt;
             const gen = frameGen;
             const header = new DataView(frame, 0, 8);
             const width = header.getUint32(0);
@@ -296,19 +311,56 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
             const blob = new Blob([frame.slice(8)], { type: 'image/jpeg' });
             let bitmap: ImageBitmap | null = null;
             try {
+              const decodeStartedAt = performance.now();
               bitmap = await createImageBitmap(blob);
+              const decodedAt = performance.now();
               if (!isCurrent()) break;
               const canvas = canvasRef.current;
               if (gen === frameGen && canvas !== null) {
+                const bitmapChanged = canvas.width !== bitmap.width || canvas.height !== bitmap.height;
                 if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
                 if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
-                canvas.getContext('2d')?.drawImage(bitmap, 0, 0);
+                const ctx = canvas.getContext('2d');
+                let drawnAt: number | null = null;
+                if (ctx !== null) {
+                  ctx.drawImage(bitmap, 0, 0);
+                  drawnAt = performance.now();
+                }
                 const previousViewport = viewportRef.current;
+                const viewportChanged = previousViewport !== null
+                    && (previousViewport.width !== width || previousViewport.height !== height);
                 viewportRef.current = { width, height };
-                if (previousViewport === null
-                    || previousViewport.width !== width
-                    || previousViewport.height !== height) {
+                if (previousViewport === null || viewportChanged) {
                   setFrameViewport({ width, height });
+                }
+                if (drawnAt !== null) {
+                  if (!hasVisibleFrame) {
+                    const isInitialDraw = !hasFirstDrawn;
+                    const origin = isInitialDraw ? connectStartedAt : (clearedAt ?? connectStartedAt);
+                    hasFirstDrawn = true;
+                    hasVisibleFrame = true;
+                    clearedAt = null;
+                    console.debug('[RemoteScreen]', {
+                      stage: isInitialDraw ? 'first_draw' : 'post_clear_first_draw',
+                      elapsedMs: Math.max(0, Math.round(drawnAt - origin)),
+                      waitFrameMs: receivedAt === null ? 0 : Math.max(0, Math.round(receivedAt - origin)),
+                      decodeMs: Math.max(0, Math.round(decodedAt - decodeStartedAt)),
+                      drawMs: Math.max(0, Math.round(drawnAt - decodedAt)),
+                      viewportWidth: width,
+                      viewportHeight: height,
+                      bitmapWidth: bitmap.width,
+                      bitmapHeight: bitmap.height,
+                    });
+                  } else if (viewportChanged || bitmapChanged) {
+                    console.debug('[RemoteScreen]', {
+                      stage: 'size_changed',
+                      changed: viewportChanged && bitmapChanged ? 'both' : viewportChanged ? 'viewport' : 'bitmap',
+                      viewportWidth: width,
+                      viewportHeight: height,
+                      bitmapWidth: bitmap.width,
+                      bitmapHeight: bitmap.height,
+                    });
+                  }
                 }
                 if (!hasFrameSent) {
                   hasFrameSent = true;
@@ -340,13 +392,21 @@ function RemoteScreenSession({ taskId, runId, sessionId }: RemoteScreenProps) {
       socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
         if (!isCurrent()) return;
         if (typeof event.data === 'string') onMessage(event.data, invalidateFrames);
-        else enqueue(event.data);
+        else {
+          latestReceivedAt = performance.now();
+          enqueue(event.data);
+        }
       };
       socket.onclose = (event: CloseEvent) => {
         latest = null;
+        latestReceivedAt = null;
         if (!isCurrent()) return;
         socketRef.current = null;
         clearTransient();
+        if (hasVisibleFrame) {
+          hasVisibleFrame = false;
+          console.debug('[RemoteScreen]', { stage: 'screen_cleared', reason: 'socket_close' });
+        }
         // A new connection always starts view-only; nothing typed earlier is replayed.
         const retry = event.code !== CLOSE_DENIED && reconnects < MAX_RECONNECTS;
         setPhase(null);

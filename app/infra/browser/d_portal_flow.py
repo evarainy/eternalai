@@ -6,7 +6,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from enum import IntEnum
-from typing import TypedDict, cast
+from typing import Literal, TypedDict, cast
 
 from playwright.async_api import (
     BrowserContext,
@@ -350,6 +350,35 @@ class PortalFlow(Flow):
     async def prepare_page(self) -> None:
         await self.prepare()
 
+    async def entry_is_ready(self, entry_url: str) -> bool:
+        page, cdp = cast(Page, self.page), cast(CDPSession, self.cdp)
+        if page.url != entry_url:
+            return False
+        before = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
+        if before["url"] != entry_url or not before.get("loaderId"):
+            return False
+        if await self.ready_control() == "none":
+            return False
+        await self.sources(page, cdp)
+        after = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
+        # A reload can keep the same URL while replacing the ready document.
+        return page.url == entry_url and (after["url"], after.get("loaderId")) == (
+            entry_url, before["loaderId"]
+        )
+
+    async def ready_control(self) -> Literal["menu", "form", "none"]:
+        page = cast(Page, self.page)
+        for frame in page.frames:
+            if not self.scan_frame(frame, page):
+                continue
+            self.allowed_origin(frame.url, "frame")
+            menu = frame.get_by_text("运维管理", exact=True)
+            for index in range(await menu.count()):
+                if await menu.nth(index).is_visible():
+                    return "menu"
+        counts = await self.field_counts(page)
+        return "form" if all(count == 1 for count in counts.values()) else "none"
+
     async def wait_ready(self) -> None:
         """The portal renders its menu or the form after the document loads.
 
@@ -365,18 +394,8 @@ class PortalFlow(Flow):
                 need(self.violation is None, self.violation or "PAGE_CHANGED")
                 need(not self.cancel.is_set(), "CANCELLED")
                 try:
-                    for frame in page.frames:
-                        if not self.scan_frame(frame, page):
-                            continue
-                        self.allowed_origin(frame.url, "frame")
-                        menu = frame.get_by_text("运维管理", exact=True)
-                        for index in range(await menu.count()):
-                            if await menu.nth(index).is_visible():
-                                ready = "menu"
-                                return
-                    counts = await self.field_counts(page)
-                    if all(count == 1 for count in counts.values()):
-                        ready = "form"
+                    ready = await self.ready_control()
+                    if ready != "none":
                         return
                 except PWError:
                     pass  # A frame replaced while the page is still loading.

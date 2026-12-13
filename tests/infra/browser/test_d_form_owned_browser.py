@@ -301,7 +301,15 @@ def test_browser_start_failure_releases_only_when_no_driver_start_was_attempted(
     from app.infra.browser import d_form_owned_browser
 
     caplog.set_level(logging.INFO, logger="uvicorn.error.d_form")
-    driver = SimpleNamespace(start=AsyncMock(side_effect=PlaywrightError("synthetic-start-text")))
+    driver_started = asyncio.Event()
+    fail_driver = asyncio.Event()
+
+    async def fail_start():
+        driver_started.set()
+        await fail_driver.wait()
+        raise PlaywrightError("synthetic-start-text")
+
+    driver = SimpleNamespace(start=AsyncMock(side_effect=fail_start))
     monkeypatch.setattr(d_form_owned_browser, "_create_owned_job", _SyntheticJob)
     monkeypatch.setattr("playwright.async_api.async_playwright", lambda: driver)
 
@@ -315,17 +323,16 @@ def test_browser_start_failure_releases_only_when_no_driver_start_was_attempted(
             driver.start.assert_not_called()
         else:
             owner.root.mkdir()
-            proofs_before_start = []
 
             async def external_stop():
-                # A concurrent stop before Chromium has written its port file.
-                while owner.job is None or not owner.job.resumed:
-                    await asyncio.sleep(0.01)
+                # The driver starts concurrently, before Chromium writes its port file.
+                await driver_started.wait()
+                assert owner.job.resumed and owner.driver_start_attempted
+                assert not (owner.job.profile / "DevToolsActivePort").exists()
+                assert not owner.attachment_cleanup_proven
+                fail_driver.set()
                 await owner.stop_automation()
-                proofs_before_start.append(owner.attachment_cleanup_proven)
-                (owner.job.profile / "DevToolsActivePort").write_text(
-                    "9222\n/devtools/browser/synthetic\n", encoding="ascii"
-                )
+                assert not owner.attachment_cleanup_proven
 
             failure, stopped = await asyncio.gather(
                 owner.create_and_login(Mock(), AsyncMock()),
@@ -333,7 +340,7 @@ def test_browser_start_failure_releases_only_when_no_driver_start_was_attempted(
                 return_exceptions=True,
             )
             assert isinstance(failure, PlaywrightError) and stopped is None
-            assert proofs_before_start == [True]
+            assert owner.port == 0
             driver.start.assert_awaited_once()
         assert owner.driver_start_attempted is (failed_step == "driver")
         assert owner.playwright is None and not owner.attachment_cleanup_proven
