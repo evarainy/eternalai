@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -58,7 +59,9 @@ _LIVE_PROMPT = (
     "未证明账套与单一部门一致时，不可当作提问人或某一部门的总额。"
     "同时询问整体预算执行率和指标排名时使用 view=all 并按所问字段排序，"
     "说明排名指标、部门归属及页覆盖。缺少单位或账套名称时只用返回的代码。"
-    "遇到会话失效或需验证码、没有预算方案、年度不符时如实说明。"
+    "遇到会话失效或需验证码、没有预算方案、年度不符时如实说明；"
+    "若工具返回 stale=true 的首页卡片历史缓存数据，"
+    "须明确注明数据截止时间（observed_at）且为非实时历史快照。"
     "工具失败只说明未查到原因；其他成功来源仍可用于回答，明确区分资料和实时查询。"
     "直接输出答复正文。"
 )
@@ -76,8 +79,23 @@ _QUERY_ERRORS = {
 }
 
 
+_BJ_TZ = timezone(timedelta(hours=8))
+
+
 def _query_note(code: str) -> str:
     return _QUERY_ERRORS.get(code, "此来源暂未取得有效结果。")
+
+
+def _format_cutoff_time(raw: str | None) -> str:
+    if not raw or not raw.strip():
+        return "未知"
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(_BJ_TZ)
+        return parsed.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return raw.strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +105,8 @@ class _ToolUse:
     source: LiveQuerySourceSystem | None
     code: str
     authorized: bool = True
+    stale: bool = False
+    observed_at: str | None = None
 
 
 @dataclass(slots=True)
@@ -108,12 +128,28 @@ class LiveQueryTurnLedger:
             f"（{call.capability_id}）{_query_note(call.code)}"
             for call in failures
         ]
+        for call in successes:
+            if call.stale and call.source is not None:
+                source_name = LIVE_QUERY_SOURCES[call.source].name
+                cutoff = _format_cutoff_time(call.observed_at)
+                notes.append(
+                    f"注：当前 {source_name} 实时会话已失效，以上数据来自工作台首页卡片缓存"
+                    f"（数据截止时间：{cutoff}），如需最新实时数据请经办人在工作台完成验证码验证。"
+                )
         if self.reached_limit:
             notes.append("本次已达四次工具调用上限，超出范围的项目未查。")
         used_ids = tuple(dict.fromkeys(
             call.grant_id for call in self.calls if call.source is not None and call.authorized
         ))
         sources = tuple(dict.fromkeys(call.source for call in successes if call.source is not None))
+        live_sources = {
+            call.source for call in successes if call.source is not None and not call.stale
+        }
+        stale_sources = tuple(dict.fromkeys(
+            call.source for call in successes
+            if call.source is not None and call.stale and call.source not in live_sources
+        ))
+        has_degradation = bool(failures or self.reached_limit)
         if not successes:
             text = "本次实时查询未取得结果。" if used_ids else ""
             code = failures[0].code if failures else failure_code or "query_not_used"
@@ -121,13 +157,14 @@ class LiveQueryTurnLedger:
             text = "已取得授权来源结果，当前未能生成答复。"
             code = failure_code
         else:
-            code = "partial_answer" if notes else "answered"
+            code = "partial_answer" if has_degradation else "answered"
         return LiveQueryAnswer(
             text=text, result_code=code,
             used_material=any(call.source is None for call in successes),
             used_query_grant_ids=used_ids, used_source_systems=sources,
             succeeded_calls=len(successes), failed_calls=len(failures),
             partial_note="\n".join(dict.fromkeys(notes)) or None,
+            stale_source_systems=stale_sources,
         )
 
 
@@ -272,8 +309,15 @@ class AgentScopePersonalAgentRuntime:
                 code, data = result.code, result.data
             else:
                 code, data = "query_grant_unavailable", None
+            is_stale = code == "ok" and isinstance(data, dict) and data.get("stale") is True
+            observed_at = (
+                data["observed_at"]
+                if is_stale and isinstance(data, dict) and isinstance(data.get("observed_at"), str)
+                else None
+            )
             ledger.calls.append(_ToolUse(
                 grant.grant_id, spec.capability_id, grant.source_system, code, authorized,
+                stale=is_stale, observed_at=observed_at,
             ))
             return _tool_response(code=code, data=data)
 

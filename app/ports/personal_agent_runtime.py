@@ -62,6 +62,7 @@ class LiveQueryAnswer:
     succeeded_calls: int
     failed_calls: int
     partial_note: str | None = None
+    stale_source_systems: tuple[LiveQuerySourceSystem, ...] = ()
 
 
 class PersonalAgentRuntimeError(RuntimeError):
