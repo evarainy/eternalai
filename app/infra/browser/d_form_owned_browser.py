@@ -25,6 +25,11 @@ from uuid import uuid4
 
 from app.browser_skill.site_rules import canonical_origin
 from app.infra.browser.d_form_cli import CODES
+from app.infra.browser.d_form_diagnostics import (
+    DFormDiagnostics,
+    active_diagnostics,
+    diagnostic_phase,
+)
 from app.infra.browser.d_linux_job import _OwnedLinuxJob, _verify_root
 from app.infra.browser.oa_browser_login import RunBoundOACredentialVault
 from app.ports.browser_read_execution import BrowserReadExecutionError
@@ -286,17 +291,32 @@ _PORTAL_ENTRY_PATH = "/wui/index.html"
 _LOGIN_POST_PATH = "/api/hrm/login/checkLogin"
 
 
-def log_d_form_stage(stage: str, status: str, code: object, began: float) -> None:
+def log_d_form_stage(
+    stage: str,
+    status: str,
+    code: object,
+    began: float,
+    *,
+    capture: DFormDiagnostics | None = None,
+    worker_ms: int | None = None,
+) -> None:
     """Only closed protocol facts; never exception text or original worker output."""
     safe_stage = stage if type(stage) is str and stage in _D_FORM_LOG_STAGES else "failure"
     safe_status = status if type(status) is str and status in _D_FORM_LOG_STATUSES else "failed"
     safe_code = code if type(code) is str and code in _D_FORM_LOG_CODES else "error"
+    elapsed_ms = max(0, int((time.monotonic() - began) * 1000))
+    capture = capture or active_diagnostics()
+    if capture is not None:
+        if worker_ms is None:
+            capture.mark(safe_stage, safe_status, source_elapsed_ms=elapsed_ms)
+        else:
+            capture.mark(safe_stage, safe_status, worker_duration_ms=worker_ms)
     _logger.info(
         "d_form stage=%s status=%s code=%s elapsed_ms=%d",
         safe_stage,
         safe_status,
         safe_code,
-        max(0, int((time.monotonic() - began) * 1000)),
+        elapsed_ms,
     )
 
 
@@ -653,9 +673,11 @@ class OwnedDFormBrowser:
     def _start_login_driver(self, began: float) -> asyncio.Task[Any]:
         from playwright.async_api import async_playwright
 
+        capture = active_diagnostics()
+
         async def start() -> Any:
             driver = await async_playwright().start()
-            log_d_form_stage("login_driver", "success", "OK", began)
+            log_d_form_stage("login_driver", "success", "OK", began, capture=capture)
             return driver
 
         if self._automation_stop_requested:
@@ -869,7 +891,7 @@ class OwnedDFormBrowser:
         self._stage("browser_start", "success")
         self._stage("page")
         try:
-            await self._unless_violation(
+            response = await self._unless_violation(
                 self.page.goto(
                     self.origin + self.contract.login_path,
                     wait_until="domcontentloaded",
@@ -885,6 +907,8 @@ class OwnedDFormBrowser:
                 self._violation_stop("page")
             raise
         self._stage("page", "success")
+        if response is not None and (capture := active_diagnostics()) is not None:
+            capture.request_timing("login_document", response.request)
         self._stage("control")
         controls = [
             self.page.locator(s)
@@ -959,11 +983,14 @@ class OwnedDFormBrowser:
             self._stage("login_response", "received")
             self._stage("identity")
             await vault.verify_login_response(response=response)
+            if (capture := active_diagnostics()) is not None:
+                capture.request_timing("login_post", response.request)
             self.identity_verified = True
             self._stage("identity", "success")
 
         self._stage("credential")
-        await asyncio.wait_for(vault.consume_login(consume), 45)
+        with diagnostic_phase("credential_flow"):
+            await asyncio.wait_for(vault.consume_login(consume), 45)
         if linux:
             executable = self.chromium.resolve()
             pid = self.job.pid
@@ -1009,12 +1036,16 @@ class OwnedDFormBrowser:
         site = urlsplit(self.origin)
 
         def emit(step: int, status: str, seconds: float, code: str) -> None:
+            stage = PortalStep(step).name.lower()
+            elapsed_ms = int(seconds * 1000)
+            if (capture := active_diagnostics()) is not None:
+                capture.mark(f"portal_{stage}", status, duration_ms=elapsed_ms)
             _logger.info(
                 "d_form_portal step=%s status=%s code=%s elapsed_ms=%d",
-                PortalStep(step).name.lower(),
+                stage,
                 status,
                 code if code in CODES else "PREP_FAILED",
-                int(seconds * 1000),
+                elapsed_ms,
             )
 
         def publish_target(target_id: str) -> None:
@@ -1114,9 +1145,14 @@ class OwnedDFormBrowser:
                 except PlaywrightError:
                     ready = False  # A frame can change before the one-shot probe finishes.
                 if ready:
+                    if (capture := active_diagnostics()) is not None:
+                        capture.mark("portal_navigation", "already_ready")
                     _logger.info("d_form_portal control=entry mode=already_ready")
                     log_d_form_stage("portal_entry", "success", "OK", self.began)
                     return
+            capture = active_diagnostics()
+            if capture is not None:
+                capture.mark("portal_navigation", "fixed_entry_started")
             response = await page.goto(
                 entry_url,
                 wait_until="domcontentloaded",
@@ -1125,6 +1161,8 @@ class OwnedDFormBrowser:
             if response is None or response.status >= 400:
                 log_d_form_stage("portal_entry", "failed", "PORTAL_ENTRY_HTTP", self.began)
                 raise Stop("PREP_FAILED")
+            if capture is not None:
+                capture.request_timing("portal_document", response.request)
             await portal.sources(portal.page, portal.cdp)
         except PlaywrightError:
             log_d_form_stage("portal_entry", "failed", "PORTAL_ENTRY_NAV_MISMATCH", self.began)

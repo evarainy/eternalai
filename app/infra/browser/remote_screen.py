@@ -232,6 +232,11 @@ class _RunScreen:
 
     # ----- observer driver -------------------------------------------------
 
+    def _diagnostic_mark(self, stage: str, status: str, **counters: int) -> None:
+        capture = self.service.runtime._diagnostics_for(self.run_id)
+        if capture is not None:
+            capture.mark(stage, status, **counters)
+
     def on_frame(self, frame: Mapping[str, Any]) -> None:
         data, width, height = frame["data"], frame["viewportWidth"], frame["viewportHeight"]
         if any(
@@ -245,6 +250,9 @@ class _RunScreen:
         if previous is not None and (
             previous.width != frame_width or previous.height != frame_height
         ):
+            self._diagnostic_mark(
+                "remote_screen_viewport", "changed", width=frame_width, height=frame_height
+            )
             _log("cast", "ok", "OK", len(self.viewers), width=frame_width, height=frame_height)
         self.frame_seq += 1
         for viewer in self.viewers.values():
@@ -259,6 +267,7 @@ class _RunScreen:
         session.on("Page.screencastFrame", lambda params: self._on_cast_frame(session, params))
         self.cast_session = session
         self.cast_started = time.monotonic()
+        self._diagnostic_mark("remote_screen_cast", "started")
         self.cast_last_frame = self.cast_max_gap = 0.0
         self.cast_frames = 0
         await session.send(
@@ -287,10 +296,16 @@ class _RunScreen:
         if self.frame_seq == previous_seq or frame is None:
             return
         if self.cast_frames == 0:
+            first_ms = int((received - self.cast_started) * 1000)
+            process_ms = int((time.monotonic() - received) * 1000)
+            self._diagnostic_mark(
+                "remote_screen_cast", "first_frame", first_frame_ms=first_ms,
+                first_process_ms=process_ms, width=frame.width, height=frame.height,
+            )
             _log(
                 "cast", "ok", "OK", len(self.viewers),
-                first_frame_ms=int((received - self.cast_started) * 1000),
-                first_process_ms=int((time.monotonic() - received) * 1000),
+                first_frame_ms=first_ms,
+                first_process_ms=process_ms,
                 width=frame.width,
                 height=frame.height,
             )
@@ -313,6 +328,10 @@ class _RunScreen:
             self.broadcast_state()
         if session is None:
             return
+        self._diagnostic_mark(
+            "remote_screen_cast", reason, frames=self.cast_frames,
+            max_frame_gap_ms=int(self.cast_max_gap * 1000),
+        )
         _log(
             "cast", "ok", reason, len(self.viewers),
             duration_ms=int((time.monotonic() - self.cast_started) * 1000),
@@ -562,6 +581,7 @@ class _RunScreen:
                     return
                 if target.phase != self.phase:
                     self.phase = target.phase
+                    self._diagnostic_mark("remote_screen_phase", target.phase)
                     self.broadcast_state()
                 async with self.lock:
                     if self.closed:
@@ -627,6 +647,7 @@ class _RunScreen:
             reason = "OK"
         finally:
             self.pending = None
+            self._diagnostic_mark("remote_screen_takeover", reason)
             if reason == "OK":
                 viewer.push({"type": "take_result", "ok": True})
                 _log("take", "ok", "OK", len(self.viewers))
@@ -852,6 +873,7 @@ class DFormRemoteScreen:
             raise BrowserScreenError("busy")
         viewer = _Viewer(screen, principal, bound_session)
         screen.viewers[viewer.id] = viewer
+        screen._diagnostic_mark("remote_screen_open", "ok")
         _log("open", "ok", "OK", len(screen.viewers))
         screen.sync(viewer)
         if screen.watcher is None:
@@ -869,6 +891,7 @@ class DFormRemoteScreen:
         screen._drain()
         screen.frame = None
         if first_close:
+            screen._diagnostic_mark("remote_screen_close", "started")
             viewers = list(screen.viewers.values())
             for viewer in viewers:
                 viewer.messages.clear()
@@ -882,6 +905,8 @@ class DFormRemoteScreen:
         except Exception:
             _log("close", "failed", "error", len(screen.viewers))
         finally:
+            if first_close:
+                screen._diagnostic_mark("remote_screen_close", "settled")
             # Kept until proven stopped, so the runtime's next close can still prove it.
             if (
                 screen.playwright is None

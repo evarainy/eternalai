@@ -15,13 +15,16 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.browser_skill.models import BrowserOwner
 from app.browser_skill.publication_contracts import BrowserPublicationManifest, canonical_json
@@ -32,6 +35,7 @@ from app.infra.browser.d_form_cli import (
     request_takeover,
     validate,
 )
+from app.infra.browser.d_form_diagnostics import DFormDiagnostics, diagnostic_phase
 from app.infra.browser.d_form_manifest import FIELDS
 from app.infra.browser.d_form_owned_browser import (
     OwnedDFormBrowser,
@@ -180,6 +184,8 @@ class _State:
 class DFormRuntime:
     """No scheduling loop; execute is invoked once by BrowserReadWorker."""
 
+    _diagnostic_run: tuple[str, DFormDiagnostics] | None = None
+
     def __init__(self, manifest: BrowserPublicationManifest, options: DFormOptions) -> None:
         if (
             options.chromium is None
@@ -201,6 +207,27 @@ class DFormRuntime:
         self._cleanup_authorize: Callable[[RunSnapshot], Awaitable[None]] | None = None
         self._login_vault: Callable[[RunSnapshot], RunBoundOACredentialVault] | None = None
         self._screen_closer: Callable[[str], Awaitable[None]] | None = None
+
+    @contextmanager
+    def _capture_diagnostics(
+        self, run_id: str, engine: AsyncEngine, *, duration_seconds: float
+    ) -> Iterator[DFormDiagnostics]:
+        """Local callers pass the exact existing Run reference before execution."""
+        if self._diagnostic_run is not None or run_id in self._states:
+            raise ValueError("D-form diagnostics already active or Run already started")
+        capture = DFormDiagnostics(engine.sync_engine, duration_seconds)
+        self._diagnostic_run = run_id, capture
+        try:
+            yield capture
+        finally:
+            self._diagnostic_run = None
+            capture.close("scope_ended")
+
+    def _diagnostics_for(self, run_id: str) -> DFormDiagnostics | None:
+        selected = self._diagnostic_run
+        if selected is not None and selected[0] == run_id and selected[1].live:
+            return selected[1]
+        return None
 
     def install_screen_closer(self, closer: Callable[[str], Awaitable[None]]) -> None:
         """Remote screen teardown; called before stop proofs and before cleanup."""
@@ -289,7 +316,8 @@ class DFormRuntime:
         """
         state = self._state(run)
         async with state.fence_lock:
-            await self._renew_login_claim(state, run)
+            with diagnostic_phase("login_lease_renew"):
+                await self._renew_login_claim(state, run)
 
     async def _renew_login_claim(self, state: _State, run: RunSnapshot) -> None:
         if self._leases is None or state.claim is None or state.released or state.cancelled:
@@ -365,6 +393,8 @@ class DFormRuntime:
                     "success" if item["status"] == "PASS" else "failed",
                     item["error_code"],
                     state.began,
+                    capture=self._diagnostics_for(state.run.run_id),
+                    worker_ms=round(item["seconds"] * 1000),
                 )
                 state.stages[item["stage"]] = item
                 if item["stage"] == 3 and item["status"] == "PASS":
@@ -378,6 +408,9 @@ class DFormRuntime:
         checkpoint: BrowserWorkerCheckpoint,
         *,
         trace_control: bool = False,
+        phase: Literal["control", "portal", "acquire", "before_input", "fill_heartbeat"] = (
+            "fill_heartbeat"
+        ),
     ) -> None:
         step = "control_fence_lock"
 
@@ -393,12 +426,14 @@ class DFormRuntime:
                 trace("control_fence_lock", "success")
                 trace("control_fence_refresh", "started")
                 started = time.monotonic()
-                state.run = await checkpoint.refresh()
+                with diagnostic_phase(f"{phase}_refresh"):
+                    state.run = await checkpoint.refresh()
                 trace("control_fence_refresh", "success")
                 assert self._leases is not None
                 if state.claim is not None:
                     trace("control_fence_lease", "started")
-                    state.claim = await self._leases.renew(state.claim, ttl_seconds=120)
+                    with diagnostic_phase(f"{phase}_lease_renew"):
+                        state.claim = await self._leases.renew(state.claim, ttl_seconds=120)
                     trace("control_fence_lease", "success")
                 state.last_fence_started = started
         except Exception as error:
@@ -587,6 +622,27 @@ class DFormRuntime:
     async def execute(
         self, run: RunSnapshot, checkpoint: BrowserWorkerCheckpoint
     ) -> BrowserReadOutcome:
+        selected = self._diagnostic_run
+        if selected is None or selected[0] != run.run_id or not selected[1].start():
+            return await self._execute(run, checkpoint)
+        capture = selected[1]
+        try:
+            with capture.phase("execution"):
+                outcome = await self._execute(run, checkpoint)
+        except asyncio.CancelledError:
+            capture.close("cancelled")
+            raise
+        except BaseException:
+            capture.close("failed")
+            raise
+        capture.mark("execution", outcome.verification or "unknown")
+        if outcome.handoff is None:
+            capture.close("execution_ended")
+        return outcome
+
+    async def _execute(
+        self, run: RunSnapshot, checkpoint: BrowserWorkerCheckpoint
+    ) -> BrowserReadOutcome:
         began = time.monotonic()
         current_stage = "precondition"
         log_d_form_stage(current_stage, "started", "OK", began)
@@ -601,7 +657,8 @@ class DFormRuntime:
         current_stage = "binding"
         log_d_form_stage(current_stage, "started", "OK", began)
         try:
-            binding = await self.options.targets.resolve_binding(run)
+            with diagnostic_phase("binding"):
+                binding = await self.options.targets.resolve_binding(run)
         except asyncio.CancelledError:
             log_d_form_stage("cancel", "cancelled", "CANCELLED", began)
             raise
@@ -654,28 +711,34 @@ class DFormRuntime:
                 raise BrowserReadExecutionError("denied")
             current_stage = "lease"
             log_d_form_stage(current_stage, "started", "OK", began)
-            state.claim = await self._leases.reserve(
-                BrowserAuthFact(
-                    run.owner,
-                    None,
-                    run.admission.auth_fingerprint,
-                    run.admission.auth_expires_at,
-                    run.run_id,
-                    "verified-session-v1",
-                ),
-                binding,
-                self.options.provider_key,
-                ttl_seconds=120,
-            )
-            state.run = await checkpoint.attach_lease(
-                provider_key=self.options.provider_key,
-                provider_manifest_digest=self.manifest_digest,
-                lease_epoch=state.claim.lease_epoch,
-            )
-            state.run = await checkpoint.start_execution()
-            state.run = await checkpoint.reserve_fill_stop()
-            state.claim = await self._leases.start_acquisition(state.claim)
-            state.initial_validation = await self._assert_publication(state.run) is True
+            with diagnostic_phase("lease_reserve"):
+                state.claim = await self._leases.reserve(
+                    BrowserAuthFact(
+                        run.owner,
+                        None,
+                        run.admission.auth_fingerprint,
+                        run.admission.auth_expires_at,
+                        run.run_id,
+                        "verified-session-v1",
+                    ),
+                    binding,
+                    self.options.provider_key,
+                    ttl_seconds=120,
+                )
+            with diagnostic_phase("attach_lease"):
+                state.run = await checkpoint.attach_lease(
+                    provider_key=self.options.provider_key,
+                    provider_manifest_digest=self.manifest_digest,
+                    lease_epoch=state.claim.lease_epoch,
+                )
+            with diagnostic_phase("start_execution"):
+                state.run = await checkpoint.start_execution()
+            with diagnostic_phase("reserve_fill_stop"):
+                state.run = await checkpoint.reserve_fill_stop()
+            with diagnostic_phase("start_acquisition"):
+                state.claim = await self._leases.start_acquisition(state.claim)
+            with diagnostic_phase("publication"):
+                state.initial_validation = await self._assert_publication(state.run) is True
             assert self.options.chromium is not None and self.options.owned_runs_root is not None
             log_d_form_stage(current_stage, "success", "OK", began)
             current_stage = "page"
@@ -688,7 +751,7 @@ class DFormRuntime:
             )
 
             async def fence() -> None:
-                await self._fence(state, checkpoint, trace_control=True)
+                await self._fence(state, checkpoint, trace_control=True, phase="control")
 
             async def keep_portal_alive(budget_seconds: float | None) -> None:
                 now = datetime.now(UTC)
@@ -702,7 +765,7 @@ class DFormRuntime:
                 ):
                     started = time.monotonic()
                     try:
-                        await self._fence(state, checkpoint)
+                        await self._fence(state, checkpoint, phase="portal")
                     except TimeoutError as error:
                         # A refresh timeout is a fence failure, not a portal DOM timeout.
                         raise BrowserReadExecutionError("timeout") from error
@@ -729,13 +792,16 @@ class DFormRuntime:
                     "ownership": "created_by_this_runtime",
                 }
             ).encode()
-            await fence()
+            await self._fence(state, checkpoint, trace_control=True, phase="acquire")
             state.acquired_evidence = self.options.proof_context.digest(
                 "d-form-acquired.v1",
                 state.resource_ref,
             )
-            state.claim = await self._leases.record_acquired(state.claim, state.acquired_evidence)
-            await fence()
+            with diagnostic_phase("record_acquired"):
+                state.claim = await self._leases.record_acquired(
+                    state.claim, state.acquired_evidence
+                )
+            await self._fence(state, checkpoint, trace_control=True, phase="acquire")
             origin = urlsplit(self.manifest.site.source.origin)
             request = {
                 "mode": "FILL_STOP",
@@ -786,9 +852,10 @@ class DFormRuntime:
             root = psutil.Process(state.process.pid)
             state.owned[root.pid] = (root.create_time(), Path(root.exe()).resolve())
             output = asyncio.create_task(self._output(state))
-            await self._fence(state, checkpoint)
+            await self._fence(state, checkpoint, phase="before_input")
             # One HumanGate reservation barrier immediately before the only input.
-            await checkpoint.assert_fill_stop_reservation()
+            with diagnostic_phase("assert_fill_stop_reservation"):
+                await checkpoint.assert_fill_stop_reservation()
             # The server-verified Chat confirmation already covers these exact
             # inputs. Standalone D callers retain their native coordination gate.
             log_d_form_stage("chat_confirmation", "success", "OK", began)
@@ -832,8 +899,9 @@ class DFormRuntime:
                 state.report.error_code,
                 began,
             )
-            await checkpoint.record_fill_stop(state.report)
-            state.run = await checkpoint.refresh(allow_cancel=True)
+            with diagnostic_phase("receipt"):
+                await checkpoint.record_fill_stop(state.report)
+                state.run = await checkpoint.refresh(allow_cancel=True)
             if state.report.execution_status == "takeover_stopped":
                 return self._takeover_outcome(state)
             if state.report.verification != "verified":
@@ -1076,9 +1144,14 @@ class DFormRuntime:
         handoff then continues to its deadline.
         """
         state = self._state(run)
+        capture = self._diagnostics_for(run.run_id)
         try:
             async with state.fence_lock:
-                await self._renew_login_claim(state, run)
+                if capture is None:
+                    await self._renew_login_claim(state, run)
+                else:
+                    with capture.phase("handoff_lease_renew"):
+                        await self._renew_login_claim(state, run)
         except (Exception, asyncio.CancelledError):
             state.handoff_open = False
             await self._close_screen(state)
@@ -1117,6 +1190,18 @@ class DFormRuntime:
         await self._stop(self._state(run))
 
     async def cleanup(self, run: RunSnapshot) -> RunCleanup:
+        capture = self._diagnostics_for(run.run_id)
+        if capture is None:
+            return await self._cleanup(run)
+        try:
+            with capture.phase("cleanup"):
+                result = await self._cleanup(run)
+            capture.mark("cleanup", result)
+            return result
+        finally:
+            capture.close("cleanup_ended")
+
+    async def _cleanup(self, run: RunSnapshot) -> RunCleanup:
         state = self._states.get(run.run_id)
         if state is None:
             return "released" if run.lease_epoch is None else "quarantined"

@@ -255,6 +255,7 @@ services/decision/*
 !app/infra/browser/d_form_bootstrap.py
 !app/infra/browser/d_form_cli.py
 !app/infra/browser/d_form_configuration.py
+!app/infra/browser/d_form_diagnostics.py
 !app/infra/browser/d_form_execution.py
 !app/infra/browser/d_form_flow.py
 !app/infra/browser/d_form_installation.py
