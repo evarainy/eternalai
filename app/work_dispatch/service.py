@@ -33,6 +33,7 @@ from app.ports.work_object import (
     WorkObjectStorePort,
 )
 from app.ports.work_object_dispatch import (
+    DepartmentEligibility,
     DispatchOptionsView,
     DispatchRequest,
     DispatchResult,
@@ -66,6 +67,7 @@ from app.work_dispatch.notice_parser import ExtractedNotice, WorkDispatchNoticeP
 from app.work_dispatch.notice_time import BEIJING, resolve_notice_due
 
 _LOGGER = logging.getLogger(__name__)
+_MIN_HEADLESS_DEPARTMENT_MEMBERS = 2
 _ALL_DEPARTMENTS = frozenset({
     "各部门", "全部部门", "所有部门", "各单位", "全部单位", "全监各部门", "各内设机构",
     "各科室及监区", "各监区及科室", "各科室、监区", "各监区、科室",
@@ -76,6 +78,41 @@ _ISSUE_MESSAGES = {
     "unauthorized": "当前账号无权交办给该对象。",
     "unselectable": "匹配对象当前不可选，请人工核对目录。",
 }
+
+
+def _department_eligibility_from_members(
+    members: list[OrganizationUserMembership], fresh: FreshDirectoryView
+) -> DepartmentEligibility:
+    raw_heads = [member for member in members if is_department_head(member)]
+    if raw_heads:
+        if all(len(fresh.memberships[head.user_id]) == 1 for head in raw_heads):
+            return "headed"
+        return "head_ambiguous"
+    single_members = [member for member in members if len(fresh.memberships[member.user_id]) == 1]
+    if len(single_members) >= _MIN_HEADLESS_DEPARTMENT_MEMBERS:
+        return "member_pool"
+    return "head_missing"
+
+
+def _department_eligibility_map(fresh: FreshDirectoryView) -> dict[str, DepartmentEligibility]:
+    by_department: dict[str, list[OrganizationUserMembership]] = {}
+    for member in fresh.view.memberships:
+        by_department.setdefault(member.department_id, []).append(member)
+    return {
+        department_id: _department_eligibility_from_members(
+            by_department.get(department_id, []), fresh
+        )
+        for department_id in fresh.departments
+    }
+
+
+def _department_dispatch_eligibility(
+    department_id: str, fresh: FreshDirectoryView
+) -> DepartmentEligibility:
+    members = [
+        member for member in fresh.view.memberships if member.department_id == department_id
+    ]
+    return _department_eligibility_from_members(members, fresh)
 
 
 class WorkDispatchService:
@@ -152,36 +189,26 @@ class WorkDispatchService:
         subject: DispatchSubject, fresh: FreshDirectoryView | None = None
     ) -> AuthorizedWorkObjectScope:
         member = None
+        responsible_department_ids: frozenset[str] = frozenset()
+        claimable_department_ids: frozenset[str] = frozenset()
         if fresh is not None:
             members = fresh.memberships.get(subject.directory_user_id or "", [])
             if len(members) == 1 and members[0].department_id in fresh.departments:
                 member = members[0]
-        heads = (
-            [
-                candidate
-                for candidate in fresh.view.memberships
-                if member is not None
-                and candidate.department_id == member.department_id
-                and is_department_head(candidate)
-            ]
-            if fresh is not None
-            else []
-        )
+                eligibility = _department_dispatch_eligibility(member.department_id, fresh)
+                if eligibility == "headed" and is_department_head(member):
+                    responsible_department_ids = frozenset({member.department_id})
+                elif eligibility == "member_pool":
+                    claimable_department_ids = frozenset({member.department_id})
         return AuthorizedWorkObjectScope(
             principal_tenant_id=subject.tenant_id,
             principal_ai_user_id=subject.ai_user_id,
             principal_directory_user_id=subject.directory_user_id,
             principal_department_id=None if member is None else member.department_id,
-            responsible_department_ids=(
-                frozenset({member.department_id})
-                if member is not None
-                and is_department_head(member)
-                and len(heads) == 1
-                and heads[0].user_id == member.user_id
-                else frozenset()
-            ),
+            responsible_department_ids=responsible_department_ids,
             directory_snapshot_version=None if fresh is None else fresh.view.snapshot_version,
             valid_until=None,
+            claimable_department_ids=claimable_department_ids,
         )
 
     async def _read_scope(
@@ -248,14 +275,10 @@ class WorkDispatchService:
                 if not members or members[0].department_id != target.department_id:
                     raise WorkDispatchError("dispatch_target_membership_missing")
             else:
-                heads = [
-                    m
-                    for m in fresh.view.memberships
-                    if m.department_id == target.department_id and is_department_head(m)
-                ]
-                if not heads:
+                eligibility = _department_dispatch_eligibility(target.department_id, fresh)
+                if eligibility == "head_missing":
                     raise WorkDispatchError("dispatch_department_head_missing")
-                if len(heads) != 1 or len(fresh.memberships[heads[0].user_id]) != 1:
+                if eligibility == "head_ambiguous":
                     raise WorkDispatchError("dispatch_department_head_ambiguous")
 
     async def prepare_dispatch(
@@ -595,6 +618,7 @@ class WorkDispatchService:
                     }
                 )
         else:
+            eligibility = _department_eligibility_map(fresh)
             for department in fresh.view.departments:
                 if not may_dispatch_to(
                     actor,
@@ -605,12 +629,7 @@ class WorkDispatchService:
                     continue
                 if needle and needle not in department.display_name.casefold():
                     continue
-                heads = [
-                    m
-                    for m in fresh.view.memberships
-                    if m.department_id == department.department_id and is_department_head(m)
-                ]
-                if len(heads) != 1 or len(fresh.memberships[heads[0].user_id]) != 1:
+                if eligibility[department.department_id] not in {"headed", "member_pool"}:
                     unselectable.add(department.department_id)
                     continue
                 options.append(
@@ -774,6 +793,7 @@ class WorkDispatchService:
             replacement_relations=replacement,
             replacement_department_name=replacement_department_name,
             legacy_conversion_relation=legacy_conversion_relation,
+            department_eligibility=_department_eligibility_map(fresh),
         )
         _LOGGER.info(
             "work_dispatch stage=lifecycle operation=%s task_id=%s replayed=%s",
@@ -800,12 +820,7 @@ class WorkDispatchService:
             if len(members) != 1 or members[0].department_id != department:
                 raise WorkDispatchError("work_object_legacy_conversion_blocked")
         else:
-            heads = [
-                m
-                for m in fresh.view.memberships
-                if m.department_id == department and is_department_head(m)
-            ]
-            if len(heads) != 1 or len(fresh.memberships[heads[0].user_id]) != 1:
+            if _department_dispatch_eligibility(department, fresh) not in {"headed", "member_pool"}:
                 raise WorkDispatchError("work_object_legacy_conversion_blocked")
             assignee = None
             if record.accepted_by_ai_user_id is not None:
@@ -1081,13 +1096,9 @@ def _match_notice_targets(
             target_department_id=department_id,
         )
     }
-    heads: dict[str, list[str]] = {}
-    for member in fresh.view.memberships:
-        if member.department_id in departments and is_department_head(member):
-            heads.setdefault(member.department_id, []).append(member.user_id)
+    eligibility = _department_eligibility_map(fresh)
     selectable = {
-        dept_id for dept_id, head_ids in heads.items()
-        if len(head_ids) == 1 and len(fresh.memberships[head_ids[0]]) == 1
+        dept_id for dept_id in departments if eligibility[dept_id] in {"headed", "member_pool"}
     }
 
     def match_department(mention: str) -> tuple[str, list[OrganizationDepartment]]:
@@ -1182,7 +1193,8 @@ def _match_notice_targets(
                     warnings.append("排除报送目的地或指定范围后无剩余可交办部门，请人工选择。")
                 if unselectable_count:
                     warnings.append(
-                        f"目录中有 {unselectable_count} 个部门当前缺少唯一可解析负责人，"
+                        f"目录中有 {unselectable_count} 个部门当前不满足承接条件"
+                        "（如有效成员不足 2 人或负责人归属冲突），"
                         "未自动选中，请人工核对。"
                     )
 
@@ -1192,13 +1204,20 @@ def _match_notice_targets(
     if truncated:
         label = "可交办部门" if scope == "all_departments" else "可交办对象"
         warnings.append(f"已选中前 100 个{label}，另有 {len(unique) - 100} 个未纳入，请人工核对。")
-    if extracted.needs_department_head_review and any(
-        item["kind"] == "department" for item in selected
-    ):
-        warnings.append(
-            "交给部门的任务将先由部门负责人分配，承办人提交后进入部门审核；"
-            "原文审核与报送要求已保留在办理要求中。"
-        )
+    if extracted.needs_department_head_review:
+        selected_departments = [
+            item["department_id"] for item in selected if item["kind"] == "department"
+        ]
+        if any(eligibility[dept_id] == "member_pool" for dept_id in selected_departments):
+            warnings.append(
+                "交给有负责人部门的任务将由部门负责人分配并审核，"
+                "无负责人部门将由本部门成员认领办理；原文审核与报送要求已保留在办理要求中。"
+            )
+        elif selected_departments:
+            warnings.append(
+                "交给部门的任务将先由部门负责人分配，承办人提交后进入部门审核；"
+                "原文审核与报送要求已保留在办理要求中。"
+            )
     return {
         "scope": scope,
         "matched": selected,

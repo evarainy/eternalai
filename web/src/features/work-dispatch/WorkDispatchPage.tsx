@@ -1097,7 +1097,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
             {directoryError ? <p className={styles.alert} role="alert">{directoryError}</p> : null}
             {page && directoryState === 'ready' ? <>
               {page.items.length === 0 ? <p className={styles.hint}>当前范围没有可选对象。</p> : null}
-              {page.unselectable_count > 0 ? <p className={styles.hint}>有 {page.unselectable_count} 个对象当前不能唯一解析，请核对目录。</p> : null}
+              {page.unselectable_count > 0 ? <p className={styles.hint}>{scope.kind === 'department' ? `有 ${page.unselectable_count} 个部门暂不满足交办条件（如无负责人且成员不足 2 人，或负责人归属不唯一），请核对目录。` : `有 ${page.unselectable_count} 个对象当前不能唯一解析，请核对目录。`}</p> : null}
               <ul className={styles.options}>{page.items.map((option) => <li key={optionKey(option)}>
                 <span>{labelOf(option)}</span>
                 {option.kind === 'department' ? <button aria-label={`查看 ${option.department_display_name} 人员`} className="wb-btn wb-btn-quiet wb-btn-sm" disabled={locked}
@@ -1240,7 +1240,7 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
           <div>
             <ChoiceChips disabled={locked} label="完成模式" onChange={(value) => update('completionMode', value)}
               options={COMPLETION_MODE_OPTIONS} value={draft.completionMode} />
-            <p className={styles.hint}>交给部门的事先由负责人审核。</p>
+            <p className={styles.hint}>有负责人的部门由负责人分配并审核；无负责人部门由本部门成员接单办理后直接对外提交。</p>
           </div>
         </div> : <p className={styles.moreShut}>
           {DISPATCH_MODE_LABELS[draft.dispatchMode]} · {COMPLETION_MODE_LABELS[draft.completionMode]}

@@ -967,7 +967,7 @@ export default function WorkObjectsPage() {
           <Spin />
         ) : detailQuery.data?.state_authority === 'internal' ? (
           <Space orientation="vertical" size="large" style={{ width: '100%' }}>
-            <Alert type="info" title="内部事项" description="个人任务由明确承办人办理；部门任务须负责人分配和审核，协作由主办汇总，按完成模式办结。" />
+            <Alert type="info" title="内部事项" description="个人任务由明确承办人办理；有负责人的部门任务由负责人分配和审核，无负责人部门任务由本部门成员接单认领并直接对外提交；协作由主办汇总，按完成模式办结。" />
             <Descriptions bordered column={1} size="small">
               <Descriptions.Item label="事项编号">{detailQuery.data.work_object_id}</Descriptions.Item>
               <Descriptions.Item label="事项">{detailQuery.data.title === null ? <span>未提供标题</span> : detailQuery.data.title}</Descriptions.Item>
@@ -1122,6 +1122,6 @@ function InternalWorkQueues({ generation, onOpen, onAccessLost }: { generation: 
     ]} locale={{ emptyText: history && !range ? '请先选择历史日期范围' : '当前队列没有可见事项' }} />
     {query.hasNextPage ? <Button loading={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>加载下一页</Button> : null}
     {query.data?.pages.some((page) => page.limit_exceeded) ? <p>当前页达到服务端展示上限，请继续翻页或缩小历史区间。</p> : null}
-    <p>当前加载 {items.length} 条。列表、计数和可执行动作均由服务端按当前参与权限提供；部门任务分配后仍保留负责人跟进职责。</p>
+    <p>当前加载 {items.length} 条。列表、计数和可执行动作均由服务端按当前参与权限提供；有负责人的部门任务分配后仍保留负责人跟进职责，无负责人部门任务由本部门成员认领办理。</p>
   </section>;
 }

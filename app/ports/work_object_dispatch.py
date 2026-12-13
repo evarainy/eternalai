@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, TypeAlias
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
 
 DispatchMode: TypeAlias = Literal["independent", "collaborative"]
 CompletionMode: TypeAlias = Literal["submit_completes", "confirm_required"]
+DepartmentEligibility: TypeAlias = Literal[
+    "headed", "member_pool", "head_ambiguous", "head_missing"
+]
 RelationStatus: TypeAlias = Literal[
     "department_pending", "assigned", "in_progress", "awaiting_department_review", "submitted"
 ]
@@ -236,6 +240,7 @@ class WorkDispatchStorePort(Protocol):
         replacement_relations: tuple[HandlingRelationRecord, ...] | None = None,
         replacement_department_name: str | None = None,
         legacy_conversion_relation: HandlingRelationRecord | None = None,
+        department_eligibility: Mapping[str, DepartmentEligibility] | None = None,
     ) -> LifecycleMutationResult: ...
     async def get_dispatch_events(
         self,

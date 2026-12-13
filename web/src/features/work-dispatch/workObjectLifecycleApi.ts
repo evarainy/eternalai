@@ -105,8 +105,8 @@ export function lifecycleErrorText(error: unknown): string {
     idempotency_key_reused: '请求标识已用于其他内容，请核对原结果。',
     work_object_legacy_conversion_blocked: '旧事项缺少可验证的承办身份，暂不能转换办理，请联系维护人员。',
     work_object_lifecycle_request_invalid: '请核对办理说明、目标和请求内容。',
-    dispatch_department_head_missing: '目标部门没有唯一可解析负责人，本次未创建。',
-    dispatch_department_head_ambiguous: '目标部门负责人不唯一，本次未创建。',
+    dispatch_department_head_missing: '目标部门无负责人且成员不足 2 人，本次未创建。',
+    dispatch_department_head_ambiguous: '目标部门存在多归属负责人，本次未创建。',
   };
   return messages[error.code] ?? (error.status === 412 ? '内容已更新，请重新读取后操作。' : error.status === 422 ? '请核对输入内容。' : error.status === 403 || error.status === 404 ? '当前事项不可访问，已清除原展示。' : '服务暂时无法确认结果，请重试原请求或重新读取。');
 }

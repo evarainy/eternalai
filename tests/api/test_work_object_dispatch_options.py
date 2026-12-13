@@ -216,7 +216,16 @@ def test_office_and_prison_options_match_dispatch_rules(dispatch_db, monkeypatch
         "575",
     }
     db.membership("second-head", "office-c", "75")
-    narrowed = options(db).json()
+    coheaded = options(db)
+    assert coheaded.status_code == 200
+    assert {item["department_id"] for item in coheaded.json()["items"]} == {
+        item["department_id"] for item in response.json()["items"]
+    }
+    assert coheaded.json()["unselectable_count"] == 0
+    db.membership("second-head", "office-b")
+    response = options(db)
+    assert response.status_code == 200
+    narrowed = response.json()
     assert "office-c" not in {item["department_id"] for item in narrowed["items"]}
     assert narrowed["unselectable_count"] == 1
     assert_error(

@@ -16,7 +16,7 @@ it('P1 uses_existing_transport_and_one_key', async () => {
   });
   fetch.mockResolvedValueOnce(new JsonResponse(JSON.stringify({ items: [], kind: 'department', has_more: false, next_cursor: null, snapshot_version: 1, unselectable_count: 0 })));
   await readOptions({ kind: 'department' });
-  expect(fetch).toHaveBeenLastCalledWith('/api/v1/work-objects/dispatch-options?kind=department&query=&limit=50', { method: 'GET', headers: {}, body: undefined, signal: undefined });
+  expect(fetch).toHaveBeenLastCalledWith('/api/v1/work-objects/dispatch-options?kind=department&query=&limit=100', { method: 'GET', headers: {}, body: undefined, signal: undefined });
 });
 it('C7 rejects user fields that could select the wrong identity', () => {
   const user = { kind: 'user' as const, department_id: 'd1', department_display_name: 'D', directory_user_id: 'u1', display_name: 'N' };

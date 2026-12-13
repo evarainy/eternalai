@@ -372,7 +372,7 @@ export default function NoticeParsePanel({
 
               {parseResult.targets.unselectable_department_count > 0 ? (
                 <p className={styles.parseHint}>
-                  另有 {parseResult.targets.unselectable_department_count} 个部门当前无唯一可解析负责人，未自动选入。
+                  另有 {parseResult.targets.unselectable_department_count} 个部门暂不满足交办条件（如无负责人且成员不足 2 人，或负责人归属不唯一），未自动选入。
                 </p>
               ) : null}
 

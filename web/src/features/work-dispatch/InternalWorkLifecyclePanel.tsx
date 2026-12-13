@@ -132,6 +132,7 @@ function LifecyclePanel({ id, token, refreshSignal, onAccessLost, onChanged }: {
   const submit = async (command: PendingLifecycleCommand) => {
     if (!current() || sending.current) return;
     const requestEpoch = epoch.current;
+    const shouldRefreshRemark = command.body.operation === 'accept' && remark?.view.editable === false;
     sending.current = true; setPending(command); setBusy(true); setNotice('');
     let committed = false;
     try {
@@ -141,6 +142,9 @@ function LifecyclePanel({ id, token, refreshSignal, onAccessLost, onChanged }: {
       setNotice(result.replayed ? '已确认原操作。' : '操作已提交。');
       console.info('[work-dispatch]', { stage: 'request_confirmed', operation: command.body.operation });
       await refreshBusiness();
+      if (shouldRefreshRemark && current(requestEpoch)) {
+        await refreshRemark();
+      }
       if (current(requestEpoch)) afterBusiness();
     } catch (error) {
       if (!current(requestEpoch)) return;
