@@ -89,7 +89,7 @@ export function workspaceRows(
     const isOwnBot = botUserId !== undefined && ownAgentBots?.has(botUserId) === true;
     const isPinnedStream = conversation?.kind === 'stream'
       && state.subscriptions[conversation.streamId]?.pin_to_top === true;
-    const pinRank = isOwnBot ? 3 : botUserId !== undefined || isPinnedStream ? 1 : 0;
+    const pinRank = isOwnBot ? 3 : isPinnedStream ? 1 : 0;
     return {
       ...row, origin: 'new' as const, isNotification: false, legacy, botUserId,
       timestamp: Math.max(timestamp, legacyTime),
