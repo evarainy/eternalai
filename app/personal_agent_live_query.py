@@ -34,9 +34,10 @@ _CREDENTIAL_ASSIGNMENT = re.compile(
     rf"""){_VALUE_STOP}{_VALUE_ATOM}"""
 )
 _RAW_TOKEN = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_])bearer{_H}++"""
-    r"""(?!\*{3}(?:$|[\s,，。；;\]\}\)'"”’]))[A-Za-z0-9._~+/=-]+"""
-    r"""|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\."""
+    rf"""(?i)(?<![A-Za-z0-9_])(?:"""
+    rf"""bearer{_H}++{_VALUE_STOP}[A-Za-z0-9._~+/=-]+"""
+    rf"""|(?:authorization|cookie){_H}*+[:：]{_H}*+(?!\*{{3}}(?:{_H}*+$|[\r\n]))\S[^\r\n]*"""
+    r""")|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\."""
     r"""[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"""
 )
 
