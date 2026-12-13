@@ -37,6 +37,13 @@ _CLOCK = (
     rf"|[点时](?:(?P<flag>半|整)|(?P<minute>{_NUMBER})分)?(?![0-9零〇一二两三四五六七八九十]))"
 )
 _SUFFIX = r"以前|之前|截止|前(?!后)"
+_WORKDAY_EDGE = rf"上午下班|(?:下午)?下班|中午(?=(?:{_SUFFIX}))"
+_WORKDAY_EDGE_SPECS: dict[str, tuple[time, str, range]] = {
+    "上午下班": (time(12, 0), "上午下班前", range(11, 14)),
+    "下班": (time(17, 0), "下班前", range(12, 22)),
+    "下午下班": (time(17, 0), "下午下班前", range(12, 22)),
+    "中午": (time(12, 0), "中午前", range(11, 14)),
+}
 # Keep incomplete qualifiers attached, so a shorter model excerpt cannot bypass them.
 _VAGUE = (
     rf"{_YEAR}年(?:{_NUMBER}月)?|{_NUMBER}月|今年|明年|去年|前年|后年|"
@@ -50,7 +57,7 @@ _TOKENS = {
     for kind, pattern in (
         ("calendar", _EXPLICIT_DATE), ("numeric", _NUMERIC_DATE), ("day", "|".join(_DAY)),
         ("month_end", _MONTH_END), ("weekday", _WEEKDAY), ("clock", _CLOCK),
-        ("suffix", _SUFFIX), ("vague", _VAGUE), ("after", _AFTER),
+        ("workday_edge", _WORKDAY_EDGE), ("suffix", _SUFFIX), ("vague", _VAGUE), ("after", _AFTER),
     )
 }
 _TOKEN = {
@@ -95,14 +102,44 @@ def _clock(match: re.Match[str]) -> time:
     return time(hour, minute)
 
 
+def _resolve_yearless_date(
+    month: int, day_num: int, today_year: int, relative_weekdays: set[tuple[int, date]]
+) -> date:
+    if relative_weekdays:
+        years = {
+            (rel_date + timedelta(days=delta)).year
+            for _, rel_date in relative_weekdays
+            for delta in (-7, 0, 7)
+        }
+        matched: list[date] = []
+        for year in sorted(years):
+            try:
+                candidate = date(year, month, day_num)
+            except ValueError:
+                continue
+            if all(
+                candidate.weekday() == wd and abs((candidate - rel_date).days) <= 7
+                for wd, rel_date in relative_weekdays
+            ):
+                matched.append(candidate)
+        if len(matched) == 1:
+            return matched[0]
+    return date(today_year, month, day_num)
+
+
 def _resolve(
     expression: str, raw: str, now: datetime, *, unqualified_reference_day: bool
 ) -> NoticeDue:
     today = now.date()
     monday = today - timedelta(days=today.weekday())
-    dates: set[date] = set()
-    weekdays: set[int] = set()
+    calendar_dates: set[date] = set()
+    yearless_calendar: list[tuple[int, int]] = []
+    fixed_dates: set[date] = set()
+    relative_weekdays: set[tuple[int, date]] = set()
+    bare_weekdays: set[int] = set()
     times: set[time] = set()
+    clock_periods: set[str | None] = set()
+    workday_edges: list[tuple[str, time, str, range]] = []
     same_day = False
     unparsed = False
     text = _WRAPPERS.sub("", expression)
@@ -122,72 +159,138 @@ def _resolve(
                 if kind == "numeric" and "-" in match[0] and "/" in match[0]:
                     unparsed = True
                     continue
-                year = today.year
+                month, day_num = _number(match["month"]), _number(match["day"])
                 if match["year"]:
-                    year = _number(match["year"])
+                    calendar_dates.add(date(_number(match["year"]), month, day_num))
                 elif kind == "calendar" and match["relative_year"]:
-                    year += {"今年": 0, "明年": 1, "去年": -1, "前年": -2, "后年": 2}[
-                        match["relative_year"]
-                    ]
-                dates.add(date(year, _number(match["month"]), _number(match["day"])))
+                    year = today.year + {
+                        "今年": 0, "明年": 1, "去年": -1, "前年": -2, "后年": 2
+                    }[match["relative_year"]]
+                    calendar_dates.add(date(year, month, day_num))
+                else:
+                    yearless_calendar.append((month, day_num))
             elif kind == "day":
                 if match[0] == "当天":
                     same_day = True
                 else:
-                    dates.add(today + timedelta(days=_DAY[match[0]]))
+                    fixed_dates.add(today + timedelta(days=_DAY[match[0]]))
             elif kind == "month_end":
                 year, month = today.year, today.month
                 if match[0].startswith("下"):
                     year, month = year + (month == 12), month % 12 + 1
-                dates.add(date(year, month, monthrange(year, month)[1]))
+                fixed_dates.add(date(year, month, monthrange(year, month)[1]))
             elif kind == "weekday":
                 weekday = "一二三四五六日".index(match["weekday"].replace("天", "日"))
                 week = match["week"]
                 if week in {"本", "这", "下"}:
-                    dates.add(monday + timedelta(days=weekday + (7 if week == "下" else 0)))
+                    relative_weekdays.add(
+                        (weekday, monday + timedelta(days=weekday + (7 if week == "下" else 0)))
+                    )
                 elif not week:
-                    weekdays.add(weekday)
+                    bare_weekdays.add(weekday)
                 else:
                     unparsed = True
             elif kind == "clock":
                 times.add(_clock(match))
+                clock_periods.add(match["period"])
+            elif kind == "workday_edge":
+                edge_time, edge_label, allowed = _WORKDAY_EDGE_SPECS[match[0]]
+                workday_edges.append((match[0], edge_time, edge_label, allowed))
             elif kind in {"vague", "after"}:
                 unparsed = True
+        for month, day_num in yearless_calendar:
+            calendar_dates.add(
+                _resolve_yearless_date(month, day_num, today.year, relative_weekdays)
+            )
     except (ValueError, OverflowError):
         return NoticeDue("contradictory", raw, message="原文日期或时刻有冲突，请人工确认。")
 
-    if same_day and not (dates or weekdays) and unqualified_reference_day:
-        dates.add(today)
     if (
-        len(dates) > 1 or len(weekdays) > 1 or len(times) > 1
-        or (dates and weekdays and next(iter(dates)).weekday() not in weekdays)
+        same_day
+        and not (calendar_dates or fixed_dates or relative_weekdays or bare_weekdays)
+        and unqualified_reference_day
     ):
-        return NoticeDue("contradictory", raw, message="原文日期、星期或时刻有冲突，请人工确认。")
-    if unparsed or not (dates or weekdays):
+        fixed_dates.add(today)
+
+    conflict = NoticeDue("contradictory", raw, message="原文日期、星期或时刻有冲突，请人工确认。")
+    explicit_dates = calendar_dates | fixed_dates
+    all_weekdays = bare_weekdays | {wd for wd, _ in relative_weekdays}
+    edge_times = {edge[1] for edge in workday_edges}
+    if len(explicit_dates) > 1 or len(all_weekdays) > 1 or len(times) > 1 or len(edge_times) > 1:
+        return conflict
+
+    align_note: str | None = None
+    if explicit_dates:
+        day = next(iter(explicit_dates))
+        if bare_weekdays and day.weekday() not in bare_weekdays:
+            return conflict
+        aligned_explicit = any(rel_date != day for _, rel_date in relative_weekdays)
+        if fixed_dates and aligned_explicit:
+            return conflict
+        for wd, rel_date in relative_weekdays:
+            if day.weekday() != wd or abs((day - rel_date).days) > 7:
+                return conflict
+        if aligned_explicit:
+            align_note = f"已按原文明确日期 {day.isoformat()} 解析"
+        has_anchored_date = True
+    elif relative_weekdays:
+        rel_dates = {rel_date for _, rel_date in relative_weekdays}
+        if len(rel_dates) > 1:
+            return conflict
+        day = next(iter(rel_dates))
+        has_anchored_date = True
+    elif bare_weekdays:
+        day = monday + timedelta(days=next(iter(bare_weekdays)))
+        has_anchored_date = False
+    else:
         return NoticeDue("ambiguous", raw, message="原文截止时间无法唯一确定，请人工确认。")
 
-    day = next(iter(dates)) if dates else monday + timedelta(days=next(iter(weekdays)))
+    if unparsed:
+        return NoticeDue("ambiguous", raw, message="原文截止时间无法唯一确定，请人工确认。")
+
+    notes: list[str] = [align_note] if align_note else []
+    if times and workday_edges:
+        chosen_time = next(iter(times))
+        morning_clock = clock_periods == {"上午"}
+        for token_text, _, _, allowed in workday_edges:
+            effective_allowed = (
+                range(11, 14) if token_text == "下班" and morning_clock else allowed
+            )
+            if chosen_time.hour not in effective_allowed:
+                return conflict
+    elif workday_edges:
+        _, chosen_time, edge_label, _ = workday_edges[0]
+        times.add(chosen_time)
+        notes.append(
+            f"「{edge_label}」已按默认 {chosen_time.strftime('%H:%M')} 预填，如实际时刻不同请调整"
+        )
+
     at = datetime.combine(day, next(iter(times)), BEIJING) if times else None
-    if not dates and (day < today or (day == today and (at is None or at <= now))):
+    if not has_anchored_date and (day < today or (day == today and (at is None or at <= now))):
         return NoticeDue("ambiguous", raw, message="原文星期可能指本周或下周，请人工确认。")
     date_text = day.isoformat()
     display = at.isoformat(sep=" ", timespec="minutes")[:16] if at else date_text
     if day < today or (at is not None and at <= now):
+        prefix = f"{align_note}；" if align_note else ""
         if at is None:
             return NoticeDue(
                 "past", raw, beijing_display=date_text, resolved_date=date_text,
-                message=f"识别到截止日期 {date_text} 已过，原文未明确具体时分，请人工确认。",
+                message=(
+                    f"{prefix}识别到截止日期 {date_text} 已过，"
+                    "原文未明确具体时分，请人工确认。"
+                ),
             )
         return NoticeDue(
             "past", raw, beijing_display=display, resolved_date=date_text,
-            message="识别到的截止时间已过，请人工确认。",
+            message=f"{prefix}识别到的截止时间已过，请人工确认。",
         )
     if at is None:
         return NoticeDue(
             "date_only", raw, beijing_display=display, resolved_date=date_text,
             message=f"识别到截止日期 {date_text}（{raw}），原文未明确具体时分，请人工确认。",
         )
-    return NoticeDue("resolved", raw, at.astimezone(UTC), display, date_text)
+    note_message = f"{'；'.join(notes)}。" if notes else None
+    return NoticeDue("resolved", raw, at.astimezone(UTC), display, date_text, message=note_message)
 
 
 def resolve_notice_due(text: str, due_expression: str | None, now_beijing: datetime) -> NoticeDue:
