@@ -250,7 +250,7 @@ function BrowserRunMonitor({
       onHandoff(isActiveHandoff(incoming));
       const terminal = incoming.run.result !== null;
       const cleanupPending = fillStopMode && incoming.run.result?.cleanup === 'pending';
-      if (incoming.handoff && !terminal) recordTiming('handoff_ready');
+      if (incoming.handoff && !terminal) recordTiming('handoff_observed');
       if (cleanupPending) recordTiming('cleanup_pending');
       if (terminal) recordTiming(cleanupPending ? 'terminal_cleanup_pending' : 'terminal');
       if (terminal && !cleanupPending) onTerminal(true);
@@ -391,12 +391,43 @@ function BrowserRunMonitor({
     }
   };
 
+  const devTimingSummary = import.meta.env.DEV && timingSnapshot ? (
+    <details
+      data-run-timing-summary="1"
+      data-timing-status={timingSnapshot.status}
+      data-timing-stop-reason={timingSnapshot.stopReason ?? ''}
+      data-timing-count={String(timingSnapshot.events.length)}
+      data-timing-truncated={timingSnapshot.truncated ? '1' : '0'}
+      style={{ marginTop: 8, fontSize: 12, opacity: 0.88 }}
+    >
+      <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
+        {`仅本次计时(DEV) status=${timingSnapshot.status} stop=${timingSnapshot.stopReason ?? 'none'} count=${timingSnapshot.events.length}${timingSnapshot.truncated ? ' truncated=1' : ''}`}
+      </summary>
+      <ol data-timing-events="1" style={{ margin: '6px 0 0', paddingLeft: 18, fontFamily: 'monospace' }}>
+        {timingSnapshot.events.map((entry, idx) => (
+          <li
+            key={`${idx}-${entry.event}`}
+            data-timing-event={entry.event}
+            data-timing-ms={String(entry.ms)}
+          >
+            {`${entry.event}: ${entry.ms}ms`}
+          </li>
+        ))}
+      </ol>
+    </details>
+  ) : null;
+
   if (read === null) {
-    return pollError ? (
-      <Alert type="warning" showIcon title="无法读取浏览器任务"
-        description={`HTTP：${readFailure.status ?? '未取得'}；错误码：${readFailure.code}`}
-        action={<Button onClick={() => setRefresh((value) => value + 1)}>重试读取</Button>} />
-    ) : <p role="status">正在读取浏览器任务…</p>;
+    return (
+      <>
+        {pollError ? (
+          <Alert type="warning" showIcon title="无法读取浏览器任务"
+            description={`HTTP：${readFailure.status ?? '未取得'}；错误码：${readFailure.code}`}
+            action={<Button onClick={() => setRefresh((value) => value + 1)}>重试读取</Button>} />
+        ) : <p role="status">正在读取浏览器任务…</p>}
+        {devTimingSummary}
+      </>
+    );
   }
   const handoff = fillStopMode ? read.handoff ?? null : null;
   // §9.4: an M2 D `completed` run means "filled and stopped", not a confirmed submission.
@@ -493,31 +524,7 @@ function BrowserRunMonitor({
             + `耗时 ${read.fillStop.seconds.toFixed(3)} 秒；状态码 ${read.fillStop.error_code}。`
             + (read.fillStop.cleanup_confirmed ? '' : ' 执行连接清理仍待核验。')} />
       ) : null}
-      {import.meta.env.DEV && timingSnapshot ? (
-        <details
-          data-run-timing-summary="1"
-          data-timing-status={timingSnapshot.status}
-          data-timing-stop-reason={timingSnapshot.stopReason ?? ''}
-          data-timing-count={String(timingSnapshot.events.length)}
-          data-timing-truncated={timingSnapshot.truncated ? '1' : '0'}
-          style={{ marginTop: 8, fontSize: 12, opacity: 0.88 }}
-        >
-          <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
-            {`仅本次计时(DEV) status=${timingSnapshot.status} stop=${timingSnapshot.stopReason ?? 'none'} count=${timingSnapshot.events.length}${timingSnapshot.truncated ? ' truncated=1' : ''}`}
-          </summary>
-          <ol data-timing-events="1" style={{ margin: '6px 0 0', paddingLeft: 18, fontFamily: 'monospace' }}>
-            {timingSnapshot.events.map((entry, idx) => (
-              <li
-                key={`${idx}-${entry.event}`}
-                data-timing-event={entry.event}
-                data-timing-ms={String(entry.ms)}
-              >
-                {`${entry.event}: ${entry.ms}ms`}
-              </li>
-            ))}
-          </ol>
-        </details>
-      ) : null}
+      {devTimingSummary}
       {pollError ? (
         <Alert type="warning" showIcon title="浏览器任务更新暂不可用"
           description={`HTTP：${readFailure.status ?? '未取得'}；错误码：${readFailure.code}`}

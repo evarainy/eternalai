@@ -215,6 +215,7 @@ function RemoteScreenSession({ taskId, runId, sessionId, onTimingEvent }: Remote
     let disposed = false;
     let reconnects = 0;
     let timingAdmittedForSocket = false;
+    let hasVisibleFrame = false;
     let timer: number | undefined;
 
     const onMessage = (text: string, onDetach: () => void) => {
@@ -285,7 +286,7 @@ function RemoteScreenSession({ taskId, runId, sessionId, onTimingEvent }: Remote
       let latestReceivedAt: number | null = null;
       let hasFrameSent = false;
       let hasFirstDrawn = false;
-      let hasVisibleFrame = false;
+      hasVisibleFrame = false;
       let clearedAt: number | null = null;
       let frameGen = 0;
       const isCurrent = (): boolean => !disposed && socketRef.current === socket;
@@ -450,7 +451,10 @@ function RemoteScreenSession({ taskId, runId, sessionId, onTimingEvent }: Remote
       const active = socketRef.current;
       socketRef.current = null;
       active?.close();
-      onTimingEvent?.('screen_cleared_unmount');
+      if (hasVisibleFrame) {
+        hasVisibleFrame = false;
+        onTimingEvent?.('screen_cleared_unmount');
+      }
       clearTransient();
     };
   }, [taskId, runId, sessionId, clearTransient, onTimingEvent]);

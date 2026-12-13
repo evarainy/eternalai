@@ -14,7 +14,7 @@ export type RunTimingEvent =
   | RunTimingStopReason
   | 'confirm_click'
   | 'confirm_response'
-  | 'handoff_ready'
+  | 'handoff_observed'
   | 'cleanup_pending'
   | 'terminal_cleanup_pending'
   | 'cancel_click'
@@ -70,7 +70,7 @@ const STOP_EVENTS: ReadonlySet<RunTimingEvent> = new Set<RunTimingEvent>([
 ]);
 
 const ONCE_EVENTS: ReadonlySet<RunTimingEvent> = new Set<RunTimingEvent>([
-  'confirm_response', 'handoff_ready', 'cleanup_pending', 'terminal_cleanup_pending',
+  'confirm_response', 'handoff_observed', 'cleanup_pending', 'terminal_cleanup_pending',
   'view_click', 'ws_handoff_phase', 'takeover_available', 'takeover_active',
 ]);
 
