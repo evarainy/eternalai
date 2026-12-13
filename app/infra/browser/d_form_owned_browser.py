@@ -1128,7 +1128,7 @@ class OwnedDFormBrowser:
         self._stage("portal", "success")
 
     async def enter_portal_once(self) -> None:
-        """Use an already-ready portal on the verified target, or make the fixed GET."""
+        """Reuse the verified target's portal document, or make the fixed GET once."""
         from playwright.async_api import Error as PlaywrightError
 
         from app.infra.browser.d_form_flow import Stop
@@ -1137,22 +1137,26 @@ class OwnedDFormBrowser:
         page = portal.page
         entry_url = self.origin + _PORTAL_ENTRY_PATH
         portal.entry_attempted = True
+        capture = active_diagnostics()
+        mode = "identity_unverified"
+        fixed_get_attempted = False
         log_d_form_stage("portal_entry", "started", "OK", self.began)
         try:
             if self.identity_verified:
-                try:
-                    ready = await portal.entry_is_ready(entry_url)
-                except PlaywrightError:
-                    ready = False  # A frame can change before the one-shot probe finishes.
-                if ready:
-                    if (capture := active_diagnostics()) is not None:
-                        capture.mark("portal_navigation", "already_ready")
-                    _logger.info("d_form_portal control=entry mode=already_ready")
+                mode = "probe_stopped"
+                mode = await portal.classify_entry(entry_url)
+                if mode in ("already_ready", "home_committed"):
+                    if capture is not None:
+                        capture.mark("portal_navigation", mode)
                     log_d_form_stage("portal_entry", "success", "OK", self.began)
                     return
-            capture = active_diagnostics()
+            if portal.cancel.is_set() or self._automation_stop_requested:
+                raise Stop("CANCELLED")
+            if portal.violation or self.violation:
+                raise Stop(portal.violation or "PAGE_CHANGED")
             if capture is not None:
                 capture.mark("portal_navigation", "fixed_entry_started")
+            fixed_get_attempted = True
             response = await page.goto(
                 entry_url,
                 wait_until="domcontentloaded",
@@ -1169,6 +1173,11 @@ class OwnedDFormBrowser:
             raise Stop(portal.violation or "PREP_FAILED") from None
         finally:
             portal.entry_settled = True
+            _logger.info(
+                "d_form_portal control=entry mode=%s fixed_get_attempted=%s",
+                mode,
+                fixed_get_attempted,
+            )
         log_d_form_stage("portal_entry", "success", "OK", self.began)
 
     async def _stop_login_driver(self) -> None:
