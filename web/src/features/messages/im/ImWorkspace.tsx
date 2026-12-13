@@ -50,12 +50,13 @@ export function ImWorkspace() {
     if (peer !== null) selectOld(old, peer, useEMobile.getState().sourceAnchor);
   }, [oldSelected, oldTargets, phase]);
 
-  // 首次就绪时打开最上面的会话，之后保持用户的选择。
+  // 首次就绪时打开最上面的会话，之后保持用户的选择；新端就绪时等待本人助手查询落定，避免与置顶顺序竞态。
   useEffect(() => {
-    if ((phase !== 'ready' && oldPhase !== 'ready') || selected || oldSelected || linkedOldMessage) return;
+    if ((phase !== 'ready' && oldPhase !== 'ready') || (phase === 'ready' && !ownAgents.settled)
+      || selected || oldSelected || linkedOldMessage) return;
     const first = workspaceRows(useImStore.getState(), useEMobile.getState(), ownAgents.bots)[0];
     if (first) selectWorkspaceRow(first);
-  }, [phase, selected, oldSelected, oldPhase, oldTargets, linkedOldMessage, ownAgents.bots]);
+  }, [phase, selected, oldSelected, oldPhase, oldTargets, linkedOldMessage, ownAgents.bots, ownAgents.settled]);
 
   // 消息链接与返回原消息（`?im_message=<id>&im_stream=<id>`）：IM 就绪后定位一次，并去掉参数。
   const { message: toast } = AntApp.useApp();

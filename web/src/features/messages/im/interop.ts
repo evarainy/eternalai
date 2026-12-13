@@ -1,4 +1,4 @@
-import { openConversation, ensureDirect, useImStore } from '../zulip/imStore';
+import { conversationDrafts, openConversation, ensureDirect, useImStore } from '../zulip/imStore';
 import type { ImState } from '../zulip/imStore';
 import { dmConversation } from '../zulip/narrow';
 import type { ConversationKey } from '../zulip/narrow';
@@ -110,15 +110,15 @@ export function workspaceRows(
       if (!user || !user.is_active || !user.is_bot || botId === state.selfId) continue;
       const conv = dmConversation([botId], state.selfId);
       if (existingNewKeys.has(conv.key)) continue;
-      existingNewKeys.add(conv.key);
+      const draft = state.selected === conv.key ? undefined : conversationDrafts(state, conv.key)[0];
       newRows.push({
         key: conv.key,
         title: userName(state, botId),
         time: '',
-        summary: '个人 AI 助手',
+        summary: draft ? draft.content.replace(/\s+/g, ' ') : '个人 AI 助手',
         unread: 0,
         mentioned: false,
-        draft: false,
+        draft: draft !== undefined,
         muted: false,
         isGroup: false,
         origin: 'new' as const,
@@ -215,9 +215,12 @@ export function workspaceRows(
     };
   }
   const visible = [...newRows, ...legacyRows, ...(notificationsRow ? [notificationsRow] : [])];
-  visible.sort(
-    (a, b) => b.pinRank - a.pinRank || b.timestamp - a.timestamp || b.order - a.order || a.key.localeCompare(b.key),
-  );
+  const mixed = legacyRows.length > 0 || newPairs.size > 0 || notificationsRow !== null;
+  visible.sort((a, b) => (
+    b.pinRank - a.pinRank
+    || (mixed ? b.timestamp - a.timestamp || b.order - a.order : b.order - a.order)
+    || a.key.localeCompare(b.key)
+  ));
   return visible;
 }
 
