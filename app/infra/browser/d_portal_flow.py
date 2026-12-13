@@ -18,6 +18,7 @@ from playwright.async_api import (
 )
 from playwright.async_api import Error as PWError
 
+from .d_form_diagnostics import active_diagnostics
 from .d_form_flow import (
     FIELDS,
     FORM_BLOCKERS,
@@ -105,6 +106,7 @@ class PortalFlow(Flow):
         super().__init__(request, emit, cancel)
         self.keepalive = keepalive
         self.publish_target = publish_target
+        self._diagnostics = active_diagnostics()
         self.menu_pending = False
         # One-shot fixed portal entry after verified login; independent of menu_pending.
         self.entry_attempted = False
@@ -120,6 +122,8 @@ class PortalFlow(Flow):
         self, step: PortalStep, work: Awaitable[None], *, menu_if_missing: bool = False
     ) -> bool:
         started = time.perf_counter()
+        if self._diagnostics is not None:
+            self._diagnostics.mark(f"portal_{step.name.lower()}", "started")
         try:
             await work
         except Stop as error:
@@ -138,6 +142,11 @@ class PortalFlow(Flow):
     def page_changed(
         self, code: str, frame: Frame | None = None, page: Page | None = None
     ) -> None:
+        if self._diagnostics is not None:
+            if code == "PAGE_MAIN_FRAME_NAV":
+                self._diagnostics.mark("portal_main_frame_navigation", "observed")
+            elif code == "PAGE_CONTEXT_EVENT":
+                self._diagnostics.mark("portal_page_created", "observed")
         # Only a dispatched, exact approved menu may change the page/frame set;
         # origins stay guarded by the context route and per-frame checks.
         expected = {"PAGE_MAIN_FRAME_NAV", "PAGE_CHILD_FRAME_NAV", "PAGE_CONTEXT_EVENT"}
@@ -323,6 +332,10 @@ class PortalFlow(Flow):
                 raise Stop("CONTROL_MISSING")
             page, cdp = chosen
             info = cast(TargetInfo, (await cdp.send("Target.getTargetInfo"))["targetInfo"])
+            if self._diagnostics is not None:
+                self._diagnostics.mark(
+                    "portal_menu_target", "same_page" if page is self.page else "new_page"
+                )
             self.page, self.cdp = page, cdp
             self.binding = replace(self.binding, target_id=info["targetId"])
             self.pages = set(context.pages)
@@ -330,6 +343,14 @@ class PortalFlow(Flow):
         finally:
             self.menu_pending = False
             self.summary["timings"]["action_wait"] += time.perf_counter() - stamp
+            if self._diagnostics is not None:
+                self._diagnostics.mark(
+                    "portal_menu_probe",
+                    "finished",
+                    rounds=rounds,
+                    click_ms=round(click_seconds * 1000),
+                    probe_ms=round(probe_seconds * 1000),
+                )
             _logger.info(
                 "d_form_portal control=menu_target rounds=%d pages_scanned=%d frames_seen=%d "
                 "matching_pages=%d best_page_category=%d best_page_position=%d "
@@ -401,6 +422,8 @@ class PortalFlow(Flow):
                     pass  # A frame replaced while the page is still loading.
                 await asyncio.sleep(0.25)
         finally:
+            if self._diagnostics is not None:
+                self._diagnostics.mark("portal_ready_probe", ready, rounds=rounds)
             _logger.info(
                 "d_form_portal control=ready result=%s rounds=%d frames=%d",
                 ready,
