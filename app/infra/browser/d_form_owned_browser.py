@@ -531,6 +531,9 @@ class OwnedDFormBrowser:
         self.playwright: Any = None
         self._driver_start: asyncio.Task[Any] | None = None
         self._driver_stop: asyncio.Task[None] | None = None
+        self._automation_stop_requested = False
+        self._portal_cleanup_lock = asyncio.Lock()
+        self._login_http_route: Callable[[Any], Awaitable[None]] | None = None
         self.browser: Any = None
         self.context: Any = None
         self.page: Any = None
@@ -647,25 +650,23 @@ class OwnedDFormBrowser:
         await context.add_init_script(BLOCK_SERVICE_WORKERS)
         return root
 
-    async def _start_login_driver(self) -> None:
+    def _start_login_driver(self, began: float) -> asyncio.Task[Any]:
         from playwright.async_api import async_playwright
 
-        # Cancelling Playwright.start() can orphan its already spawned Node process.
-        # Keep the exact task for cleanup, even when the caller stops waiting.
-        began = time.monotonic()
+        async def start() -> Any:
+            driver = await async_playwright().start()
+            log_d_form_stage("login_driver", "success", "OK", began)
+            return driver
+
+        if self._automation_stop_requested:
+            raise BrowserReadExecutionError("denied")
+        # Register the actual start before another task can request cleanup.
+        # Cancelling Playwright.start() itself can orphan the spawned Node process.
         log_d_form_stage("login_driver", "started", "OK", began)
         self.driver_start_attempted = True
         self.attachment_cleanup_proven = False
-        self._driver_start = asyncio.create_task(async_playwright().start())
-        try:
-            driver = await asyncio.wait_for(asyncio.shield(self._driver_start), 30)
-        except TimeoutError:
-            log_d_form_stage("login_driver", "failed", "timeout", began)
-            raise
-        if self._driver_stop is not None:
-            raise BrowserReadExecutionError("denied")
-        self.playwright = driver
-        log_d_form_stage("login_driver", "success", "OK", began)
+        self._driver_start = asyncio.create_task(start())
+        return self._driver_start
 
     async def create_and_login(self, vault: RunBoundOACredentialVault, fence: Fence) -> None:
         """Exactly one private consumer and one matching main-frame login POST."""
@@ -761,13 +762,22 @@ class OwnedDFormBrowser:
                 await asyncio.to_thread(job.resume)
             else:
                 job.resume()
+            step = "driver"
+            await fence()
+            driver_began = time.monotonic()
+            driver_start = self._start_login_driver(driver_began)
             step = "port_file"
-            # Chromium writes "<port>\n<browser path>" once its CDP endpoint is listening.
+            # Chromium writes "<port>\n<browser path>" while the driver starts independently.
             began_wait = time.monotonic()
             deadline = began_wait + 25
             active_port = profile / "DevToolsActivePort"
             lines: list[str] = []
             while len(lines) < 2:
+                if driver_start.done() and driver_start.exception() is not None:
+                    step = "driver"
+                    driver_start.result()
+                if self._automation_stop_requested:
+                    raise BrowserReadExecutionError("denied")
                 if time.monotonic() >= deadline:
                     self._stage("browser_start", "failed", "CDP_PORT_TIMEOUT")
                     raise BrowserReadExecutionError("timeout")
@@ -777,10 +787,17 @@ class OwnedDFormBrowser:
             self.port = int(lines[0])
             log_d_form_stage("chromium_port_wait", "success", "OK", began_wait)
             step = "driver"
-            # Chromium and driver cold starts can together consume a worker lease.
+            try:
+                driver = await asyncio.wait_for(
+                    asyncio.shield(driver_start), max(0, driver_began + 30 - time.monotonic())
+                )
+            except TimeoutError:
+                log_d_form_stage("login_driver", "failed", "timeout", driver_began)
+                raise
             await fence()
-            await self._start_login_driver()
-            await fence()
+            if self._automation_stop_requested:
+                raise BrowserReadExecutionError("denied")
+            self.playwright = driver
             step = "cdp_connect"
             # Exact browser endpoint: no HTTP discovery request, so a host HTTP proxy
             # never sits between the driver and this loopback port.
@@ -839,6 +856,7 @@ class OwnedDFormBrowser:
             async def websocket(item: Any) -> None:
                 await item.close()  # Context routes do not cover WebSockets; none is opened.
 
+            self._login_http_route = route
             await self.context.route("**/*", route)
             await self.context.route_web_socket("**/*", websocket)
         except Exception as error:
@@ -967,10 +985,6 @@ class OwnedDFormBrowser:
             "host": site.hostname,
             "scheme": site.scheme,
         }
-        await self.stop_automation()
-        if not self.attachment_cleanup_proven:
-            self._stage("identity", "failed", "AUTOMATION_STOP_FAILED")
-            raise BrowserReadExecutionError("denied")
 
     async def prepare_portal(self, fence: PortalFence) -> None:
         """Reuse the approved information/menu/unique-form contract, never fill.
@@ -985,6 +999,12 @@ class OwnedDFormBrowser:
         from app.infra.browser.d_portal_flow import PortalFlow, PortalStep
 
         assert self.native is not None
+        if self._automation_stop_requested or self.violation:
+            raise BrowserReadExecutionError("denied")
+        reuse_login = self.playwright is not None
+        login_route = self._login_http_route
+        if reuse_login and (not self.identity_verified or login_route is None):
+            raise BrowserReadExecutionError("denied")
         self._stage("portal")
         site = urlsplit(self.origin)
 
@@ -1015,6 +1035,10 @@ class OwnedDFormBrowser:
             fence,
             publish_target,
         )
+        if reuse_login:
+            # The matched target still belongs to this Run. Portal cleanup now owns the driver.
+            self.portal.pw, self.portal.browser = self.playwright, self.browser
+            self.playwright = self._driver_start = None
         self.attachment_cleanup_proven = False
         preparation_error: str | None = None
         failure: Literal["invalid_response", "timeout"] = "invalid_response"
@@ -1029,9 +1053,18 @@ class OwnedDFormBrowser:
                     self.portal.context,
                     self.portal.page,
                 )
-                protection = await self.protect_context(self.browser, self.context)
-                self.portal.sessions.append(protection)
+                if reuse_login:
+                    # The portal's HTTP and WebSocket routes now take precedence, and
+                    # the existing context keeps its download and service-worker guards.
+                    assert login_route is not None
+                    await self.context.unroute("**/*", login_route)
+                    self._login_http_route = None
+                else:
+                    protection = await self.protect_context(self.browser, self.context)
+                    self.portal.sessions.append(protection)
                 await fence(45)
+                if self.violation or self._automation_stop_requested:
+                    raise BrowserReadExecutionError("denied")
                 await self.portal.measure(
                     PortalStep.ENTRY, asyncio.wait_for(self.enter_portal_once(), 45)
                 )
@@ -1048,8 +1081,7 @@ class OwnedDFormBrowser:
             # An authority error here propagates before preparation_error can be published.
             await fence(20)
         finally:
-            # The portal's own driver is stopped by its cleanup; nothing stays attached.
-            self.attachment_cleanup_proven = await self.portal.cleanup()
+            await self._cleanup_portal()
         if preparation_error is not None:
             self.preparation_error = preparation_error
             self._stage("portal_stop", "failed", preparation_error)
@@ -1058,26 +1090,35 @@ class OwnedDFormBrowser:
             self.preparation_error = "CLEANUP_FAILED"
             self._stage("portal", "failed", "CLEANUP_FAILED")
             raise BrowserReadExecutionError("denied")
+        if self._automation_stop_requested:
+            raise BrowserReadExecutionError("denied")
         self.native = {**self.native, "target_id": self.portal.binding.target_id}
         self.target_id = self.portal.binding.target_id
         self._stage("portal", "success")
 
     async def enter_portal_once(self) -> None:
-        """One fixed same-origin portal document GET after verified login.
-
-        Ordinary browser navigation; the context route keeps the configured origin.
-        This GET is neither a fill nor a submit.
-        """
+        """Use an already-ready portal on the verified target, or make the fixed GET."""
         from playwright.async_api import Error as PlaywrightError
 
         from app.infra.browser.d_form_flow import Stop
 
         portal = self.portal
+        page = portal.page
+        entry_url = self.origin + _PORTAL_ENTRY_PATH
         portal.entry_attempted = True
         log_d_form_stage("portal_entry", "started", "OK", self.began)
         try:
-            response = await portal.page.goto(
-                self.origin + _PORTAL_ENTRY_PATH,
+            if self.identity_verified:
+                try:
+                    ready = await portal.entry_is_ready(entry_url)
+                except PlaywrightError:
+                    ready = False  # A frame can change before the one-shot probe finishes.
+                if ready:
+                    _logger.info("d_form_portal control=entry mode=already_ready")
+                    log_d_form_stage("portal_entry", "success", "OK", self.began)
+                    return
+            response = await page.goto(
+                entry_url,
                 wait_until="domcontentloaded",
                 timeout=30000,
             )
@@ -1113,16 +1154,24 @@ class OwnedDFormBrowser:
         # The caller may already have timed out. Only this actual stop proves exit.
         self.playwright = None
         self._driver_start = None
+        self._login_http_route = None
         self.attachment_cleanup_proven = True
+
+    async def _cleanup_portal(self) -> None:
+        # The workflow and an external stop may both reach cleanup for the same driver.
+        async with self._portal_cleanup_lock:
+            if not self.attachment_cleanup_proven:
+                self.attachment_cleanup_proven = await self.portal.cleanup()
+                if self.attachment_cleanup_proven:
+                    self._login_http_route = None
 
     async def stop_automation(self) -> None:
         """Disconnect the private Playwright driver, preserving this Job/window."""
-        if self.portal is not None and not self.attachment_cleanup_proven:
-            # The portal owns a separate driver. A missing login-driver reference
-            # cannot prove that a failed portal cleanup has finished.
-            self.attachment_cleanup_proven = await self.portal.cleanup()
-            if not self.attachment_cleanup_proven:
-                return
+        self._automation_stop_requested = True
+        if self.portal is not None:
+            self.portal.cancel.set()
+            await self._cleanup_portal()
+            return
         if self.playwright is not None or self._driver_start is not None:
             # Both the initial stop and terminal cleanup join the same real stop.
             if self._driver_stop is None:

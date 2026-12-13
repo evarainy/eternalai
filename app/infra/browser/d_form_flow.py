@@ -546,6 +546,9 @@ def origin(value: str) -> Origin:
         raise Stop("SOURCE_URL_PARSE") from None
 
 
+_DRIVER_STOP_SECONDS = 10
+
+
 class Flow:
     def __init__(
         self,
@@ -566,6 +569,8 @@ class Flow:
         self.cancel = cancel
         self.violation: str | None = None
         self.pw: Playwright | None = None
+        self._driver_stop: asyncio.Task[None] | None = None
+        self._cleanup_helpers_proven = False
         self.browser: Browser | None = None
         self.context: BrowserContext | None = None
         self.page: Page | None = None
@@ -838,13 +843,13 @@ class Flow:
                     need(False, "SESSION_BUSY")
                 raise
             self.mutex = ("flock", fd)
-        self.pw = await async_playwright().start()
-        # Exact browser endpoint written by this Chromium: no HTTP discovery, so a
-        # host HTTP proxy never sits between the driver and the loopback port.
-        endpoint = (Path(b.profile) / "DevToolsActivePort").read_text(encoding="ascii")
-        self.browser = await self.pw.chromium.connect_over_cdp(
-            f"ws://127.0.0.1:{b.port}{endpoint.splitlines()[1]}"
-        )
+        if self.browser is None:
+            self.pw = await async_playwright().start()
+            # Use Chromium's exact endpoint so a host proxy cannot intercept discovery.
+            endpoint = (Path(b.profile) / "DevToolsActivePort").read_text(encoding="ascii")
+            self.browser = await self.pw.chromium.connect_over_cdp(
+                f"ws://127.0.0.1:{b.port}{endpoint.splitlines()[1]}"
+            )
         root = await self.browser.new_browser_cdp_session()
         self.sessions.append(root)
         targets = []
@@ -1351,7 +1356,7 @@ class Flow:
         current = await self.bounded(self.observation(self.reporter_value()), 15, "OBSERVE_TIMEOUT")
         need(current == value, "RESULT_MISMATCH")
 
-    async def cleanup(self) -> bool:
+    async def _cleanup_helpers(self) -> bool:
         clean = not self.helper_cleanup_failed
         for node, key, event in self.probes:
             try:
@@ -1375,9 +1380,6 @@ class Flow:
                 await asyncio.wait_for(self.context.unroute("**/*", self.http_route), 3)
             except BaseException:
                 clean = False
-        # Pinned Playwright has no public WebSocket unroute method. Its own
-        # BrowserContextDispatcher._onDispose uninstalls this connection's
-        # WebSocket binding/init script when pw.stop releases the driver.
         for session in self.sessions:
             try:
                 await asyncio.wait_for(session.detach(), 2)
@@ -1392,9 +1394,19 @@ class Flow:
             except BaseException:
                 clean = False
         self.record_submit_actions(max(submit_actions, self.summary["submit_actions"]))
+        return clean
+
+    async def cleanup(self) -> bool:
+        if not self._cleanup_helpers_proven:
+            self._cleanup_helpers_proven = await self._cleanup_helpers()
+        clean = self._cleanup_helpers_proven
         if self.pw:
+            # A timeout must leave the original stop running: a second stop()
+            # can return before Playwright has disposed its WebSocket routes.
+            if self._driver_stop is None:
+                self._driver_stop = asyncio.create_task(self.pw.stop())
             try:
-                await asyncio.wait_for(self.pw.stop(), 10)
+                await asyncio.wait_for(asyncio.shield(self._driver_stop), _DRIVER_STOP_SECONDS)
             except BaseException:
                 clean = False
         mutex = self.mutex
