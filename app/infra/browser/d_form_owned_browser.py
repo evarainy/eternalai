@@ -702,6 +702,7 @@ class OwnedDFormBrowser:
                     "--headless=new",
                     "--disable-gpu",
                     "--window-size=1280,800",
+                    "--screen-info={1280x800}",
                     "--disable-field-trial-config",
                 ]
                 if self.chromium_sandbox is False:
