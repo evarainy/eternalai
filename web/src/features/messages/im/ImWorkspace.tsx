@@ -14,7 +14,7 @@ import { ImLayout } from './ImLayout';
 import { pairedUser, selectOld, selectWorkspaceRow, workspaceRows } from './interop';
 import { ListTabs } from './ListTabs';
 import { NotificationPane } from './NotificationPane';
-import { useOwnAgentBots } from './ownAgents';
+import { getOwnAgentsState, useOwnAgentBots } from './ownAgents';
 import { useImView } from './viewStore';
 import styles from './ImLayout.module.css';
 
@@ -50,11 +50,14 @@ export function ImWorkspace() {
     if (peer !== null) selectOld(old, peer, useEMobile.getState().sourceAnchor);
   }, [oldSelected, oldTargets, phase]);
 
-  // 首次就绪时打开最上面的会话，之后保持用户的选择；新端就绪时等待本人助手查询落定，避免与置顶顺序竞态。
+  // 首次就绪时打开最上面的会话，之后保持用户的选择；新端就绪时等待本人助手查询（含就绪自动重试）落定，避免与置顶顺序竞态。
   useEffect(() => {
-    if ((phase !== 'ready' && oldPhase !== 'ready') || (phase === 'ready' && !ownAgents.settled)
+    const latestOwnAgents = getOwnAgentsState();
+    if ((phase !== 'ready' && oldPhase !== 'ready')
+      || (phase === 'ready' && (!ownAgents.settled || !latestOwnAgents.settled))
       || selected || oldSelected || linkedOldMessage) return;
-    const first = workspaceRows(useImStore.getState(), useEMobile.getState(), ownAgents.bots)[0];
+    const bots = latestOwnAgents.bots === ownAgents.bots ? ownAgents.bots : latestOwnAgents.bots;
+    const first = workspaceRows(useImStore.getState(), useEMobile.getState(), bots)[0];
     if (first) selectWorkspaceRow(first);
   }, [phase, selected, oldSelected, oldPhase, oldTargets, linkedOldMessage, ownAgents.bots, ownAgents.settled]);
 
