@@ -1142,7 +1142,11 @@ class PostgreSQLWorkObjectStore:
                                     relation.target_department_id, "head_missing"
                                 )
                             )
-                            if dept_elig in {"head_ambiguous", "head_missing"}:
+                            if dept_elig in {"head_ambiguous", "head_missing"} or (
+                                dept_elig == "member_pool"
+                                and relation.target_department_id
+                                not in scope.claimable_department_ids
+                            ):
                                 raise WorkDispatchError("work_object_action_forbidden")
                             needs_dept_review = dept_elig == "headed"
                             publish_results = not needs_dept_review

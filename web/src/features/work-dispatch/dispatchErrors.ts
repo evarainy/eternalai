@@ -9,8 +9,6 @@ const shared: Record<string, DispatchFailure> = {
   '403:not_department_head': { text: '当前账号没有任务派发权限；请联系管理员核对。', category: 'reject' },
   '403:cross_department_dispatch_denied': { text: '所选对象不在可派发范围；请重新读取候选并核对。', category: 'reject' },
   '404:dispatch_target_not_found': { text: '部分对象已无法确认；请返回部门首页重载核对。', category: 'reject' },
-  '403:dispatch_department_head_missing': { text: '所选部门无负责人且成员不足 2 人，本批未创建，请核对目录。', category: 'reject' },
-  '403:dispatch_department_head_ambiguous': { text: '所选部门存在多归属负责人，本批未创建，请核对目录。', category: 'reject' },
   '409:dispatch_department_head_missing': { text: '所选部门无负责人且成员不足 2 人，本批未创建，请核对目录。', category: 'reject' },
   '409:dispatch_department_head_ambiguous': { text: '所选部门存在多归属负责人，本批未创建，请核对目录。', category: 'reject' },
   '503:organization_directory_missing': { text: '目录尚未完成首次同步；暂不能选人或发布，请联系维护人员。', category: 'directory' },

@@ -793,7 +793,9 @@ class WorkDispatchService:
             replacement_relations=replacement,
             replacement_department_name=replacement_department_name,
             legacy_conversion_relation=legacy_conversion_relation,
-            department_eligibility=_department_eligibility_map(fresh),
+            department_eligibility=(
+                _department_eligibility_map(fresh) if command.operation == "submit" else None
+            ),
         )
         _LOGGER.info(
             "work_dispatch stage=lifecycle operation=%s task_id=%s replayed=%s",

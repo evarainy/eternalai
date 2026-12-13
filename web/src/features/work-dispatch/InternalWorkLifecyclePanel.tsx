@@ -132,7 +132,7 @@ function LifecyclePanel({ id, token, refreshSignal, onAccessLost, onChanged }: {
   const submit = async (command: PendingLifecycleCommand) => {
     if (!current() || sending.current) return;
     const requestEpoch = epoch.current;
-    const shouldRefreshRemark = command.body.operation === 'accept' && remark?.view.editable === false;
+    const shouldRefreshRemark = command.body.operation === 'accept' && remark?.view.editable !== true;
     sending.current = true; setPending(command); setBusy(true); setNotice('');
     let committed = false;
     try {
