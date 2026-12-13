@@ -142,12 +142,8 @@ class LiveQueryTurnLedger:
             call.grant_id for call in self.calls if call.source is not None and call.authorized
         ))
         sources = tuple(dict.fromkeys(call.source for call in successes if call.source is not None))
-        live_sources = {
-            call.source for call in successes if call.source is not None and not call.stale
-        }
         stale_sources = tuple(dict.fromkeys(
-            call.source for call in successes
-            if call.source is not None and call.stale and call.source not in live_sources
+            call.source for call in successes if call.source is not None and call.stale
         ))
         has_degradation = bool(failures or self.reached_limit)
         if not successes:
@@ -309,15 +305,17 @@ class AgentScopePersonalAgentRuntime:
                 code, data = result.code, result.data
             else:
                 code, data = "query_grant_unavailable", None
-            is_stale = code == "ok" and isinstance(data, dict) and data.get("stale") is True
+            stale_data = (
+                data if code == "ok" and data is not None and data.get("stale") is True else None
+            )
             observed_at = (
-                data["observed_at"]
-                if is_stale and isinstance(data, dict) and isinstance(data.get("observed_at"), str)
+                stale_data["observed_at"]
+                if stale_data is not None and isinstance(stale_data.get("observed_at"), str)
                 else None
             )
             ledger.calls.append(_ToolUse(
                 grant.grant_id, spec.capability_id, grant.source_system, code, authorized,
-                stale=is_stale, observed_at=observed_at,
+                stale=stale_data is not None, observed_at=observed_at,
             ))
             return _tool_response(code=code, data=data)
 
