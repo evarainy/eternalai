@@ -22,10 +22,10 @@ _CREDENTIAL_KEY = (
     r"auth[_-]?token|api[_-]?key|session[_-]?id|sessionid|session[_-]?key|"
     r"jsessionid|cookie|authorization|pin|密码|口令|验证码)"
 )
-_VALUE_STOP = r"""(?!\*{3}(?:$|[\s,，。；;！？\]\}\)'"”’]))"""
+_VALUE_STOP = r"""(?!\*{3}(?:$|[\s,，。；;\]\}\)'"”’]))"""
 _VALUE_ATOM = (
     r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|“[^”\r\n]+”|‘[^’\r\n]+’|"""
-    r"""[^\s,，。；、！？\]\}\)'"”’]+)"""
+    r"""[^\s,，。；;\]\}\)'"”’]+)"""
 )
 _CREDENTIAL_ASSIGNMENT = re.compile(
     rf"""(?i)(?<![A-Za-z0-9_])(?:"""
