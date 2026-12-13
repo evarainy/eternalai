@@ -1,9 +1,10 @@
-import { openConversation, ensureDirect, useImStore } from '../zulip/imStore';
+import { conversationDrafts, openConversation, ensureDirect, useImStore } from '../zulip/imStore';
 import type { ImState } from '../zulip/imStore';
+import { dmConversation } from '../zulip/narrow';
 import type { ConversationKey } from '../zulip/narrow';
 import type { OldSourceAnchor, OldTarget } from '../emobile/store';
 import { SYSTEM_NOTIFICATIONS_KEY, targetKey, useEMobile } from '../emobile/store';
-import { conversationRows, listTime } from './viewModel';
+import { conversationRows, listTime, userName } from './viewModel';
 
 export interface Channels {
   old: OldTarget;
@@ -67,7 +68,11 @@ export function selectOld(target: OldTarget, userId: number | null, sourceAnchor
   }
 }
 
-export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.getState>) {
+export function workspaceRows(
+  state: ImState,
+  old: ReturnType<typeof useEMobile.getState>,
+  ownAgentBots?: ReadonlySet<number>,
+) {
   const rows = conversationRows(state);
   const newRows = rows.map((row) => {
     const legacy = pairedOld(row.key, old.targets, state);
@@ -77,14 +82,56 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
     const timestamp = (state.latest[row.key]?.timestamp ?? 0) * 1000;
     const legacyTime = legacy?.timestamp ?? 0;
     const conversation = state.conversations[row.key];
+    const directPeer = conversation?.kind === 'dm' && conversation.userIds.length === 1
+      ? conversation.userIds[0] : undefined;
+    const botUserId = directPeer !== undefined && state.users[directPeer]?.is_bot === true
+      ? directPeer : undefined;
+    const isOwnBot = botUserId !== undefined && ownAgentBots?.has(botUserId) === true;
+    const isPinnedStream = conversation?.kind === 'stream'
+      && state.subscriptions[conversation.streamId]?.pin_to_top === true;
+    const pinRank = isOwnBot ? 3 : botUserId !== undefined || isPinnedStream ? 1 : 0;
     return {
-      ...row, origin: 'new' as const, isNotification: false, legacy, timestamp: Math.max(timestamp, legacyTime),
-      pinned: conversation?.kind === 'stream' && state.subscriptions[conversation.streamId]?.pin_to_top === true,
+      ...row, origin: 'new' as const, isNotification: false, legacy, botUserId,
+      timestamp: Math.max(timestamp, legacyTime),
+      order: state.order[row.key] ?? 0,
+      pinned: pinRank > 0,
+      pinRank,
       time: legacyTime > timestamp ? listTime(legacyTime / 1000) : row.time,
-      summary: legacyTime > timestamp && !row.draft && recent ? recent.text ?? '[消息]' : row.summary,
+      summary: legacyTime > timestamp && !row.draft && recent
+        ? recent.text ?? '[消息]'
+        : row.summary || (isOwnBot ? '个人 AI 助手' : ''),
       unread: row.unread + (legacyKey ? old.unread[legacyKey] ?? 0 : 0),
     };
   });
+  if (state.phase === 'ready' && ownAgentBots && ownAgentBots.size > 0) {
+    const existingNewKeys = new Set(newRows.map((row) => row.key));
+    for (const botId of ownAgentBots) {
+      const user = state.users[botId];
+      if (!user || !user.is_active || !user.is_bot || botId === state.selfId) continue;
+      const conv = dmConversation([botId], state.selfId);
+      if (existingNewKeys.has(conv.key)) continue;
+      const draft = state.selected === conv.key ? undefined : conversationDrafts(state, conv.key)[0];
+      newRows.push({
+        key: conv.key,
+        title: userName(state, botId),
+        time: '',
+        summary: draft ? draft.content.replace(/\s+/g, ' ') : '个人 AI 助手',
+        unread: 0,
+        mentioned: false,
+        draft: draft !== undefined,
+        muted: false,
+        isGroup: false,
+        origin: 'new' as const,
+        isNotification: false,
+        legacy: undefined,
+        botUserId: botId,
+        timestamp: 0,
+        order: 0,
+        pinned: true,
+        pinRank: 3,
+      });
+    }
+  }
   const newPairs = new Set(newRows.flatMap(({ legacy }) => legacy ? [targetKey(legacy)] : []));
   const legacyRows = Object.values(old.targets)
     .filter((target) => target.listed && !target.isNotification && !newPairs.has(targetKey(target)))
@@ -93,7 +140,8 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
       const messages = old.histories[key]?.messages;
       const latest = messages?.[messages.length - 1];
       return {
-        key, origin: 'old' as const, target, title: target.title, timestamp: target.timestamp ?? 0, pinned: false,
+        key, origin: 'old' as const, target, title: target.title, timestamp: target.timestamp ?? 0,
+        order: 0, pinned: false, pinRank: 0,
         time: target.timestamp ? listTime(target.timestamp / 1000) : '',
         summary: latest ? latest.card?.title || latest.text || '[消息]' : '',
         unread: old.unread[key] ?? 0, mentioned: false, draft: false, muted: false, isGroup: target.isGroup,
@@ -106,7 +154,9 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
     origin: 'notifications';
     title: string;
     timestamp: number;
-    pinned: false;
+    order: number;
+    pinned: true;
+    pinRank: number;
     time: string;
     summary: string;
     unread: number;
@@ -151,7 +201,9 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
       origin: 'notifications',
       title: '系统消息',
       timestamp,
-      pinned: false,
+      order: 0,
+      pinned: true,
+      pinRank: 2,
       time: timestamp ? listTime(timestamp / 1000) : '',
       summary,
       unread,
@@ -163,16 +215,24 @@ export function workspaceRows(state: ImState, old: ReturnType<typeof useEMobile.
     };
   }
   const visible = [...newRows, ...legacyRows, ...(notificationsRow ? [notificationsRow] : [])];
-  if (legacyRows.length || newPairs.size || notificationsRow) {
-    visible.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.timestamp - a.timestamp);
-  }
+  const mixed = legacyRows.length > 0 || newPairs.size > 0 || notificationsRow !== null;
+  visible.sort((a, b) => (
+    b.pinRank - a.pinRank
+    || (mixed ? b.timestamp - a.timestamp || b.order - a.order : b.order - a.order)
+    || a.key.localeCompare(b.key)
+  ));
   return visible;
 }
 
 export function selectWorkspaceRow(row: ReturnType<typeof workspaceRows>[number]) {
   if (row.origin === 'notifications') selectSystemNotifications();
-  else if (row.origin === 'new') selectNew(row.key);
-  else {
+  else if (row.origin === 'new') {
+    if (row.botUserId !== undefined && !useImStore.getState().conversations[row.key]) {
+      selectNew(ensureDirect([row.botUserId]));
+    } else {
+      selectNew(row.key);
+    }
+  } else {
     const state = useImStore.getState();
     selectOld(row.target, state.offline ? null : pairedUser(row.target, useEMobile.getState().targets, state));
   }

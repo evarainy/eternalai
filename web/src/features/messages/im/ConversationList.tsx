@@ -6,6 +6,7 @@ import { Avatar } from './Avatar';
 import { NewChatButton } from './NewChatButton';
 import { SearchResults } from './SearchResults';
 import { notificationSources, selectWorkspaceRow, workspaceRows } from './interop';
+import { useOwnAgentBots } from './ownAgents';
 import { avatarText, conversationAvatar, imFailureText, oldAvatar, personAvatar, userPresence } from './viewModel';
 import styles from './ConversationList.module.css';
 
@@ -27,10 +28,11 @@ function matches(row: ReturnType<typeof workspaceRows>[number], filter: Filter):
 export function ConversationList() {
   const state = useImStore();
   const old = useEMobile();
+  const ownAgents = useOwnAgentBots();
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
   const listRef = useRef<HTMLUListElement>(null);
-  const rows = workspaceRows(state, old);
+  const rows = workspaceRows(state, old, ownAgents.bots);
   const visible = rows.filter((row) => matches(row, filter));
   // 输入框有字时整列换成搜索页（v3-5）；Esc 清空回到会话列表。
   const words = query.trim();
@@ -78,7 +80,8 @@ export function ConversationList() {
           const peer = target?.isGroup || row.isNotification ? undefined : target?.zulipUserId;
           const conversation = row.origin === 'new' ? state.conversations[row.key] : undefined;
           const face = conversation ? conversationAvatar(state, conversation)
-            : peer !== undefined ? personAvatar(state, peer) : oldAvatar(row.title, row.isGroup);
+            : row.origin === 'new' && row.botUserId !== undefined ? personAvatar(state, row.botUserId)
+              : peer !== undefined ? personAvatar(state, peer) : oldAvatar(row.title, row.isGroup);
           const avatar = face.kind === 'person' && !face.url && peer !== undefined
             ? { ...face, text: avatarText(row.title), url: `/avatar/${peer}` } : face;
           const presence = !row.isNotification && !target?.unresolved && avatar.kind === 'person' && !avatar.bot
@@ -88,6 +91,7 @@ export function ConversationList() {
               <button
                 aria-current={(old.selected ?? state.selected) === row.key ? 'true' : undefined}
                 className={styles.row}
+                data-pinned={row.pinned ? 'true' : undefined}
                 onClick={() => selectWorkspaceRow(row)}
                 type="button"
               >
@@ -95,6 +99,7 @@ export function ConversationList() {
                 <span className={styles.main}>
                   <span className={styles.line1}>
                     <span className={styles.name}>{row.title}</span>
+                    {row.pinned ? <span className={styles.pinTag}>置顶</span> : null}
                     {row.time ? <span className={styles.time}>{row.time}</span> : null}
                   </span>
                   <span className={styles.line2}>
