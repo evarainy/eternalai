@@ -119,6 +119,7 @@ def test_visibility_scope_signature_excludes_dispatch_history() -> None:
         "responsible_department_ids",
         "directory_snapshot_version",
         "valid_until",
+        "claimable_department_ids",
     }
 
 
@@ -131,6 +132,7 @@ def test_visibility_scope_does_not_inherit_department_subtree() -> None:
         "responsible_department_ids",
         "directory_snapshot_version",
         "valid_until",
+        "claimable_department_ids",
     }
     scope = compute_visibility_scope(
         principal_tenant_id="tenant-dispatch-a",
@@ -145,6 +147,7 @@ def test_visibility_scope_does_not_inherit_department_subtree() -> None:
         "responsible_department_ids": frozenset(),
         "directory_snapshot_version": None,
         "valid_until": None,
+        "claimable_department_ids": frozenset(),
     }
 
 

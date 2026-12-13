@@ -164,6 +164,7 @@ class AuthorizedWorkObjectScope(BaseModel):
     responsible_department_ids: frozenset[str] = frozenset()
     directory_snapshot_version: int | None = None
     valid_until: float | None = None
+    claimable_department_ids: frozenset[str] = frozenset()
 
 
 def compute_visibility_scope(
@@ -175,6 +176,7 @@ def compute_visibility_scope(
     responsible_department_ids: frozenset[str] = frozenset(),
     directory_snapshot_version: int | None = None,
     valid_until: float | None = None,
+    claimable_department_ids: frozenset[str] = frozenset(),
 ) -> AuthorizedWorkObjectScope:
     """No subtree inheritance or authority derived from dispatch history.
 
@@ -188,4 +190,5 @@ def compute_visibility_scope(
         responsible_department_ids=responsible_department_ids,
         directory_snapshot_version=directory_snapshot_version,
         valid_until=valid_until,
+        claimable_department_ids=claimable_department_ids,
     )

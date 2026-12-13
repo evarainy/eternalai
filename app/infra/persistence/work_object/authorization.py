@@ -19,6 +19,7 @@ def scope_parameters(scope: AuthorizedWorkObjectScope) -> dict[str, object]:
         "principal_ai_user_id": scope.principal_ai_user_id,
         "principal_directory_user_id": scope.principal_directory_user_id,
         "responsible_department_ids": sorted(scope.responsible_department_ids) if verified else [],
+        "claimable_department_ids": sorted(scope.claimable_department_ids) if verified else [],
     }
 
 
@@ -47,7 +48,15 @@ def root_visibility_sql(
       OR EXISTS(SELECT 1 FROM work_object_handling_relations auth_relation
         WHERE auth_relation.tenant_id={alias}.tenant_id
           AND auth_relation.work_object_id={alias}.work_object_id
-          AND {relation_participant_sql("auth_relation")})
+          AND (
+            {relation_participant_sql("auth_relation")}
+            OR ({alias}.status NOT IN ('completed','withdrawn')
+                AND auth_relation.superseded_at IS NULL
+                AND auth_relation.target_kind='department'
+                AND auth_relation.status='department_pending'
+                AND auth_relation.target_department_id=
+                    ANY(CAST(:claimable_department_ids AS TEXT[])))
+          ))
       OR ({alias}.dispatch_model_version IS NULL AND (
         {alias}.assignee_ai_user_id=:principal_ai_user_id
         OR {alias}.accepted_by_ai_user_id=:principal_ai_user_id

@@ -1612,6 +1612,7 @@ def test_list_and_detail_apply_computed_visibility_scope(monkeypatch: pytest.Mon
                 "responsible_department_ids": frozenset(),
                 "directory_snapshot_version": None,
                 "valid_until": None,
+                "claimable_department_ids": frozenset(),
             }
         ]
         * 3
@@ -1774,6 +1775,7 @@ def test_department_and_initiator_scope_reaches_real_store(dispatch_db) -> None:
     assert {
         item["work_object_id"] for item in db.client.get("/api/v1/work-objects").json()["items"]
     } == {sent["work_object_id"], local_id, own["work_object_id"]}
+    db.membership("other-head-office-a", "office-a", "75")
     db.actor("sender", "office-a", None)
     visible = db.client.get("/api/v1/work-objects")
     assert visible.status_code == 200

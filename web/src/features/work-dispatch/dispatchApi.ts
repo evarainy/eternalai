@@ -220,7 +220,7 @@ export async function readOptions(
   query = '',
   signal?: AbortSignal,
 ): Promise<DispatchOptionsResponse> {
-  const params = { ...scope, query, limit: 50, ...(cursor === undefined ? {} : { cursor }) };
+  const params = { ...scope, query, limit: scope.kind === 'department' ? 100 : 50, ...(cursor === undefined ? {} : { cursor }) };
   const { data: value } = await requestWorkDispatch<DispatchOptionsResponse>({
     url: '/api/v1/work-objects/dispatch-options',
     method: 'GET',

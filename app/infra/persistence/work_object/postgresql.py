@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from heapq import nlargest
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -50,12 +51,14 @@ from app.ports.work_object import (
 )
 from app.ports.work_object_dispatch import (
     DepartmentDispatchTarget,
+    DepartmentEligibility,
     DispatchResult,
     HandlingRelationRecord,
     HandlingRelationView,
     PreparedDispatch,
     UserDispatchTarget,
     WorkDispatchError,
+    fingerprint,
 )
 from app.ports.work_object_lifecycle import (
     CompletionFilter,
@@ -469,6 +472,14 @@ class PostgreSQLWorkObjectStore:
         if queue == "mine_sent":
             filter_clause += "AND initiator_ai_user_id=:principal_ai_user_id "
         elif queue in {"department_unassigned", "department_review"}:
+            department_match = (
+                "qr.target_department_id=ANY(CAST(:responsible_department_ids AS TEXT[]))"
+            )
+            if queue == "department_unassigned":
+                department_match = (
+                    f"({department_match} OR (work_objects.status NOT IN ('completed','withdrawn') "
+                    "AND qr.target_department_id=ANY(CAST(:claimable_department_ids AS TEXT[]))))"
+                )
             parameters["queue_relation_status"] = (
                 "department_pending"
                 if queue == "department_unassigned"
@@ -479,8 +490,7 @@ class PostgreSQLWorkObjectStore:
                 "WHERE qr.tenant_id=work_objects.tenant_id AND qr.work_object_id=work_objec"
                 "ts.work_object_id "
                 "AND qr.superseded_at IS NULL AND qr.target_kind='department' "
-                "AND qr.target_department_id=ANY(CAST(:responsible_department_ids AS TEXT[])) "
-                "AND qr.status=:queue_relation_status) "
+                f"AND qr.status=:queue_relation_status AND {department_match}) "
             )
         elif queue == "awaiting_acceptance":
             filter_clause += (
@@ -966,6 +976,7 @@ class PostgreSQLWorkObjectStore:
         replacement_relations: tuple[HandlingRelationRecord, ...] | None = None,
         replacement_department_name: str | None = None,
         legacy_conversion_relation: HandlingRelationRecord | None = None,
+        department_eligibility: Mapping[str, DepartmentEligibility] | None = None,
     ) -> LifecycleMutationResult:
         try:
             async with self._session_factory() as session, session.begin():
@@ -1038,6 +1049,47 @@ class PostgreSQLWorkObjectStore:
                     "version": cast(int, record.version) + 1,
                     "updated_at": now,
                 }
+                claim_assign_event = None
+                if (
+                    operation == "accept"
+                    and relation is not None
+                    and relation.status == "department_pending"
+                ):
+                    assigned_relation = await replace_with_assigned_relation(
+                        session, relation, scope.principal_directory_user_id, now
+                    )
+                    relations = [
+                        assigned_relation if r.relation_id == relation.relation_id else r
+                        for r in relations
+                    ]
+                    claim_assign_event_id = uuid4()
+                    claim_assign_event = LifecycleEventRecord(
+                        event_id=claim_assign_event_id,
+                        tenant_id=scope.principal_tenant_id,
+                        work_object_id=work_object_id,
+                        actor_ai_user_id=scope.principal_ai_user_id,
+                        operation="assign",
+                        idempotency_key=uuid4(),
+                        request_fingerprint=fingerprint(
+                            {"internal_claim_assign": str(claim_assign_event_id)}
+                        ),
+                        from_status=cast(LifecycleStatus, record.status),
+                        to_status=relation_root_status(record, relations),
+                        result_version=root_changes["version"],
+                        occurred_at=now,
+                        text=None,
+                        event_model_version=2,
+                        handling_relation_id=assigned_relation.relation_id,
+                        relation_from_status="department_pending",
+                        relation_to_status="assigned",
+                        payload={
+                            "previous_relation_id": str(relation.relation_id),
+                            "replacement_relation_id": str(assigned_relation.relation_id),
+                            "claim": True,
+                        },
+                        visibility="department_internal",
+                    )
+                    relation = assigned_relation
                 changed_relations = list(relations)
                 event_relation = relation
                 relation_before = relation.status if relation else None
@@ -1046,33 +1098,15 @@ class PostgreSQLWorkObjectStore:
                 payload: dict[str, Any] = {}
                 if relation is not None:
                     changes: dict[str, Any] = {"updated_at": now}
+                    publish_results = False
                     if operation == "assign":
                         if relation.target_kind != "department" or not relation_head_allowed(
                             relation, scope
                         ):
                             raise WorkDispatchError("work_object_action_forbidden")
-                        # Supersession revokes prior actor and private history atomically.
-                        await supersede_relation(session, relation, now)
-                        new_relation = relation.model_copy(
-                            update={
-                                "relation_id": uuid4(),
-                                "assignee_directory_user_id": command_value.directory_user_id,
-                                "assignee_ai_user_id": None,
-                                "status": "assigned",
-                                "accepted_at": None,
-                                "accepted_by_ai_user_id": None,
-                                "submitted_at": None,
-                                "submitted_by_ai_user_id": None,
-                                "submitted_result": None,
-                                "reviewed_at": None,
-                                "reviewed_by_ai_user_id": None,
-                                "review_result": None,
-                                "review_reason": None,
-                                "created_at": now,
-                                "updated_at": now,
-                            }
+                        new_relation = await replace_with_assigned_relation(
+                            session, relation, command_value.directory_user_id, now
                         )
-                        await insert_relation_in_session(session, new_relation)
                         changed_relations = [
                             new_relation if r.relation_id == relation.relation_id else r
                             for r in relations
@@ -1099,9 +1133,26 @@ class PostgreSQLWorkObjectStore:
                     elif operation == "feedback":
                         visibility = "department_internal"
                     elif operation == "submit":
+                        needs_dept_review = False
+                        if relation.target_kind == "department":
+                            dept_elig = (
+                                "headed"
+                                if department_eligibility is None
+                                else department_eligibility.get(
+                                    relation.target_department_id, "head_missing"
+                                )
+                            )
+                            if dept_elig in {"head_ambiguous", "head_missing"} or (
+                                dept_elig == "member_pool"
+                                and relation.target_department_id
+                                not in scope.claimable_department_ids
+                            ):
+                                raise WorkDispatchError("work_object_action_forbidden")
+                            needs_dept_review = dept_elig == "headed"
+                            publish_results = not needs_dept_review
                         changes.update(
                             status="awaiting_department_review"
-                            if relation.target_kind == "department"
+                            if needs_dept_review
                             else "submitted",
                             submitted_at=now,
                             submitted_by_ai_user_id=scope.principal_ai_user_id,
@@ -1111,11 +1162,7 @@ class PostgreSQLWorkObjectStore:
                             review_result=None,
                             review_reason=None,
                         )
-                        visibility = (
-                            "department_internal"
-                            if relation.target_kind == "department"
-                            else "shared"
-                        )
+                        visibility = "department_internal" if needs_dept_review else "shared"
                     elif operation == "department_review":
                         changes.update(
                             status="submitted" if command_value.approved else "in_progress",
@@ -1133,18 +1180,7 @@ class PostgreSQLWorkObjectStore:
                         event_text = command_value.reason or None
                         visibility = "department_internal"
                         payload = {"approved": command_value.approved}
-                        if command_value.approved:
-                            from app.infra.persistence.work_object.attachments import (
-                                publish_relation_results_in_session,
-                            )
-
-                            await publish_relation_results_in_session(
-                                session,
-                                scope=scope,
-                                work_object_id=work_object_id,
-                                handling_relation_id=relation.relation_id,
-                                now=now,
-                            )
+                        publish_results = command_value.approved
                     if changes:
                         updated = relation.model_copy(update=changes)
                         await update_relation_in_session(session, updated)
@@ -1168,31 +1204,29 @@ class PostgreSQLWorkObjectStore:
                             ).relation_id,
                             attachment_ids=attachment_ids,
                             purpose="result",
-                            visibility=visibility,
+                            visibility=(
+                                "department_internal"
+                                if relation.target_kind == "department"
+                                else visibility
+                            ),
+                            now=now,
+                        )
+                    if publish_results:
+                        from app.infra.persistence.work_object.attachments import (
+                            publish_relation_results_in_session,
+                        )
+
+                        await publish_relation_results_in_session(
+                            session,
+                            scope=scope,
+                            work_object_id=work_object_id,
+                            handling_relation_id=relation.relation_id,
                             now=now,
                         )
                     if operation == "assign" and record.status == "awaiting_acceptance":
                         await invalidate_submissions(session, changed_relations, now)
                         changed_relations = await load_relations_in_session(session, record, scope)
-                    if record.dispatch_mode == "independent":
-                        only = changed_relations[0]
-                        if only.status == "submitted":
-                            root_changes["status"] = final_submission_status(record)
-                        elif only.status == "awaiting_department_review":
-                            root_changes["status"] = "awaiting_department_review"
-                        elif only.status == "assigned" and only.target_kind == "user":
-                            root_changes["status"] = "assigned"
-                        elif only.status == "department_pending":
-                            root_changes["status"] = "department_pending"
-                        else:
-                            root_changes["status"] = "in_progress"
-                    else:
-                        lead = next(r for r in changed_relations if r.role == "lead")
-                        root_changes["status"] = (
-                            "awaiting_department_review"
-                            if lead.status == "awaiting_department_review"
-                            else "in_progress"
-                        )
+                    root_changes["status"] = relation_root_status(record, changed_relations)
                 elif operation == "submit_summary":
                     if record.dispatch_mode != "collaborative" or any(
                         r.status != "submitted" for r in relations
@@ -1291,8 +1325,12 @@ class PostgreSQLWorkObjectStore:
                     root_changes.update(
                         completed_at=now, completed_by_ai_user_id=scope.principal_ai_user_id
                     )
+                if claim_assign_event is not None:
+                    root_changes["version"] = claim_assign_event.result_version + 1
                 recheck_scope(scope)
                 await update_root_in_session(session, record, root_changes)
+                if claim_assign_event is not None:
+                    await insert_event_in_session(session, claim_assign_event)
                 event = LifecycleEventRecord(
                     event_id=event_id,
                     tenant_id=scope.principal_tenant_id,
@@ -1301,9 +1339,13 @@ class PostgreSQLWorkObjectStore:
                     operation=command_value.operation,
                     idempotency_key=idempotency_key,
                     request_fingerprint=request_fingerprint,
-                    from_status=cast(LifecycleStatus, record.status),
+                    from_status=(
+                        cast(LifecycleStatus, record.status)
+                        if claim_assign_event is None
+                        else claim_assign_event.to_status
+                    ),
                     to_status=cast(LifecycleStatus, root_changes.get("status", record.status)),
-                    result_version=cast(int, record.version) + 1,
+                    result_version=root_changes["version"],
                     occurred_at=now,
                     text=event_text,
                     event_model_version=2,
@@ -1718,12 +1760,22 @@ def project_lifecycle(
         actions.extend(["revise", "withdraw", "extend", "reassign"])
         if record.status == "awaiting_acceptance":
             actions.extend(["confirm", "return"])
-    if not frozen and record.dispatch_mode == "collaborative":
+    if (
+        not frozen
+        and record.dispatch_mode == "collaborative"
+        and record.status != "awaiting_acceptance"
+    ):
         lead = next((r for r in relations if r.role == "lead"), None)
         if (
             lead
             and (
-                relation_head_allowed(lead, scope)
+                (
+                    relation_head_allowed(lead, scope)
+                    or (
+                        lead.target_department_id in scope.claimable_department_ids
+                        and relation_actor_allowed(lead, scope)
+                    )
+                )
                 if lead.target_kind == "department"
                 else relation_actor_allowed(lead, scope)
             )
@@ -1921,6 +1973,37 @@ async def invalidate_submissions(
             )
 
 
+async def replace_with_assigned_relation(
+    session: AsyncSession,
+    relation: HandlingRelationRecord,
+    assignee_directory_user_id: str | None,
+    now: datetime,
+) -> HandlingRelationRecord:
+    # Supersession revokes prior actor and private history atomically.
+    await supersede_relation(session, relation, now)
+    assigned_relation = relation.model_copy(
+        update={
+            "relation_id": uuid4(),
+            "assignee_directory_user_id": assignee_directory_user_id,
+            "assignee_ai_user_id": None,
+            "status": "assigned",
+            "accepted_at": None,
+            "accepted_by_ai_user_id": None,
+            "submitted_at": None,
+            "submitted_by_ai_user_id": None,
+            "submitted_result": None,
+            "reviewed_at": None,
+            "reviewed_by_ai_user_id": None,
+            "review_result": None,
+            "review_reason": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    await insert_relation_in_session(session, assigned_relation)
+    return assigned_relation
+
+
 async def update_root_in_session(
     session: AsyncSession, record: InternalWorkObjectRecord, changes: dict[str, Any]
 ) -> None:
@@ -1989,8 +2072,28 @@ async def load_event_in_session(session: AsyncSession, event_id: UUID) -> Lifecy
     return LifecycleEventRecord.model_validate(dict(row))
 
 
-def final_submission_status(record: InternalWorkObjectRecord) -> str:
+def final_submission_status(record: InternalWorkObjectRecord) -> LifecycleStatus:
     return "completed" if record.completion_mode == "submit_completes" else "awaiting_acceptance"
+
+
+def relation_root_status(
+    record: InternalWorkObjectRecord, relations: list[HandlingRelationRecord]
+) -> LifecycleStatus:
+    if record.dispatch_mode == "independent":
+        only = relations[0]
+        if only.status == "submitted":
+            return final_submission_status(record)
+        if only.status == "awaiting_department_review":
+            return "awaiting_department_review"
+        if only.status == "assigned" and only.target_kind == "user":
+            return "assigned"
+        if only.status == "department_pending":
+            return "department_pending"
+    else:
+        lead = next(r for r in relations if r.role == "lead")
+        if lead.status == "awaiting_department_review":
+            return "awaiting_department_review"
+    return "in_progress"
 
 
 async def convert_legacy_in_session(

@@ -1324,8 +1324,18 @@ def test_allowlisted_actor_success_and_policy_revoked_replay(dispatch_db, monkey
     path = "/api/v1/work-objects/" + cross["work_object_id"]
     assert db.client.get(path).status_code == 200
     db.membership("second-head-office-b", "office-b", "75")
+    assert db.client.get(path).status_code == 200
+    db.actor("second-head-office-b", "office-b", "75")
+    assert db.client.get(path).status_code == 200
+    db.membership("second-head-office-b", "office-c")
+    db.actor("head-office-b", "office-b", "75")
     assert_error(db.client.get(path), 404, "work_object_not_found")
     assert db.client.get("/api/v1/work-objects?q=Synthetic").json()["items"] == []
+    db.execute(
+        "DELETE FROM organization_user_memberships WHERE user_id=:user AND department_id=:dept",
+        user="second-head-office-b",
+        dept="office-c",
+    )
     db.actor("sender", "office-a", "75")
     old_objects = db.rows("work_objects")
     old_receipts = db.rows("work_object_dispatch_receipts")

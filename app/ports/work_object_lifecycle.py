@@ -391,6 +391,17 @@ def relation_private_allowed(
     return relation_actor_allowed(relation, scope) or relation_head_allowed(relation, scope)
 
 
+def relation_claim_allowed(
+    relation: HandlingRelationRecord, scope: AuthorizedWorkObjectScope
+) -> bool:
+    return (
+        relation.superseded_at is None
+        and relation.target_kind == "department"
+        and relation.status == "department_pending"
+        and relation.target_department_id in scope.claimable_department_ids
+    )
+
+
 def relation_actions(
     relation: HandlingRelationRecord, scope: AuthorizedWorkObjectScope, *, frozen: bool
 ) -> list[str]:
@@ -406,6 +417,8 @@ def relation_actions(
             actions.append("accept")
         if relation.status == "in_progress":
             actions.extend(["feedback", "submit"])
+    if relation_claim_allowed(relation, scope):
+        actions.append("accept")
     return actions
 
 

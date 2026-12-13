@@ -663,7 +663,7 @@ it('C4 restarts opaque cursor chain after snapshot conflict', async () => {
   fireEvent.click(screen.getByRole('button', { name: '重新读取' })); await screen.findByRole('button', { name: '选择 办公室' });
   expect(vi.mocked(fetch)).toHaveBeenCalledTimes(4);
   expect(String(vi.mocked(fetch).mock.calls[2]![0])).toContain('cursor=old-cursor');
-  expect(String(vi.mocked(fetch).mock.calls[3]![0])).toBe('/api/v1/work-objects/dispatch-options?kind=department&query=&limit=50');
+  expect(String(vi.mocked(fetch).mock.calls[3]![0])).toBe('/api/v1/work-objects/dispatch-options?kind=department&query=&limit=100');
   expect(screen.getByRole('group', { name: '交办对象（目录选择）' })).toHaveTextContent('办公室（待重新确认）'); expect(posts()).toHaveLength(0);
 });
 it('C7 fails closed on malformed user candidates at page boundary', async () => {
