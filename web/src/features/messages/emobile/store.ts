@@ -638,7 +638,7 @@ function applyEvents(events: OldMessage[]) {
         notificationLink: previousNotification && timestamp <= prevTs ? previousNotification.notificationLink : undefined,
       } : {
         summary: !old || timestamp >= prevTargetTs
-          ? oldMessageSummary(item) || old?.summary
+          ? oldMessageSummary(item)
           : old.summary,
         notificationLink: undefined,
       }),

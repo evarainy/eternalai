@@ -2,7 +2,7 @@ import { conversationDrafts, openConversation, ensureDirect, useImStore } from '
 import type { ImState } from '../zulip/imStore';
 import { dmConversation } from '../zulip/narrow';
 import type { ConversationKey } from '../zulip/narrow';
-import type { OldSourceAnchor, OldTarget } from '../emobile/store';
+import type { OldMessage, OldSourceAnchor, OldTarget } from '../emobile/store';
 import { SYSTEM_NOTIFICATIONS_KEY, oldMessageSummary, targetKey, useEMobile } from '../emobile/store';
 import { conversationRows, listTime, userName } from './viewModel';
 
@@ -68,6 +68,15 @@ export function selectOld(target: OldTarget, userId: number | null, sourceAnchor
   }
 }
 
+function resolvedOldSummary(target: OldTarget | undefined, latest: OldMessage | undefined): string {
+  const targetSummary = target?.summary?.trim() ?? '';
+  if (!latest) return targetSummary;
+  const latestText = oldMessageSummary(latest);
+  const latestTime = latest.timestamp ?? latest.receivedAt;
+  const targetTime = target?.timestamp ?? 0;
+  return latestTime >= targetTime ? latestText : targetSummary || latestText;
+}
+
 export function workspaceRows(
   state: ImState,
   old: ReturnType<typeof useEMobile.getState>,
@@ -90,7 +99,7 @@ export function workspaceRows(
     const isPinnedStream = conversation?.kind === 'stream'
       && state.subscriptions[conversation.streamId]?.pin_to_top === true;
     const pinRank = isOwnBot ? 3 : isPinnedStream ? 1 : 0;
-    const legacySummary = recent ? oldMessageSummary(recent) : legacy?.summary?.trim() ?? '';
+    const legacySummary = resolvedOldSummary(legacy, recent);
     return {
       ...row, origin: 'new' as const, isNotification: false, legacy, botUserId,
       timestamp: Math.max(timestamp, legacyTime),
@@ -144,7 +153,7 @@ export function workspaceRows(
         key, origin: 'old' as const, target, title: target.title, timestamp: target.timestamp ?? 0,
         order: 0, pinned: false, pinRank: 0,
         time: target.timestamp ? listTime(target.timestamp / 1000) : '',
-        summary: latest ? oldMessageSummary(latest) : target.summary?.trim() ?? '',
+        summary: resolvedOldSummary(target, latest),
         unread: old.unread[key] ?? 0, mentioned: false, draft: false, muted: false, isGroup: target.isGroup,
         isNotification: false,
       };
