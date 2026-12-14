@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import fields, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -50,6 +50,26 @@ from app.ports.personal_agents import (
 from app.ports.request_context import RequestOrgContext
 
 _LOGGER = logging.getLogger("uvicorn.error.personal_agents")
+_BJ_TZ = timezone(timedelta(hours=8))
+_MD_ESCAPE_RE = re.compile(r"([\\*_`\[\]])")
+
+
+def _escape_markdown(text: str) -> str:
+    return _MD_ESCAPE_RE.sub(r"\\\1", text)
+
+
+def _quote_block(raw: str) -> str:
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    longest = max((len(match.group(0)) for match in re.finditer(r"`+", normalized)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}quote\n{normalized}\n{fence}"
+
+
+def _format_owner_time(value: datetime | None) -> str:
+    current = value if value is not None else datetime.now(_BJ_TZ)
+    if current.tzinfo is not None:
+        current = current.astimezone(_BJ_TZ)
+    return current.strftime("%Y年%m月%d日 %H:%M")
 
 
 def _strip_delivery_footer(content: str, delivery_id: UUID) -> str:
@@ -400,8 +420,8 @@ class PersonalAgentService:
             if len(question) > 1500:
                 question = question[:1500] + "…（完整提问请在个人助手「代答记录」查看）"
             reply = _safe_text(_strip_delivery_footer(ctx.card_content, record.delivery_id))
-            if reply is not None and len(reply) > 7500:
-                reply = reply[:7500] + "…（完整回复请在个人助手「代答记录」查看）"
+            if reply is not None and len(reply) > 7000:
+                reply = reply[:7000] + "…（完整回复请在个人助手「代答记录」查看）"
             state = ctx.delivery_state
             if state == "accepted":
                 title = {
@@ -419,10 +439,18 @@ class PersonalAgentService:
             actor = ctx.actor_display_name
             if ctx.actor_department_name:
                 actor += f"（{ctx.actor_department_name}）"
-            lines = [title, f"提问人：{actor}"]
+            source_parts = [title, actor]
             if ctx.delegated_from_agent_display_name:
-                lines.append(f"委托来源：{ctx.delegated_from_agent_display_name}")
-            text = "\n".join(lines) + f"\n\n提问：{question}\n\n回复：{reply}"
+                source_parts.append(f"委托自{ctx.delegated_from_agent_display_name}")
+            source_label = " · ".join(source_parts)
+            reply_time = _format_owner_time(record.accepted_at or record.created_at)
+            reply_body = reply if reply is not None else "（回复正文暂不可读取）"
+            text = (
+                f"**聊天记录**（2 条，来自「{_escape_markdown(source_label)}」）\n\n"
+                f"**{_escape_markdown(actor)}**\n{_quote_block(question)}\n\n"
+                f"**{_escape_markdown(inbox.execution_agent.display_name)}** {reply_time}\n"
+                f"{_quote_block(reply_body)}"
+            )
             message = self._sender.prepare_agent_reply(
                 delivery_id=record.delivery_id, sender_bot_id=bot_id,
                 recipient_im_user_id=inbox.execution_owner.im_user_id, text=text,
