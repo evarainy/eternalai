@@ -57,7 +57,6 @@ from app.chat_sources import (
 )
 from app.contracts.sdui.models import UserAction
 from app.infra.llm.agentscope_chat import (
-    ATTACHMENT_TURN_LIMITS,
     M1_TURN_LIMITS,
     AgentScopeModelError,
     TurnLimits,
@@ -273,7 +272,7 @@ M1_SYSTEM_PROMPT = (
     "业务工具按工具组提供：先看 reset_tools 中全部工具组的说明；"
     "工具组名只能作为 reset_tools 的参数，不能当作工具直接调用。"
     "选组时逐个对照所有组“包含”列出的工具名称，找出含义最贴近请求的那个工具，"
-    "用 reset_tools 激活包含它的组（一次最多 3 组），再调用组内工具；"
+    "用 reset_tools 激活包含它的组（一次最多 6 组），再调用组内工具；"
     "同一类事项的工具可能分在不同组里。激活后组内没有贴切的工具时，"
     "再调用 reset_tools 换组，不要改用含义不同的工具凑数。"
     "处理业务请求按以下顺序决定：第一，确定能处理请求的工具；"
@@ -328,6 +327,10 @@ _REPORT_REFUSALS: dict[str, tuple[str, ErrorCode]] = {
 _REPORT_REFUSED_DEFAULT = "报表任务暂时无法提交，请稍后重试。"
 # Fixed reply of the sheet fill proposal; the card shows the plan, never model text.
 SHEET_FILL_PROPOSED_MESSAGE = "请确认填表内容，确认后在后台开始填写。"
+SHEET_FILL_PROPOSED_WITH_OBJECTS_MESSAGE = (
+    "请确认填表内容，确认后在后台开始填写"
+    "（原表含图片、图形、图表等对象，生成文件时这些对象可能丢失或发生变化，请下载后核对）。"
+)
 USER_SKILL_MESSAGES = {
     "proposal": "请确认要保存的功能内容，试运行成功后再保存。",
     "needs_input": "请补充查询需要填写的内容。",
@@ -348,8 +351,12 @@ def _user_skill_message(payload: dict[str, Any]) -> str:
     return f"「{name}」没有查询成功：{payload.get('reason_label') or '处理失败'}"
 
 
+_MAX_ATTACHMENT_HEADER_PROMPT_BYTES = 128 * 1024
+_MAX_ATTACHMENT_SAMPLE_PROMPT_BYTES = 64 * 1024
+
+
 def _header_columns(header: tuple[str, ...]) -> dict[str, str]:
-    """Non-blank header cells keyed by column letter (A..AX)."""
+    """Non-blank header cells keyed by column letter (A..CV)."""
 
     def letters(index: int) -> str:
         text = ""
@@ -361,6 +368,88 @@ def _header_columns(header: tuple[str, ...]) -> dict[str, str]:
     return {
         letters(index): text for index, text in enumerate(header, start=1) if text.strip()
     }
+
+
+def _json_utf8_len(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _project_attachments(
+    attachments: tuple[ChatAttachmentDescriptor, ...],
+) -> list[dict[str, object]]:
+    """Project attachment headers and context-bounded sample rows for the model message."""
+
+    header_bytes_left = _MAX_ATTACHMENT_HEADER_PROMPT_BYTES
+    projected: list[dict[str, object]] = []
+    sheet_items: list[tuple[dict[str, object], list[dict[str, object]], bool]] = []
+    for attachment in attachments:
+        sheets: list[dict[str, object]] = []
+        for sheet in attachment.sheets:
+            entry: dict[str, object] = {
+                "name": sheet.name,
+                "max_row": sheet.max_row,
+                "max_column": sheet.max_column,
+            }
+            if sheet.header is not None:
+                header_map = _header_columns(sheet.header)
+                header_size = _json_utf8_len(header_map)
+                if header_size <= header_bytes_left:
+                    entry["header"] = header_map
+                    entry["header_row_end"] = sheet.header_row_end
+                    header_bytes_left -= header_size
+                else:
+                    entry["header_truncated"] = True
+            rows_json = [
+                {"row": sample.row, "cells": dict(sample.cells)}
+                for sample in sheet.sample_rows
+            ]
+            sheets.append(entry)
+            sheet_items.append((entry, rows_json, sheet.sample_rows_truncated))
+        projected.append(
+            {
+                "attachment_id": str(attachment.artifact_id),
+                "filename": attachment.filename,
+                "sheets": sheets,
+            }
+        )
+
+    sample_bytes_left = min(_MAX_ATTACHMENT_SAMPLE_PROMPT_BYTES, header_bytes_left)
+    # Pass 1: reserve each sheet's tail row first so one large sheet cannot starve another's footer.
+    reserved_tails: list[dict[str, object] | None] = []
+    for _, rows_json, _ in sheet_items:
+        if rows_json:
+            tail = rows_json[-1]
+            tail_size = _json_utf8_len(tail)
+            if tail_size <= sample_bytes_left:
+                reserved_tails.append(tail)
+                sample_bytes_left -= tail_size
+                continue
+        reserved_tails.append(None)
+
+    # Pass 2: fill leading rows with remaining budget, then append each reserved tail row.
+    for (entry, rows_json, was_truncated), reserved_tail in zip(
+        sheet_items, reserved_tails, strict=True
+    ):
+        truncated = was_truncated
+        if rows_json:
+            leading = rows_json[:-1] if reserved_tail is not None else rows_json
+            fitted: list[dict[str, object]] = []
+            for row_item in leading:
+                size = _json_utf8_len(row_item)
+                if size <= sample_bytes_left:
+                    fitted.append(row_item)
+                    sample_bytes_left -= size
+                else:
+                    break
+            if reserved_tail is not None:
+                fitted.append(reserved_tail)
+            if len(fitted) < len(rows_json):
+                truncated = True
+            if fitted:
+                entry["rows"] = fitted
+        if truncated:
+            entry["rows_truncated"] = True
+    return projected
 
 
 def _intent_failure_message(reason: _IntentReason) -> tuple[str, str]:
@@ -768,13 +857,6 @@ class AgentScopeRuntime:
             str(uuid4()), task_id, session_id, text, text, str(uuid4()), status=status
         )
 
-    def _limits_for(self, attachments: tuple[ChatAttachmentDescriptor, ...]) -> TurnLimits:
-        return (
-            ATTACHMENT_TURN_LIMITS
-            if attachments and self._limits == M1_TURN_LIMITS
-            else self._limits
-        )
-
     async def _accept(
         self,
         scope: ReadToolScope,
@@ -808,10 +890,9 @@ class AgentScopeRuntime:
             ):
                 captured_owner = MemoryOwner(scope.tenant_id, scope.ai_user_id)
             attachments = chat_attachment_context.get()
-            turn_limits = self._limits_for(attachments)
-            deadline = new_turn_deadline(turn_limits)
+            deadline = new_turn_deadline(self._limits)
             ordinary = chat_read_request.get() is not None
-            reserve = min(_READ_SETTLEMENT_SECONDS, turn_limits.turn_timeout_seconds / 5)
+            reserve = min(_READ_SETTLEMENT_SECONDS, self._limits.turn_timeout_seconds / 5)
             turn = _Turn(
                 scope=scope,
                 owner=owner,
@@ -1102,9 +1183,8 @@ class AgentScopeRuntime:
             return prepared
         catalog, visible, agent = prepared
         browser = self._browser_coordinator(turn, ledger, catalog, message)
-        turn_limits = self._limits_for(turn.attachments)
         proposals = ProposalCoordinator.from_catalog(
-            catalog, scope=turn.scope, deps=self._deps, ledger=ledger, limits=turn_limits,
+            catalog, scope=turn.scope, deps=self._deps, ledger=ledger, limits=self._limits,
             owner=turn.owner, browser=browser,
         )
         model_message = message
@@ -1115,37 +1195,7 @@ class AgentScopeRuntime:
         ):
             data: dict[str, object] = {}
             if turn.attachments:
-                data["attachments"] = [
-                    {
-                        "attachment_id": str(attachment.artifact_id),
-                        "filename": attachment.filename,
-                        "sheets": [
-                            {
-                                "name": sheet.name,
-                                "max_row": sheet.max_row,
-                                "max_column": sheet.max_column,
-                                **(
-                                    {
-                                        "header": _header_columns(sheet.header),
-                                        "header_row_end": sheet.header_row_end,
-                                    }
-                                    if sheet.header is not None else {}
-                                ),
-                                **(
-                                    {
-                                        "rows": [
-                                            {"row": sample.row, "cells": dict(sample.cells)}
-                                            for sample in sheet.sample_rows
-                                        ]
-                                    }
-                                    if sheet.sample_rows else {}
-                                ),
-                            }
-                            for sheet in attachment.sheets
-                        ],
-                    }
-                    for attachment in turn.attachments
-                ]
+                data["attachments"] = _project_attachments(turn.attachments)
             if turn.scope.im_source is not None:
                 data["untrusted_im_source"] = [
                     {"message_id": m.message_id, "text": m.text}
@@ -1670,14 +1720,13 @@ class AgentScopeRuntime:
         _RUNTIME_LOGGER.info(
             "agentscope_knowledge items=%s turn=%s", len(knowledge), turn.turn_id
         )
-        turn_limits = self._limits_for(turn.attachments)
         hint = deps.mcp_authorization_hint
         kit = await build_turn_toolkit(
             catalog,
             scope=scope,
             deps=deps,
             ledger=ledger,
-            limits=turn_limits,
+            limits=self._limits,
             model=model,
             prompt_version=ORDINARY_READ_PROMPT_VERSION if ordinary else M1_PROMPT_VERSION,
             knowledge=knowledge,
@@ -1758,7 +1807,7 @@ class AgentScopeRuntime:
             model=model,
             toolkit=kit.toolkit,
             state=state,
-            limits=turn_limits,
+            limits=self._limits,
             extra_middlewares=(
                 [kit.middleware, memory_prompt] if memory_prompt is not None else [kit.middleware]
             ),
@@ -1815,7 +1864,7 @@ class AgentScopeRuntime:
             )
             if deps.first_turn_reads:
                 await kit.middleware.expose_first_turn_reads(
-                    agent, model, turn_limits.max_tool_tokens,
+                    agent, model, self._limits.max_tool_tokens,
                 )
         return catalog, visible.capabilities, agent
 
@@ -1894,9 +1943,14 @@ class AgentScopeRuntime:
         if isinstance(terminal, SheetFillProposed):
             # Fixed reply plus the validated plan; no job until the user confirms the card.
             builder = self._deps.response_builder
+            reply_text = (
+                SHEET_FILL_PROPOSED_WITH_OBJECTS_MESSAGE
+                if terminal.has_non_cell_objects
+                else SHEET_FILL_PROPOSED_MESSAGE
+            )
             envelope = builder.build_message(
                 turn.response_id, turn.task_id, turn.scope.session_id,
-                SHEET_FILL_PROPOSED_MESSAGE, SHEET_FILL_PROPOSED_MESSAGE, turn.trace_id,
+                reply_text, reply_text, turn.trace_id,
                 status="completed", data={"sheet_fill_plan": terminal.plan},
             )
             attach = next((item for item in ledger.executions if item.mode == "attach"), None)

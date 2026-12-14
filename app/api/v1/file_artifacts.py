@@ -82,7 +82,7 @@ _ERRORS: dict[str, tuple[int, str]] = {
 }
 # Two internal quota codes share one public code with different messages.
 _QUOTA_MESSAGES = {
-    "chat_upload_quota_session": "本会话的附件已达 10 个上限，请新建对话后再上传。",
+    "chat_upload_quota_session": "本会话的附件已达 30 个上限，请新建对话后再上传。",
     "chat_upload_quota_owner": "你的附件总量已达 200 MB 上限，请等待旧附件过期后再上传。",
 }
 

@@ -1,7 +1,7 @@
 """Bounded AgentScope native tool-calling seam for the internal vLLM endpoint.
 
 AgentScope types stay inside infra. The fixed request shape is non-thinking,
-temperature 0, top_p 1, at most 2048 output tokens and explicit auto tool
+temperature 0, top_p 1, at most 4096 output tokens and explicit auto tool
 choice. Model and client retries, fallback models, context compression and
 forced structured output are disabled; budget overruns are rejected with a
 symbolic error instead of silently switching protocol.
@@ -50,8 +50,8 @@ AgentScopeErrorCode: TypeAlias = Literal[
     "tool_protocol_text",
 ]
 
-# Fixed request contract (PLAN v1.3 section 4.1.1); not environment-tunable.
-MAX_OUTPUT_TOKENS = 2048
+# Fixed request contract for internal vLLM replies; not environment-tunable.
+MAX_OUTPUT_TOKENS = 4096
 TEMPERATURE = 0.0
 TOP_P = 1.0
 
@@ -70,20 +70,8 @@ class TurnLimits:
     max_tool_tokens: int
 
 
-# M1 tool-group turn. The SDK adds one forced summary call at max_iters; the
-# guard rejects it as over budget, so a turn makes at most five real calls.
+# Internal vLLM turn limits: generous multi-step read/fill/export budgets for all chat turns.
 M1_TURN_LIMITS = TurnLimits(
-    model_call_timeout_seconds=60.0,
-    turn_timeout_seconds=120.0,
-    max_model_calls=5,
-    max_tool_calls_per_response=2,
-    max_tool_executions=4,
-    max_resets=2,
-    max_groups_per_reset=3,
-    max_tool_tokens=12000,
-)
-# Attachment turns run on the internal vLLM with generous multi-step query/fill budgets.
-ATTACHMENT_TURN_LIMITS = TurnLimits(
     model_call_timeout_seconds=120.0,
     turn_timeout_seconds=300.0,
     max_model_calls=20,
@@ -91,7 +79,7 @@ ATTACHMENT_TURN_LIMITS = TurnLimits(
     max_tool_executions=40,
     max_resets=8,
     max_groups_per_reset=6,
-    max_tool_tokens=16000,
+    max_tool_tokens=24000,
 )
 COMPOUND_READ_EXTRA_MODELS = 2
 COMPOUND_READ_EXTRA_EXECUTIONS = 6
@@ -106,7 +94,7 @@ ToolErrorClassifier: TypeAlias = Callable[
 ]
 
 # Empirical bound on the SDK's bytes/4 input estimate (template overhead not
-# counted), well below the measured 200000-token vLLM window minus 2048 output.
+# counted), well below the measured 200000-token vLLM window minus 4096 output.
 DEFAULT_CONTEXT_TOKEN_BUDGET = 65536
 # Interruption fallback text written by the framework. It is not a business
 # fact: callers must re-read business records instead of trusting it.
@@ -116,13 +104,7 @@ INTERRUPTION_MESSAGE = "本轮对话已中断，请以业务记录的实际状�
 # placeholder, not a credential.
 _NO_AUTH_PLACEHOLDER = "EMPTY"
 # The guard's wall-clock timeout fires first; the client timeout is a backstop.
-_CLIENT_TIMEOUT_SECONDS = (
-    max(
-        M1_TURN_LIMITS.model_call_timeout_seconds,
-        ATTACHMENT_TURN_LIMITS.model_call_timeout_seconds,
-    )
-    + 5.0
-)
+_CLIENT_TIMEOUT_SECONDS = M1_TURN_LIMITS.model_call_timeout_seconds + 5.0
 _DISABLE_THINKING_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
 _FORBIDDEN_TOOL_NAMES = frozenset({"generate_structured_output", "CompressContext"})
 _STATE_KEY = "eternalai_model_guard"
@@ -638,7 +620,6 @@ def _log_turn_failure(code: AgentScopeErrorCode, started: float) -> None:
 
 
 __all__ = (
-    "ATTACHMENT_TURN_LIMITS",
     "M1_TURN_LIMITS",
     "AgentScopeErrorCode",
     "AgentScopeModelError",

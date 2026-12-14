@@ -63,13 +63,14 @@ FIELD_CATALOG: Mapping[str, tuple[str, tuple[str, ...]]] = {
     "oa_pending": ("title", ("status", "received_at", "created_at", "workflow_type_id", "todo_id")),
     "document": ("question", ("quote",)),
 }
-MAX_MAPPINGS = 5
+MAX_MAPPINGS = 16
 MAX_LEGACY_FILLS = 5
-MAX_FILLS = 20
-MAX_PIVOT_COLUMNS = 30
-DATASET_MAX_ROWS = 2000
-DATASET_MAX_BYTES = 2 * 1024 * 1024
-MAX_PLAN_JSON_BYTES = 4096
+MAX_FILLS = 50
+MAX_PIVOT_COLUMNS = 60
+DATASET_MAX_ROWS = 10000
+DATASET_MAX_BYTES = 8 * 1024 * 1024
+# Bounded under PostgreSQL CHECK (pg_column_size(params) <= 8192) with JSONB overhead.
+MAX_PLAN_JSON_BYTES = 5632
 _PROPOSED_DATASET_TTL_SECONDS = 1800
 _ADMITTED_DATASET_TTL_SECONDS = 86400
 _DATASET_KEY_PREFIX = "sheet-fill-dataset:v1:"
@@ -79,15 +80,14 @@ DOCUMENT_MAX_QUESTIONS = 30
 MAX_EXCEL_ROW = 1048576
 _COLUMN = re.compile(r"^[A-Z]{1,2}$")
 _GROUPED_NUMBER = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
-_HEADER_COLUMNS = 50
+_HEADER_COLUMNS = 100
 _SHA256_HEX = r"^[0-9a-f]{64}$"
 _ILLEGAL_CELL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f]+")
 
 # Fixed, recoverable texts for the model; they never echo user data.
-FIDELITY_MESSAGE = "表格含图表、图片等对象，首版暂不支持，请另存为仅含数据的表格后重试"
 _SOURCE_CHANGED_MESSAGE = "附件已失效或不属于本次对话，请让用户重新上传后再试。"
 _INVALID_MESSAGES = {
-    "sheet": "工作表名称不在该附件中，请使用 untrusted_attachments 里的工作表名称。",
+    "sheet": "工作表名称不在该附件中，请使用 attachments 里的工作表名称。",
     "duplicate_sheet": (
         "每个工作表只能有一个映射。若需同时填入多个维度的字段，"
         "请选择同时包含这些字段的单一明细数据集并用 transform 整理。"
@@ -105,7 +105,7 @@ _INVALID_MESSAGES = {
     "field": "field 不在所选来源的可填字段内。",
     "dataset_rows": (
         "行范围需满足 header_row_end < first_row ≤ last_row。"
-        "每表最多填写 2000 行，append 不能超过数据集行数。"
+        f"每表最多填写 {DATASET_MAX_ROWS} 行，append 不能超过数据集行数。"
     ),
     "dataset_keys": "lookup 必须指定 key_column 和 key_field，append 请省略这两项。",
     "append_options": (
@@ -549,9 +549,9 @@ class SheetFillTransform(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     group_by: list[Annotated[StrictStr, Field(min_length=1, max_length=64)]] = Field(
-        default_factory=list, max_length=8,
+        default_factory=list, max_length=16,
     )
-    aggregations: list[SheetFillTransformAggregation] = Field(default_factory=list, max_length=12)
+    aggregations: list[SheetFillTransformAggregation] = Field(default_factory=list, max_length=30)
     pivot: SheetFillTransformPivot | None = None
     sort_by: SheetFillTransformSort | None = None
 
@@ -590,10 +590,10 @@ _TRANSFORM_INPUT_SCHEMA = {
     "type": "object",
     "description": "仅用于 dataset，先整理再映射，fills 和 key_field 使用整理后的字段名",
     "properties": {
-        "group_by": {"type": "array", "maxItems": 8, "items": _TRANSFORM_FIELD_SCHEMA},
+        "group_by": {"type": "array", "maxItems": 16, "items": _TRANSFORM_FIELD_SCHEMA},
         "aggregations": {
             "type": "array",
-            "maxItems": 12,
+            "maxItems": 30,
             "items": {
                 "type": "object",
                 "properties": {
@@ -648,7 +648,7 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
     "type": "object",
     "properties": {
         "attachment_id": {
-            "type": "string", "description": "untrusted_attachments 中的 attachment_id",
+            "type": "string", "description": "attachments 中的 attachment_id",
         },
         "mappings": {
             "type": "array",
@@ -787,8 +787,6 @@ def validate_plan(
     descriptor = inspection.descriptor
     if proposal.attachment_id != descriptor.artifact_id:
         raise _invalid("attachment")
-    if inspection.unsupported_objects:
-        raise SheetFillRejected("sheet_fill_fidelity_unsupported", FIDELITY_MESSAGE)
     sheets = {sheet.name: sheet for sheet in descriptor.sheets}
     seen: set[str] = set()
     questions = 0
@@ -1290,11 +1288,11 @@ class SheetFillAdmission:
             )
         return None
 
-    async def propose(
+    async def propose_checked(
         self, principal: Principal, session_id: str, proposal: SheetFillProposal, *,
         datasets: tuple[TurnDataset, ...] = (), blocked_temporary: bool = False,
         dataset_calls: Mapping[int, str] | None = None,
-    ) -> SheetFillPlan:
+    ) -> tuple[SheetFillPlan, bool]:
         dataset_items = [
             (index, item)
             for index, item in enumerate(proposal.mappings)
@@ -1470,7 +1468,7 @@ class SheetFillAdmission:
                         )
             if hints:
                 raise _dataset_rejection("；".join(hints) + "。", (sheet_ds,))
-        digest = plan_digest(plan) if refs else ""
+        digest = plan_digest(plan)
         refused = await self._source_refusal(
             principal, plan, session_probe=self._oa_session_probe,
             session_keeper=self._oa_session_keeper,
@@ -1492,7 +1490,7 @@ class SheetFillAdmission:
                     )
                 except SheetFillDatasetError as error:
                     raise SheetFillRejected(error.code, _DATASET_UNAVAILABLE_MESSAGE) from None
-        return plan
+        return plan, inspection.unsupported_objects
 
     async def admit(
         self, principal: Principal, session_id: str | None, params: BaseModel
@@ -1514,7 +1512,7 @@ class SheetFillAdmission:
             for mapping in dataset_mappings
         }
         try:
-            encoded = _plan_json(params) if dataset_mappings else None
+            encoded = _plan_json(params)
             inspection = await self._inspect(principal, session_id, params.artifact_id)
             if inspection.sha256 != params.sha256:
                 return "sheet_fill_source_changed"
@@ -1529,7 +1527,6 @@ class SheetFillAdmission:
         if refusal := await self._source_refusal(principal, plan):
             return refusal
         if dataset_mappings:
-            assert encoded is not None
             if self._dataset_store is None:
                 return "sheet_fill_dataset_unavailable"
             owner = FileArtifactOwner(principal.org_ctx.tenant_id, principal.ai_user_id)
@@ -1630,7 +1627,6 @@ __all__ = (
     "DATASET_MAX_BYTES",
     "DATASET_MAX_ROWS",
     "DOCUMENT_MAX_QUESTIONS",
-    "FIDELITY_MESSAGE",
     "FIELD_CATALOG",
     "OA_MAX_ROWS",
     "PROPOSAL_INPUT_SCHEMA",

@@ -142,7 +142,7 @@ CONTROL_TOOLS = frozenset(
         PROPOSE_USER_SKILL,
     }
 )
-SHEET_FILL_MAX_ATTEMPTS = 6
+SHEET_FILL_MAX_ATTEMPTS = 10
 RESET_TOOLS = "reset_tools"
 # Reset results report the activated groups and any rejected declarations.
 # Usage rules reach the model through the system prompt while their group is active.
@@ -1003,13 +1003,13 @@ class ProposeSheetFill(_ControlTool):
         try:
             if any(mapping.source == "dataset" for mapping in proposal.mappings):
                 temporary, eligible = _collect_turn_datasets(ledger, self._capability_names)
-                plan = await self._admission.propose(
+                plan, has_objects = await self._admission.propose_checked(
                     session.principal, self._scope.session_id, proposal,
                     datasets=extract_turn_datasets(eligible), blocked_temporary=temporary,
                     dataset_calls={index: capability for index, capability, *_ in eligible},
                 )
             else:
-                plan = await self._admission.propose(
+                plan, has_objects = await self._admission.propose_checked(
                     session.principal, self._scope.session_id, proposal,
                 )
         except SheetFillRejected as rejected:
@@ -1022,7 +1022,9 @@ class ProposeSheetFill(_ControlTool):
             len(plan.skipped_sheets),
             sum(mapping.transform is not None for mapping in proposal.mappings),
         )
-        ledger.terminal = SheetFillProposed(plan.model_dump(mode="json"))
+        ledger.terminal = SheetFillProposed(
+            plan.model_dump(mode="json"), has_non_cell_objects=has_objects
+        )
         halt_tool_use(_agent_state, "turn_terminal")
         return ToolChunk(
             content=[TextBlock(text="填表提案已生成确认卡，本轮结束。")],

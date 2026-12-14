@@ -120,8 +120,8 @@ if TYPE_CHECKING:
     from app.sheet_fill import SheetFillAdmission
     from app.user_skills.service import UserSkillService
 
-MAX_TOOL_RESULT_BYTES = 8192
-ATTACHMENT_MAX_TOOL_RESULT_BYTES = 32768
+MAX_TOOL_RESULT_BYTES = 32768
+_TRUNCATE_INITIAL_KEEP = 64
 _CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw", "erp", "tijian"})
 _READ_FAILED_TEXT = "读取失败。"
 _CLOSE_TIMEOUT_SECONDS = 5.0
@@ -129,13 +129,16 @@ _PENDING_CLOSES: set[asyncio.Future[None]] = set()
 _HALTED_TEXT = "本轮已停止工具调用，请先向用户澄清。"
 # Code-owned completion hint added to every completed result the model sees.
 _COMPLETED_NOTE = (
-    "查询已成功。如已满足用户这次的请求，请直接回答，不要再调用工具。"
+    "查询已成功。如果用户要求把结果导出为新的 Excel 文件，请按本轮实际开放的导出工具单独调用"
+    "（仅导出本人 OA 待办用 export_oa_pending_report，其余业务数据用 export_dataset_xlsx）；"
+    "如已满足用户这次的请求，请直接回答，不要再调用工具。"
     "用户之后的消息如果是新的查询、要求刷新、给出新条件或要看还没读过的页，须重新调用工具；"
     "只是复述或解释已有结果时可以直接回答。"
 )
 _ATTACHMENT_COMPLETED_NOTE = (
     "查询已成功。如果用户要求把结果填回上传的表格，请接着单独调用 propose_sheet_fill；"
-    "如果用户要求导出为新的 Excel 文件，请接着单独调用 export_dataset_xlsx；"
+    "如果用户要求导出为新的 Excel 文件，请按本轮实际开放的导出工具单独调用"
+    "（仅导出本人 OA 待办用 export_oa_pending_report，其余业务数据用 export_dataset_xlsx）；"
     "如果用户只是查询核对而不需要生成表格，请直接如实回答。"
 )
 _DUPLICATE_TEXT = "本轮已用相同参数成功查询过，结果见上文，请直接回答。"
@@ -1219,8 +1222,7 @@ def _model_text(
     payload["data"] = data
     text = json.dumps(payload, ensure_ascii=False, default=str)
     raw = text.encode("utf-8")
-    max_bytes = ATTACHMENT_MAX_TOOL_RESULT_BYTES if has_attachments else MAX_TOOL_RESULT_BYTES
-    truncated = len(raw) > max_bytes
+    truncated = len(raw) > MAX_TOOL_RESULT_BYTES
     final_text = text
     if truncated:
         projected = copy.deepcopy(data) or {}
@@ -1238,17 +1240,16 @@ def _model_text(
         ]
         rows = [value for key, value in lists if key not in overview_fields]
         overview = [value for key, value in lists if key in overview_fields]
-        initial_keep = 64 if has_attachments else 16
         for group in rows:
-            del group[initial_keep:]
+            del group[_TRUNCATE_INITIAL_KEEP:]
         final_text = json.dumps(payload, ensure_ascii=False, default=str)
-        while len(final_text.encode("utf-8")) > max_bytes and (
+        while len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES and (
             any(rows) or any(overview)
         ):
             largest = max(rows if any(rows) else overview, key=len)
             del largest[len(largest) // 2:]
             final_text = json.dumps(payload, ensure_ascii=False, default=str)
-        if len(final_text.encode("utf-8")) > max_bytes:
+        if len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
             payload["data"] = {
                 key: projected[key] for key in ("coverage", "observed_at", "read_at")
                 if key in projected

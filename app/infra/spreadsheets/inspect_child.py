@@ -7,7 +7,7 @@ ASCII JSON object to stdout: ``{"result": "ok", "sheets": [...]}`` or
 ``iterparse`` to defusedxml when defusedxml is installed.
 
 ``python -I inspect_child.py --headers <path>`` reads an already inspected upload: row 1
-of every worksheet (first 50 columns, each text cut to 64 characters plus "…") and
+of every worksheet (first 100 columns, each text cut to 64 characters plus "…") and
 whether the package holds DrawingML, charts, pivots or media that an openpyxl round trip
 would drop: ``{"result": "ok", "headers": [{"name", "cells"}], "objects": bool}``.
 ``python -I inspect_child.py --multi-headers <path>`` also detects merged headers and
@@ -28,7 +28,7 @@ import defusedxml.ElementTree as SafeET  # type: ignore[import-untyped]
 MAX_ENTRIES = 2000
 MAX_TOTAL_BYTES = 100 * 1024 * 1024
 MAX_ENTRY_BYTES = 50 * 1024 * 1024
-MAX_RATIO = 100
+MAX_RATIO = 1000
 MAX_SHEETS = 64
 READ_CHUNK = 64 * 1024
 _CFB_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -275,7 +275,7 @@ def _read_sheets(path: str) -> list[dict[str, object]]:
     return sheets
 
 
-HEADER_COLUMNS = 50
+HEADER_COLUMNS = 100
 HEADER_CELL_CHARACTERS = 64
 SAMPLE_CELL_CHARACTERS = 200
 _HEADER_SCAN_ROWS = 10

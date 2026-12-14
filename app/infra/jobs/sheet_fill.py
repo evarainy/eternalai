@@ -72,7 +72,7 @@ _ENVIRONMENT = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH")
 _HEADER = struct.Struct(">I")
 CHILD_TIMEOUT_SECONDS = 120.0
 _MAX_CHILD_OUTPUT_BYTES = 96 * 1024 * 1024
-MAX_EXPANDED_WRITE_BYTES = 16 * 1024 * 1024
+MAX_EXPANDED_WRITE_BYTES = 32 * 1024 * 1024
 _DATE_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _MIDNIGHT_KEY = re.compile(r"(\d{4}-\d{2}-\d{2}) 00:00:00")
 _PLAIN_DECIMAL = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
@@ -84,7 +84,6 @@ DOC_FAILED = "（文档问答失败）"
 TOO_LONG = "（原文过长）"
 _CHILD_FAILURES = {
     "source_changed": "sheet_fill_source_changed",
-    "fidelity": "sheet_fill_fidelity_unsupported",
     "verify_failed": "sheet_fill_verify_failed",
     "append_nonempty": "sheet_fill_append_nonempty",
 }
