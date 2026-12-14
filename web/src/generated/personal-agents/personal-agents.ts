@@ -13,12 +13,14 @@ import type {
   GranteeList,
   InboundAck,
   ListPersonalAgentRecipientsParams,
+  ListPersonalAgentRecordsParams,
   MaterialList,
   MaterialView,
   PublishMaterial,
   QueryGrantList,
   QueryGrantView,
   QuerySourceList,
+  RecordList,
   RequestList
 } from './personal-agents.schemas';
 
@@ -208,6 +210,20 @@ export const listPersonalAgentRecipients = (
       );
     }
 
+/**
+ * @summary Records
+ */
+export const listPersonalAgentRecords = (
+    agentId: string,
+    params?: ListPersonalAgentRecordsParams,
+ ) => {
+      return customInstance<RecordList>(
+      {url: `/api/v1/personal-agents/${agentId}/records`, method: 'GET',
+        params
+    },
+      );
+    }
+
 export type ReceivePersonalAgentIMResult = NonNullable<Awaited<ReturnType<typeof receivePersonalAgentIM>>>
 export type ListPersonalAgentsResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgents>>>
 export type ListPersonalAgentRequestsResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgentRequests>>>
@@ -222,3 +238,4 @@ export type GrantPersonalAgentLiveQueryResult = NonNullable<Awaited<ReturnType<t
 export type RevokePersonalAgentQueryGrantResult = NonNullable<Awaited<ReturnType<typeof revokePersonalAgentQueryGrant>>>
 export type ListPersonalAgentQuerySourcesResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgentQuerySources>>>
 export type ListPersonalAgentRecipientsResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgentRecipients>>>
+export type ListPersonalAgentRecordsResult = NonNullable<Awaited<ReturnType<typeof listPersonalAgentRecords>>>

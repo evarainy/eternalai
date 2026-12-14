@@ -174,6 +174,48 @@ class RequestView(BaseModel):
     answer_mode: AnswerMode | None = None
 
 
+class AgentRecordView(BaseModel):
+    inbox_id: UUID
+    requester_ai_user_id: str | None = None
+    requester_display_name: str
+    requester_department_name: str | None = None
+    requester_im_user_id: str | None = None
+    requester_binding_changed: bool = False
+    is_owner_self: bool
+    conversation_kind: Literal["private", "group"]
+    trigger_kind: Literal["direct_message", "mention"]
+    delegated_from_agent_display_name: str | None = None
+    state: Literal["queued", "running", "completed", "refused", "failed"]
+    answer_mode: AnswerMode | None = None
+    result_code: str | None = None
+    received_at: datetime
+    updated_at: datetime
+    question_text: str | None = Field(default=None, repr=False)
+    reply_text: str | None = Field(default=None, repr=False)
+    delivery_state: DeliveryState | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentRecordRow:
+    inbox_id: UUID
+    inbound_event: InboundEvent
+    requester_ai_user_id: str | None
+    requester_display_name: str
+    requester_department_name: str | None
+    requester_im_user_id: str | None
+    requester_binding_changed: bool
+    is_owner_self: bool
+    delegated_from_agent_display_name: str | None
+    state: Literal["queued", "running", "completed", "refused", "failed"]
+    answer_mode: AnswerMode | None
+    result_code: str | None
+    received_at: datetime
+    updated_at: datetime
+    delivery_state: DeliveryState | None
+    delivery_id: UUID | None
+    raw_card_content: str | None = field(repr=False)
+
+
 @dataclass(frozen=True)
 class PersonalAgent:
     agent_id: UUID
@@ -219,6 +261,17 @@ class InboxContext:
         return self.owner if self.delegation is None else self.delegation.target_owner
 
 
+@dataclass(frozen=True, slots=True)
+class OwnerNotificationContext:
+    inbox: InboxContext
+    actor_display_name: str
+    actor_department_name: str | None
+    delegated_from_agent_display_name: str | None
+    delivery_state: DeliveryState
+    delivery_result_code: str | None
+    card_content: str = field(repr=False)
+
+
 @dataclass(frozen=True)
 class AuthorizedMaterial:
     grant_id: UUID
@@ -247,6 +300,8 @@ class AgentReplyPort(Protocol):
     async def claim_reply(
         self, delivery_id: UUID,
     ) -> tuple[DeliveryRecord, DeliveryMessage] | None: ...
+
+    async def notify_owner(self, record: DeliveryRecord) -> None: ...
 
 
 class PersonalAgentStorePort(Protocol):
@@ -282,6 +337,15 @@ class PersonalAgentStorePort(Protocol):
         self, principal: Principal, agent_id: UUID, version: int,
     ) -> MaterialView: ...
     async def requests(self, principal: Principal) -> list[RequestView]: ...
+    async def records(
+        self, principal: Principal, agent_id: UUID, *,
+        requester_ai_user_id: str | None = None, exclude_owner_self: bool = False,
+        before_received_at: datetime | None = None, before_inbox_id: UUID | None = None,
+        limit: int = 50,
+    ) -> tuple[str, list[AgentRecordRow], bool]: ...
+    async def owner_notification(
+        self, inbox_id: UUID, delivery_id: UUID,
+    ) -> OwnerNotificationContext | None: ...
     async def existing(
         self, agent: PersonalAgent, event: InboundEvent,
     ) -> ReceiveResult | None: ...

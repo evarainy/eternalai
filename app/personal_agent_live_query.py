@@ -29,8 +29,8 @@ _VALUE_ATOM = (
 )
 _CREDENTIAL_ASSIGNMENT = re.compile(
     rf"""(?i)(?<![A-Za-z0-9_])(?:"""
-    rf"""["'“‘]?{_CREDENTIAL_KEY}["'”’]?{_H}*+[:：=＝]\s*+"""
-    rf"""|["'“‘]?(?:密码|口令|验证码|PIN)["'”’]?{_H}*+[是为]{_H}*+(?:[:：=＝]\s*+)?"""
+    rf"""["'“‘`]?{_CREDENTIAL_KEY}["'”’`]?{_H}*+[:：=＝]\s*+"""
+    rf"""|["'“‘`]?(?:密码|口令|验证码|PIN)["'”’`]?{_H}*+[是为]{_H}*+(?:[:：=＝]\s*+)?"""
     rf"""){_VALUE_STOP}{_VALUE_ATOM}"""
 )
 _RAW_TOKEN = re.compile(

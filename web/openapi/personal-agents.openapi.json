@@ -17,6 +17,191 @@
         "title": "AgentList",
         "type": "object"
       },
+      "AgentRecordView": {
+        "properties": {
+          "answer_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "material",
+                  "live_query",
+                  "hybrid"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Mode"
+          },
+          "conversation_kind": {
+            "enum": [
+              "private",
+              "group"
+            ],
+            "title": "Conversation Kind",
+            "type": "string"
+          },
+          "delegated_from_agent_display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delegated From Agent Display Name"
+          },
+          "delivery_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "prepared",
+                  "ready",
+                  "sending",
+                  "accepted",
+                  "known_rejected",
+                  "unknown",
+                  "cancelled",
+                  "expired"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery State"
+          },
+          "inbox_id": {
+            "format": "uuid",
+            "title": "Inbox Id",
+            "type": "string"
+          },
+          "is_owner_self": {
+            "title": "Is Owner Self",
+            "type": "boolean"
+          },
+          "question_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question Text"
+          },
+          "received_at": {
+            "format": "date-time",
+            "title": "Received At",
+            "type": "string"
+          },
+          "reply_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply Text"
+          },
+          "requester_ai_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requester Ai User Id"
+          },
+          "requester_binding_changed": {
+            "default": false,
+            "title": "Requester Binding Changed",
+            "type": "boolean"
+          },
+          "requester_department_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requester Department Name"
+          },
+          "requester_display_name": {
+            "title": "Requester Display Name",
+            "type": "string"
+          },
+          "requester_im_user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requester Im User Id"
+          },
+          "result_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Code"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "refused",
+              "failed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "trigger_kind": {
+            "enum": [
+              "direct_message",
+              "mention"
+            ],
+            "title": "Trigger Kind",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "inbox_id",
+          "requester_display_name",
+          "is_owner_self",
+          "conversation_kind",
+          "trigger_kind",
+          "state",
+          "received_at",
+          "updated_at"
+        ],
+        "title": "AgentRecordView",
+        "type": "object"
+      },
       "AgentView": {
         "properties": {
           "agent_id": {
@@ -691,6 +876,27 @@
           "scope_constraint_schema"
         ],
         "title": "QuerySourceView",
+        "type": "object"
+      },
+      "RecordList": {
+        "properties": {
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/AgentRecordView"
+            },
+            "title": "Records",
+            "type": "array"
+          }
+        },
+        "required": [
+          "records",
+          "has_more"
+        ],
+        "title": "RecordList",
         "type": "object"
       },
       "ReplyView": {
@@ -1507,6 +1713,118 @@
           }
         },
         "summary": "Recipients"
+      }
+    },
+    "/api/v1/personal-agents/{agent_id}/records": {
+      "get": {
+        "operationId": "listPersonalAgentRecords",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "requester_ai_user_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Requester Ai User Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "exclude_owner_self",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Exclude Owner Self",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before_received_at",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before Received At"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before_inbox_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before Inbox Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Records"
       }
     }
   }

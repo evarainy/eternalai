@@ -8,6 +8,75 @@ export interface AgentList {
   agents: AgentView[];
 }
 
+export type AgentRecordViewAnswerMode = 'material' | 'live_query' | 'hybrid' | null;
+
+export type AgentRecordViewConversationKind = typeof AgentRecordViewConversationKind[keyof typeof AgentRecordViewConversationKind];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const AgentRecordViewConversationKind = {
+  private: 'private',
+  group: 'group',
+} as const;
+
+export type AgentRecordViewDelegatedFromAgentDisplayName = string | null;
+
+export type AgentRecordViewDeliveryState = 'prepared' | 'ready' | 'sending' | 'accepted' | 'known_rejected' | 'unknown' | 'cancelled' | 'expired' | null;
+
+export type AgentRecordViewQuestionText = string | null;
+
+export type AgentRecordViewReplyText = string | null;
+
+export type AgentRecordViewRequesterAiUserId = string | null;
+
+export type AgentRecordViewRequesterDepartmentName = string | null;
+
+export type AgentRecordViewRequesterImUserId = string | null;
+
+export type AgentRecordViewResultCode = string | null;
+
+export type AgentRecordViewState = typeof AgentRecordViewState[keyof typeof AgentRecordViewState];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const AgentRecordViewState = {
+  queued: 'queued',
+  running: 'running',
+  completed: 'completed',
+  refused: 'refused',
+  failed: 'failed',
+} as const;
+
+export type AgentRecordViewTriggerKind = typeof AgentRecordViewTriggerKind[keyof typeof AgentRecordViewTriggerKind];
+
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const AgentRecordViewTriggerKind = {
+  direct_message: 'direct_message',
+  mention: 'mention',
+} as const;
+
+export interface AgentRecordView {
+  answer_mode?: AgentRecordViewAnswerMode;
+  conversation_kind: AgentRecordViewConversationKind;
+  delegated_from_agent_display_name?: AgentRecordViewDelegatedFromAgentDisplayName;
+  delivery_state?: AgentRecordViewDeliveryState;
+  inbox_id: string;
+  is_owner_self: boolean;
+  question_text?: AgentRecordViewQuestionText;
+  received_at: string;
+  reply_text?: AgentRecordViewReplyText;
+  requester_ai_user_id?: AgentRecordViewRequesterAiUserId;
+  requester_binding_changed?: boolean;
+  requester_department_name?: AgentRecordViewRequesterDepartmentName;
+  requester_display_name: string;
+  requester_im_user_id?: AgentRecordViewRequesterImUserId;
+  result_code?: AgentRecordViewResultCode;
+  state: AgentRecordViewState;
+  trigger_kind: AgentRecordViewTriggerKind;
+  updated_at: string;
+}
+
 export type AgentViewStatus = typeof AgentViewStatus[keyof typeof AgentViewStatus];
 
 
@@ -250,6 +319,11 @@ export interface QuerySourceView {
   source_system: QuerySourceViewSourceSystem;
 }
 
+export interface RecordList {
+  has_more: boolean;
+  records: AgentRecordView[];
+}
+
 export type ReplyViewRemoteMessageId = string | null;
 
 export type ReplyViewReplySlot = typeof ReplyViewReplySlot[keyof typeof ReplyViewReplySlot];
@@ -335,4 +409,16 @@ export interface ValidationError {
 export type ListPersonalAgentRecipientsParams = {
 query?: string | null;
 department_id?: string | null;
+};
+
+export type ListPersonalAgentRecordsParams = {
+requester_ai_user_id?: string | null;
+exclude_owner_self?: boolean;
+before_received_at?: string | null;
+before_inbox_id?: string | null;
+/**
+ * @minimum 1
+ * @maximum 50
+ */
+limit?: number;
 };

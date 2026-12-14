@@ -172,6 +172,9 @@ class IMDeliveryService:
                          delivery_id, attempt_id)
             raise
         await self._store.finish(delivery_id, attempt_id, result)
+        if (record.origin_inbox_id is not None and record.reply_slot == "private"
+                and self._agent_replies is not None):
+            await self._agent_replies.notify_owner(record)
         _LOGGER.info(
             "im_delivery_result delivery_id=%s attempt_id=%s code=%s remote_message_id=%s",
             delivery_id, attempt_id, result.result_code, result.remote_message_id,

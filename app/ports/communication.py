@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, AsyncContextManager, Literal, Protocol
@@ -143,6 +144,10 @@ class VerifiedInboundMessage:
 
 class CommunicationInboundPort(Protocol):
     async def check_identity(self, binding: IMAccountBinding) -> None: ...
+
+    async def read_bot_messages(
+        self, *, bot_id: str, events: Sequence[InboundEvent],
+    ) -> dict[tuple[str, bytes], str]: ...
 
     def authenticate_callback(
         self, *, target_bot_id: str, payload: dict[str, object],

@@ -11,7 +11,7 @@ import logging
 import math
 import re
 import ssl
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -1049,18 +1049,82 @@ class ZulipInboundAdapter:
             parser.feed(raw["content"])
             return parser
 
-    async def _verify_bot(
-        self, batch: _Batch, event: InboundEvent, bot_id: str,
-    ) -> None:
+    async def _verified_bot_auth(
+        self, client: httpx2.AsyncClient, bot_id: str,
+    ) -> httpx2.BasicAuth:
         credentials = self._bots.get(bot_id)
         if credentials is None:
             raise IMContextError("im_bot_identity_unavailable", 503)
         email, api_key = credentials
         auth = httpx2.BasicAuth(email, api_key.get_secret_value())
-        bot = await self._reader._request(batch.client, "GET", "/api/v1/users/me", auth=auth)
+        bot = await self._reader._request(client, "GET", "/api/v1/users/me", auth=auth)
         if (str(bot.get("user_id")) != bot_id
                 or bot.get("is_bot") is not True or bot.get("is_active") is not True):
             raise IMContextError("im_bot_identity_changed")
+        return auth
+
+    async def read_bot_messages(
+        self, *, bot_id: str, events: Sequence[InboundEvent],
+    ) -> dict[tuple[str, bytes], str]:
+        if not events or bot_id not in self._bots:
+            return {}
+        try:
+            async with httpx2.AsyncClient(
+                base_url=self._reader._settings.origin, verify=self._reader._tls,
+                follow_redirects=False, trust_env=False, timeout=10,
+            ) as client:
+                auth = await self._verified_bot_auth(client, bot_id)
+                ids = set()
+                for event in events:
+                    try:
+                        ids.add(self._reader._number(event.source_message_id))
+                    except IMContextError:
+                        continue
+                if not ids:
+                    return {}
+                data = await self._reader._request(
+                    client, "GET", "/api/v1/messages", auth=auth,
+                    params={"message_ids": json.dumps(sorted(ids)), "apply_markdown": "false",
+                            "allow_empty_topic_name": "true"},
+                )
+                messages = data.get("messages")
+                if not isinstance(messages, list):
+                    raise IMContextError("im_upstream_unavailable", 503)
+        except (httpx2.RequestError, ValueError, IMContextError) as error:
+            _CLIENT_LOG.warning(
+                "im_bot_read_failed code=%s",
+                error.code if isinstance(error, IMContextError) else type(error).__name__,
+            )
+            return {}
+        by_id = {str(raw["id"]): raw for raw in messages
+                 if isinstance(raw, dict) and type(raw.get("id")) is int}
+        result = {}
+        for expected in events:
+            raw = by_id.get(expected.source_message_id)
+            if raw is None:
+                continue
+            try:
+                # A delegated read uses the execution bot, but the original callback target.
+                current = _inbound_event(
+                    raw, instance=expected.im_instance_id, realm=expected.realm_id,
+                    target_bot_id=expected.target_bot_id, trigger=expected.trigger_kind,
+                )
+            except (IMContextError, ValueError):
+                continue
+            if current == expected:
+                if expected.conversation_kind == "group":
+                    flags = raw.get("flags")
+                    if not isinstance(flags, list) or "mentioned" not in flags:
+                        continue
+                result[expected.source_message_id, expected.payload_fingerprint] = (
+                    raw["content"].replace("\r\n", "\n").replace("\r", "\n")
+                )
+        return result
+
+    async def _verify_bot(
+        self, batch: _Batch, event: InboundEvent, bot_id: str,
+    ) -> None:
+        auth = await self._verified_bot_auth(batch.client, bot_id)
         bot_result = await self._reader._request(
             batch.client, "GET", f"/api/v1/messages/{event.source_message_id}", auth=auth,
             params={"apply_markdown": "false", "allow_empty_topic_name": "true"},
