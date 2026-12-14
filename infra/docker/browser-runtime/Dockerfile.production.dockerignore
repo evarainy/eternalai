@@ -238,6 +238,7 @@ services/decision/*
 !app/infra/adapters/zhyw/__init__.py
 !app/infra/adapters/zhyw/desk_zhyw.py
 !app/infra/adapters/zhzx/__init__.py
+!app/infra/adapters/zhzx/dashboard.py
 !app/infra/adapters/zhzx/desk_zhzx.py
 !app/infra/adapters/u8/__init__.py
 !app/infra/adapters/u8/desk_u8.py
