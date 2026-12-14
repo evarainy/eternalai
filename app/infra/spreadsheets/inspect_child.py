@@ -281,6 +281,7 @@ SAMPLE_CELL_CHARACTERS = 200
 _HEADER_SCAN_ROWS = 10
 _SAMPLE_SCAN_ROWS = 200
 _MAX_SAMPLE_ROWS = 100
+_MAX_WORKBOOK_SAMPLE_BYTES = 2 * 1024 * 1024
 TRUNCATION_MARK = "…"
 # Parts an openpyxl load/save would drop or rewrite. Legacy VML drawings only carry cell
 # comments here (controls are refused at upload) and openpyxl rewrites those itself.
@@ -443,8 +444,6 @@ def _sample_rows(
         row_cells = _row_cells(raw, row_index)
         if row_cells:
             samples.append({"row": row_index, "cells": row_cells})
-            if len(samples) >= _MAX_SAMPLE_ROWS:
-                return samples
     for row_index in range(header_end + 1, len(raw)):
         row_cells = _row_cells(raw, row_index)
         if not row_cells:
@@ -546,6 +545,7 @@ def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, obj
         with open(path, "rb") as handle:
             workbook = load_workbook(handle, read_only=True, data_only=False)
             try:
+                sample_bytes_left = _MAX_WORKBOOK_SAMPLE_BYTES
                 for name in workbook.sheetnames[:MAX_SHEETS]:
                     sheet = workbook[name]
                     cells: list[str] = []
@@ -565,8 +565,35 @@ def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, obj
                     header: dict[str, object] = {"name": name, "cells": cells}
                     if multi_row_headers:
                         header["header_row_end"] = header_end
-                        if samples:
-                            header["sample_rows"] = samples
+                        if samples and sample_bytes_left > 0:
+                            fitted: list[dict[str, object]] = []
+                            tail = samples[-1] if len(samples) > 1 else None
+                            tail_size = (
+                                len(json.dumps(tail, ensure_ascii=False).encode("utf-8"))
+                                if tail is not None else 0
+                            )
+                            for idx, entry in enumerate(samples):
+                                size = len(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
+                                reserve = (
+                                    tail_size
+                                    if tail is not None and idx < len(samples) - 1
+                                    else 0
+                                )
+                                if size + reserve <= sample_bytes_left:
+                                    fitted.append(entry)
+                                    sample_bytes_left -= size
+                                elif (
+                                    tail is not None
+                                    and tail not in fitted
+                                    and tail_size <= sample_bytes_left
+                                ):
+                                    fitted.append(tail)
+                                    sample_bytes_left -= tail_size
+                                    break
+                                else:
+                                    break
+                            if fitted:
+                                header["sample_rows"] = fitted
                     headers.append(header)
             finally:
                 workbook.close()
@@ -601,8 +628,8 @@ def main() -> int:
         result = inspect(sys.argv[1])
     else:
         return 2
-    sys.stdout.write(json.dumps(result, ensure_ascii=True))
-    sys.stdout.flush()
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
     return 0
 
 

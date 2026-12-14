@@ -276,6 +276,19 @@ async def build_turn_toolkit(
     controls: list[ToolBase] = [ReportUnsupported(ledger), AskUser(ledger)]
     client_request_id = chat_client_request_id.get()
     attachments = chat_attachment_context.get()
+    read_capability_names: dict[str, str] | None = None
+    if (
+        scope.im_source is None
+        and client_request_id is not None
+        and (
+            (deps.report_jobs is not None and deps.dataset_export is not None)
+            or (deps.sheet_fill is not None and attachments)
+        )
+    ):
+        read_capability_names = {
+            tool.capability_id: tool.description.split("：", 1)[0]
+            for tool in catalog.tools if tool.kind == "read"
+        }
     if (
         deps.report_jobs is not None
         and scope.im_source is None
@@ -285,10 +298,7 @@ async def build_turn_toolkit(
             ExportOAPendingReport(ledger, scope, deps.report_jobs, client_request_id)
         )
         if deps.dataset_export is not None:
-            export_names = {
-                tool.capability_id: tool.description.split("：", 1)[0]
-                for tool in catalog.tools if tool.kind == "read"
-            }
+            assert read_capability_names is not None
             controls.append(
                 ExportDatasetReport(
                     ledger,
@@ -296,7 +306,7 @@ async def build_turn_toolkit(
                     deps.report_jobs,
                     deps.dataset_export,
                     client_request_id,
-                    capability_names=export_names,
+                    capability_names=read_capability_names,
                 )
             )
     if attachments:
@@ -312,15 +322,12 @@ async def build_turn_toolkit(
         and client_request_id is not None
         and attachments
     ):
-        capability_names = {
-            tool.capability_id: tool.description.split("：", 1)[0]
-            for tool in catalog.tools if tool.kind == "read"
-        }
+        assert read_capability_names is not None
         controls.append(
             ProposeSheetFill(
                 ledger, scope, deps.sheet_fill,
                 frozenset(attachment.artifact_id for attachment in attachments),
-                capability_names=capability_names,
+                capability_names=read_capability_names,
             )
         )
     if user_skill_turn is not None and user_skill_turn.takeover is not None:
@@ -743,7 +750,15 @@ def _collect_turn_datasets(
     selected_memo = request is not None and request.selected_memo is not None
     eligible: list[tuple[int, str, str, dict[str, Any], bool]] = []
     if not temporary:
-        for item in ledger.executions:
+        def _order_key(pair: tuple[int, Any]) -> tuple[int, int]:
+            fallback_idx, exec_item = pair
+            branch = exec_item.branch_id or ledger.read_call_order.get(exec_item.call_id)
+            if branch and branch.startswith("b") and branch[1:].isdigit():
+                return (0, int(branch[1:]))
+            return (1, fallback_idx)
+
+        ordered = [item for _, item in sorted(enumerate(ledger.executions), key=_order_key)]
+        for item in ordered:
             capability = item.capability_id
             if (
                 item.execution.status != "completed"
@@ -827,6 +842,7 @@ class ExportDatasetReport(_ControlTool):
                 datasets=extract_turn_datasets(eligible),
                 blocked_temporary=temporary,
                 dataset_calls={index: capability for index, capability, *_ in eligible},
+                idempotency_seed=self._client_request_id,
             )
         except SheetFillRejected as rejected:
             _REPORT_LOGGER.info(
@@ -925,7 +941,8 @@ class ProposeSheetFill(_ControlTool):
         "若 rows 显示底部已有合计/总计行（如第 6 行含“合计”），传 footer_row=该行号，"
         "系统会自动把合计行整体下移并计算各数值列总计。"
         "按已有姓名/科室/单号等索引键回填时，用 lookup 并提供 key_column 和 key_field。"
-        "系统校验通过后会给用户一张确认卡，用户确认后才在后台填写，只填空白格；"
+        "系统校验通过后会给用户一张确认卡，用户确认后才在后台按方案填写"
+        "（默认只填空白格，replace_existing=true 时替换示例/预置行）；"
         "不需要先查询 OA 待办或文档，取数由系统在确认后完成；"
         "不要和其他工具同时调用；校验未通过会返回原因，可修正后重试。"
     )

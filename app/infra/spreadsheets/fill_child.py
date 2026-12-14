@@ -140,8 +140,11 @@ def _parse_numeric(text: str) -> int | float | None:
         return None
     if "." in text:
         number = float(text)
-        return number if math.isfinite(number) else None
-    return int(text)
+        if not math.isfinite(number):
+            return None
+        return 0.0 if number == 0 else number
+    int_val = int(text)
+    return 0 if int_val == 0 else int_val
 
 
 def _cell_style(cell: Any) -> dict[str, Any] | None:
@@ -206,7 +209,9 @@ def _mappings(command: dict[str, Any], workbook: Any) -> list[dict[str, Any]]:
     return mappings
 
 
-def _validate_relocation_merges(sheet: Any, first: int, footer_row: int | None) -> None:
+def _validate_relocation_merges(
+    sheet: Any, first: int, last: int, footer_row: int | None
+) -> None:
     """Refuse merged ranges that straddle the footer split or lie in replaced data rows."""
 
     for merged in sheet.merged_cells.ranges:
@@ -215,7 +220,7 @@ def _validate_relocation_merges(sheet: Any, first: int, footer_row: int | None) 
                 raise Refused("append_nonempty")
             if first <= merged.max_row and merged.min_row < footer_row:
                 raise Refused("append_nonempty")
-        elif merged.max_row >= first:
+        elif merged.min_row <= last and merged.max_row >= first:
             raise Refused("append_nonempty")
 
 
@@ -229,7 +234,7 @@ def extract(command: dict[str, Any], content: bytes) -> dict[str, Any]:
         footer_row = mapping["footer_row"]
         if mapping["key"] is None:
             if replace_existing or footer_row is not None:
-                _validate_relocation_merges(sheet, mapping["first"], footer_row)
+                _validate_relocation_merges(sheet, mapping["first"], mapping["last"], footer_row)
             if not replace_existing:
                 limit = footer_row - 1 if footer_row is not None else mapping["last"]
                 for (row_index, column), cell in sheet._cells.items():
@@ -239,7 +244,9 @@ def extract(command: dict[str, Any], content: bytes) -> dict[str, Any]:
                         raise Refused("append_nonempty")
         rows: list[dict[str, Any]] = []
         for row in range(mapping["first"], mapping["last"] + 1):
-            if replace_existing and mapping["key"] is None:
+            if mapping["key"] is None and (
+                replace_existing or (footer_row is not None and row >= footer_row)
+            ):
                 rows.append(
                     {
                         "row": row,
@@ -316,7 +323,7 @@ def _prepare_append_layout(mapping: dict[str, Any]) -> None:
     replace_existing = mapping["replace_existing"]
     if not replace_existing and footer_row is None:
         return
-    _validate_relocation_merges(sheet, first, footer_row)
+    _validate_relocation_merges(sheet, first, last, footer_row)
     orig_max_row = sheet.max_row or first
     style_cols = max(sheet.max_column or 0, max(mapping["all_columns"]))
 
@@ -344,13 +351,11 @@ def _prepare_append_layout(mapping: dict[str, Any]) -> None:
             footer_rows.append((row_idx, row_height, saved_cells))
         for row_idx in range(footer_row, orig_max_row + 1):
             for col in range(1, style_cols + 1):
-                cell = _peek(sheet, row_idx, col)
-                if cell is not None and not _is_merged(cell):
-                    cell.value = None
+                sheet._cells.pop((row_idx, col), None)
             sheet.row_dimensions[row_idx].height = None
 
     if replace_existing:
-        clear_end = max(last, (footer_row - 1) if footer_row is not None else orig_max_row)
+        clear_end = max(last, footer_row - 1) if footer_row is not None else last
         for row_idx in range(first, clear_end + 1):
             for col in range(1, style_cols + 1):
                 cell = _peek(sheet, row_idx, col)
@@ -387,17 +392,20 @@ def _prepare_append_layout(mapping: dict[str, Any]) -> None:
                 sheet.row_dimensions[dest_row].height = row_height
             for col, value, data_type, style in saved_cells:
                 dest_cell = sheet.cell(row=dest_row, column=col)
-                clear_stale_total = (
+                is_stale_formula = (
+                    orig_row == footer_row
+                    and col not in footer_merge_cols
+                    and isinstance(value, str)
+                    and value.startswith("=")
+                )
+                is_stale_total = (
                     orig_row == footer_row
                     and col in fill_col_set
                     and col not in footer_merge_cols
-                    and (
-                        isinstance(value, (int, float))
-                        and not isinstance(value, bool)
-                        or (isinstance(value, str) and value.startswith("="))
-                    )
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
                 )
-                if value is not None and not clear_stale_total:
+                if value is not None and not (is_stale_formula or is_stale_total):
                     dest_cell.value = value
                     if data_type == "s" and isinstance(value, str):
                         dest_cell.data_type = "s"

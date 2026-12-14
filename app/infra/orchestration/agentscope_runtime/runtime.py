@@ -1702,8 +1702,9 @@ class AgentScopeRuntime:
                 "本轮不能确认、保存、提交、办理或向 IM 发信，也不能消费原会话的待确认操作。"
                 if scope.im_source is not None else ""
             ) + (
-                "attachments 包含用户本轮上传表格的完整信息（attachment_id、文件名、"
-                "工作表行列数、表头 header、表头末行 header_row_end 及表内行内容 rows）。"
+                "attachments 包含用户本轮上传表格的结构与采样内容（attachment_id、文件名、"
+                "工作表行列数、表头 header、表头末行 header_row_end 及表内行内容 rows，"
+                "大表按采样上限截取并保留表尾）。"
                 "请直接读取 header 与 rows 理解表格标题、表头、示例行、已有数据或表尾合计行，"
                 "按用户指令调用对应只读工具查询真实业务数据。"
                 "若用户要查询核对表中内容，查完后直接如实回答；"
@@ -1921,16 +1922,9 @@ class AgentScopeRuntime:
             if (
                 turn.attachments
                 and terminal is None
-                and (
-                    ledger.sheet_fill_rejected_reason is not None
-                    or ledger.model_error is not None
-                )
+                and ledger.sheet_fill_rejected_reason is not None
             ):
-                reason = (
-                    ledger.sheet_fill_rejected_reason.splitlines()[0]
-                    if ledger.sheet_fill_rejected_reason is not None
-                    else "模型处理未能在预算内完成填表方案"
-                )
+                reason = ledger.sheet_fill_rejected_reason.splitlines()[0]
                 notice = (
                     f"已查到业务数据，但自动填表未能生成方案（{reason}）。"
                     "请补充说明或重新上传后再试。"
@@ -2191,7 +2185,10 @@ class AgentScopeRuntime:
             await self._intent(turn, "ok", {"result": "valid", "match": "report_job", **stats})
         elif rule == "sheet_fill_proposed" and not ledger.turn_task_claimed:
             await self._intent(turn, "ok", {"result": "valid", "match": "sheet_fill", **stats})
-        elif rule in {"report_job_unconfirmed", "report_job_refused"}:
+        elif (
+            rule in {"report_job_unconfirmed", "report_job_refused"}
+            and not ledger.turn_task_claimed
+        ):
             await self._intent(
                 turn, "failed",
                 {**stats, "result": "valid", "match": "report_job",

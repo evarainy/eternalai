@@ -91,7 +91,7 @@ def inspect_workbook(
     try:
         if completed.returncode != 0 or len(completed.stdout) > _MAX_OUTPUT_BYTES:
             raise ValueError
-        output = json.loads(completed.stdout)
+        output = json.loads(completed.stdout.decode("utf-8"))
         if not isinstance(output, dict):
             raise ValueError
         result = output.get("result")
@@ -170,7 +170,7 @@ def read_workbook_headers(
         stdout = _run_child([mode, str(path)], timeout)
         if len(stdout) > _MAX_HEADER_OUTPUT_BYTES:
             raise ValueError
-        output = json.loads(stdout)
+        output = json.loads(stdout.decode("utf-8"))
         if (
             not isinstance(output, dict)
             or output.get("result") != "ok"

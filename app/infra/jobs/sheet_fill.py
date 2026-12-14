@@ -75,6 +75,7 @@ _MAX_CHILD_OUTPUT_BYTES = 96 * 1024 * 1024
 MAX_EXPANDED_WRITE_BYTES = 16 * 1024 * 1024
 _DATE_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _MIDNIGHT_KEY = re.compile(r"(\d{4}-\d{2}-\d{2}) 00:00:00")
+_PLAIN_DECIMAL = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
 MAX_CELL_CHARACTERS = 32767
 NOT_FOUND = "（未找到）"
 MULTIPLE = "（匹配到多条）"
@@ -471,7 +472,11 @@ class SheetFillHandler:
                     raw_val = data_row.get(fill_target.field)
                     if raw_val is None or not raw_val.strip():
                         continue
-                    dec = parse_decimal(raw_val)
+                    stripped = raw_val.strip()
+                    if _PLAIN_DECIMAL.fullmatch(stripped) is None:
+                        all_numeric = False
+                        break
+                    dec = parse_decimal(stripped)
                     if dec is None:
                         all_numeric = False
                         break

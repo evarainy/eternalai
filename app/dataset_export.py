@@ -166,6 +166,7 @@ class DatasetExportAdmission:
         datasets: tuple[TurnDataset, ...],
         blocked_temporary: bool,
         dataset_calls: Mapping[int, str],
+        idempotency_seed: str | None = None,
     ) -> DatasetExportPlan:
         if blocked_temporary:
             raise SheetFillRejected("sheet_fill_proposal_invalid", "受限临时来源不支持导出保存。")
@@ -210,8 +211,28 @@ class DatasetExportAdmission:
             raise SheetFillRejected(
                 "sheet_fill_dataset_too_large", "查询数据超过导出大小限制，请缩小范围后重试。"
             )
-        dataset_id = secrets.token_urlsafe(24)
         dataset_sha256 = hashlib.sha256(encoded).hexdigest()
+        if idempotency_seed is not None:
+            seed_bytes = json.dumps(
+                {
+                    "tenant": principal.org_ctx.tenant_id,
+                    "user": principal.ai_user_id,
+                    "session": session_id,
+                    "request": idempotency_seed,
+                    "title": title,
+                    "source_label": source_label,
+                    "dataset_sha256": dataset_sha256,
+                    "columns": [col.model_dump(mode="json") for col in proposal.columns],
+                    "include_seq": proposal.include_seq,
+                    "include_total_row": proposal.include_total_row,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            dataset_id = hashlib.sha256(seed_bytes).hexdigest()[:32]
+        else:
+            dataset_id = secrets.token_urlsafe(24)
         plan = DatasetExportPlan(
             title=title,
             source_label=source_label,

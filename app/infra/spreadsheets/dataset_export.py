@@ -35,8 +35,11 @@ def _parse_numeric(text: str) -> int | float | None:
         return None
     if "." in text:
         val = float(text)
-        return val if math.isfinite(val) else None
-    return int(text)
+        if not math.isfinite(val):
+            return None
+        return 0.0 if val == 0 else val
+    int_val = int(text)
+    return 0 if int_val == 0 else int_val
 
 
 def _column_totals(
@@ -50,7 +53,11 @@ def _column_totals(
             raw = row.get(col.field)
             if raw is None or not raw.strip():
                 continue
-            dec = parse_decimal(raw)
+            stripped = raw.strip()
+            if _NUMERIC_CELL.fullmatch(stripped) is None:
+                all_numeric = False
+                break
+            dec = parse_decimal(stripped)
             if dec is None:
                 all_numeric = False
                 break
@@ -151,12 +158,15 @@ def build_dataset_export_xlsx(
             if not plan.include_seq and idx == 0 and total_text is None:
                 sheet.write_string(footer_row, col_idx, "合计", total_label_fmt)
                 continue
-            numeric = _parse_numeric(total_text) if total_text is not None else None
-            if numeric is not None:
-                sheet.write_number(footer_row, col_idx, numeric, total_num_fmt)
-                widths[col_idx] = max(widths[col_idx], _display_width(total_text or "") + 3)
-            else:
+            if total_text is None:
                 sheet.write_string(footer_row, col_idx, "", total_label_fmt)
+            else:
+                numeric = _parse_numeric(total_text)
+                if numeric is not None:
+                    sheet.write_number(footer_row, col_idx, numeric, total_num_fmt)
+                else:
+                    sheet.write_string(footer_row, col_idx, total_text, total_num_fmt)
+                widths[col_idx] = max(widths[col_idx], _display_width(total_text) + 3)
 
     for idx, width in enumerate(widths):
         sheet.set_column(idx, idx, min(max(width, 10), 42))
@@ -210,6 +220,27 @@ def verify_dataset_export_xlsx(
                 actual_val = "" if cell_value is None else cell_value
                 if actual_val != expected:
                     return False
+        if plan.include_total_row:
+            totals = _column_totals(plan, rows)
+            actual_footer = all_rows[-1]
+            if plan.include_seq and actual_footer[0] != "合计":
+                return False
+            for col_idx, total_text in enumerate(totals):
+                actual_cell = actual_footer[col_offset + col_idx]
+                actual_val = "" if actual_cell is None else actual_cell
+                if not plan.include_seq and col_idx == 0 and total_text is None:
+                    if actual_val != "合计":
+                        return False
+                    continue
+                if total_text is None:
+                    if actual_val != "":
+                        return False
+                else:
+                    expected_total: object = _parse_numeric(total_text)
+                    if expected_total is None:
+                        expected_total = total_text
+                    if actual_val != expected_total:
+                        return False
         return True
     finally:
         workbook.close()

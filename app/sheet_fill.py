@@ -975,7 +975,7 @@ def _dataset_rejection(message: str, datasets: Sequence[TurnDataset]) -> SheetFi
 _DatasetRow = dict[str, str | None]
 
 
-def _parse_decimal(text: str) -> Decimal | None:
+def parse_decimal(text: str) -> Decimal | None:
     text = text.strip()
     if "_" in text:
         return None
@@ -990,7 +990,7 @@ def _parse_decimal(text: str) -> Decimal | None:
     return value if value.is_finite() else None
 
 
-def _format_decimal(value: Decimal) -> str:
+def format_decimal(value: Decimal) -> str:
     if value.is_zero():
         return "0"
     exponent = cast(int, value.as_tuple().exponent)
@@ -1000,7 +1000,7 @@ def _format_decimal(value: Decimal) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def _sum_decimals(values: Iterable[Decimal]) -> Decimal:
+def sum_decimals(values: Iterable[Decimal]) -> Decimal:
     numbers = [value for value in values if not value.is_zero()]
     if not numbers:
         return Decimal(0)
@@ -1022,7 +1022,7 @@ def _sum_decimals(values: Iterable[Decimal]) -> Decimal:
 def _numeric_keys(values: Iterable[str]) -> dict[str, Decimal] | None:
     numbers: dict[str, Decimal] = {}
     for value in values:
-        number = _parse_decimal(value)
+        number = parse_decimal(value)
         if number is None:
             return None
         numbers[value] = number
@@ -1051,10 +1051,10 @@ def _aggregate(
         numbers = _numeric_keys(values)
         if numbers is None:
             raise _dataset_rejection(f"字段 {name} 含有非数字值，不能求和。", (dataset,))
-        return _format_decimal(_sum_decimals(numbers[value] for value in values))
+        return format_decimal(sum_decimals(numbers[value] for value in values))
     extreme = min if op == "min" else max
     if numeric_keys is not None:
-        return _format_decimal(extreme(numeric_keys[value] for value in values))
+        return format_decimal(extreme(numeric_keys[value] for value in values))
     return extreme(values)
 
 
@@ -1314,6 +1314,8 @@ class SheetFillAdmission:
         headers = {sheet.name: sheet.header for sheet in inspection.descriptor.sheets}
         effective_datasets: list[TurnDataset] = []
         effective_by_sheet: dict[str, TurnDataset] = {}
+        raw_by_sheet: dict[str, TurnDataset] = {}
+        item_by_sheet: dict[str, SheetFillProposalMapping] = {}
         refs: dict[str, _DatasetReference] = {}
         snapshots: dict[str, tuple[tuple[str, ...], tuple[dict[str, str | None], ...]]] = {}
         for mapping_index, item in dataset_items:
@@ -1327,6 +1329,8 @@ class SheetFillAdmission:
                 source_label = text if len(text) <= 120 else text[:119] + "…"
             effective_datasets.append(dataset)
             effective_by_sheet[item.sheet] = dataset
+            raw_by_sheet[item.sheet] = raw_dataset
+            item_by_sheet[item.sheet] = item
             fields = tuple(sorted(_dataset_fields(item)))
             missing_fields = [name for name in fields if name not in dataset.fields]
             if missing_fields:
@@ -1371,22 +1375,29 @@ class SheetFillAdmission:
         for mapping in plan.mappings:
             if mapping.source != "dataset":
                 continue
-            sheet_ds = effective_by_sheet.get(mapping.sheet)
-            avail = (sheet_ds,) if sheet_ds is not None else ()
+            sheet_ds = effective_by_sheet[mapping.sheet]
+            raw_ds = raw_by_sheet[mapping.sheet]
+            proposal_item = item_by_sheet[mapping.sheet]
             hints: list[str] = []
-            if len({fill.field for fill in mapping.fills}) < len(mapping.fills):
-                dup_field = next(
-                    fill.field
-                    for idx, fill in enumerate(mapping.fills)
-                    if any(other.field == fill.field for other in mapping.fills[idx + 1 :])
-                )
+            seen_fields: set[str] = set()
+            dup_field: str | None = None
+            for fill in mapping.fills:
+                if fill.field in seen_fields:
+                    dup_field = fill.field
+                    break
+                seen_fields.add(fill.field)
+            if (
+                dup_field is not None
+                and (proposal_item.transform is None or proposal_item.transform.pivot is None)
+                and len(raw_ds.fields) >= 3
+            ):
                 hints.append(
                     f"多列映射到了同一字段「{dup_field}」，"
                     "请用 transform（group_by + pivot）把分类值透视为独立列，"
                     "并用透视后的具体列名分别映射到各列"
                 )
-            sheet_info = sheets_by_name.get(mapping.sheet)
-            if sheet_info is not None and sheet_info.sample_rows:
+            sheet_info = sheets_by_name[mapping.sheet]
+            if sheet_info.sample_rows:
                 footer_hint = next(
                     (
                         row.row
@@ -1401,12 +1412,17 @@ class SheetFillAdmission:
                     None,
                 )
                 if mapping.mode == "lookup" and mapping.key_column is not None:
+                    sample_complete = (
+                        sheet_info.max_row is not None
+                        and mapping.last_row <= 200
+                        and len(sheet_info.sample_rows) < 100
+                    )
                     in_range = [
                         row
                         for row in sheet_info.sample_rows
                         if mapping.first_row <= row.row <= mapping.last_row
                     ]
-                    if in_range:
+                    if sample_complete and in_range:
                         fill_cols = [fill.column for fill in mapping.fills]
                         has_fillable = any(
                             bool(dict(row.cells).get(mapping.key_column, "").strip())
@@ -1426,10 +1442,15 @@ class SheetFillAdmission:
                                 lookup_hint += f"，并设置 footer_row={footer_hint}"
                             hints.append(lookup_hint)
                 elif mapping.mode == "append":
+                    data_end = (
+                        min(mapping.last_row, mapping.footer_row - 1)
+                        if mapping.footer_row is not None
+                        else mapping.last_row
+                    )
                     occupied = [
                         row.row
                         for row in sheet_info.sample_rows
-                        if mapping.first_row <= row.row <= mapping.last_row
+                        if mapping.first_row <= row.row <= data_end
                     ]
                     if occupied and not mapping.replace_existing:
                         occ_hint = (
@@ -1443,17 +1464,13 @@ class SheetFillAdmission:
                                 f"请同时设置 footer_row={footer_hint}"
                             )
                         hints.append(occ_hint)
-                    elif (
-                        footer_hint is not None
-                        and mapping.footer_row is None
-                        and footer_hint in occupied
-                    ):
+                    elif footer_hint is not None and mapping.footer_row is None:
                         hints.append(
                             f"工作表「{mapping.sheet}」第 {footer_hint} 行像是底部合计行，"
                             f"请设置 footer_row={footer_hint} 以保留并自动下移合计行"
                         )
             if hints:
-                raise _dataset_rejection("；".join(hints) + "。", avail)
+                raise _dataset_rejection("；".join(hints) + "。", (sheet_ds,))
         digest = plan_digest(plan) if refs else ""
         refused = await self._source_refusal(
             principal, plan, session_probe=self._oa_session_probe,
@@ -1555,18 +1572,6 @@ def sheet_fill_kind(
         authorize=lambda principal: principal.org_ctx.tenant_id == tenant_id,
         admit=None if admission is None else admission.admit,
     )
-
-
-def parse_decimal(text: str) -> Decimal | None:
-    return _parse_decimal(text)
-
-
-def format_decimal(value: Decimal) -> str:
-    return _format_decimal(value)
-
-
-def sum_decimals(values: Iterable[Decimal]) -> Decimal:
-    return _sum_decimals(values)
 
 
 def missing_field_pivot_hint(
