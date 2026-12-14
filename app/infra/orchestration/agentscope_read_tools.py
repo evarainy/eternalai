@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from app.chat_sources import (
     LOCAL_READS,
     BudgetOverrunScope,
+    ChatReadCancelled,
     ChatReadRequest,
     SourceAction,
     SourceContinuation,
@@ -467,6 +468,26 @@ class ToolExecutor:
             return self._reject(call_id, "chat_session_invalid", _SESSION_INVALID_TEXT)
         return await self._run_read(_agent_state, call_id, snapshot, arguments, source=source)
 
+    async def supplement_custody(
+        self, state: AgentState, snapshot: CallSnapshot, missing: tuple[str, ...],
+    ) -> None:
+        """One rule-driven read using a real exposure, never a model tool call."""
+        ledger = self._ledger
+        request = chat_read_request.get()
+        if request is None or not await request.active():
+            raise ChatReadCancelled("chat_session_invalid")
+        source = ledger.read_sources[self._name]
+        call_id = f"rule:{uuid4()}"
+        ledger.supplement = (call_id, snapshot)
+        ledger.admit_branch(call_id)
+        ledger.selected_sources.setdefault(source, None)
+        arguments = {"metric_key": missing[0]} if len(missing) == 1 else {}
+        token = current_tool_call_id.set(call_id)
+        try:
+            await self._run_read(state, call_id, snapshot, arguments, source=source)
+        finally:
+            current_tool_call_id.reset(token)
+
     async def _run_read(
         self, state: AgentState, call_id: str, snapshot: CallSnapshot,
         arguments: dict[str, Any], *, source: str | None = None,
@@ -475,7 +496,7 @@ class ToolExecutor:
         request = chat_read_request.get()
         if request is not None and source == "tijian":
             request.used_tijian = True
-        if request is not None and request.card_context is not None:
+        if request is not None and request.card_context is not None and ledger.supplement is None:
             if self._binding.capability_id in request.card_capabilities:
                 arguments = self._card_arguments(arguments, request.card_context.model_dump())
         call = _CallKey(
@@ -534,8 +555,15 @@ class ToolExecutor:
             return supplied
         properties = definition.spec.input_schema["properties"]
         arguments = dict(supplied)
+        metric = card.get("metric")
+        goals = self._ledger.goals
+        if (
+            self._binding.capability_id == "zhyw.get_summary" and goals
+            and (goals.custody or goals.summary and goals.summary != (metric,))
+        ):
+            metric = None
         values = (
-            ("metric_key", card.get("metric")), ("page", card.get("page")),
+            ("metric_key", metric), ("page", card.get("page")),
             ("date", card.get("date") if not {"date_from", "date_to"} & arguments.keys() else None),
             ("event_id", card.get("event_id")),
             ("range" if "range" in properties else "period", card.get("period")),
@@ -665,7 +693,10 @@ class ToolExecutor:
                 trace_id, task_id, scope.session_id,
                 tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id,
                 event_type="task_created", status="ok",
-                attributes={"turn_task_id": ledger.task_id, "turn_id": current_turn_id()},
+                attributes={
+                    "turn_task_id": ledger.task_id, "turn_id": current_turn_id(),
+                    **({"read_rule": "missing_custody"} if ledger.supplement else {}),
+                },
             )
             outcome = await self._run_with_read_deadline(
                 task_id, trace_id, str(uuid4()), snapshot, arguments,
@@ -696,7 +727,8 @@ class ToolExecutor:
                 task_id, trace_id, outcome.envelope.response_id, "internal_error",
                 _READ_FAILED_TEXT,
             )
-        await self._record_for_user_skill(arguments, outcome)
+        if ledger.supplement is None:
+            await self._record_for_user_skill(arguments, outcome)
         return self._record(
             state, call_id, call, "own", task_id, outcome, started, trace_id=trace_id
         )

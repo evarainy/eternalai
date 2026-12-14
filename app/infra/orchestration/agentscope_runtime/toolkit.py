@@ -81,6 +81,7 @@ from app.infra.llm.agentscope_chat import (
     TurnLimits,
     current_turn_id,
     halt_tool_use,
+    read_generation,
     tool_halt_reason,
 )
 from app.infra.orchestration.agentscope_read_tools import (
@@ -1073,6 +1074,7 @@ class M1Middleware(MiddlewareBase):
 
     async def expose_first_turn_reads(
         self, agent: Agent, model: ChatModelBase, max_tool_tokens: int,
+        *, priority: tuple[str, ...] = (), include_defaults: bool = True,
     ) -> None:
         grouped = agent.toolkit
         basic, *groups = grouped.tool_groups
@@ -1082,8 +1084,15 @@ class M1Middleware(MiddlewareBase):
             and tool.kind == "read" and tool.binding.capability_type == "query"
         }
         tools = {tool.name: tool for group in groups for tool in group.tools}
+        active = agent.state.tool_context.activated_groups
+        preferred = [
+            tool.name for capability in priority for tool in self._catalog.tools
+            if tool.capability_id == capability
+        ]
+        defaults = FIRST_TURN_READ_TOOLS if include_defaults else ()
         ordered = [
-            name for name in FIRST_TURN_READ_TOOLS if name in eligible and name in tools
+            name for name in dict.fromkeys((*preferred, *defaults))
+            if name in eligible and name in tools and self._group_of[name] not in active
         ]
         while ordered:
             names = frozenset(ordered)
@@ -1101,7 +1110,7 @@ class M1Middleware(MiddlewareBase):
             )
             # Reset validates the next model's schemas against the original grouped toolkit.
             initial.builtin_meta_tool = grouped.builtin_meta_tool
-            schemas = await initial.get_tool_schemas([])
+            schemas = await initial.get_tool_schemas(active)
             if await model.count_tokens([], schemas) <= max_tool_tokens:
                 self._grouped_toolkit = grouped
                 self._initial_read_names = names
@@ -1218,7 +1227,14 @@ class M1Middleware(MiddlewareBase):
             },
             binding=binding,
         )
-        response = await next_handler(**input_kwargs)
+        generation = ledger.generation
+        if generation is not None:
+            generation.finish_reason = generation.output_tokens = None
+        token = read_generation.set(generation)
+        try:
+            response = await next_handler(**input_kwargs)
+        finally:
+            read_generation.reset(token)
         if isinstance(response, ChatResponse):
             names: list[str] = []
             for block in response.content:

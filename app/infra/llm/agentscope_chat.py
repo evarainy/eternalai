@@ -48,6 +48,7 @@ AgentScopeErrorCode: TypeAlias = Literal[
     "tool_call_budget_exceeded",
     # Final model text carried a standalone tool-call block instead of a call.
     "tool_protocol_text",
+    "query_truncated",
 ]
 
 # Fixed request contract for internal vLLM replies; not environment-tunable.
@@ -138,6 +139,16 @@ class AgentScopeModelError(Exception):
         self.code: AgentScopeErrorCode = code
 
 
+@dataclass(slots=True)
+class ReadGeneration:
+    finish_reason: str | None = None
+    output_tokens: int | None = None
+    repeated: int = 0
+
+
+read_generation: ContextVar[ReadGeneration | None] = ContextVar("read_generation", default=None)
+
+
 class CheckedOpenAIChatModel(OpenAIChatModel):
     """Non-streaming chat model that checks the answering model in browser-scoped turns.
 
@@ -154,6 +165,16 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
         expected = _EXPECTED_MODEL.get()
         if expected is not None and response.model != expected:
             raise AgentScopeModelError("model_not_available")
+        generation = read_generation.get()
+        if generation is not None and response.choices:
+            # The non-streaming SDK parser discards the provider finish reason.
+            reason = response.choices[0].finish_reason
+            generation.finish_reason = reason if reason in {
+                "stop", "tool_calls", "length", "content_filter", "function_call"
+            } else "other"
+            generation.output_tokens = response.usage.completion_tokens if response.usage else None
+            if reason in {"length", "content_filter"}:
+                raise AgentScopeModelError("query_truncated")
         return super()._parse_completion_response(start_datetime, response, audio_format)
 
 

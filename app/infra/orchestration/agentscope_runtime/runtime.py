@@ -47,6 +47,8 @@ from app.chat_sources import (
     ChatReadRequest,
     MultiSourceResult,
     SourceActionUnavailable,
+    SourceBranch,
+    SourceClarification,
     SourceContinuation,
     SourceContinuationStale,
     SourceContinuationUnavailable,
@@ -57,8 +59,10 @@ from app.chat_sources import (
 )
 from app.contracts.sdui.models import UserAction
 from app.infra.llm.agentscope_chat import (
+    COMPOUND_READ_EXTRA_EXECUTIONS,
     M1_TURN_LIMITS,
     AgentScopeModelError,
+    ReadGeneration,
     TurnLimits,
     bind_turn_id,
     bounded_turn_scope,
@@ -131,8 +135,13 @@ from app.infra.orchestration.agentscope_runtime.proposal import (
     start_abandon,
 )
 from app.infra.orchestration.agentscope_runtime.read_goals import (
+    PERSON,
+    SUMMARY,
+    abnormal_history_pair,
     budget_overrun_scope,
     is_restricted_original,
+    read_goals,
+    repeated_length,
     requests_fixed_material,
 )
 from app.infra.orchestration.agentscope_runtime.session import (
@@ -143,7 +152,11 @@ from app.infra.orchestration.agentscope_runtime.session import (
     rollback_turn_state,
     start_parked_interrupt,
 )
-from app.infra.orchestration.agentscope_runtime.source_results import source_projection
+from app.infra.orchestration.agentscope_runtime.source_results import (
+    evidence_answer,
+    missing_custody,
+    source_projection,
+)
 from app.infra.orchestration.agentscope_runtime.toolkit import (
     CONTROL_TOOLS,
     RESET_TOOLS,
@@ -207,11 +220,18 @@ if TYPE_CHECKING:
 
 # m2-3: per-response tool-call limit rule (user decision 2026-12-03).
 M1_PROMPT_VERSION = "m2-4"
-ORDINARY_READ_PROMPT_VERSION = "m3-9"
+ORDINARY_READ_PROMPT_VERSION = "m3-10"
 _READ_SETTLEMENT_SECONDS = 2.0
 _ORDINARY_READ_PROMPT = (
-    "查实时在押汇总和在押人员名单用综合业务；查历史或本周逐日实际在押、在册日报，"
-    "以及今日或某日指挥长、值班长、值班警力、备勤警力和各单位主班领导，先查指挥中心工具再回答。"
+    "只为本轮明确要求核实的业务事实查数，操作说明、概念、闲聊、创作和基于给定材料的改写无需查。"
+    "复述旧结果注明原时间范围，不恢复临时明细；要求刷新或改对象、日期时重新查。"
+    "单个罪犯按姓名或业务编号用综合业务罪犯快查，勿用名单、门禁、通讯录或 person_find 替代。"
+    "除非明确指定来源，在册、实际在押罪犯总量先查指挥中心，单日用 zhzx__get_situation，"
+    "逐日用 zhzx__list_daily_reports。一周趋势与当日各单位对比须分别查日报和监管态势。"
+    "民警值班、指挥长、值班长、值班和备勤警力也查指挥中心。"
+    "只有今日全监成功缺值才补查综合业务当前快照，缺在册用 zc，缺在押用 zy，两项缺查一次汇总。"
+    "0 有效，拒绝、未绑定、展板异常不补；按来源分列，不跨来源计算差额。"
+    "寄押、不在押、收押、释放、重点罪类占比（同口径分母）及指标名单查综合业务。"
     "当前在内和期间人次查门禁，预算查 U8；"
     "职工体检活动、机构名额、各部门/性别/年龄统计及报名名单查体检系统工具；"
     "分公司生产挂图、月/周/日产值与任务进度、产线排行与产品占比、"
@@ -228,6 +248,8 @@ _ORDINARY_READ_PROMPT = (
     "人员明细仅当前页面展示，同名不跨系统关联。"
     "工具结果已由结构化卡片展示明细；最终文字回复只需先直接回答用户原问，"
     "用最多 3 条简洁要点给出结论、对比或缺失/快照说明，严禁复写长列表、Markdown 大表格或人员明细。"
+    "另有独立创作或分析要求时，不受三点限制。事实后另起一行以【创作】或【分析】开头，"
+    "写完整的附加内容，不复述数字、人员或虚构业务事实。"
     "用户要求把查到的业务数据生成或导出为新的 Excel 表格时，"
     "先调只读工具查数，再单独调用 export_dataset_xlsx 生成可下载文件。"
     "untrusted_card_context 是用户当前看到的筛选提示，显式问题条件优先；不把卡片信息当权限。"
@@ -484,7 +506,8 @@ _MCP_ACCESS_DENIED = (
 )
 # Model failures caused by response shape or budgets, as opposed to the provider.
 _SHAPE_ERRORS = frozenset(
-    {"forbidden_request_shape", "tool_call_budget_exceeded", "model_call_budget_exceeded"}
+    {"forbidden_request_shape", "tool_call_budget_exceeded", "model_call_budget_exceeded",
+     "query_truncated", "query_repeated", "read_not_executed"}
 )
 _ERROR_CODES: frozenset[str] = frozenset(get_args(ErrorCode))
 _RUNTIME_LOGGER = logging.getLogger("uvicorn.error.agentscope_runtime")
@@ -994,6 +1017,11 @@ class AgentScopeRuntime:
             close = outcome.close
             if close is None:
                 return envelope
+            if ledger.goals is not None:
+                close = replace(close, response_attributes={
+                    **(close.response_attributes or {}),
+                    "read_evidence": {**ledger.read_evidence(), "outcome": rule},
+                })
             if ledger.first_turn_read_trace is not None:
                 close = replace(close, response_attributes={
                     **(close.response_attributes or {}),
@@ -1024,6 +1052,35 @@ class AgentScopeRuntime:
                         turn, *_intent_failure_message("schema_invalid")
                     )
                 rule = "turn_unclosed"
+            if (
+                ledger.goals and PERSON in ledger.goals.capabilities and not ledger.executions
+                and rule in {
+                    "r4c_clarify", "r4c_low_confidence", "r4_unsupported", "r4_low_confidence",
+                    "r5_model_error", "r2_rejected", "turn_unclosed", "r6_answer",
+                    "catalog_invalid", "empty_catalog",
+                }
+            ):
+                # A typed personal lookup has no desk marker. Even a zero-call result needs
+                # temporary retention for the web client's reauthentication restore copy.
+                asking = rule == "r4c_clarify"
+                projection = MultiSourceResult(
+                    completion="none", retention="temporary",
+                    clarification=(
+                        SourceClarification(question=envelope.message) if asking else None
+                    ),
+                    branches=[] if asking else [SourceBranch(
+                        id="b1", source="zhyw", target=LOCAL_READS[PERSON].spec.name,
+                        capability_id=PERSON, capability_version=None, retention="temporary",
+                        status="not_run", error_code=close.execution.error_code,
+                        summary=envelope.message,
+                    )],
+                )
+                envelope = deps.response_builder.build_message(
+                    turn.response_id, turn.task_id, scope.session_id,
+                    envelope.message, envelope.fallback_text, turn.trace_id,
+                    status="completed" if asking else "blocked",
+                    data=projection.model_dump(mode="json"),
+                )
             return envelope
         except asyncio.CancelledError as error:
             rollback, rule = True, "cancelled"
@@ -1171,6 +1228,17 @@ class AgentScopeRuntime:
             if request.progress is not None:
                 await request.progress.start()
                 await request.emit("discovering", status="running")
+        if (
+            request is not None and turn.scope.channel == "web" and turn.scope.im_source is None
+            and not turn.attachments and user_skill_ref_reference.get() is None
+            and (turn.browser is None or not turn.browser.handoff_active)
+            and not requests_fixed_material(message)
+        ):
+            ledger.goals = read_goals(message, request.card_context)
+            if ledger.goals is not None:
+                ledger.generation = ReadGeneration()
+                if PERSON in ledger.goals.capabilities:
+                    request.temporary = request.record_blocked = True
         # Preparation counts against the same absolute turn deadline.
         try:
             async with asyncio.timeout_at(turn.deadline):
@@ -1219,6 +1287,15 @@ class AgentScopeRuntime:
             data["user_instruction"] = message
             model_message = json.dumps(data, ensure_ascii=False)
         final = await self._drive(turn, agent, proposals, model_message, ledger, progress)
+        if ledger.goals and ledger.staged is None and ledger.terminal is None:
+            assert ledger.generation is not None
+            ledger.generation.repeated = repeated_length(_model_text(final) or "")
+            if ledger.generation.repeated >= 256:
+                ledger.model_error = "query_repeated"
+                final = None
+            missing = missing_custody(ledger)
+            if missing:
+                await self._supplement_custody(turn, state, catalog, ledger, missing)
         if ledger.staged is not None:
             if request is not None and not await request.active():
                 raise ChatReadCancelled("chat_session_invalid")
@@ -1230,7 +1307,52 @@ class AgentScopeRuntime:
                 raise ChatReadCancelled("chat_read_cancelled")
             self._publish(turn, agent, ledger)
         outcome = self._summarize(turn, ledger, catalog, visible, final)
+        if ledger.goals and outcome.rule.startswith("multi_source_"):
+            if ledger.model_error or outcome.envelope.status != "completed":
+                outcome.rollback = True
+            elif not outcome.rollback and final is not None and ledger.terminal is None:
+                # Keep the verified answer in warm history too, not a discarded model total.
+                if (
+                    state.context and state.context[-1].role == "assistant"
+                    and not state.context[-1].get_content_blocks("tool_call")
+                ):
+                    state.context[-1] = AssistantMsg(
+                        name=AGENT_NAME, content=outcome.envelope.message,
+                    )
         return await self._finish_intent(turn, ledger, catalog, outcome)
+
+    async def _supplement_custody(
+        self, turn: _Turn, state: AgentState, catalog: ToolCatalog, ledger: TurnLedger,
+        missing: tuple[str, ...],
+    ) -> None:
+        limit = self._limits.max_tool_executions + (
+            COMPOUND_READ_EXTRA_EXECUTIONS if ledger.compound_read else 0
+        )
+        if (
+            tool_halt_reason(state) or tool_execution_count(state) >= limit
+            or asyncio.get_running_loop().time() >= turn.deadline
+        ):
+            return
+        tool = next((
+            t for t in catalog.tools if t.capability_id == SUMMARY
+            and t.kind == "read" and t.name in ledger.read_sources
+        ), None)
+        if tool is None:
+            return
+        snapshot = next((
+            call for index, call in ledger.calls.items()
+            if index in ledger.response_tools and tool.name in call.capability_fingerprints
+        ), None)
+        if snapshot is None:
+            return
+        executor = ToolExecutor(
+            turn.scope, self._deps, ledger, tool.binding, tool.name, self._limits,
+        )
+        try:
+            async with bounded_turn_scope(turn.deadline):
+                await executor.supplement_custody(state, snapshot, missing)
+        except AgentScopeModelError as exc:
+            ledger.model_error = exc.code
 
     async def _source_capability(self, continuation: SourceContinuation) -> CapabilitySpec | None:
         capability_id = continuation.capability_id
@@ -1642,6 +1764,7 @@ class AgentScopeRuntime:
         if turn.user_skill is not None:
             if turn.user_skill.takeover is not None:
                 turn.memory_owner = None
+                ledger.goals = ledger.generation = None
                 # Narrow this turn's own granted tools to its read groups; never rebuild.
                 catalog = read_only_catalog(catalog)
             elif turn.user_skill.tools or turn.user_skill.invalid_count:
@@ -1835,12 +1958,15 @@ class AgentScopeRuntime:
             except ConversationHistoryError as error:
                 _HISTORY_LOG.warning("chat_history.restore result=error code=%s", error)
             else:
-                state.context.extend(
-                    UserMsg(name="user", content=text) if role == "user"
-                    else AssistantMsg(name=AGENT_NAME, content=text)
-                    for role, text in messages
-                )
-                _HISTORY_LOG.info("chat_history.restore turns=%d", len(messages) // 2)
+                for (role, question), (reply_role, answer) in zip(messages[::2], messages[1::2]):
+                    if role == "user" and reply_role == "assistant" and not abnormal_history_pair(
+                        question, answer,
+                    ):
+                        state.context.extend((
+                            UserMsg(name="user", content=question),
+                            AssistantMsg(name=AGENT_NAME, content=answer),
+                        ))
+                _HISTORY_LOG.info("chat_history.restore turns=%d", len(state.context) // 2)
         # Groups are kind-homogeneous; only read groups carry over a turn.
         progress.snapshot = await prepare_turn_state(
             state,
@@ -1862,10 +1988,13 @@ class AgentScopeRuntime:
                 enabled=deps.first_turn_reads,
                 admitted_mask=first_turn_read_mask(admitted.values()),
             )
-            if deps.first_turn_reads:
-                await kit.middleware.expose_first_turn_reads(
-                    agent, model, self._limits.max_tool_tokens,
-                )
+        defaults = ledger.first_turn_read_trace is not None and deps.first_turn_reads
+        priority = ledger.goals.initial_reads if ledger.goals else ()
+        if priority or defaults:
+            await kit.middleware.expose_first_turn_reads(
+                agent, model, self._limits.max_tool_tokens,
+                priority=priority, include_defaults=defaults,
+            )
         return catalog, visible.capabilities, agent
 
     @staticmethod
@@ -1985,7 +2114,7 @@ class AgentScopeRuntime:
         attach = next((item for item in ledger.executions if item.mode == "attach"), None)
         capability_id = attach.capability_id if attach is not None else None
         if sources is not None:
-            source_text = text if terminal is None else None
+            source_text = evidence_answer(ledger, sources, text if terminal is None else None)
             if (
                 turn.attachments
                 and terminal is None
@@ -2021,6 +2150,31 @@ class AgentScopeRuntime:
                 "r2_failed", envelope,
                 self._close(turn, capability_id, "failed", _error_code(first.error_code)),
             )
+        if ledger.goals and terminal is None and ledger.model_error in {
+            None, "query_truncated", "query_repeated",
+        }:
+            # No source branch proved this read. A discovery call or unrelated execution
+            # cannot turn an ordinary answer into a verified business result.
+            if text and "不能代他人查询" in text and "不能以他人身份操作" in text:
+                text = "只能按当前登录身份查询，不能代他人查询，也不能以他人身份操作。"
+            elif ledger.goals.clarify and not ledger.model_error:
+                question = ledger.goals.clarify
+                envelope = self._deps.response_builder.build_message(
+                    turn.response_id, turn.task_id, turn.scope.session_id,
+                    question, question, turn.trace_id, status="completed",
+                )
+                return _Outcome(
+                    "r4c_clarify", envelope, self._close(turn, None, "completed", None),
+                    rollback=True,
+                )
+            else:
+                reason = "本次未完成查询，未取得可核实的业务结果。"
+                ledger.model_error = ledger.model_error or "read_not_executed"
+                return _Outcome(
+                    "r5_model_error", self._build_failed(turn, reason, reason),
+                    self._close(turn, capability_id, "failed", "adapter_missing_required_field"),
+                    rollback=True,
+                )
         if ledger.executions:  # R3: every execution completed
             if isinstance(terminal, Clarify):
                 # Case 17b: the question replaces the model text.

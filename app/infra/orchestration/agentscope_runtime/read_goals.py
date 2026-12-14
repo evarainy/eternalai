@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from datetime import date, timedelta
 
 from app.chat_sources import (
     LOCAL_READS,
     ZHYW_METRIC_LABELS,
     BudgetOverrunScope,
+    DeskChatContext,
     asks_private_messages,
 )
+from app.ports.desk_zhzx import zhzx_today
 
 _FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "规章制度", "制度", "规范", "手册", "条款")
 _MATERIAL_SELECTOR = r"这份|这本|该份|该|上述|前述|所选|本"
@@ -99,4 +103,322 @@ def is_restricted_original(message: str) -> bool:
             word.startswith("business.") and not word.endswith(".business_context_get")
             for word in message.casefold().split()
         )
+    )
+
+
+# Evidence requirements for explicit reads only. These never supply tool arguments.
+PERSON = "zhyw.search_inmates"
+SITUATION = "zhzx.get_situation"
+TREND = "zhzx.list_daily_reports"
+SUMMARY = "zhyw.get_summary"
+CUSTODY = {"zc": "registered", "zy": "in_custody"}
+_LOOKUP = r"查|检索|搜[索一下]|找[一下]|核[实对]|读取|刷新|统计|列[出举]|梳理|看看|调取"
+_WHEN = r"哪一?[天日]|何时|什么时候"
+_QUESTION = rf"{_WHEN}|多少|几[人名辆个]|有谁|哪些|哪[个条类位件]|谁[在值]|是谁|情况怎么样|有[无没]"
+_QUERY = re.compile(
+    rf"{_LOOKUP}|{_QUESTION}|"
+    r"问(?:一下)?(?:民警|分公司|门禁|指挥中心|综合业务)|(?:今天|今日).{0,12}进出情况|"
+    r"(?:今天|今日|目前|现在|当前|昨天|昨日|最新|实时|本周|近一周|这一周).{0,18}"
+    r"(?:人数|情况|数据|值班|进度|变化|分布|在押|在册)"
+)
+_RECORD_ANCHOR = re.compile(
+    rf"{_LOOKUP}|我|本人|今[天日]|本[月周年]|未来|目前|当前|现在|最近|最新|实时|"
+    r"待[办理阅]|未读|结余|执行率|进度|名额|值班|警力|在[册押]|监内|寄押|收押|释放|"
+    r"罪犯|犯人|人员|车辆|在内|未出|产线|交办|到期|办结|门禁|门岗"
+)
+_EXPLANATION = re.compile(
+    r"(?:如何|怎么|怎样|哪里|在哪).{0,12}(?:查|检索|使用|搜)|查询口径|核查要点|"
+    r"(?:哪里|哪儿|如何|怎么).{0,12}(?:操作|进入)|(?:上次|刚才|上轮|之前).{0,12}(?:结果|筛选|查询)|"
+    r"区别|含义|什么意思|何谓|概念|定义|使用说明|功能介绍|怎么用|如何用|"
+    r"注意事项|要注意|操作步骤|(?:什么|哪些|何种|怎样的).{0,4}"
+    r"(?:条件|标准|规定|政策|依据|步骤|功能|原则|要求|方法)|"
+    r"(?:复述|重述|解释|总结|概括|根据|基于).{0,8}"
+    r"(?:上次|刚才|之前|上轮|上一次|上述|前面|刚刚)|"
+    r"(?:根据|基于|按|把).{0,6}(?:我提供|所给|以下|下面|这段|这份|上述|给定)|"
+    r"不(?:要|用|必|需要)(?:再|去)?查|翻译|润色|假设|假如|重复输出|连续输出|复读"
+)
+_CREATION = re.compile(r"笑话|故事|虚构|创作|写|拟[一份稿]|分析材料|讲话稿|提纲|编[一段个]")
+_PERSON = re.compile(r"罪犯|犯人|服刑人员|在押人员|押犯|囚犯")
+_AGGREGATE = re.compile(
+    r"人数|多少|几[人名]|总[量数]|统计|分布|占比|比例|差额|相差|趋势|走势|变化|"
+    r"名单|明细表|列表|有哪些|各单位|各监区|重点罪[类犯]|押犯情况|收押|释放预警|"
+    r"(?:\d+天内?|[本下]月)(?:预计)?释放|寄押|不在押|在押人员情况|在册人员情况|"
+    r"在押情况|在册情况|"
+    r"(?:在押|在册|监内)(?:罪犯|犯人|人员)(?:的?情况|$)"
+)
+# Check only whether a lookup contains an identifier. Never extract it or supply it to a tool.
+_PERSON_FIELD = (
+    r"姓名|(?:业务)?编号|犯号|所在监区|所属监区|"
+    rf"(?:入监|收押|(?:预计)?释放)(?:日期|时间|日|是?(?:{_WHEN}))|"
+    rf"(?:{_WHEN})(?:入监|收押|(?:预计)?释放)"
+)
+_NO_IDENTIFIER = re.compile(
+    rf"(?:{_PERSON.pattern}|{_PERSON_FIELD}|查询|快查|{_LOOKUP}|{_QUESTION}|"
+    r"一下|请|帮我|麻烦|我想|要|一个|单个|某个|本人|的|信息|情况|详情|资料|状态|监区|"
+    r"监内|在押|在册|今天|今日|现在|目前|当前|(?:预计)?释放|吗|呢|了|有|无|是|：|:)++"
+)
+_DATE = re.compile(r"(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})[日号]?")
+_UNIT = re.compile(r"第?[一二三四五六七八九十百零〇\d]+监区|[各每](?:个)?(?:单位|监区)")
+
+
+@dataclass(frozen=True, slots=True)
+class ReadGoals:
+    capabilities: tuple[str, ...]
+    custody: tuple[str, ...] = ()
+    summary: tuple[str, ...] = ()
+    days: tuple[str, ...] = ()
+    unit: str | None = None
+    difference: bool = False
+    reference: bool = False
+    creative: bool = False
+    share: bool = False
+    clarify: str | None = None
+    police: tuple[str, ...] = ()
+    periods: tuple[str, ...] = ()
+
+    @property
+    def all_units(self) -> bool:
+        return self.unit is not None and self.unit.startswith(("各", "每"))
+
+    @property
+    def initial_reads(self) -> tuple[str, ...]:
+        return (
+            *((PERSON,) if PERSON in self.capabilities else ()),
+            *((SITUATION, SUMMARY) if self.reference else ()),
+        )
+
+
+def _days(text: str, card: DeskChatContext | None, today: date) -> tuple[str, ...]:
+    """Comparable dates only. An unresolved time must never default to a current snapshot."""
+    try:
+        dates = [
+            date(int(year) if year else today.year, int(month), int(day))
+            for year, month, day in _DATE.findall(text)
+        ]
+        if not dates:
+            dates = [
+                today - timedelta(days=offset) for offset, pattern in enumerate(
+                    ("今天|今日|当前|目前|现在|实时", "昨天|昨日", "前天|前日")
+                ) if re.search(pattern, text)
+            ]
+        anchor = dates[-1] if dates else (
+            date.fromisoformat(card.date) if card and card.date else today
+        )
+        span = re.search(r"(?:近|最近|过去)(\d+|七|三)天", text)
+        if span:
+            count = int(span[1].replace("七", "7").replace("三", "3"))
+        elif re.search(r"近一周|这一周|过去一周|最近一周", text):
+            count = 7
+        elif "本周" in text:
+            count = anchor.weekday() + 1
+        elif len(dates) == 2 and re.search(r"至|到|[~～]", text):
+            count = (dates[1] - dates[0]).days + 1
+        elif len(dates) < 2 and re.search(
+            r"历史|过去|近期|上周|上月|去年|明天|逐日|趋势|走势", text
+        ):
+            return ()
+        elif dates:
+            return tuple(sorted({day.isoformat() for day in dates}))
+        elif re.search(r"本月|\d+[号日天]", text):
+            return ()
+        else:
+            count = 1
+        if 1 <= count <= 31:
+            return tuple((anchor - timedelta(days=i)).isoformat() for i in reversed(range(count)))
+    except (ValueError, OverflowError):
+        pass
+    return ()
+
+
+def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals | None:
+    """Recognize this instruction's explicit objects, not topics in the conversation."""
+    text = "".join(message.split())
+    if not text or re.search(r"导出|生成.{0,5}表格|填表|填写|提交|发起|代办申请|保存为", text):
+        return None
+    # Keep a separate verification clause even in a request for writing or explanation.
+    clauses = re.split(
+        r"[，,；;。！？?!]|(?:然后|顺便|并且|并|再|以及|同时|和|、)"
+        r"(?=查|写|讲|核对|核实|罪犯|犯人|今天|今日|昨天|昨日|全监)", text
+    )
+    parts = [
+        part for part in clauses if not _EXPLANATION.search(part) and (
+            not _CREATION.search(part) or re.search(
+                r"^(?:请|先|帮我)*(?:查|核实|核对|根据|基于|结合|用(?:今天|今日|当前))", part
+            )
+        )
+    ]
+    facts = "".join(parts)
+    if not _QUERY.search(facts) or not (_RECORD_ANCHOR.search(facts) or _DATE.search(facts)):
+        return None
+    if _CREATION.search(text) and not re.search(
+        rf"{_LOOKUP}|{_QUESTION}|根据|基于|结合|用(?:今天|今日|当前)", facts
+    ):
+        # A statement used as writing material is not a request to verify it.
+        return None
+    card_id = card.card_id if card else None
+    caps: list[str] = []
+    clarify = None
+    if re.search(
+        r"以.{1,16}(?:身份|账号|登录)|换成.{1,10}(?:身份|账号)|代他人|切换.{0,6}身份", text
+    ):
+        return None
+    other_parts: list[str] = []
+    for part in parts:
+        if _PERSON.search(part) or (card_id == "zhyw_search" and re.search(_LOOKUP, part)):
+            if re.search(r"名单|人员明细|列出.{0,10}(?:犯人|罪犯)", part):
+                caps.append("zhyw.drilldown")
+                continue
+            # An individual field takes precedence over generic wording such as "多少".
+            personal_field = re.search(_PERSON_FIELD, part)
+            if personal_field or not _AGGREGATE.search(part):
+                # The full instruction already passed _QUERY. The object and question
+                # can be in separate clauses, so do not require a second, narrower verb.
+                if not _NO_IDENTIFIER.fullmatch(part):
+                    caps.append(PERSON)
+                    continue
+                if re.search(_LOOKUP, part) and not re.search(r"在押|在册|释放|监内", part):
+                    clarify = "请提供要查询的罪犯姓名或业务编号。"
+        other_parts.append(part)
+    facts = "".join(other_parts)
+    today = zhzx_today()
+    days = _days(facts, card, today)
+    unit_hit = _UNIT.search(facts)
+    unit = unit_hit[0] if unit_hit else None
+    if unit is None and re.search(r"监区|分监区|单位|监舍", facts):
+        # Do not guess a unit from a fuzzy description, or use a prison total for it.
+        unit = "指定单位"
+    custody: list[str] = []
+    summary: list[str] = []
+    police: list[str] = []
+    periods: list[str] = []
+    difference = bool(re.search(r"差额|相差|差多少|差几人|差值", facts))
+    share = bool(re.search(r"占比|比例|占在册", facts) and re.search(r"重点罪|三类罪犯", facts))
+    if facts:
+        inmate_scope = re.sub(
+            r"(?:职工|员工|民警|工人)(?:的)?在册|在册(?:职工|员工|民警|工人)", "", facts
+        )
+        if "在册" in inmate_scope and (
+            re.search(r"在押|[罪押]犯|犯人|全监|监区|指挥中心|综合业务", facts)
+            or card_id in {"zhzx_situation", "zhzx_custody", "zhyw_custody"}
+        ):
+            custody.append("zc")
+        if re.search(r"(?<!不)在押|监内(?:罪犯|犯人)", inmate_scope):
+            custody.append("zy")
+        if "押犯情况" in facts or difference and custody:
+            custody = ["zc", "zy"]
+        for key, label in ZHYW_METRIC_LABELS.items():
+            if key not in CUSTODY and label in facts:
+                summary.append(key)
+        if "释放" in facts or "待释" in facts:
+            summary.extend("sf_" + n for n in re.findall(r"(180|90|60|30|7)天", facts))
+            if re.search(r"今日|今天", facts):
+                summary.append("sf_0")
+            if "本月" in facts and "待释" in facts:
+                summary.append("sf_bywsf")
+        if share:
+            summary.append("zc")
+            if "重点罪" in facts:
+                summary.extend(("sfsd", "slzf", "se", "shei", "sfsq", "xjf", "gj"))
+        if summary or re.search(r"重点罪[类犯]|释放预警|综合业务汇总|押犯态势", facts):
+            caps.append(SUMMARY)
+        if (
+            card and card.metric and not custody and not summary
+            and re.search(r"本项|这项|这个指标", facts)
+        ):
+            (custody if card.metric in CUSTODY else summary).append(card.metric)
+        if "综合业务" in facts and "指挥中心" not in facts and not re.search(
+            r"综合业务(?:平台)?(?:待办|的?寄押|的?释放)", facts
+        ):
+            if custody and (unit or days != (today.isoformat(),)):
+                clarify = "综合业务仅提供本人范围当前快照，无法核实指定日期或单位。"
+            summary.extend(custody)
+            custody.clear()
+        elif (
+            "综合业务" in facts and "指挥中心" in facts
+            and re.search(r"对[比照]|两[边者]|分别", facts)
+        ):
+            summary.extend(custody)
+        if summary:
+            caps.append(SUMMARY)
+        if custody:
+            caps.append(SITUATION if len(days) == 1 else TREND)
+            if len(days) > 1 and unit and unit.startswith(("各", "每")):
+                caps.append(SITUATION)
+            if not days:
+                clarify = "请指定 1 至 31 天的查询日期范围。"
+            elif unit == "指定单位":
+                clarify = "请提供需要查询的准确单位名称。"
+    for label, field in (
+        ("指挥长", "commander"), ("值班长", "duty_leader"), ("主班领导", "unit_leader_names"),
+        ("值班警力", "duty_police"), ("备勤警力", "reserve_police"),
+    ):
+        if label in facts:
+            police.append(field)
+    if police or re.search(r"民警.{0,4}值班|值班民警", facts):
+        caps.append(SITUATION)
+    if re.search(r"分公司.{0,12}值班|值班.{0,6}分公司|分管劳务", facts) or (
+        card_id == "erp_lines" and "值班" in facts
+    ):
+        caps.append("erp.get_duty")
+    if re.search(r"门禁|门岗|[Aa][Bb]门|外来人员|外来车辆", facts):
+        if re.search(r"当前|在内|在监|监内|未出|滞留|现在", facts):
+            caps.append("menjin.get_in_prison")
+        if re.search(r"(?:进出门?|通行|出入).{0,4}记录", facts):
+            caps.append("menjin.search_access")
+        elif re.search(r"人次|进出|出入", facts):
+            caps.append("menjin.get_stats")
+            if re.search(r"今[日天]", facts):
+                periods.append("today")
+            if "本月" in facts:
+                periods.append("month")
+    if re.search(r"待办|流程", facts):
+        if "综合业务" in facts:
+            caps.append("zhyw.list_todos")
+        if "oa" in facts.casefold():
+            caps.append("oa.list_pending_workflows")
+    if "体检" in facts or card_id == "tj_exam" and "报名" in facts:
+        caps.append("tijian.list_registrations" if "名单" in facts else "tijian.get_stats")
+    for capability, pattern in (
+        ("oa.list_pending_documents", "待阅公文"), ("oa.list_system_messages", "系统消息"),
+        ("emobile.latest_notifications", "旧版?IM.{0,6}通知|系统消息和通知|E-Mobile.{0,6}通知"),
+        ("work.list_assigned", "要办的事|我的待办里|到期的事|工作台待办"),
+        ("work.list_sent", "我交办"), ("work.list_completed", "我办结|办结.{0,4}事项"),
+        ("desk.list_memos", "备忘录"), ("desk.list_applications", "常用应用|软件里的事"),
+        ("u8.get_budget", "预算|账套"), ("erp.get_staff_counts", "员工在册|在册员工|员工分布"),
+        ("erp.get_task_progress", "预估人均|月、周任务|生产任务进度"),
+        ("erp.list_line_progress", "产线.{0,6}(?:离目标|进度|排行)"),
+        ("erp.search_stage_targets", "挂牌(?:整改|对策)"),
+    ):
+        if re.search(pattern, facts, re.I):
+            caps.append(capability)
+    if not caps and not clarify:
+        if re.search(r"(?:根据|结合|基于)(?:今天|今日|当前)的?数据", facts):
+            clarify = "请指定要核实的业务指标或数据来源。"
+        else:
+            return None
+    return ReadGoals(
+        capabilities=tuple(dict.fromkeys(caps)), custody=tuple(custody),
+        summary=tuple(dict.fromkeys(summary)), days=days, unit=unit, difference=difference,
+        reference=bool(custody and days == (today.isoformat(),) and unit is None
+                       and not re.search(r"综合业务|指挥中心|只查|仅查", facts)),
+        creative=bool(_CREATION.search(text)), clarify=clarify, police=tuple(police),
+        periods=tuple(periods), share=share,
+    )
+
+
+def repeated_length(text: str) -> int:
+    longest = run = 0
+    previous = ""
+    for char in text:
+        if not char.isspace():
+            run = run + 1 if char == previous else 1
+            longest = max(longest, run)
+            previous = char
+    return longest
+
+
+def abnormal_history_pair(question: str, answer: str) -> bool:
+    return (
+        repeated_length(answer) >= 256 and read_goals(question) is not None
+        and not re.search(r"重复|连续输出|复读", question)
     )

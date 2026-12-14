@@ -871,8 +871,11 @@ class DeskZhzxReader:
                         for row in rows
                     )
                 )
-                if (
-                    exact_scope and not params.get("period") and not params.get("row_level")
+                if not exact_scope:
+                    # Retain the raw page, but never attribute a fuzzy match to one unit.
+                    result.message = "未匹配到唯一准确单位，无法核实该单位的逐日人数。"
+                elif (
+                    not params.get("period") and not params.get("row_level")
                     and 0 <= (end - start).days < 31
                 ):
                     try:

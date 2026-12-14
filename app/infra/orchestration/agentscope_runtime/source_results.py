@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from math import isfinite
 from typing import Any, Literal, TypedDict
@@ -9,6 +10,7 @@ from typing import Any, Literal, TypedDict
 from app.chat_sources import (
     LOCAL_READS,
     U8_BUDGET_VIEW_FIELDS,
+    ZHYW_METRIC_LABELS,
     BudgetOverrunScope,
     MultiSourceResult,
     SourceAction,
@@ -19,6 +21,7 @@ from app.chat_sources import (
     SourceReadView,
     SourceRetention,
     mcp_page_coverage,
+    source_branch_text,
     source_retention,
 )
 from app.infra.orchestration.agentscope_runtime.ledger import (
@@ -27,7 +30,16 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     LedgerExecution,
     TurnLedger,
 )
+from app.infra.orchestration.agentscope_runtime.read_goals import (
+    CUSTODY,
+    PERSON,
+    SITUATION,
+    SUMMARY,
+    TREND,
+    ReadGoals,
+)
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
+from app.ports.desk_zhzx import zhzx_today
 
 _ACTIONS = {
     "identity_unbound": SourceAction(kind="bind_oa", label="去绑定 OA"),
@@ -340,6 +352,10 @@ def source_projection(
         return None
 
     branches.sort(key=lambda branch: int(branch.id[1:]))
+    if ledger.goals and PERSON in ledger.goals.capabilities:
+        # Even a wrong tool can echo the search term in a normally retained scope.
+        for branch in branches:
+            branch.retention = "temporary"
     scope = ledger.budget_overrun
     if scope is not None:
         for branch in branches:
@@ -377,3 +393,289 @@ def source_projection(
         retention=retained,
         clarification=question,
     )
+
+
+def missing_custody(ledger: TurnLedger) -> tuple[str, ...]:
+    """Only successful, same-day prison totals can trigger a single secondary read."""
+    goals = ledger.goals
+    if (
+        goals is None or not goals.reference or goals.days != (zhzx_today().isoformat(),)
+        or ledger.terminal is not None or ledger.staged is not None or ledger.model_error
+        or ledger.failures or ledger.blocked_read_branches or ledger.supplement is not None
+    ):
+        return ()
+    missing: set[str] | None = None
+    covered: set[str] = set()
+    for item in ledger.executions:
+        if item.capability_id not in {SITUATION, SUMMARY}:
+            continue
+        if item.execution.status != "completed" or not item.projected:
+            return ()
+        view = SourceReadView.model_validate(item.projected)
+        if view.stale or view.error_code or view.data is None:
+            return ()
+        data = view.data
+        if item.capability_id == SUMMARY:
+            # A limited summary covers only the keys it actually returned, including nulls.
+            covered.update(data["counts"])
+        elif data.get("date") == goals.days[0] and view.scope.get("date") == goals.days[0]:
+            if data.get("message"):
+                # Includes denial or unreadable board even when the duty half succeeded.
+                return ()
+            absent = {key for key in goals.custody if data.get(CUSTODY[key] + "_total") is None}
+            missing = absent if missing is None else missing & absent
+    return tuple(key for key in goals.custody if missing and key in missing - covered)
+
+
+_CUSTODY_LABEL = {"zc": "在册", "zy": "实际在押"}
+_POLICE_LABEL = {
+    "commander": "指挥长", "duty_leader": "值班长", "duty_police": "值班警力",
+    "reserve_police": "备勤警力", "unit_leader_names": "各单位主班领导",
+}
+
+
+def _custody_line(
+    goals: ReadGoals, label: str, row: dict[str, Any], *, total: bool = False,
+) -> tuple[str, set[str]]:
+    counts = {
+        key: _size(row.get(CUSTODY[key] + ("_total" if total else "")))
+        for key in goals.custody
+    }
+    parts = [
+        f"{_CUSTODY_LABEL[key]} {value} 人" if value is not None else f"{_CUSTODY_LABEL[key]}未知"
+        for key, value in counts.items()
+    ]
+    if goals.difference:
+        registered, custody = counts.get("zc"), counts.get("zy")
+        parts.append(
+            f"差额 {registered - custody} 人"
+            if registered is not None and custody is not None else "差额未知"
+        )
+    return f"{label} " + "，".join(parts), {key for key in counts if counts[key] is None}
+
+
+def _outside_scope(branch: SourceBranch, notice: str) -> None:
+    # The client renders data and continuation actions independently of the summary.
+    branch.status = "not_run"
+    branch.summary = notice
+    branch.data = branch.coverage = None
+    branch.actions = []
+    branch.scope = {}
+
+
+def _situation(
+    goals: ReadGoals, branch: SourceBranch, data: dict[str, Any],
+) -> tuple[list[str], set[str]]:
+    day = data.get("date")
+    if not goals.days or day != goals.days[-1] or day != branch.scope.get("date"):
+        return [], set()
+    lines: list[str] = []
+    missing: set[str] = set()
+    if goals.custody and (len(goals.days) == 1 or goals.all_units):
+        if goals.unit:
+            units = [
+                row for row in data.get("units", ())
+                if goals.all_units or row.get("unit") == goals.unit
+            ]
+            if not units or len(units) > 1 and not goals.all_units:
+                if not goals.police:
+                    return [], set()
+                missing.update(goals.custody)
+                lines.append(f"{day} 未匹配到准确单位，人数未知。")
+                units = []
+            # Keep any separate duty goal without showing prison totals as unit counts.
+            branch.data = {
+                "date": day, "units": units,
+                **{field: data.get(field) for field in goals.police},
+            }
+            for row in units:
+                line, absent = _custody_line(goals, f"{day} {row['unit']}", row)
+                lines.append(line)
+                missing.update(absent)
+        else:
+            line, missing = _custody_line(goals, f"{day} 全监", data, total=True)
+            lines.append(line)
+    for field in goals.police:
+        value = data.get(field)
+        if not value:
+            missing.add(field)
+        if isinstance(value, list):
+            value = "、".join(value)
+        lines.append(f"{day} {_POLICE_LABEL[field]} {value or '未知'}")
+    if not lines:
+        lines.append(branch.summary)
+    if data.get("message"):
+        lines.append(data["message"])
+    return lines, missing
+
+
+def _trend(goals: ReadGoals, branch: SourceBranch, data: dict[str, Any]) -> tuple[list[str], bool]:
+    scope = branch.scope
+    unit = None if goals.all_units else goals.unit
+    if (
+        not goals.days or scope.get("date_from") != goals.days[0]
+        or scope.get("date_to") != goals.days[-1] or scope.get("unit") != unit
+        or scope.get("period") or scope.get("row_level") or scope.get("date")
+        or data.get("message")
+    ):
+        return [], False
+    rows = {row["date"]: row for row in data.get("daily_totals", ())}
+    lines: list[str] = []
+    complete = True
+    for day in goals.days:
+        line, missing = _custody_line(goals, f"{day} {unit or '全监'}", rows.get(day, {}))
+        lines.append(line)
+        if missing:
+            complete = False
+    return lines, complete
+
+
+def _extra_text(text: str | None) -> str:
+    # Only a separately delimited creative passage may follow the verified facts.
+    passage = re.search(r"(?m)^【(创作|分析)】\s*(.+)\Z", text or "", re.S)
+    if passage and not re.search(
+        r"\d|[零〇一二三四五六七八九十百千万两]+[余多]?[人名辆次%]|"
+        r"身份证|编号|姓名|(?:罪犯|犯人).{0,8}(?:监区|状态|释放)|联系方式|"
+        r"(?:在押|在册|寄押|收押|释放|值班警力).{0,8}[零〇一二三四五六七八九十百千万两]", passage[2]
+    ):
+        return passage[0]
+    return "附加创作或分析未能安全分离，本次仅展示已核实的结果。"
+
+
+def evidence_answer(
+    ledger: TurnLedger, sources: MultiSourceResult, text: str | None,
+) -> str | None:
+    """Check each goal against real retained branches, keeping their actions and status."""
+    goals = ledger.goals
+    if goals is None:
+        return text
+    matched: set[str] = set()
+    periods: set[str] = set()
+    metrics: set[str] = set()
+    missing: set[str] = set()
+    lines: list[str] = []
+    summaries: list[SourceBranch] = []
+    # Other reads can answer independent parts of a mixed request even when the
+    # recognizer has no goal for them. Only rule out competing inmate lookups.
+    inmate_reads = {PERSON, SITUATION, TREND, SUMMARY}
+    inmate_goals = inmate_reads.intersection(goals.capabilities)
+    for branch in sources.branches:
+        cap = branch.capability_id
+        if branch.status != "completed" or branch.error_code or not cap:
+            continue
+        data = branch.data or {}
+        if cap == SUMMARY and (goals.custody or SUMMARY in goals.capabilities):
+            summaries.append(branch)
+            continue
+        if cap not in goals.capabilities:
+            if inmate_goals and cap in inmate_reads:
+                _outside_scope(branch, "该来源未查询本轮所问的人员或统计范围。")
+            continue
+        if cap == SITUATION:
+            facts, absent = _situation(goals, branch, data)
+            if not facts:
+                _outside_scope(branch, goals.clarify or "本次未取得指定日期或单位的监管态势。")
+                continue
+            missing.update(absent)
+            branch.summary = "；".join(facts)
+        elif cap == TREND:
+            facts, complete = _trend(goals, branch, data)
+            if not facts:
+                _outside_scope(
+                    branch,
+                    data.get("message") or goals.clarify or "未取得指定日期和单位的逐日汇总。",
+                )
+                continue
+            if not complete:
+                missing.add(TREND)
+            branch.summary = "\n".join(facts)
+        elif cap == "menjin.get_stats":
+            periods.add(branch.scope.get("period", ""))
+        elif cap == PERSON:
+            coverage = branch.coverage
+            if coverage and coverage.returned_count and coverage.returned_count > 1:
+                branch.summary += " 请在本次结果中确认要查看的人员。"
+        matched.add(cap)
+        if branch.retention == "normal":
+            lines.append(source_branch_text(branch))
+    labels = {str(k): label for k, label in ZHYW_METRIC_LABELS.items()}
+    for branch in summaries:
+        counts = (branch.data or {}).get("counts", {})
+        requested = set(goals.summary)
+        if SUMMARY in goals.capabilities and not requested:
+            requested.update(counts.keys() - goals.custody)
+        if goals.reference and SITUATION in matched and not any(
+            b.capability_id == SITUATION and (b.data or {}).get("message")
+            for b in sources.branches
+        ):
+            requested.update(missing & CUSTODY.keys())
+        keys = [key for key in counts if key in requested]
+        if not keys:
+            _outside_scope(branch, "综合业务当前快照未提供所问范围的指标。")
+            continue
+        branch.data = {
+            "counts": {key: counts[key] for key in keys},
+            "metric_labels": {key: labels[key] for key in keys},
+        }
+        values = []
+        for key in keys:
+            value = _size(counts[key])
+            if value is not None:
+                metrics.add(key)
+            detail = f"{labels[key]} {value} 人" if value is not None else f"{labels[key]}未知"
+            if goals.share and key != "zc":
+                denominator = _size(counts.get("zc"))
+                if denominator and value is not None:
+                    detail += f"（占本来源在册 {value / denominator:.1%}）"
+                else:
+                    detail += "（同口径占比未知）"
+                    missing.add("share")
+            values.append(detail)
+        scope = branch.scope.get("label") or "本人权限范围"
+        prefix = f"综合业务当前快照（{scope}）"
+        if goals.custody or goals.clarify:
+            prefix += "，仅供参考"
+        if (
+            SUMMARY in goals.capabilities and not goals.clarify
+            and (not goals.summary or set(keys) & set(goals.summary))
+        ):
+            matched.add(SUMMARY)
+        if goals.reference and set(keys) & missing:
+            prefix = "指挥中心该项暂无数据，以下为" + prefix
+        branch.summary = prefix + "，" + "，".join(values)
+        lines.append(source_branch_text(branch))
+    unmet = [cap for cap in goals.capabilities if cap not in matched]
+    incomplete = bool(
+        unmet or missing or set(goals.summary) - metrics or set(goals.periods) - periods
+        or goals.clarify
+    )
+    if incomplete:
+        sources.completion = "partial" if matched else "none"
+    next_branch = ledger.read_branch_count
+    for cap in unmet:
+        if any(b.capability_id == cap and b.status != "completed" for b in sources.branches):
+            continue
+        source = LOCAL_READS[cap].source if cap in LOCAL_READS else "oa"
+        target = LOCAL_READS[cap].spec.name if cap in LOCAL_READS else _SOURCE_TARGETS[cap]
+        notice = goals.clarify or "本次未完成查询，未取得与所问条件匹配的结果。"
+        next_branch += 1
+        sources.branches.append(SourceBranch(
+            id=f"b{next_branch}",
+            source=source, target=target, capability_id=cap, capability_version=None,
+            status="not_run", summary=notice, retention=source_retention(cap),
+        ))
+    if sources.completion != "complete":
+        lines.extend(
+            source_branch_text(branch) for branch in sources.branches
+            if branch.status != "completed" and branch.retention == "normal"
+        )
+        if incomplete:
+            lines.append("部分指标或所问范围未核实，缺项未知。")
+    elif text and not (goals.custody or goals.summary or goals.creative or goals.police):
+        return text
+    if goals.creative and matched:
+        if missing and not metrics and len(missing) == len(goals.custody) and goals.custody:
+            lines.append("没有可核实的人数，无法据此得出实际分析结论。")
+        else:
+            lines.append(_extra_text(text))
+    return "\n".join(lines)

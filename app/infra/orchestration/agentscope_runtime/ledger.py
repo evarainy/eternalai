@@ -21,7 +21,9 @@ from app.ports.runtime import StagedWaiting
 
 if TYPE_CHECKING:
     from app.chat_sources import BudgetOverrunScope, SourceBranch
+    from app.infra.llm.agentscope_chat import ReadGeneration
     from app.infra.orchestration.agentscope_read_tools import TaskClose
+    from app.infra.orchestration.agentscope_runtime.read_goals import ReadGoals
 
 ExecutionMode = Literal["attach", "own"]
 FailureKind = Literal["execution", "pre_exec"]
@@ -290,6 +292,9 @@ class TurnLedger:
     selected_sources: dict[str, None] = field(default_factory=dict)
     budget_overrun: BudgetOverrunScope | None = None
     first_turn_read_trace: FirstTurnReadTrace | None = None
+    goals: ReadGoals | None = None
+    generation: ReadGeneration | None = None
+    supplement: tuple[str, CallSnapshot] | None = None
     blocked_read_branches: list[SourceBranch] = field(default_factory=list)
     read_call_order: dict[str, str] = field(default_factory=dict)
     read_branch_count: int = 0
@@ -297,6 +302,36 @@ class TurnLedger:
     call_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
     compound_read: bool = False
     parallel_reads: bool = False
+
+    def read_evidence(self) -> dict[str, Any]:
+        assert self.goals is not None and self.generation is not None
+        targets = [*self.goals.capabilities]
+        if self.goals.reference and "zhyw.get_summary" not in targets:
+            targets.append("zhyw.get_summary")
+        admitted = {cap: name for name, cap in self.business_tools.items()
+                    if name in self.read_sources and name not in self.authorization_tools}
+        return {
+            "targets": {
+                cap: {
+                    "available": cap in admitted,
+                    "exposed": any(
+                        admitted.get(cap) in call.capability_fingerprints
+                        for index, call in self.calls.items()
+                        if index in self.response_tools
+                        or index == len(self.calls) and self.generation.finish_reason is not None
+                    ),
+                    "selected": any(
+                        admitted.get(cap) in names for names in self.response_tools.values()
+                    ),
+                    "executed": any(item.capability_id == cap for item in self.executions),
+                }
+                for cap in targets
+            },
+            "supplement": self.supplement is not None,
+            "finish_reason": self.generation.finish_reason,
+            "output_tokens": self.generation.output_tokens,
+            "repeated": self.generation.repeated,
+        }
 
     def batch_read_source(self, name: str) -> str | None:
         if self.business_tools.get(name) == "platform.action_entry":
@@ -315,6 +350,8 @@ class TurnLedger:
 
         if call_id is None:
             return None
+        if self.supplement is not None and call_id == self.supplement[0]:
+            return self.supplement[1]
         index = self.call_of.get(call_id)
         return None if index is None else self.calls.get(index)
 

@@ -102,25 +102,27 @@ SUBGROUPS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {}
 # Chunking keeps a family together unless the family alone breaks a limit.
 FAMILY_KEY_RULE = "namespace+stem"
 _GROUP_PURPOSES: dict[str, str] = {
-    "oa_query": "查询 OA 办公系统中当前用户本人的数据。",
+    "oa_query": "本人 OA 待办流程、待阅公文总数和拟稿信息、系统消息等办公数据。",
     "business_query": "查询业务平台中的业务数据和平台信息。",
-    "u8_query": "本账套预算执行率、月度走势、预算指标排行及表合计。",
-    "zhyw_query": "综合业务的在押、在册、寄押、释放预警、本人待办和人员查询。",
-    "menjin_query": "智能门禁门岗、期间进出人次、当前在内人数和车辆、人员进出记录。",
+    "u8_query": "按账套和年度查预算额、执行额、结余、执行率、月度走势、项目排行与全表合计。",
+    "zhyw_query": "综合业务罪犯快查（按姓名或业务编号查单个罪犯、犯人、监区与状态），"
+    "指标名单、寄押、不在押、今日收押、重点罪类、预计释放窗口、本人待办。在册和实际在押总数先查指挥中心。",
+    "menjin_query": "门岗人车物进出人次、当前在内人员与车辆、个人通行记录，区别实际在押人数。",
     "erp_query": (
         "查询 ERP 生产管理数据：有效月与统计周、分公司月/周任务完成与人均产值、自定义区间产值对比、"
-        "逐日达标进度（含零入库日）、产线挂图与产品占比、挂牌整改对策搜索、值班领导及员工分布。"
+        "逐日达标进度（含零入库日）、产线挂图与产品占比、挂牌整改对策、分公司值班领导与分管劳务、员工在册与开工。区别民警值班和在册罪犯。"
     ),
     "zhzx_query": (
-        "指挥中心监管态势（今日/历史逐日在册与实际在押、指挥长、值班长、值班与备勤警力、各单位主班领导）、"
+        "指挥中心监管态势（按日期、单位查在册罪犯人数、实际在押罪犯人数、差额与逐日变化，"
+        "民警值班安排、指挥长、值班长、值班与备勤警力、各单位主班领导）、"
         "数据日报、月度值班表、值班日志、督察、隐患与协调处置报表。"
     ),
     "tijian_query": (
         "职工体检活动列表、当前或指定活动详情及机构地址备注和剩余名额、汇总统计（部门/性别/年龄/每日/交叉）与报名名单查询。"
     ),
-    "desk_query": "案头备忘录、常用应用与本人的绑定状态。",
-    "work_query": "工作台事项的到期、超期、办理方式、交办情况、办结和周期。",
-    "emobile_query": "本人已连接的旧版消息会话、联系人群组、历史、通知和附件。",
+    "desk_query": "本人备忘录的完成状态和标签、常用应用入口可用性与账号绑定状态。",
+    "work_query": "本人事项逾期、到期日、办理类型、交办进度、周期计划和近30天办结。OA 流程另查。",
+    "emobile_query": "本人旧 IM 通知摘要、会话、联系人群组、历史和附件。区别 OA 消息和新版 IM。",
     "zulip_query": "本人可见的新版消息会话、话题、消息搜索和附件。",
     "mcp_status_query": "本人业务 MCP 连接与受控操作状态。",
     "directory_query": "组织快照、交办候选人员部门及有权领导名册。",
@@ -159,11 +161,12 @@ GROUP_INSTRUCTIONS: dict[str, str] = {
     ),
     "zhzx.get_situation": (
         "查今日或某日指挥长、值班长、值班或备勤警力、各单位主班领导，"
-        "用 zhzx__get_situation；今天可省略 date。"
+        "用 zhzx__get_situation；今天可省略 date。全监在册、实际在押分别取 registered_total、"
+        "in_custody_total，单位精确匹配 units，差额只在同日同范围内相减，0 有效。"
     ),
     "zhzx.list_daily_reports": (
         "查一周逐日在册或实际在押，一次调用 zhzx__list_daily_reports，"
-        "传 date_from、date_to，省略 date，按 daily_totals 回答。"
+        "传 date_from、date_to，省略 date，1 至 31 天不带层级和时段筛选，按 daily_totals 回答。"
     ),
     "tijian.get_stats": (
         "查体检报名总数、剩余名额及机构/部门/性别/年龄/每日/交叉统计用 tijian__get_stats"
@@ -179,10 +182,13 @@ GROUP_INSTRUCTIONS: dict[str, str] = {
         "查询被服选项只需要 jyId；jqId 是可选的监区 ID，"
         "用户没有给出时不要填写，也不要向用户索要。"
     ),
+    "zhyw.search_inmates": (
+        "罪犯快查按用户提供的姓名或业务编号查询，同名请用户在临时卡片中辨认，勿复写明细。"
+    ),
     "zhyw.get_summary": (
         "查询综合业务汇总或多个指标时，调用一次 zhyw__get_summary，省略 metric_key，"
         "从同一份本人范围的快照回答各项，缺值保留未知。单项查询可用 metric_key 限定输出。"
-        "只问能否下钻时仍查汇总，由平台按当前可见能力说明入口；明确请求某项人员名单时使用下钻。"
+        "不支持历史或指定单位，在册、实际在押总量先查指挥中心。只问能否下钻时仍查汇总，由平台按当前可见能力说明入口；明确请求某项人员名单时使用下钻。"
     ),
 }
 if (
@@ -753,10 +759,28 @@ def _with_group(tool: CatalogTool, group: str) -> CatalogTool:
     )
 
 
+# These hints belong to Chat only. The registered spec is fingerprinted by saved flows.
+_CHAT_DESCRIPTIONS = {
+    "erp.get_duty": "查分公司指定日期的值班领导和分管劳务副职，默认允许回退至前一日。",
+    "erp.get_staff_counts": "查最新一期员工在册、开工、住院、外出、值班、辅岗和新员工人数。",
+    "zhyw.get_summary": (
+        "本人范围当前寄押、不在押、今日收押、重点罪类和释放预警。在册和实际在押总数先查指挥中心。"
+    ),
+    "zhyw.search_inmates": "罪犯快查，按姓名或业务编号查本人范围内单个罪犯或犯人的监区、状态。",
+    "menjin.get_in_prison": "门岗当前在内的外来人员、内部人员和车辆，区别期间进出人次和在押罪犯。",
+    "zhzx.get_situation": (
+        "今日或指定日在册与实际在押罪犯人数、单位差额、指挥长、值班长、警力和主班领导。"
+    ),
+    "u8.get_budget": "本账套年度预算额、执行额、结余、执行率、月度走势、指标排名和表合计。",
+    "work.list_assigned": "本人今日要办、逾期、明天和未来七天到期事项及办理类型统计。",
+}
+
+
 def discovery_summary(spec: CapabilitySpec) -> str | None:
     """First sentence of the short description, or None when it is too long."""
 
-    summary = spec.short_description.split("。", 1)[0]
+    description = _CHAT_DESCRIPTIONS.get(spec.capability_id, spec.short_description)
+    summary = description.split("。", 1)[0]
     return summary if len(summary) <= DISCOVERY_SUMMARY_MAX_CHARS else None
 
 
@@ -783,7 +807,7 @@ def _group_instructions(primary: str, members: Sequence[CatalogTool]) -> str | N
 def _description(spec: CapabilitySpec, schema: dict[str, Any]) -> str:
     # Same wording as the M0 bridge; required keys are hinted only when they
     # passed the property-key checks of the projected schema.
-    text = f"{spec.name}：{spec.short_description}"
+    text = f"{spec.name}：{_CHAT_DESCRIPTIONS.get(spec.capability_id, spec.short_description)}"
     properties = schema.get("properties", {})
     required = spec.input_schema.get("required")
     hinted = (
