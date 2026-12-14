@@ -759,10 +759,28 @@ def _with_group(tool: CatalogTool, group: str) -> CatalogTool:
     )
 
 
+# These hints belong to Chat only. The registered spec is fingerprinted by saved flows.
+_CHAT_DESCRIPTIONS = {
+    "erp.get_duty": "查分公司指定日期的值班领导和分管劳务副职，默认允许回退至前一日。",
+    "erp.get_staff_counts": "查最新一期员工在册、开工、住院、外出、值班、辅岗和新员工人数。",
+    "zhyw.get_summary": (
+        "本人范围当前寄押、不在押、今日收押、重点罪类和释放预警。在册和实际在押总数先查指挥中心。"
+    ),
+    "zhyw.search_inmates": "罪犯快查，按姓名或业务编号查本人范围内单个罪犯或犯人的监区、状态。",
+    "menjin.get_in_prison": "门岗当前在内的外来人员、内部人员和车辆，区别期间进出人次和在押罪犯。",
+    "zhzx.get_situation": (
+        "今日或指定日在册与实际在押罪犯人数、单位差额、指挥长、值班长、警力和主班领导。"
+    ),
+    "u8.get_budget": "本账套年度预算额、执行额、结余、执行率、月度走势、指标排名和表合计。",
+    "work.list_assigned": "本人今日要办、逾期、明天和未来七天到期事项及办理类型统计。",
+}
+
+
 def discovery_summary(spec: CapabilitySpec) -> str | None:
     """First sentence of the short description, or None when it is too long."""
 
-    summary = spec.short_description.split("。", 1)[0]
+    description = _CHAT_DESCRIPTIONS.get(spec.capability_id, spec.short_description)
+    summary = description.split("。", 1)[0]
     return summary if len(summary) <= DISCOVERY_SUMMARY_MAX_CHARS else None
 
 
@@ -789,7 +807,7 @@ def _group_instructions(primary: str, members: Sequence[CatalogTool]) -> str | N
 def _description(spec: CapabilitySpec, schema: dict[str, Any]) -> str:
     # Same wording as the M0 bridge; required keys are hinted only when they
     # passed the property-key checks of the projected schema.
-    text = f"{spec.name}：{spec.short_description}"
+    text = f"{spec.name}：{_CHAT_DESCRIPTIONS.get(spec.capability_id, spec.short_description)}"
     properties = schema.get("properties", {})
     required = spec.input_schema.get("required")
     hinted = (

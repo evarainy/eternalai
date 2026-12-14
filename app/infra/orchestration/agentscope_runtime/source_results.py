@@ -557,6 +557,8 @@ def evidence_answer(
         elif cap == TREND:
             facts, complete = _trend(goals, branch, data)
             if not facts:
+                if data.get("message"):
+                    branch.summary = data["message"]
                 continue
             if not complete:
                 missing.add(TREND)

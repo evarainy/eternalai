@@ -47,6 +47,8 @@ from app.chat_sources import (
     ChatReadRequest,
     MultiSourceResult,
     SourceActionUnavailable,
+    SourceBranch,
+    SourceClarification,
     SourceContinuation,
     SourceContinuationStale,
     SourceContinuationUnavailable,
@@ -1050,6 +1052,35 @@ class AgentScopeRuntime:
                         turn, *_intent_failure_message("schema_invalid")
                     )
                 rule = "turn_unclosed"
+            if (
+                ledger.goals and PERSON in ledger.goals.capabilities and not ledger.executions
+                and rule in {
+                    "r4c_clarify", "r4c_low_confidence", "r4_unsupported", "r4_low_confidence",
+                    "r5_model_error", "r2_rejected", "turn_unclosed", "r6_answer",
+                    "catalog_invalid", "empty_catalog",
+                }
+            ):
+                # A typed personal lookup has no desk marker. Even a zero-call result needs
+                # temporary retention for the web client's reauthentication restore copy.
+                asking = rule == "r4c_clarify"
+                projection = MultiSourceResult(
+                    completion="none", retention="temporary",
+                    clarification=(
+                        SourceClarification(question=envelope.message) if asking else None
+                    ),
+                    branches=[] if asking else [SourceBranch(
+                        id="b1", source="zhyw", target=LOCAL_READS[PERSON].spec.name,
+                        capability_id=PERSON, capability_version=None, retention="temporary",
+                        status="not_run", error_code=close.execution.error_code,
+                        summary=envelope.message,
+                    )],
+                )
+                envelope = deps.response_builder.build_message(
+                    turn.response_id, turn.task_id, scope.session_id,
+                    envelope.message, envelope.fallback_text, turn.trace_id,
+                    status="completed" if asking else "blocked",
+                    data=projection.model_dump(mode="json"),
+                )
             return envelope
         except asyncio.CancelledError as error:
             rollback, rule = True, "cancelled"
