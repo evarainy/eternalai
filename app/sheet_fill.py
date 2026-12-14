@@ -108,11 +108,19 @@ _INVALID_MESSAGES = {
         "每表最多填写 2000 行，append 不能超过数据集行数。"
     ),
     "dataset_keys": "lookup 必须指定 key_column 和 key_field，append 请省略这两项。",
+    "append_options": (
+        "seq_column、replace_existing 和 footer_row 仅适用于 source=dataset 且 mode=append。"
+    ),
+    "seq_column": "seq_column 必须是表头非空的列字母，且不能与 fills 或 key_column 重复。",
+    "footer_row": (
+        "footer_row 必须满足 first_row ≤ footer_row ≤ 工作表原末行，"
+        "且填写后末行不能超出工作表上限。"
+    ),
     "transform_source": "transform 仅适用于 source=dataset。",
     "attachment": "attachment_id 不是本轮附件。",
     "skipped": "skipped_sheets 只能列该附件里没有放进 mappings 的工作表名称，且不能重复。",
     "coverage": (
-        "untrusted_attachments 中还有表头非空且行数大于 header_row_end 的工作表未处理。"
+        "attachments 中还有表头非空且行数大于 header_row_end 的工作表未处理。"
         "用匹配的数据来源放进 mappings，没有可用来源、没有可填列或用户明确说不填的"
         "列入 skipped_sheets，再重新调用。"
     ),
@@ -226,24 +234,44 @@ class SheetFillDatasetMapping(_Strict):
     key_column: StrictStr | None = Field(default=None, pattern=r"^[A-Z]{1,2}$")
     key_header: StrictStr | None = Field(default=None, min_length=1, max_length=65)
     key_field: StrictStr | None = Field(default=None, min_length=1, max_length=64)
+    seq_column: StrictStr | None = Field(default=None, pattern=r"^[A-Z]{1,2}$")
+    seq_header: StrictStr | None = Field(default=None, min_length=1, max_length=65)
+    replace_existing: StrictBool = False
+    footer_row: StrictInt | None = Field(default=None, ge=2, le=MAX_EXCEL_ROW)
     fills: tuple[SheetFillDatasetTarget, ...] = Field(min_length=1, max_length=MAX_FILLS)
 
     @model_validator(mode="after")
     def _validate_mapping(self) -> Self:
         columns = {fill.column for fill in self.fills}
-        if len(columns) != len(self.fills) or self.key_column in columns:
+        if (
+            len(columns) != len(self.fills)
+            or self.key_column in columns
+            or self.seq_column in columns
+        ):
             raise ValueError("duplicate columns")
+        if (self.seq_column is None) != (self.seq_header is None):
+            raise ValueError("seq column and header must match")
         row_count = self.last_row - self.first_row + 1
         if not 1 <= row_count <= DATASET_MAX_ROWS:
             raise ValueError("invalid row range")
         if self.mode == "lookup":
             if self.key_column is None or self.key_header is None or self.key_field is None:
                 raise ValueError("lookup key required")
+            if (
+                self.seq_column is not None
+                or self.replace_existing
+                or self.footer_row is not None
+            ):
+                raise ValueError("append options forbidden for lookup")
         elif (
             self.model_fields_set & {"key_column", "key_header", "key_field"}
             or row_count > self.dataset_rows
         ):
             raise ValueError("invalid append mapping")
+        if self.footer_row is not None and (
+            self.footer_row < self.first_row or self.last_row + 1 > MAX_EXCEL_ROW
+        ):
+            raise ValueError("invalid footer row")
         return self
 
     @model_serializer(mode="wrap")
@@ -252,6 +280,13 @@ class SheetFillDatasetMapping(_Strict):
         if self.mode == "append":
             for name in ("key_column", "key_header", "key_field"):
                 data.pop(name, None)
+        if self.seq_column is None:
+            data.pop("seq_column", None)
+            data.pop("seq_header", None)
+        if not self.replace_existing:
+            data.pop("replace_existing", None)
+        if self.footer_row is None:
+            data.pop("footer_row", None)
         return data
 
 
@@ -534,6 +569,9 @@ class SheetFillProposalMapping(BaseModel):
     dataset_path: StrictStr | None = None
     call_index: StrictInt | None = None
     key_field: StrictStr | None = Field(default=None, max_length=64)
+    seq_column: StrictStr | None = Field(default=None, max_length=8)
+    replace_existing: StrictBool = False
+    footer_row: StrictInt | None = None
     fills: list[SheetFillProposalFill] = Field(min_length=1, max_length=MAX_FILLS)
     transform: SheetFillTransform | None = None
 
@@ -604,6 +642,8 @@ _TRANSFORM_INPUT_SCHEMA = {
 }
 
 
+TRANSFORM_INPUT_SCHEMA = _TRANSFORM_INPUT_SCHEMA
+
 PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
     "type": "object",
     "properties": {
@@ -651,6 +691,27 @@ PROPOSAL_INPUT_SCHEMA: dict[str, Any] = {  # fixed, code-owned schema
                     "key_field": {
                         "type": "string", "maxLength": 64, "minLength": 1,
                         "description": "lookup 用此字段匹配工作表 key_column，append 省略",
+                    },
+                    "seq_column": {
+                        "type": "string",
+                        "description": (
+                            "仅 append：自动写入 1..N 序号的列字母"
+                            "（如表头有“序号”列则传 A），不要放入 fills"
+                        ),
+                    },
+                    "replace_existing": {
+                        "type": "boolean", "default": False,
+                        "description": (
+                            "仅 append：rows 中存在示例行或预置序号行需替换重填时"
+                            "设为 true，系统会复制首行样式"
+                        ),
+                    },
+                    "footer_row": {
+                        "type": "integer", "minimum": 2,
+                        "description": (
+                            "仅 append：表尾已有合计/总计行（如第 6 行含“合计”）时"
+                            "填该行号，系统会将其整体下移并自动汇总各数值列"
+                        ),
                     },
                     "transform": _TRANSFORM_INPUT_SCHEMA,
                     "fills": {
@@ -769,16 +830,29 @@ def validate_plan(
 
         key_column = item.key_column.strip().upper() if item.key_column is not None else None
         key_header = _header_at(sheet.header, key_column) if key_column is not None else None
+        seq_column = item.seq_column.strip().upper() if item.seq_column is not None else None
+        seq_header = _header_at(sheet.header, seq_column) if seq_column is not None else None
+        if mode != "append" and (
+            seq_column is not None or item.replace_existing or item.footer_row is not None
+        ):
+            raise _invalid("append_options")
         if mode == "append":
             if key_column is not None or item.key_field is not None:
                 raise _invalid("dataset_keys")
+            if seq_column is not None and seq_header is None:
+                raise _invalid("seq_column")
+            if item.footer_row is not None and (
+                not first <= item.footer_row <= sheet.max_row
+                or last + 1 > MAX_EXCEL_ROW
+            ):
+                raise _invalid("footer_row")
         elif key_header is None:
             raise _invalid("key_column")
         elif mode == "lookup" and item.key_field is None:
             raise _invalid("dataset_keys")
 
         targets: list[dict[str, str]] = []
-        columns = {key_column} if key_column is not None else set()
+        columns = {c for c in (key_column, seq_column) if c is not None}
         for fill in item.fills:
             column = fill.column.strip().upper()
             header = _header_at(sheet.header, column)
@@ -791,10 +865,19 @@ def validate_plan(
         if mode is not None:
             assert ref is not None
             keys = {"key_column": key_column, "key_header": key_header, "key_field": item.key_field}
+            append_extra: dict[str, Any] = {}
+            if mode == "append":
+                if seq_column is not None and seq_header is not None:
+                    append_extra["seq_column"] = seq_column
+                    append_extra["seq_header"] = seq_header
+                if item.replace_existing:
+                    append_extra["replace_existing"] = True
+                if item.footer_row is not None:
+                    append_extra["footer_row"] = item.footer_row
             mappings.append(SheetFillDatasetMapping.model_validate({
                 "sheet": item.sheet, "first_row": first, "last_row": last,
                 "source": "dataset", "mode": mode, "fills": targets, **ref,
-                **(keys if mode == "lookup" else {}),
+                **(keys if mode == "lookup" else append_extra),
             }))
         else:
             assert key_column is not None and key_header is not None
@@ -848,6 +931,11 @@ def proposal_from_plan(plan: SheetFillPlan) -> SheetFillProposal:
                 key_column=mapping.key_column,
                 mode=mapping.mode if mapping.source == "dataset" else None,
                 key_field=mapping.key_field if mapping.source == "dataset" else None,
+                seq_column=mapping.seq_column if mapping.source == "dataset" else None,
+                replace_existing=(
+                    mapping.replace_existing if mapping.source == "dataset" else False
+                ),
+                footer_row=mapping.footer_row if mapping.source == "dataset" else None,
                 fills=[
                     SheetFillProposalFill(column=fill.column, field=fill.field)
                     for fill in mapping.fills
@@ -887,7 +975,7 @@ def _dataset_rejection(message: str, datasets: Sequence[TurnDataset]) -> SheetFi
 _DatasetRow = dict[str, str | None]
 
 
-def _parse_decimal(text: str) -> Decimal | None:
+def parse_decimal(text: str) -> Decimal | None:
     text = text.strip()
     if "_" in text:
         return None
@@ -902,7 +990,7 @@ def _parse_decimal(text: str) -> Decimal | None:
     return value if value.is_finite() else None
 
 
-def _format_decimal(value: Decimal) -> str:
+def format_decimal(value: Decimal) -> str:
     if value.is_zero():
         return "0"
     exponent = cast(int, value.as_tuple().exponent)
@@ -912,7 +1000,7 @@ def _format_decimal(value: Decimal) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def _sum_decimals(values: Iterable[Decimal]) -> Decimal:
+def sum_decimals(values: Iterable[Decimal]) -> Decimal:
     numbers = [value for value in values if not value.is_zero()]
     if not numbers:
         return Decimal(0)
@@ -934,7 +1022,7 @@ def _sum_decimals(values: Iterable[Decimal]) -> Decimal:
 def _numeric_keys(values: Iterable[str]) -> dict[str, Decimal] | None:
     numbers: dict[str, Decimal] = {}
     for value in values:
-        number = _parse_decimal(value)
+        number = parse_decimal(value)
         if number is None:
             return None
         numbers[value] = number
@@ -963,10 +1051,10 @@ def _aggregate(
         numbers = _numeric_keys(values)
         if numbers is None:
             raise _dataset_rejection(f"字段 {name} 含有非数字值，不能求和。", (dataset,))
-        return _format_decimal(_sum_decimals(numbers[value] for value in values))
+        return format_decimal(sum_decimals(numbers[value] for value in values))
     extreme = min if op == "min" else max
     if numeric_keys is not None:
-        return _format_decimal(extreme(numeric_keys[value] for value in values))
+        return format_decimal(extreme(numeric_keys[value] for value in values))
     return extreme(values)
 
 
@@ -1225,10 +1313,14 @@ class SheetFillAdmission:
         calls = dataset_calls or {}
         headers = {sheet.name: sheet.header for sheet in inspection.descriptor.sheets}
         effective_datasets: list[TurnDataset] = []
+        effective_by_sheet: dict[str, TurnDataset] = {}
+        raw_by_sheet: dict[str, TurnDataset] = {}
+        item_by_sheet: dict[str, SheetFillProposalMapping] = {}
         refs: dict[str, _DatasetReference] = {}
         snapshots: dict[str, tuple[tuple[str, ...], tuple[dict[str, str | None], ...]]] = {}
         for mapping_index, item in dataset_items:
-            dataset = _select_dataset(item, datasets, calls)
+            raw_dataset = _select_dataset(item, datasets, calls)
+            dataset = raw_dataset
             source_label = dataset.source_label
             if item.transform is not None:
                 dataset = _apply_transform(dataset, item.transform)
@@ -1236,13 +1328,19 @@ class SheetFillAdmission:
                 text = f"{source_label} · {summary}"
                 source_label = text if len(text) <= 120 else text[:119] + "…"
             effective_datasets.append(dataset)
+            effective_by_sheet[item.sheet] = dataset
+            raw_by_sheet[item.sheet] = raw_dataset
+            item_by_sheet[item.sheet] = item
             fields = tuple(sorted(_dataset_fields(item)))
-            if not set(fields).issubset(dataset.fields):
-                message = (
+            missing_fields = [name for name in fields if name not in dataset.fields]
+            if missing_fields:
+                pivot_hint = missing_field_pivot_hint(raw_dataset, missing_fields)
+                base_msg = (
                     f"mappings[{mapping_index}] 的字段不在整理后的可用字段内。"
                     if item.transform is not None
                     else _INVALID_MESSAGES["field"]
                 )
+                message = f"{base_msg}{pivot_hint}" if pivot_hint else base_msg
                 raise _dataset_rejection(message, (dataset,))
             rows = tuple({name: row.get(name) for name in fields} for row in dataset.rows)
             encoded = dataset_json(fields, rows)
@@ -1273,6 +1371,105 @@ class SheetFillAdmission:
                 raise _dataset_rejection(rejected.message, available) from None
             raise
         _require_coverage(proposal, inspection)
+        sheets_by_name = {sheet.name: sheet for sheet in inspection.descriptor.sheets}
+        for mapping in plan.mappings:
+            if mapping.source != "dataset":
+                continue
+            sheet_ds = effective_by_sheet[mapping.sheet]
+            raw_ds = raw_by_sheet[mapping.sheet]
+            proposal_item = item_by_sheet[mapping.sheet]
+            hints: list[str] = []
+            seen_fields: set[str] = set()
+            dup_field: str | None = None
+            for fill in mapping.fills:
+                if fill.field in seen_fields:
+                    dup_field = fill.field
+                    break
+                seen_fields.add(fill.field)
+            if (
+                dup_field is not None
+                and (proposal_item.transform is None or proposal_item.transform.pivot is None)
+                and len(raw_ds.fields) >= 3
+            ):
+                hints.append(
+                    f"多列映射到了同一字段「{dup_field}」，"
+                    "请用 transform（group_by + pivot）把分类值透视为独立列，"
+                    "并用透视后的具体列名分别映射到各列"
+                )
+            sheet_info = sheets_by_name[mapping.sheet]
+            if sheet_info.sample_rows:
+                footer_hint = next(
+                    (
+                        row.row
+                        for row in reversed(sheet_info.sample_rows)
+                        if mapping.first_row <= row.row
+                        and any(
+                            re.sub(r"\s+", "", text).rstrip("：:") in {"合计", "总计", "小计"}
+                            for _, text in row.cells
+                        )
+                    ),
+                    None,
+                )
+                if mapping.mode == "lookup" and mapping.key_column is not None:
+                    sample_complete = (
+                        sheet_info.max_row is not None
+                        and mapping.last_row <= 200
+                        and not sheet_info.sample_rows_truncated
+                    )
+                    in_range = [
+                        row
+                        for row in sheet_info.sample_rows
+                        if mapping.first_row <= row.row <= mapping.last_row
+                    ]
+                    if sample_complete and in_range:
+                        fill_cols = [fill.column for fill in mapping.fills]
+                        has_fillable = any(
+                            bool(dict(row.cells).get(mapping.key_column, "").strip())
+                            and any(
+                                not dict(row.cells).get(col, "").strip() for col in fill_cols
+                            )
+                            for row in in_range
+                        )
+                        if not has_fillable:
+                            lookup_hint = (
+                                f"工作表「{mapping.sheet}」目标行中的 {mapping.key_column} 列"
+                                "仅有示例行（目标列已有内容）或缺少待查键值，lookup 会填出 0 格；"
+                                "请改用 mode=append、replace_existing=true"
+                                "（省略 key_column 和 key_field，按行重填全部数据）"
+                            )
+                            if footer_hint is not None:
+                                lookup_hint += f"，并设置 footer_row={footer_hint}"
+                            hints.append(lookup_hint)
+                elif mapping.mode == "append":
+                    data_end = (
+                        min(mapping.last_row, mapping.footer_row - 1)
+                        if mapping.footer_row is not None
+                        else mapping.last_row
+                    )
+                    occupied = [
+                        row.row
+                        for row in sheet_info.sample_rows
+                        if mapping.first_row <= row.row <= data_end
+                    ]
+                    if occupied and not mapping.replace_existing:
+                        occ_hint = (
+                            f"工作表「{mapping.sheet}」第 {occupied[0]} 行已有示例或预置内容，"
+                            "直接 append 会失败。"
+                            "若需替换示例行并按行重填，请设置 replace_existing=true"
+                        )
+                        if footer_hint is not None and mapping.footer_row is None:
+                            occ_hint += (
+                                f"；第 {footer_hint} 行像是底部合计行，"
+                                f"请同时设置 footer_row={footer_hint}"
+                            )
+                        hints.append(occ_hint)
+                    elif footer_hint is not None and mapping.footer_row is None:
+                        hints.append(
+                            f"工作表「{mapping.sheet}」第 {footer_hint} 行像是底部合计行，"
+                            f"请设置 footer_row={footer_hint} 以保留并自动下移合计行"
+                        )
+            if hints:
+                raise _dataset_rejection("；".join(hints) + "。", (sheet_ds,))
         digest = plan_digest(plan) if refs else ""
         refused = await self._source_refusal(
             principal, plan, session_probe=self._oa_session_probe,
@@ -1376,7 +1573,62 @@ def sheet_fill_kind(
     )
 
 
+def missing_field_pivot_hint(
+    raw_dataset: TurnDataset, missing: Sequence[str]
+) -> str | None:
+    """Detect when missing target fields are actually values of a categorical column."""
+
+    missing_set = {name.strip() for name in missing if name.strip()}
+    if not missing_set:
+        return None
+    for col_name in raw_dataset.fields:
+        values = {v.strip() for v in _column_values(raw_dataset.rows, col_name)}
+        matched = [name for name in missing if name.strip() in values]
+        if matched:
+            sample = "、".join(matched[:4])
+            return (
+                f"字段「{sample}」实际是原数据「{col_name}」列的取值而非列名，"
+                f"请在 transform 中设置 pivot（column_field=\"{col_name}\"，"
+                f"并将 \"{col_name}\" 从 group_by 移出）将其透视为独立列。"
+            )
+    return None
+
+
+def select_and_transform_dataset(
+    *,
+    datasets: tuple[TurnDataset, ...],
+    calls: Mapping[int, str],
+    capability_id: str | None,
+    dataset_path: str | None,
+    call_index: int | None,
+    transform: SheetFillTransform | None,
+) -> tuple[TurnDataset, str]:
+    """Select one turn dataset and apply an optional transform; raises SheetFillRejected."""
+
+    probe = SheetFillProposalMapping(
+        sheet="_",
+        source="dataset",
+        mode="append",
+        capability_id=capability_id,
+        dataset_path=dataset_path,
+        call_index=call_index,
+        transform=transform,
+        fills=[SheetFillProposalFill(column="A", field="_")],
+    )
+    dataset = _select_dataset(probe, datasets, calls)
+    source_label = dataset.source_label
+    if transform is not None:
+        dataset = _apply_transform(dataset, transform)
+        summary = _transform_summary(transform, probe, ())
+        if summary:
+            text = f"{source_label} · {summary}"
+            source_label = text if len(text) <= 120 else text[:119] + "…"
+    return dataset, source_label
+
+
 __all__ = (
+    "DATASET_MAX_BYTES",
+    "DATASET_MAX_ROWS",
     "DOCUMENT_MAX_QUESTIONS",
     "FIDELITY_MESSAGE",
     "FIELD_CATALOG",
@@ -1384,15 +1636,28 @@ __all__ = (
     "PROPOSAL_INPUT_SCHEMA",
     "RedisSheetFillDatasetStore",
     "SHEET_FILL_KIND",
+    "TRANSFORM_INPUT_SCHEMA",
     "SheetFillAdmission",
+    "SheetFillDatasetError",
+    "SheetFillDatasetStore",
     "SheetFillMapping",
     "SheetFillPlan",
     "SheetFillProposal",
     "SheetFillRejected",
     "SheetFillTarget",
+    "SheetFillTransform",
+    "StoredSheetFillDataset",
+    "TurnDataset",
     "column_index",
+    "dataset_json",
+    "extract_turn_datasets",
+    "format_decimal",
+    "missing_field_pivot_hint",
+    "parse_decimal",
     "parse_sheet_fill_plan",
     "proposal_from_plan",
+    "select_and_transform_dataset",
     "sheet_fill_kind",
+    "sum_decimals",
     "validate_plan",
 )

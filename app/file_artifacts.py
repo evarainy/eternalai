@@ -80,6 +80,8 @@ def _with_headers(
                 sheet,
                 header=headers.headers.get(sheet.name),
                 header_row_end=headers.header_row_ends.get(sheet.name, 1),
+                sample_rows=headers.sample_rows.get(sheet.name, ()),
+                sample_rows_truncated=headers.sample_rows_truncated.get(sheet.name, False),
             )
             for sheet in descriptor.sheets
         ),

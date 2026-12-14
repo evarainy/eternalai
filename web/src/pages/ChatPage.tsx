@@ -1221,6 +1221,33 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           setRetrySubmission(submission);
         }
         useAIDockStore.getState().applyConfirmationResult(sessionId, reference, result);
+        const shouldRestoreAttachments = (
+          !unconfirmedSuccess
+          && result.presentationKind !== 'unconfirmed'
+          && result.presentationKind !== 'cancelled'
+          && submission.attachments.length > 0
+          && result.sheetFillPlan === undefined
+          && result.reportJobId === undefined
+          && (
+            result.status === 'failed'
+            || result.status === 'blocked'
+            || result.presentationKind === 'clarification'
+            || result.retainAttachments === true
+            || (result.multiSource?.clarification !== null && result.multiSource?.clarification !== undefined)
+            || result.text.includes('自动填表未能生成方案')
+          )
+          && useAIDockStore.getState().draftAttachments.length === 0
+        );
+        if (shouldRestoreAttachments) {
+          const now = Date.now();
+          const live = submission.attachments.filter(
+            (item) => item.expires_at === undefined
+              || (Number.isFinite(Date.parse(item.expires_at)) && Date.parse(item.expires_at) > now),
+          );
+          if (live.length > 0) {
+            useAIDockStore.getState().setDraftAttachments(live);
+          }
+        }
         const skillResult = result.userSkill;
         // Refused as renamed: the card carries the flow's current name, not the one on the tag.
         if (submission.userSkill !== null && skillResult?.kind === 'result'

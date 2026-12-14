@@ -12,6 +12,7 @@ import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageD
 import { useDraftSession } from '../../stores/sessionDraftStore';
 import { cancelJob, isActive, readJob } from './selfCheckApi';
 import {
+  CHAT_DATASET_EXPORT_KIND,
   REPORT_KIND,
   USER_SKILL_REPORT_KIND,
   reportDownloadUrl,
@@ -56,7 +57,12 @@ const STATUS: Record<BackgroundJobResponse['status'], { label: string; color: st
   failed: { label: '未能生成', color: 'red' },
   cancelled: { label: '已取消', color: 'default' },
 };
-const KINDS = new Set([REPORT_KIND, SHEET_FILL_KIND, USER_SKILL_REPORT_KIND]);
+const KINDS = new Set([
+  REPORT_KIND,
+  SHEET_FILL_KIND,
+  USER_SKILL_REPORT_KIND,
+  CHAT_DATASET_EXPORT_KIND,
+]);
 
 interface KindView {
   title: string;
@@ -92,9 +98,21 @@ const KIND_VIEWS: Record<string, KindView> = {
     },
     failureText: userSkillExportFailureText,
   },
+  [CHAT_DATASET_EXPORT_KIND]: {
+    title: '查询结果导出表',
+    activeText: '正在后台根据本次查询结果生成 Excel 表格，可以离开此页面。',
+    cancelText: '取消导出',
+    resultUnavailableText: '表格结果暂不可用，请重新导出',
+    result: (job) => {
+      const result = reportResult(job);
+      return result === null ? null
+        : { artifactId: result.artifactId, text: `已生成 ${result.rowCount} 行数据。` };
+    },
+    failureText: reportFailureText,
+  },
   [SHEET_FILL_KIND]: {
     title: '表格填写',
-    activeText: '正在后台填写表格（只填空白格），可以离开此页面。',
+    activeText: '正在后台填写表格，可以离开此页面。',
     cancelText: '取消填写',
     resultUnavailableText: '填表结果暂不可用，请重新填表',
     result: (job) => {

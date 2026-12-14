@@ -49,11 +49,22 @@ function MappingLine({ mapping }: { mapping: SheetFillMapping }) {
       : `本次已取 ${mapping.dataset_rows} 条`;
     if (mapping.mode === 'append') {
       const rowCount = mapping.last_row - mapping.first_row + 1;
+      const extras: string[] = [];
+      if (mapping.seq_column && mapping.seq_header) {
+        extras.push(`「${mapping.seq_header}」列（${mapping.seq_column}）自动编号 1–${rowCount}`);
+      }
+      if (mapping.replace_existing) {
+        extras.push('替换示例/预置行并沿用首行样式');
+      }
+      if (mapping.footer_row !== undefined) {
+        extras.push(`原第 ${mapping.footer_row} 行合计移至第 ${mapping.last_row + 1} 行并自动汇总数值列`);
+      }
+      const extraText = extras.length > 0 ? `；${extras.join('；')}` : '';
       return (
         <li>
           <Text>
             工作表「{mapping.sheet}」第 {mapping.first_row}–{mapping.last_row} 行（按行填入 {rowCount} 行）：
-            来源「{mapping.source_label}」（{countNote}）；{fills}。
+            来源「{mapping.source_label}」（{countNote}）；{fills}{extraText}。
           </Text>
         </li>
       );
@@ -130,6 +141,9 @@ export function SheetFillPlanCard({
 
   const hasDocument = plan.mappings.some((mapping) => mapping.source === 'document');
   const hasLookup = plan.mappings.some((mapping) => mapping.source !== 'dataset' || mapping.mode === 'lookup');
+  const hasReplace = plan.mappings.some(
+    (mapping) => mapping.source === 'dataset' && mapping.mode === 'append' && mapping.replace_existing === true,
+  );
 
   return (
     <Card aria-label="填表确认" size="small">
@@ -152,7 +166,7 @@ export function SheetFillPlanCard({
       ) : null}
       <p>
         <Text type="secondary">
-          只填写空白格，已有内容不会覆盖；
+          {hasReplace ? '按方案替换示例/预置行，其余已有内容不会覆盖；' : '只填写空白格，已有内容不会覆盖；'}
           {hasLookup ? '按键匹配时，匹配列为空的行会跳过；' : ''}
           查不到或字段为空时写入标注并标浅黄色。
           {hasDocument ? '文档问答只填写文档原文。' : ''}

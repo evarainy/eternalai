@@ -142,6 +142,8 @@ export interface ProjectedResponse {
   reportJobId?: string;
   /** Server-validated sheet fill plan awaiting the user's confirmation (no job yet). */
   sheetFillPlan?: SheetFillPlan;
+  /** True when a clarification reply asks a follow-up for the current turn's attachments. */
+  retainAttachments?: true;
   /** A personal saved flow card or result (`data.user_skill`). */
   userSkill?: UserSkillPayload;
   /** Structured v1 multi-source read projection (`data.kind === 'multi_source_result'`). */
@@ -875,7 +877,12 @@ export function projectResponse(
     return { ...base, records: null, presentationKind: status };
   }
   if (status === 'completed' && (action === 'none' || action === null)) {
-    return { ...base, presentationKind: 'completed' };
+    const retainAttachments = isRecord(value.data) && value.data.retain_attachments === true;
+    return {
+      ...base,
+      presentationKind: 'completed',
+      ...(retainAttachments ? { retainAttachments: true as const } : {}),
+    };
   }
   if (status === 'blocked' && action === 'clarify_scope') {
     return { ...base, presentationKind: 'clarification' };

@@ -84,6 +84,14 @@ class FileArtifactCleanupResult:
 
 
 @dataclass(frozen=True)
+class SheetSampleRow:
+    """One bounded non-empty row after the header; untrusted user data."""
+
+    row: int
+    cells: tuple[tuple[str, str], ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
 class SheetSummary:
     """One worksheet as recorded by the upload inspection; sizes may be unknown."""
 
@@ -94,6 +102,8 @@ class SheetSummary:
     # isolated inspection child on request; None when not read. Untrusted user data.
     header: tuple[str, ...] | None = field(default=None, repr=False)
     header_row_end: int = 1
+    sample_rows: tuple[SheetSampleRow, ...] = field(default=(), repr=False)
+    sample_rows_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,6 +113,8 @@ class WorkbookHeaders:
     headers: dict[str, tuple[str, ...]] = field(repr=False)
     unsupported_objects: bool
     header_row_ends: dict[str, int] = field(default_factory=dict)
+    sample_rows: dict[str, tuple[SheetSampleRow, ...]] = field(default_factory=dict, repr=False)
+    sample_rows_truncated: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -199,6 +211,7 @@ __all__ = (
     "JobOutputOwner",
     "JobOutputPublisher",
     "OutputWriter",
+    "SheetSampleRow",
     "SheetSummary",
     "WorkbookHeaders",
 )

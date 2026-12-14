@@ -44,6 +44,10 @@ interface SheetFillDatasetMappingBase {
 
 export interface SheetFillDatasetAppendMapping extends SheetFillDatasetMappingBase {
   readonly mode: 'append';
+  readonly seq_column?: string;
+  readonly seq_header?: string;
+  readonly replace_existing?: boolean;
+  readonly footer_row?: number;
 }
 
 export interface SheetFillDatasetLookupMapping extends SheetFillDatasetMappingBase {
@@ -85,9 +89,23 @@ const DATASET_APPEND_KEYS = [
   'sheet', 'first_row', 'last_row', 'source', 'mode', 'source_label',
   'dataset_id', 'dataset_sha256', 'dataset_rows', 'dataset_truncated', 'fills',
 ] as const;
+const DATASET_APPEND_OPTIONAL_KEYS = [
+  'seq_column', 'seq_header', 'replace_existing', 'footer_row',
+] as const;
 const DATASET_LOOKUP_KEYS = [
   ...DATASET_APPEND_KEYS, 'key_column', 'key_header', 'key_field',
 ] as const;
+
+function hasAllowedKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): boolean {
+  const allowed = new Set([...required, ...optional]);
+  const actual = Object.keys(value);
+  return required.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+    && actual.every((key) => allowed.has(key));
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -131,8 +149,10 @@ function datasetTarget(value: unknown): SheetFillDatasetTarget | null {
 function datasetMapping(value: Record<string, unknown>): SheetFillDatasetMapping | null {
   const { mode } = value;
   if (mode !== 'append' && mode !== 'lookup') return null;
-  const keys = mode === 'append' ? DATASET_APPEND_KEYS : DATASET_LOOKUP_KEYS;
-  if (!hasExactKeys(value, keys)) return null;
+  const validKeys = mode === 'append'
+    ? hasAllowedKeys(value, DATASET_APPEND_KEYS, DATASET_APPEND_OPTIONAL_KEYS)
+    : hasExactKeys(value, DATASET_LOOKUP_KEYS);
+  if (!validKeys) return null;
   const {
     sheet, first_row: firstRow, last_row: lastRow, source_label: sourceLabel,
     dataset_id: datasetId, dataset_sha256: datasetSha256, dataset_rows: count,
@@ -157,7 +177,33 @@ function datasetMapping(value: Record<string, unknown>): SheetFillDatasetMapping
   };
   if (mode === 'append') {
     if (rowCount > count) return null;
-    return { ...common, mode: 'append' };
+    const hasSeqCol = Object.prototype.hasOwnProperty.call(value, 'seq_column');
+    const hasSeqHeader = Object.prototype.hasOwnProperty.call(value, 'seq_header');
+    if (hasSeqCol !== hasSeqHeader) return null;
+    let seqExtra: { seq_column: string; seq_header: string } | undefined;
+    if (hasSeqCol) {
+      const { seq_column: seqColumn, seq_header: seqHeader } = value;
+      if (typeof seqColumn !== 'string' || !COLUMN.test(seqColumn) || fillColumns.has(seqColumn)
+          || !text(seqHeader, 65)) return null;
+      seqExtra = { seq_column: seqColumn, seq_header: seqHeader };
+    }
+    const hasReplace = Object.prototype.hasOwnProperty.call(value, 'replace_existing');
+    if (hasReplace && value.replace_existing !== true) return null;
+    const hasFooter = Object.prototype.hasOwnProperty.call(value, 'footer_row');
+    let footerRow: number | undefined;
+    if (hasFooter) {
+      if (!row(value.footer_row) || value.footer_row < firstRow || lastRow + 1 > MAX_EXCEL_ROW) {
+        return null;
+      }
+      footerRow = value.footer_row;
+    }
+    return {
+      ...common,
+      mode: 'append',
+      ...(seqExtra ?? {}),
+      ...(hasReplace ? { replace_existing: true } : {}),
+      ...(footerRow !== undefined ? { footer_row: footerRow } : {}),
+    };
   }
   const { key_column: keyColumn, key_header: keyHeader, key_field: keyField } = value;
   if (typeof keyColumn !== 'string' || !COLUMN.test(keyColumn) || fillColumns.has(keyColumn)

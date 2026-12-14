@@ -277,7 +277,11 @@ def _read_sheets(path: str) -> list[dict[str, object]]:
 
 HEADER_COLUMNS = 50
 HEADER_CELL_CHARACTERS = 64
+SAMPLE_CELL_CHARACTERS = 200
 _HEADER_SCAN_ROWS = 10
+_SAMPLE_SCAN_ROWS = 200
+_MAX_SAMPLE_ROWS = 100
+_MAX_WORKBOOK_SAMPLE_BYTES = 2 * 1024 * 1024
 TRUNCATION_MARK = "…"
 # Parts an openpyxl load/save would drop or rewrite. Legacy VML drawings only carry cell
 # comments here (controls are refused at upload) and openpyxl rewrites those itself.
@@ -312,6 +316,13 @@ def _header_text(value: object) -> str:
     text = cell_text(value)
     if len(text) > HEADER_CELL_CHARACTERS:
         return text[:HEADER_CELL_CHARACTERS] + TRUNCATION_MARK
+    return text
+
+
+def _sample_text(value: object) -> str:
+    text = cell_text(value)
+    if len(text) > SAMPLE_CELL_CHARACTERS:
+        return text[:SAMPLE_CELL_CHARACTERS] + TRUNCATION_MARK
     return text
 
 
@@ -353,14 +364,18 @@ def _header_start(
             for first_row, col, last_row, last_col in merges
             if first_row == row == last_row and col < last_col
         ]
-        if len(horizontal) != 1:
-            break
-        first_col, last_col = horizontal[0]
-        if min(columns) < first_col or max(columns) > min(last_col, HEADER_COLUMNS):
-            break
-        if sum(first_col <= col <= last_col for col in next_columns) < 2:
-            break
-        start = next_row
+        if len(horizontal) == 1:
+            first_col, last_col = horizontal[0]
+            if min(columns) < first_col or max(columns) > min(last_col, HEADER_COLUMNS):
+                break
+            if sum(first_col <= col <= last_col for col in next_columns) < 2:
+                break
+            start = next_row
+            continue
+        if not horizontal and len(columns) == 1 and len(next_columns) >= 2:
+            start = next_row
+            continue
+        break
     return start
 
 
@@ -402,21 +417,82 @@ def _has_grouped_header(
     return has_group
 
 
-def _multi_header(sheet: Any) -> tuple[list[str], int]:
+def _column_letter(index: int) -> str:
+    letters: list[str] = []
+    value = index
+    while value > 0:
+        value, remainder = divmod(value - 1, 26)
+        letters.append(chr(ord("A") + remainder))
+    return "".join(reversed(letters))
+
+
+def _row_cells(raw: list[list[str]], row_index: int) -> dict[str, str]:
+    return {
+        _column_letter(col): _sample_text(raw[row_index][col])
+        for col in range(1, HEADER_COLUMNS + 1)
+        if raw[row_index][col].strip()
+    }
+
+
+def _sample_rows(
+    raw: list[list[str]], header_start: int, header_end: int, *, beyond_scan: bool = False,
+) -> tuple[list[dict[str, object]], bool]:
+    """Return non-empty title/content rows in the scan window and whether rows were truncated."""
+
+    samples: list[dict[str, object]] = []
+    truncated = beyond_scan
+    for row_index in range(1, min(header_start, len(raw))):
+        row_cells = _row_cells(raw, row_index)
+        if row_cells:
+            samples.append({"row": row_index, "cells": row_cells})
+    for row_index in range(header_end + 1, len(raw)):
+        row_cells = _row_cells(raw, row_index)
+        if not row_cells:
+            continue
+        if len(samples) >= _MAX_SAMPLE_ROWS:
+            truncated = True
+            break
+        samples.append({"row": row_index, "cells": row_cells})
+    # Keep the last non-empty row in the scanned window so footer rows (e.g. 合计) stay visible.
+    last_nonempty = next(
+        (
+            row_index
+            for row_index in range(len(raw) - 1, header_end, -1)
+            if any(raw[row_index][col].strip() for col in range(1, HEADER_COLUMNS + 1))
+        ),
+        None,
+    )
+    if (
+        last_nonempty is not None
+        and samples
+        and all(entry["row"] != last_nonempty for entry in samples)
+    ):
+        row_cells = _row_cells(raw, last_nonempty)
+        if row_cells:
+            samples[-1] = {"row": last_nonempty, "cells": row_cells}
+            truncated = True
+    return samples, truncated
+
+
+def _multi_header(sheet: Any) -> tuple[list[str], int, list[dict[str, object]], bool]:
     merges = _header_merges(sheet)
-    raw = [[""] * (HEADER_COLUMNS + 1) for _ in range(_HEADER_SCAN_ROWS + 1)]
-    nonempty_columns: list[set[int]] = [set() for _ in raw]
+    raw = [[""] * (HEADER_COLUMNS + 1) for _ in range(_SAMPLE_SCAN_ROWS + 1)]
+    nonempty_columns: list[set[int]] = [set() for _ in range(_HEADER_SCAN_ROWS + 1)]
     # A stored dimension can omit populated cells to the right of the header window.
     sheet.reset_dimensions()
     rows = sheet.iter_rows(
-        min_row=1, max_row=_HEADER_SCAN_ROWS, min_col=1, values_only=True,
+        min_row=1, max_row=_SAMPLE_SCAN_ROWS + 1, min_col=1, values_only=True,
     )
+    beyond_scan = False
     for index, row in enumerate(rows, start=1):
+        if index > _SAMPLE_SCAN_ROWS:
+            beyond_scan = True
+            break
         for col, value in enumerate(row, start=1):
             text = cell_text(value)
             if col <= HEADER_COLUMNS:
                 raw[index][col] = text
-            if text.strip():
+            if index <= _HEADER_SCAN_ROWS and text.strip():
                 nonempty_columns[index].add(col)
 
     first_row = [_header_text(text) for text in raw[1][1:]]
@@ -427,17 +503,26 @@ def _multi_header(sheet: Any) -> tuple[list[str], int]:
             if not start <= row <= end < last_row:
                 continue
             if last_row > _HEADER_SCAN_ROWS:
-                return first_row, 1
+                s_rows, s_trunc = _sample_rows(raw, 1, 1, beyond_scan=beyond_scan)
+                return first_row, 1, s_rows, s_trunc
             # A blank merged anchor supplies no header text for the rows below.
             if col in nonempty_columns[row]:
                 extended = max(extended, last_row)
         if extended == end:
             break
         end = extended
-    if end == start or not _has_grouped_header(start, end, nonempty_columns, merges):
-        return first_row, 1
+    if end == start:
+        if start > 1:
+            header_row = [_header_text(text) for text in raw[start][1:]]
+            s_rows, s_trunc = _sample_rows(raw, start, start, beyond_scan=beyond_scan)
+            return header_row, start, s_rows, s_trunc
+        s_rows, s_trunc = _sample_rows(raw, 1, 1, beyond_scan=beyond_scan)
+        return first_row, 1, s_rows, s_trunc
+    if not _has_grouped_header(start, end, nonempty_columns, merges):
+        s_rows, s_trunc = _sample_rows(raw, 1, 1, beyond_scan=beyond_scan)
+        return first_row, 1, s_rows, s_trunc
 
-    expanded = [row.copy() for row in raw]
+    expanded = [row.copy() for row in raw[: _HEADER_SCAN_ROWS + 1]]
     for row, col, last_row, last_col in merges:
         if start <= row <= end:
             right = min(last_col, HEADER_COLUMNS)
@@ -453,7 +538,8 @@ def _multi_header(sheet: Any) -> tuple[list[str], int]:
             if value.strip() and (not parts or parts[-1] != value):
                 parts.append(value)
         cells.append(_header_text("/".join(parts)))
-    return cells, end
+    s_rows, s_trunc = _sample_rows(raw, start, end, beyond_scan=beyond_scan)
+    return cells, end, s_rows, s_trunc
 
 
 def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, object]:
@@ -471,13 +557,16 @@ def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, obj
         with open(path, "rb") as handle:
             workbook = load_workbook(handle, read_only=True, data_only=False)
             try:
+                sample_bytes_left = _MAX_WORKBOOK_SAMPLE_BYTES
                 for name in workbook.sheetnames[:MAX_SHEETS]:
                     sheet = workbook[name]
                     cells: list[str] = []
                     header_end = 1
+                    samples: list[dict[str, object]] = []
+                    samples_truncated = False
                     if multi_row_headers:
                         if hasattr(sheet, "_get_source"):
-                            cells, header_end = _multi_header(sheet)
+                            cells, header_end, samples, samples_truncated = _multi_header(sheet)
                     elif hasattr(sheet, "iter_rows"):
                         for row in sheet.iter_rows(
                             min_row=1, max_row=1, min_col=1, max_col=HEADER_COLUMNS,
@@ -489,6 +578,42 @@ def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, obj
                     header: dict[str, object] = {"name": name, "cells": cells}
                     if multi_row_headers:
                         header["header_row_end"] = header_end
+                        if samples:
+                            fitted: list[dict[str, object]] = []
+                            if sample_bytes_left > 0:
+                                tail = samples[-1] if len(samples) > 1 else None
+                                tail_size = (
+                                    len(json.dumps(tail, ensure_ascii=False).encode("utf-8"))
+                                    if tail is not None else 0
+                                )
+                                for idx, entry in enumerate(samples):
+                                    size = len(
+                                        json.dumps(entry, ensure_ascii=False).encode("utf-8")
+                                    )
+                                    reserve = (
+                                        tail_size
+                                        if tail is not None and idx < len(samples) - 1
+                                        else 0
+                                    )
+                                    if size + reserve <= sample_bytes_left:
+                                        fitted.append(entry)
+                                        sample_bytes_left -= size
+                                    elif (
+                                        tail is not None
+                                        and tail not in fitted
+                                        and tail_size <= sample_bytes_left
+                                    ):
+                                        fitted.append(tail)
+                                        sample_bytes_left -= tail_size
+                                        break
+                                    else:
+                                        break
+                            if len(fitted) < len(samples):
+                                samples_truncated = True
+                            if fitted:
+                                header["sample_rows"] = fitted
+                        if samples_truncated:
+                            header["sample_rows_truncated"] = True
                     headers.append(header)
             finally:
                 workbook.close()
@@ -523,8 +648,8 @@ def main() -> int:
         result = inspect(sys.argv[1])
     else:
         return 2
-    sys.stdout.write(json.dumps(result, ensure_ascii=True))
-    sys.stdout.flush()
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
     return 0
 
 

@@ -60,7 +60,10 @@ from app.sheet_fill import (
     SheetFillPlan,
     SheetFillPlanMapping,
     StoredSheetFillDataset,
+    format_decimal,
+    parse_decimal,
     sheet_fill_kind,
+    sum_decimals,
 )
 
 _LOGGER = logging.getLogger("uvicorn.error.background_jobs")
@@ -72,6 +75,7 @@ _MAX_CHILD_OUTPUT_BYTES = 96 * 1024 * 1024
 MAX_EXPANDED_WRITE_BYTES = 16 * 1024 * 1024
 _DATE_KEY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _MIDNIGHT_KEY = re.compile(r"(\d{4}-\d{2}-\d{2}) 00:00:00")
+_PLAIN_DECIMAL = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
 MAX_CELL_CHARACTERS = 32767
 NOT_FOUND = "（未找到）"
 MULTIPLE = "（匹配到多条）"
@@ -200,16 +204,24 @@ def _extracted(result: dict[str, Any], plan: SheetFillPlan) -> list[list[_Row]]:
 
 
 def _child_mappings(plan: SheetFillPlan) -> list[dict[str, Any]]:
-    return [
-        {
+    result: list[dict[str, Any]] = []
+    for mapping in plan.mappings:
+        item: dict[str, Any] = {
             "sheet": mapping.sheet,
             "first_row": mapping.first_row,
             "last_row": mapping.last_row,
             "key_column": mapping.key_column,
             "columns": [fill.column for fill in mapping.fills],
         }
-        for mapping in plan.mappings
-    ]
+        if mapping.source == "dataset" and mapping.mode == "append":
+            if mapping.seq_column is not None:
+                item["seq_column"] = mapping.seq_column
+            if mapping.replace_existing:
+                item["replace_existing"] = True
+            if mapping.footer_row is not None:
+                item["footer_row"] = mapping.footer_row
+        result.append(item)
+    return result
 
 
 def _dataset_cell(value: str | None) -> tuple[str, str | None]:
@@ -371,6 +383,21 @@ class SheetFillHandler:
                 data_row = datasets[mapping.sheet].rows[row.row - mapping.first_row]
                 for index in targets:
                     values[index] = _dataset_cell(data_row.get(mapping.fills[index].field))
+                if mapping.seq_column is not None:
+                    seq_entry = {
+                        "sheet": mapping.sheet,
+                        "row": row.row,
+                        "column": mapping.seq_column,
+                        "text": str(row.row - mapping.first_row + 1),
+                        "mark": False,
+                    }
+                    expanded_bytes += (
+                        len(json.dumps(seq_entry, ensure_ascii=False).encode("utf-8")) + 2
+                    )
+                    if expanded_bytes > MAX_EXPANDED_WRITE_BYTES:
+                        raise BackgroundJobError("sheet_fill_dataset_too_large")
+                    writes.append(seq_entry)
+                    categories.append(None)
             elif mapping.source == "dataset" and mapping.mode == "lookup":
                 if row.key_too_long:
                     for index in targets:
@@ -429,6 +456,49 @@ class SheetFillHandler:
                 categories.append(category)
         if questions:
             _log("doc_qa", job_id, rows=questions, started=started)
+        for mapping in plan.mappings:
+            if (
+                mapping.source != "dataset"
+                or mapping.mode != "append"
+                or mapping.footer_row is None
+            ):
+                continue
+            snapshot_rows = datasets[mapping.sheet].rows[: mapping.last_row - mapping.first_row + 1]
+            footer_dest = mapping.last_row + 1
+            for fill_target in mapping.fills:
+                parsed_nums = []
+                all_numeric = True
+                for data_row in snapshot_rows:
+                    raw_val = data_row.get(fill_target.field)
+                    if raw_val is None or not raw_val.strip():
+                        continue
+                    stripped = raw_val.strip()
+                    if _PLAIN_DECIMAL.fullmatch(stripped) is None:
+                        all_numeric = False
+                        break
+                    dec = parse_decimal(stripped)
+                    if dec is None:
+                        all_numeric = False
+                        break
+                    parsed_nums.append(dec)
+                if not all_numeric or not parsed_nums:
+                    continue
+                total_text = format_decimal(sum_decimals(parsed_nums))
+                footer_entry = {
+                    "sheet": mapping.sheet,
+                    "row": footer_dest,
+                    "column": fill_target.column,
+                    "text": total_text,
+                    "mark": False,
+                    "footer": True,
+                }
+                expanded_bytes += (
+                    len(json.dumps(footer_entry, ensure_ascii=False).encode("utf-8")) + 2
+                )
+                if expanded_bytes > MAX_EXPANDED_WRITE_BYTES:
+                    raise BackgroundJobError("sheet_fill_dataset_too_large")
+                writes.append(footer_entry)
+                categories.append(None)
 
         fill, result = await run_fill_child(
             {"mode": "fill", "sha256": plan.sha256, "mappings": mappings, "writes": writes},

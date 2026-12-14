@@ -146,6 +146,7 @@ class ReportJobSettled:
     outcome: Literal["accepted", "unconfirmed", "refused"]
     code: str
     job_id: str | None = None
+    accepted_message: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +255,7 @@ class TurnLedger:
         | None
     ) = None
     model_error: str | None = None
+    sheet_fill_rejected_reason: str | None = None
     calls: dict[int, CallSnapshot] = field(default_factory=dict)
     call_of: dict[str, int] = field(default_factory=dict)
     response_tools: dict[int, tuple[str, ...]] = field(default_factory=dict)
