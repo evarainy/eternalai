@@ -758,7 +758,24 @@ def _collect_turn_datasets(
             return (1, fallback_idx)
 
         ordered = [item for _, item in sorted(enumerate(ledger.executions), key=_order_key)]
+        max_branch = max(
+            (
+                int(branch[1:])
+                for item in ordered
+                if (branch := item.branch_id or ledger.read_call_order.get(item.call_id))
+                and branch.startswith("b")
+                and branch[1:].isdigit()
+            ),
+            default=0,
+        )
+        next_fallback = max_branch + 1
         for item in ordered:
+            branch = item.branch_id or ledger.read_call_order.get(item.call_id)
+            if branch and branch.startswith("b") and branch[1:].isdigit():
+                call_index = int(branch[1:])
+            else:
+                call_index = next_fallback
+                next_fallback += 1
             capability = item.capability_id
             if (
                 item.execution.status != "completed"
@@ -769,7 +786,7 @@ def _collect_turn_datasets(
             ):
                 continue
             eligible.append((
-                len(eligible) + 1,
+                call_index,
                 capability,
                 capability_names[capability],
                 source_display_data(item.projected),

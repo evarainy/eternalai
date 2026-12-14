@@ -216,11 +216,23 @@ def _validate_relocation_merges(
 
     for merged in sheet.merged_cells.ranges:
         if footer_row is not None:
-            if merged.min_row < footer_row <= merged.max_row:
-                raise Refused("append_nonempty")
             if first <= merged.max_row and merged.min_row < footer_row:
                 raise Refused("append_nonempty")
         elif merged.min_row <= last and merged.max_row >= first:
+            raise Refused("append_nonempty")
+
+
+def _check_gap_blank(
+    sheet: Any, last: int, footer_row: int | None, merge_anchors: set[tuple[int, int]]
+) -> None:
+    """Refuse shrinking a footer upward over non-blank content outside [first, last]."""
+
+    if footer_row is None or last >= footer_row - 1:
+        return
+    for (row_index, column), cell in sheet._cells.items():
+        if last < row_index < footer_row and not _blank(
+            cell, merge_anchor=(row_index, column) in merge_anchors
+        ):
             raise Refused("append_nonempty")
 
 
@@ -235,6 +247,7 @@ def extract(command: dict[str, Any], content: bytes) -> dict[str, Any]:
         if mapping["key"] is None:
             if replace_existing or footer_row is not None:
                 _validate_relocation_merges(sheet, mapping["first"], mapping["last"], footer_row)
+                _check_gap_blank(sheet, mapping["last"], footer_row, merge_anchors)
             if not replace_existing:
                 limit = footer_row - 1 if footer_row is not None else mapping["last"]
                 for (row_index, column), cell in sheet._cells.items():
@@ -310,7 +323,9 @@ def _save_in_memory(workbook: Any) -> bytes:
     return output.getvalue()
 
 
-def _prepare_append_layout(mapping: dict[str, Any]) -> None:
+def _prepare_append_layout(
+    mapping: dict[str, Any], footer_write_cols: set[int]
+) -> None:
     """Safely clear example rows, clone template row styles, and relocate a footer block.
 
     Never calls ``worksheet.insert_rows``: merges are unmerged first, footer rows are
@@ -324,6 +339,7 @@ def _prepare_append_layout(mapping: dict[str, Any]) -> None:
     if not replace_existing and footer_row is None:
         return
     _validate_relocation_merges(sheet, first, last, footer_row)
+    _check_gap_blank(sheet, last, footer_row, mapping["merge_anchors"])
     orig_max_row = sheet.max_row or first
     style_cols = max(sheet.max_column or 0, max(mapping["all_columns"]))
 
@@ -355,8 +371,7 @@ def _prepare_append_layout(mapping: dict[str, Any]) -> None:
             sheet.row_dimensions[row_idx].height = None
 
     if replace_existing:
-        clear_end = max(last, footer_row - 1) if footer_row is not None else last
-        for row_idx in range(first, clear_end + 1):
+        for row_idx in range(first, last + 1):
             for col in range(1, style_cols + 1):
                 cell = _peek(sheet, row_idx, col)
                 if cell is not None and not _is_merged(cell):
@@ -379,7 +394,6 @@ def _prepare_append_layout(mapping: dict[str, Any]) -> None:
 
     if footer_row is not None:
         delta = (last + 1) - footer_row
-        fill_col_set = set(mapping["columns"])
         footer_merge_cols = {
             col
             for min_r, min_c, max_r, max_c in footer_merges
@@ -395,15 +409,19 @@ def _prepare_append_layout(mapping: dict[str, Any]) -> None:
                 is_stale_formula = (
                     orig_row == footer_row
                     and col not in footer_merge_cols
-                    and isinstance(value, str)
-                    and value.startswith("=")
+                    and data_type == "f"
                 )
                 is_stale_total = (
                     orig_row == footer_row
-                    and col in fill_col_set
+                    and col in footer_write_cols
                     and col not in footer_merge_cols
-                    and isinstance(value, (int, float))
-                    and not isinstance(value, bool)
+                    and (
+                        (isinstance(value, (int, float)) and not isinstance(value, bool))
+                        or (
+                            isinstance(value, str)
+                            and _parse_numeric(value.strip()) is not None
+                        )
+                    )
                 )
                 if value is not None and not (is_stale_formula or is_stale_total):
                     dest_cell.value = value
@@ -435,9 +453,17 @@ def fill(command: dict[str, Any], content: bytes) -> tuple[dict[str, Any], bytes
     mappings = _mappings(command, workbook)
     by_sheet = {mapping["name"]: mapping for mapping in mappings}
 
+    footer_writes_by_sheet: dict[str, set[int]] = {}
+    for write in command["writes"]:
+        if write.get("footer"):
+            footer_writes_by_sheet.setdefault(write["sheet"], set()).add(
+                _column_index(write["column"])
+            )
     for mapping in mappings:
         if mapping["key"] is None:
-            _prepare_append_layout(mapping)
+            _prepare_append_layout(
+                mapping, footer_writes_by_sheet.get(mapping["name"], set())
+            )
 
     # Non-blank target cells must survive unchanged (value and type).
     kept: dict[tuple[str, int, int], tuple[str, Any]] = {}

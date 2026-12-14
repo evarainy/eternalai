@@ -1232,6 +1232,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             result.status === 'failed'
             || result.status === 'blocked'
             || result.presentationKind === 'clarification'
+            || result.retainAttachments === true
+            || (result.multiSource?.clarification !== null && result.multiSource?.clarification !== undefined)
             || result.text.includes('自动填表未能生成方案')
           )
           && useAIDockStore.getState().draftAttachments.length === 0

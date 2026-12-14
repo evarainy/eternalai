@@ -103,6 +103,7 @@ class SheetSummary:
     header: tuple[str, ...] | None = field(default=None, repr=False)
     header_row_end: int = 1
     sample_rows: tuple[SheetSampleRow, ...] = field(default=(), repr=False)
+    sample_rows_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,7 @@ class WorkbookHeaders:
     unsupported_objects: bool
     header_row_ends: dict[str, int] = field(default_factory=dict)
     sample_rows: dict[str, tuple[SheetSampleRow, ...]] = field(default_factory=dict, repr=False)
+    sample_rows_truncated: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

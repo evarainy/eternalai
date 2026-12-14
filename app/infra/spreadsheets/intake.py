@@ -165,7 +165,9 @@ def read_workbook_headers(
 
     mode = "--multi-headers" if multi_row else "--headers"
     required_keys = {"name", "cells", "header_row_end"} if multi_row else {"name", "cells"}
-    allowed_keys = required_keys | ({"sample_rows"} if multi_row else set())
+    allowed_keys = required_keys | (
+        {"sample_rows", "sample_rows_truncated"} if multi_row else set()
+    )
     try:
         stdout = _run_child([mode, str(path)], timeout)
         if len(stdout) > _MAX_HEADER_OUTPUT_BYTES:
@@ -183,6 +185,7 @@ def read_workbook_headers(
         headers: dict[str, tuple[str, ...]] = {}
         header_row_ends: dict[str, int] = {}
         sample_rows: dict[str, tuple[SheetSampleRow, ...]] = {}
+        sample_rows_truncated: dict[str, bool] = {}
         for item in output["headers"]:
             if (
                 not isinstance(item, dict)
@@ -210,6 +213,11 @@ def read_workbook_headers(
                 header_row_ends[name] = end
                 if "sample_rows" in item:
                     sample_rows[name] = _parse_sample_rows(item["sample_rows"])
+                if "sample_rows_truncated" in item:
+                    trunc = item["sample_rows_truncated"]
+                    if type(trunc) is not bool:
+                        raise ValueError
+                    sample_rows_truncated[name] = trunc
     except subprocess.TimeoutExpired:
         raise FileArtifactError("chat_upload_inspection_timeout") from None
     except (ValueError, TypeError):
@@ -219,6 +227,7 @@ def read_workbook_headers(
         unsupported_objects=output["objects"],
         header_row_ends=header_row_ends,
         sample_rows=sample_rows,
+        sample_rows_truncated=sample_rows_truncated,
     )
 
 

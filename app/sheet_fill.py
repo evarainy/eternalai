@@ -1415,7 +1415,7 @@ class SheetFillAdmission:
                     sample_complete = (
                         sheet_info.max_row is not None
                         and mapping.last_row <= 200
-                        and len(sheet_info.sample_rows) < 100
+                        and not sheet_info.sample_rows_truncated
                     )
                     in_range = [
                         row

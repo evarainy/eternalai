@@ -255,6 +255,22 @@ class DatasetExportAdmission:
                 ttl=_EXPORT_DATASET_TTL_SECONDS,
             )
         except SheetFillDatasetError as error:
+            if idempotency_seed is not None and error.code == "sheet_fill_dataset_unavailable":
+                try:
+                    existing = await self._dataset_store.load(owner, session_id, dataset_id)
+                    if (
+                        existing is not None
+                        and hmac.compare_digest(existing.plan_sha256, digest)
+                        and existing.dataset_sha256 == dataset_sha256
+                        and existing.source_label == source_label
+                        and len(existing.rows) == len(rows)
+                        and await self._dataset_store.touch(
+                            owner, session_id, dataset_id, ttl=_EXPORT_DATASET_TTL_SECONDS
+                        )
+                    ):
+                        return plan
+                except SheetFillDatasetError:
+                    pass
             raise SheetFillRejected(error.code, "查询数据暂时无法保存，请稍后重试。") from None
         return plan
 

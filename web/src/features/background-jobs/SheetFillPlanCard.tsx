@@ -57,7 +57,7 @@ function MappingLine({ mapping }: { mapping: SheetFillMapping }) {
         extras.push('替换示例/预置行并沿用首行样式');
       }
       if (mapping.footer_row !== undefined) {
-        extras.push(`原第 ${mapping.footer_row} 行合计下移至第 ${mapping.last_row + 1} 行并自动汇总数值列`);
+        extras.push(`原第 ${mapping.footer_row} 行合计移至第 ${mapping.last_row + 1} 行并自动汇总数值列`);
       }
       const extraText = extras.length > 0 ? `；${extras.join('；')}` : '';
       return (

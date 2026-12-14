@@ -1703,8 +1703,8 @@ class AgentScopeRuntime:
                 if scope.im_source is not None else ""
             ) + (
                 "attachments 包含用户本轮上传表格的结构与采样内容（attachment_id、文件名、"
-                "工作表行列数、表头 header、表头末行 header_row_end 及表内行内容 rows，"
-                "大表按采样上限截取并保留表尾）。"
+                "工作表行列数、表头 header、表头末行 header_row_end 及前 200 行扫描窗口内的"
+                "表内行内容 rows；超过 200 行的大表不保证包含最终表尾）。"
                 "请直接读取 header 与 rows 理解表格标题、表头、示例行、已有数据或表尾合计行，"
                 "按用户指令调用对应只读工具查询真实业务数据。"
                 "若用户要查询核对表中内容，查完后直接如实回答；"
@@ -1997,6 +1997,7 @@ class AgentScopeRuntime:
             envelope = self._deps.response_builder.build_message(
                 turn.response_id, turn.task_id, turn.scope.session_id,
                 terminal.question, terminal.question, turn.trace_id, status="completed",
+                data={"retain_attachments": True} if turn.attachments else None,
             )
             if envelope.status != "completed":
                 return self._internal_failure(turn, None)
