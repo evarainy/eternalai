@@ -386,8 +386,8 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         ("desk.list_memos", "备忘录"), ("desk.list_applications", "常用应用|软件里的事"),
         ("u8.get_budget", "预算|账套"), ("erp.get_staff_counts", "员工在册|在册员工|员工分布"),
         ("erp.get_task_progress", "预估人均|月、周任务|生产任务进度"),
-        ("erp.list_line_progress", "产线.{0,6}(?:离目标|进度|排行)"),
-        ("erp.search_stage_targets", "挂牌(?:整改|对策)"),
+        ("erp.list_line_progress", "产线.{0,6}(?:离目标|进度|排行|达标)"),
+        ("erp.search_stage_targets", "挂牌(?:整改|对策|目标)"),
     ):
         if re.search(pattern, facts, re.I):
             caps.append(capability)
