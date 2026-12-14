@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import fields, replace
 from datetime import datetime
 from typing import cast
@@ -390,11 +391,17 @@ class PersonalAgentService:
             question = _safe_text(
                 questions.get((event.source_message_id, event.payload_fingerprint))
             )
-            if question is None:
-                question = "（原提问内容暂不可读取）"
-            elif len(question) > 1500:
+            question = re.sub(
+                r"!?\[[^\[\]\r\n]*\]\(/user_uploads/[^)\r\n]*\)"
+                r"|/user_uploads/[^\s<>()\[\]，。；！？、（）]*",
+                "（附件链接已省略，请在原消息查看）",
+                question if question is not None else "（原提问内容暂不可读取）",
+            )
+            if len(question) > 1500:
                 question = question[:1500] + "…（完整提问请在个人助手「代答记录」查看）"
             reply = _safe_text(_strip_delivery_footer(ctx.card_content, record.delivery_id))
+            if reply is not None and len(reply) > 7500:
+                reply = reply[:7500] + "…（完整回复请在个人助手「代答记录」查看）"
             state = ctx.delivery_state
             if state == "accepted":
                 title = {

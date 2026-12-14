@@ -1101,7 +1101,7 @@ class PostgreSQLPersonalAgentStore:
             if not self._identities_valid(ctx):
                 return None
             row = (await session.execute(text(
-                "SELECT d.state,d.card_content,d.result_code,"
+                "SELECT d.state,d.card_content,"
                 "org.display_name AS actor_display_name,"
                 "org.department_names[1] AS actor_department_name "
                 "FROM public.im_deliveries d "
@@ -1120,7 +1120,7 @@ class PostgreSQLPersonalAgentStore:
                 delegated_from_agent_display_name=(
                     ctx.agent.display_name if ctx.delegation is not None else None
                 ),
-                delivery_state=row["state"], delivery_result_code=row["result_code"],
+                delivery_state=row["state"],
                 card_content=row["card_content"],
             )
 

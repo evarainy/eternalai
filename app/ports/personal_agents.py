@@ -268,7 +268,6 @@ class OwnerNotificationContext:
     actor_department_name: str | None
     delegated_from_agent_display_name: str | None
     delivery_state: DeliveryState
-    delivery_result_code: str | None
     card_content: str = field(repr=False)
 
 
