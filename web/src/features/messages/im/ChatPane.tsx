@@ -158,8 +158,9 @@ export function ChatPane() {
     sub = count === null ? null : <div className={styles.sub}>{count} 人</div>;
   }
 
-  // 与本人 AI 助手的单聊：「更多」打开现有的个人助手面板（V3 入口，FE_PLAN §6 lane 4）。
-  const agentChat = single?.bot === true && ownAgents.bots.has(single.userId);
+  // 与本人 AI 助手的单聊：「更多」打开现有的个人助手面板（V3 入口，FE_PLAN §6 lane 4），消息流直接呈现代答记录。
+  const ownAgent = single?.bot === true ? ownAgents.agentsByBot.get(single.userId) ?? null : null;
+  const agentChat = ownAgent !== null;
   // 助手列表读取失败时，机器人单聊的「更多」用来重试，不把失败当成「没有本人助手」。
   const agentRetry = single?.bot === true && ownAgents.failed;
   const identity = (
@@ -228,7 +229,7 @@ export function ChatPane() {
       </header>
       <div className={styles.messageArea}>
         {searching ? <ChatSearch conversationKey={key} oldKey={oldKey} onClose={() => setSearching(false)} /> : null}
-        <MessageList conversationKey={key} messageWindow={key ? state.windows[key] : undefined} old={old} ownAvatarPath={ownAvatarPath} state={state} />
+        <MessageList conversationKey={key} messageWindow={key ? state.windows[key] : undefined} old={old} ownAgent={ownAgent} ownAvatarPath={ownAvatarPath} state={state} />
       </div>
       {!readOnly && (selecting && key
         ? <SelectionBar conversationKey={key} />

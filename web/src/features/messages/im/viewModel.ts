@@ -170,7 +170,7 @@ export function absoluteTime(timestamp: number): string {
 }
 
 /** 与上一条相隔 1 小时以上或跨天时显示时间分隔；每条消息的时分已在发送人旁显示。 */
-export function needsSeparator(previous: ZulipMessage | undefined, current: ZulipMessage): boolean {
+export function needsSeparator(previous: { timestamp: number } | undefined, current: { timestamp: number }): boolean {
   if (!previous) return true;
   return current.timestamp - previous.timestamp >= 3600 || dayDiff(previous.timestamp) !== dayDiff(current.timestamp);
 }

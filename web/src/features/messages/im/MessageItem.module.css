@@ -394,6 +394,25 @@
   font-size: 12.5px;
 }
 
+.agentRecordHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.agentBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
 .avatarButton {
   flex: none;
   padding: 0;
