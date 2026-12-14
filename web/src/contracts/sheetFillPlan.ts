@@ -75,9 +75,10 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const DATASET_ID = /^[A-Za-z0-9_-]{16,64}$/;
 const COLUMN = /^[A-Z]{1,2}$/;
 const MAX_EXCEL_ROW = 1048576;
+const MAX_MAPPINGS = 16;
 const MAX_LEGACY_FILLS = 5;
-const MAX_FILLS = 20;
-const DATASET_MAX_ROWS = 2000;
+const MAX_FILLS = 50;
+const DATASET_MAX_ROWS = 10000;
 const FIELDS: Record<SheetFillLegacySource, readonly SheetFillField[]> = {
   oa_pending: ['status', 'received_at', 'created_at', 'workflow_type_id', 'todo_id'],
   document: ['quote'],
@@ -245,7 +246,7 @@ export function parseSheetFillPlan(value: unknown): SheetFillPlan | null {
       || !skipped.every((sheet: unknown) => typeof sheet === 'string')) return null;
   if (version !== 1 || typeof artifactId !== 'string' || !UUID.test(artifactId)
       || typeof sha256 !== 'string' || !SHA256.test(sha256) || !text(filename, 255)
-      || !Array.isArray(mappings) || mappings.length < 1 || mappings.length > 5) return null;
+      || !Array.isArray(mappings) || mappings.length < 1 || mappings.length > MAX_MAPPINGS) return null;
   const parsed = mappings.map(mapping);
   if (parsed.some((item) => item === null)) return null;
   const sheets = new Set(parsed.map((item) => item!.sheet));

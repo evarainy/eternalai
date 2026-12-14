@@ -41,15 +41,6 @@ MARK_COLOR = "FFFFF2CC"
 _HEADER = struct.Struct(">I")
 _PLAIN = (str, int, float, bool, datetime, date, time, timedelta, type(None))
 _NUMERIC_CELL = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
-# Same object rule as inspect_child --headers (VML comment drawings are kept by openpyxl).
-_UNSUPPORTED_OBJECT_PREFIXES = (
-    "xl/drawings/",
-    "xl/charts/",
-    "xl/pivottables/",
-    "xl/pivotcache/",
-    "xl/media/",
-    "xl/ctrlprops/",
-)
 
 
 class Refused(Exception):
@@ -65,18 +56,6 @@ def _column_index(letters: str) -> int:
     for character in letters:
         index = index * 26 + (ord(character) - ord("A") + 1)
     return index
-
-
-def _unsupported_objects(content: bytes) -> bool:
-    with zipfile.ZipFile(BytesIO(content)) as archive:
-        for name in archive.namelist():
-            lowered = name.lower()
-            if lowered.startswith(_UNSUPPORTED_OBJECT_PREFIXES) and not (
-                lowered.startswith("xl/drawings/")
-                and (lowered.endswith(".vml") or lowered.endswith(".vml.rels"))
-            ):
-                return True
-    return False
 
 
 def _peek(sheet: Any, row: int, column: int) -> Any:
@@ -125,8 +104,6 @@ def normalize_text(text: str) -> str:
 def _load(command: dict[str, Any], content: bytes) -> Any:
     if hashlib.sha256(content).hexdigest() != command["sha256"]:
         raise Refused("source_changed")
-    if _unsupported_objects(content):
-        raise Refused("fidelity")
     from openpyxl import load_workbook  # type: ignore[import-untyped]
 
     return load_workbook(BytesIO(content), data_only=False)

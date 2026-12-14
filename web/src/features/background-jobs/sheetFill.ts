@@ -137,7 +137,7 @@ export function sheetFillRefusalText(code: string): string {
     case 'sheet_fill_fidelity_unsupported':
       return '表格含图表、图片等对象，首版暂不支持，请另存为仅含数据的表格后重试';
     case 'sheet_fill_too_many_rows':
-      return '填写的数据行超过上限（OA 待办与业务数据每表最多 2000 行，文档问答合计 30 个问题）。';
+      return '填写的数据行超过上限（OA 待办每表最多 2000 行，业务数据每表最多 10000 行，文档问答合计 30 个问题）。';
     case 'sheet_fill_dataset_expired':
       return '本次查询到的业务数据已过期，请重新查询后再填表。';
     case 'sheet_fill_dataset_unavailable':

@@ -57,7 +57,6 @@ from app.chat_sources import (
 )
 from app.contracts.sdui.models import UserAction
 from app.infra.llm.agentscope_chat import (
-    ATTACHMENT_TURN_LIMITS,
     M1_TURN_LIMITS,
     AgentScopeModelError,
     TurnLimits,
@@ -273,7 +272,7 @@ M1_SYSTEM_PROMPT = (
     "业务工具按工具组提供：先看 reset_tools 中全部工具组的说明；"
     "工具组名只能作为 reset_tools 的参数，不能当作工具直接调用。"
     "选组时逐个对照所有组“包含”列出的工具名称，找出含义最贴近请求的那个工具，"
-    "用 reset_tools 激活包含它的组（一次最多 3 组），再调用组内工具；"
+    "用 reset_tools 激活包含它的组（一次最多 6 组），再调用组内工具；"
     "同一类事项的工具可能分在不同组里。激活后组内没有贴切的工具时，"
     "再调用 reset_tools 换组，不要改用含义不同的工具凑数。"
     "处理业务请求按以下顺序决定：第一，确定能处理请求的工具；"
@@ -328,6 +327,10 @@ _REPORT_REFUSALS: dict[str, tuple[str, ErrorCode]] = {
 _REPORT_REFUSED_DEFAULT = "报表任务暂时无法提交，请稍后重试。"
 # Fixed reply of the sheet fill proposal; the card shows the plan, never model text.
 SHEET_FILL_PROPOSED_MESSAGE = "请确认填表内容，确认后在后台开始填写。"
+SHEET_FILL_PROPOSED_WITH_OBJECTS_MESSAGE = (
+    "请确认填表内容，确认后在后台开始填写"
+    "（原表含图片、图形或图表等对象，生成的新文件会完整保留数据与单元格样式，部分浮动对象可能无法原样保留）。"
+)
 USER_SKILL_MESSAGES = {
     "proposal": "请确认要保存的功能内容，试运行成功后再保存。",
     "needs_input": "请补充查询需要填写的内容。",
@@ -768,13 +771,6 @@ class AgentScopeRuntime:
             str(uuid4()), task_id, session_id, text, text, str(uuid4()), status=status
         )
 
-    def _limits_for(self, attachments: tuple[ChatAttachmentDescriptor, ...]) -> TurnLimits:
-        return (
-            ATTACHMENT_TURN_LIMITS
-            if attachments and self._limits == M1_TURN_LIMITS
-            else self._limits
-        )
-
     async def _accept(
         self,
         scope: ReadToolScope,
@@ -808,10 +804,9 @@ class AgentScopeRuntime:
             ):
                 captured_owner = MemoryOwner(scope.tenant_id, scope.ai_user_id)
             attachments = chat_attachment_context.get()
-            turn_limits = self._limits_for(attachments)
-            deadline = new_turn_deadline(turn_limits)
+            deadline = new_turn_deadline(self._limits)
             ordinary = chat_read_request.get() is not None
-            reserve = min(_READ_SETTLEMENT_SECONDS, turn_limits.turn_timeout_seconds / 5)
+            reserve = min(_READ_SETTLEMENT_SECONDS, self._limits.turn_timeout_seconds / 5)
             turn = _Turn(
                 scope=scope,
                 owner=owner,
@@ -1102,9 +1097,8 @@ class AgentScopeRuntime:
             return prepared
         catalog, visible, agent = prepared
         browser = self._browser_coordinator(turn, ledger, catalog, message)
-        turn_limits = self._limits_for(turn.attachments)
         proposals = ProposalCoordinator.from_catalog(
-            catalog, scope=turn.scope, deps=self._deps, ledger=ledger, limits=turn_limits,
+            catalog, scope=turn.scope, deps=self._deps, ledger=ledger, limits=self._limits,
             owner=turn.owner, browser=browser,
         )
         model_message = message
@@ -1670,14 +1664,13 @@ class AgentScopeRuntime:
         _RUNTIME_LOGGER.info(
             "agentscope_knowledge items=%s turn=%s", len(knowledge), turn.turn_id
         )
-        turn_limits = self._limits_for(turn.attachments)
         hint = deps.mcp_authorization_hint
         kit = await build_turn_toolkit(
             catalog,
             scope=scope,
             deps=deps,
             ledger=ledger,
-            limits=turn_limits,
+            limits=self._limits,
             model=model,
             prompt_version=ORDINARY_READ_PROMPT_VERSION if ordinary else M1_PROMPT_VERSION,
             knowledge=knowledge,
@@ -1758,7 +1751,7 @@ class AgentScopeRuntime:
             model=model,
             toolkit=kit.toolkit,
             state=state,
-            limits=turn_limits,
+            limits=self._limits,
             extra_middlewares=(
                 [kit.middleware, memory_prompt] if memory_prompt is not None else [kit.middleware]
             ),
@@ -1815,7 +1808,7 @@ class AgentScopeRuntime:
             )
             if deps.first_turn_reads:
                 await kit.middleware.expose_first_turn_reads(
-                    agent, model, turn_limits.max_tool_tokens,
+                    agent, model, self._limits.max_tool_tokens,
                 )
         return catalog, visible.capabilities, agent
 
@@ -1894,9 +1887,14 @@ class AgentScopeRuntime:
         if isinstance(terminal, SheetFillProposed):
             # Fixed reply plus the validated plan; no job until the user confirms the card.
             builder = self._deps.response_builder
+            reply_text = (
+                SHEET_FILL_PROPOSED_WITH_OBJECTS_MESSAGE
+                if terminal.has_non_cell_objects
+                else SHEET_FILL_PROPOSED_MESSAGE
+            )
             envelope = builder.build_message(
                 turn.response_id, turn.task_id, turn.scope.session_id,
-                SHEET_FILL_PROPOSED_MESSAGE, SHEET_FILL_PROPOSED_MESSAGE, turn.trace_id,
+                reply_text, reply_text, turn.trace_id,
                 status="completed", data={"sheet_fill_plan": terminal.plan},
             )
             attach = next((item for item in ledger.executions if item.mode == "attach"), None)

@@ -120,8 +120,7 @@ if TYPE_CHECKING:
     from app.sheet_fill import SheetFillAdmission
     from app.user_skills.service import UserSkillService
 
-MAX_TOOL_RESULT_BYTES = 8192
-ATTACHMENT_MAX_TOOL_RESULT_BYTES = 32768
+MAX_TOOL_RESULT_BYTES = 32768
 _CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw", "erp", "tijian"})
 _READ_FAILED_TEXT = "读取失败。"
 _CLOSE_TIMEOUT_SECONDS = 5.0
@@ -129,7 +128,8 @@ _PENDING_CLOSES: set[asyncio.Future[None]] = set()
 _HALTED_TEXT = "本轮已停止工具调用，请先向用户澄清。"
 # Code-owned completion hint added to every completed result the model sees.
 _COMPLETED_NOTE = (
-    "查询已成功。如已满足用户这次的请求，请直接回答，不要再调用工具。"
+    "查询已成功。如果用户要求把结果导出为新的 Excel 文件，请接着单独调用 export_dataset_xlsx；"
+    "如已满足用户这次的请求，请直接回答，不要再调用工具。"
     "用户之后的消息如果是新的查询、要求刷新、给出新条件或要看还没读过的页，须重新调用工具；"
     "只是复述或解释已有结果时可以直接回答。"
 )
@@ -1219,7 +1219,7 @@ def _model_text(
     payload["data"] = data
     text = json.dumps(payload, ensure_ascii=False, default=str)
     raw = text.encode("utf-8")
-    max_bytes = ATTACHMENT_MAX_TOOL_RESULT_BYTES if has_attachments else MAX_TOOL_RESULT_BYTES
+    max_bytes = MAX_TOOL_RESULT_BYTES
     truncated = len(raw) > max_bytes
     final_text = text
     if truncated:
@@ -1238,7 +1238,7 @@ def _model_text(
         ]
         rows = [value for key, value in lists if key not in overview_fields]
         overview = [value for key, value in lists if key in overview_fields]
-        initial_keep = 64 if has_attachments else 16
+        initial_keep = 64
         for group in rows:
             del group[initial_keep:]
         final_text = json.dumps(payload, ensure_ascii=False, default=str)

@@ -35,8 +35,9 @@ from app.sheet_fill import (
 )
 
 CHAT_DATASET_EXPORT_KIND = "report.chat_dataset_xlsx"
-MAX_EXPORT_COLUMNS = 30
-_MAX_PLAN_JSON_BYTES = 4096
+MAX_EXPORT_COLUMNS = 60
+# Bounded under PostgreSQL CHECK (pg_column_size(params) <= 8192) with JSONB overhead.
+_MAX_PLAN_JSON_BYTES = 5632
 _EXPORT_DATASET_TTL_SECONDS = 86400
 _SHA256_HEX = r"^[0-9a-f]{64}$"
 

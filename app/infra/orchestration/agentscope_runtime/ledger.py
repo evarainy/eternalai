@@ -157,6 +157,7 @@ class SheetFillProposed:
     """
 
     plan: dict[str, Any] = field(repr=False)
+    has_non_cell_objects: bool = False
 
 
 @dataclass(frozen=True, slots=True)

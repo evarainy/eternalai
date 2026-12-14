@@ -84,7 +84,7 @@ _PRODUCTION_FAILED = "production_failed"
 _SEAL_OUTCOME_UNKNOWN = "file_artifact_seal_outcome_unknown"
 _UPLOAD_TIMEOUT = "chat_upload_timeout"
 _ATTACHMENT_INVALID = "chat_attachment_invalid"
-_SESSION_INPUT_LIMIT = 10
+_SESSION_INPUT_LIMIT = 30
 _OWNER_INPUT_BYTES = 200 * 1024 * 1024
 # Left of the 10-minute upload budget for the sealing transaction after inspection.
 _SEAL_MARGIN_SECONDS = 10.0
