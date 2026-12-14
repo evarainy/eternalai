@@ -55,15 +55,9 @@ function load(expectedEpoch: number, force = false): void {
   inflight = readPersonalAgents().then(
     (result) => {
       if (useOwnAgentsStore.getState().epoch !== expectedEpoch) return;
-      const bots = new Set<number>();
-      const agentsByBot = new Map<number, PersonalAgent>();
-      for (const agent of result.agents) {
-        const botId = Number(agent.bot_user_id);
-        bots.add(botId);
-        agentsByBot.set(botId, agent);
-      }
+      const agentsByBot = new Map(result.agents.map((agent) => [Number(agent.bot_user_id), agent]));
       useOwnAgentsStore.setState({
-        bots,
+        bots: new Set(agentsByBot.keys()),
         agentsByBot,
         settled: true,
         failed: false,

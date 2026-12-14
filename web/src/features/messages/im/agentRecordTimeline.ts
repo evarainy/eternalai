@@ -1,100 +1,137 @@
 import type { AgentRecord } from '../personalAgentApi';
 import type { ZulipMessage } from '../zulip/types';
+import { messageText } from './viewModel';
 
-const HTML_ENTITIES: Record<string, string> = {
-  lt: '<',
-  gt: '>',
-  amp: '&',
-  quot: '"',
-  apos: "'",
-  nbsp: ' ',
-};
+const NOTICE_TITLES = '(?:助手已回复（处理异常说明）|助手已回复|助手已拒答|助手已尝试回复（送达结果待核实）|助手回复未送达对方)';
+const PR370_HEADER_RE = new RegExp(`^聊天记录\\s*（2\\s*条，来自「(${NOTICE_TITLES})\\s*·\\s*([^」]+)」）`, 'u');
+const PR369_HEADER_RE = new RegExp(`^(${NOTICE_TITLES})\\s+提问人：(.+)`, 'u');
+const UPLOAD_LINK_RE = /!?\[[^[\]\r\n]*\]\(\/user_uploads\/[^)\r\n]*\)|\/user_uploads\/[^\s<>()[\]，。；！？、（）]*/gu;
+const MD_LINK_RE = /\[([^\]\r\n]+)\]\([^)\r\n]+\)/gu;
+const MATCH_NOISE_RE = /[\s*_`~#>[\]()\\]+/gu;
 
-const OWNER_SYNC_PREFIX_RE = /^(?:【代答记录\s*·\s*|聊天记录（2\s*条，来自「(?:助手已回复|助手已拒答|助手已尝试回复|助手回复未送达对方))/u;
-
-function decodeHtmlEntities(value: string): string {
-  return value.replace(/&(lt|gt|amp|quot|apos|nbsp|#\d{1,7}|#x[0-9a-f]{1,6});/giu, (entity, body: string) => {
-    const key = body.toLowerCase();
-    if (!key.startsWith('#')) return HTML_ENTITIES[key] ?? entity;
-    const codePoint = key.startsWith('#x') ? Number.parseInt(key.slice(2), 16) : Number.parseInt(key.slice(1), 10);
-    return Number.isFinite(codePoint) && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : entity;
-  });
+function normalizeForMatch(value: string): string {
+  return value.replace(MD_LINK_RE, '$1').replace(MATCH_NOISE_RE, '');
 }
 
-function htmlPlainPrefix(html: string, maxLen = 600): string {
-  const stripped = html.slice(0, maxLen * 3).replace(/<[^>]+>/gu, ' ');
-  return decodeHtmlEntities(stripped).replace(/\s+/gu, ' ').trim().slice(0, maxLen);
+function noticeQuestionMatchKey(questionText: string | null | undefined): string {
+  if (!questionText?.trim()) return '';
+  const sanitized = questionText.replace(UPLOAD_LINK_RE, '（附件链接已省略，请在原消息查看）');
+  return normalizeForMatch(sanitized).slice(0, 48);
 }
 
-/** 识别主人与本人 AI 助手私聊中由服务端实时同步推送的代答通知消息（兼容 PR #369 与 PR #370 两种正文格式）。 */
-export function isOwnerSyncNotice(message: ZulipMessage, botUserId: number): boolean {
-  if (message.sender_id !== botUserId) return false;
-  return OWNER_SYNC_PREFIX_RE.test(htmlPlainPrefix(message.content, 240));
+function noticeReplyMatchKey(replyText: string | null | undefined): string {
+  if (!replyText?.trim()) return '';
+  return normalizeForMatch(replyText).slice(0, 48);
+}
+
+/** 后端 `notify_owner` 仅在以下投递状态才会推送私聊通知。 */
+function expectedOwnerNoticeTitle(record: AgentRecord): string | null {
+  if (record.delivery_state === 'accepted') {
+    if (record.state === 'completed') return '助手已回复';
+    if (record.state === 'refused') return '助手已拒答';
+    if (record.state === 'failed') return '助手已回复（处理异常说明）';
+    return null;
+  }
+  if (record.delivery_state === 'unknown') return '助手已尝试回复（送达结果待核实）';
+  if (record.delivery_state === 'known_rejected') return '助手回复未送达对方';
+  return null;
+}
+
+function parseNoticeHeader(plain: string): { title: string; actorSegment: string } | null {
+  const folded = PR370_HEADER_RE.exec(plain);
+  if (folded) return { title: folded[1]!, actorSegment: folded[2]!.trim() };
+  const legacy = PR369_HEADER_RE.exec(plain);
+  if (legacy) return { title: legacy[1]!, actorSegment: legacy[2]!.trim() };
+  return null;
+}
+
+function actorPrefixMatches(actorSegment: string, displayName: string): boolean {
+  if (!actorSegment.startsWith(displayName)) return false;
+  const next = actorSegment[displayName.length];
+  return next === undefined || next === '（' || next === ' ' || next === '·';
 }
 
 export function agentRecordTimestampMs(record: AgentRecord): number {
-  const received = Date.parse(record.received_at);
-  if (Number.isFinite(received)) return received;
-  const updated = Date.parse(record.updated_at);
-  return Number.isFinite(updated) ? updated : 0;
+  return Date.parse(record.received_at);
 }
 
-export function agentRecordReplyTimestampMs(record: AgentRecord): number {
-  const updated = Date.parse(record.updated_at);
-  if (Number.isFinite(updated)) return updated;
-  return agentRecordTimestampMs(record);
+export function agentRecordUpdatedMs(record: AgentRecord): number {
+  return Date.parse(record.updated_at);
 }
 
 /**
  * 将已加载的 `/records` 列表与聊天流中的实时同步通知做 1 对 1 去重匹配：
- * - 每条 `/records` 最多吸收一条实时通知；
- * - 未加载到更早分页前的旧通知、以及尚未刷新进 `/records` 的刚到达通知均不会被吞掉；
+ * - 仅匹配后端实际可能触发通知的投递状态，并核对通知标题中的状态/提问人与问答正文特征；
+ * - 存在歧义时保守保留原通知，避免误吞未加载记录或将 `data-message-id` 挂到错误卡片；
  * - 被吸收通知的 Zulip `message.id` 会保留给对应卡片，用于未读标读与锚点高亮。
  */
 export function matchOwnerSyncNotices(
   messages: ZulipMessage[],
   botUserId: number,
   records: AgentRecord[],
-  hasMoreRecords: boolean,
 ): { suppressedMessageIds: Set<number>; matchedMessageIdByInbox: Map<string, number> } {
   const suppressedMessageIds = new Set<number>();
   const matchedMessageIdByInbox = new Map<string, number>();
   if (records.length === 0) return { suppressedMessageIds, matchedMessageIdByInbox };
 
-  const bounds = records.map((record) => {
-    const startMs = agentRecordTimestampMs(record);
-    const endMs = Math.max(startMs, agentRecordReplyTimestampMs(record));
-    return { record, startMs, endMs };
-  });
-  let oldestRecordMs: number | null = null;
-  for (const item of bounds) {
-    if (item.startMs > 0 && (oldestRecordMs === null || item.startMs < oldestRecordMs)) {
-      oldestRecordMs = item.startMs;
-    }
-  }
+  const candidates = records
+    .map((record) => {
+      const expectedTitle = expectedOwnerNoticeTitle(record);
+      if (expectedTitle === null) return null;
+      const startMs = agentRecordTimestampMs(record);
+      const endMs = Math.max(startMs, agentRecordUpdatedMs(record));
+      return {
+        record,
+        expectedTitle,
+        startMs,
+        endMs,
+        questionKey: noticeQuestionMatchKey(record.question_text),
+        replyKey: noticeReplyMatchKey(record.reply_text),
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  if (candidates.length === 0) return { suppressedMessageIds, matchedMessageIdByInbox };
 
   for (const message of messages) {
-    if (!isOwnerSyncNotice(message, botUserId)) continue;
-    const msgMs = message.timestamp * 1000;
-    if (hasMoreRecords && oldestRecordMs !== null && msgMs < oldestRecordMs - 120_000) continue;
+    if (message.sender_id !== botUserId) continue;
+    const plain = messageText(message.content);
+    const header = parseNoticeHeader(plain);
+    if (header === null) continue;
 
-    const plain = htmlPlainPrefix(message.content, 600);
-    let best: { inboxId: string; distance: number } | null = null;
-    for (const { record, startMs, endMs } of bounds) {
-      if (matchedMessageIdByInbox.has(record.inbox_id) || startMs <= 0) continue;
+    const msgMs = message.timestamp * 1000;
+    const plainKey = normalizeForMatch(plain);
+    const matched: Array<{ inboxId: string; distance: number }> = [];
+
+    for (const item of candidates) {
+      const { record, expectedTitle, startMs, endMs, questionKey, replyKey } = item;
+      if (matchedMessageIdByInbox.has(record.inbox_id)) continue;
       if (msgMs < startMs - 60_000 || msgMs > endMs + 300_000) continue;
-      const displayName = record.requester_display_name.trim();
-      const nameMatched = record.requester_binding_changed === true
-        || (displayName.length > 0 && plain.includes(displayName));
-      if (!nameMatched) continue;
-      const distance = Math.abs(msgMs - endMs);
-      if (best === null || distance < best.distance) {
-        best = { inboxId: record.inbox_id, distance };
+      if (header.title !== expectedTitle) continue;
+
+      if (record.requester_binding_changed === true) {
+        if (questionKey.length < 2 && replyKey.length < 2) continue;
+      } else {
+        const displayName = record.requester_display_name.trim();
+        if (!displayName || !actorPrefixMatches(header.actorSegment, displayName)) continue;
       }
+      if (questionKey.length >= 2 && !plainKey.includes(questionKey)) continue;
+      if (replyKey.length >= 2 && !plainKey.includes(replyKey)) continue;
+
+      matched.push({ inboxId: record.inbox_id, distance: Math.abs(msgMs - endMs) });
     }
-    if (best !== null) {
+
+    if (matched.length === 1) {
+      const chosen = matched[0]!;
       suppressedMessageIds.add(message.id);
-      matchedMessageIdByInbox.set(best.inboxId, message.id);
+      matchedMessageIdByInbox.set(chosen.inboxId, message.id);
+    } else if (matched.length > 1) {
+      matched.sort((a, b) => a.distance - b.distance);
+      const [first, second] = matched;
+      if (first!.distance <= 15_000 && second!.distance > first!.distance + 30_000) {
+        suppressedMessageIds.add(message.id);
+        matchedMessageIdByInbox.set(first!.inboxId, message.id);
+      }
     }
   }
 

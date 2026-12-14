@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { AgentRecord, PersonalAgent } from '../personalAgentApi';
 import type { ImState } from '../zulip/imStore';
-import { agentRecordReplyTimestampMs, agentRecordTimestampMs } from './agentRecordTimeline';
+import { agentRecordTimestampMs, agentRecordUpdatedMs } from './agentRecordTimeline';
 import { Avatar } from './Avatar';
 import { absoluteTime, clockTime, personAvatar, separatorTime } from './viewModel';
 import styles from './MessageItem.module.css';
@@ -49,17 +49,19 @@ export function AgentRecordMessage({
   const botUserId = Number(agent.bot_user_id);
   const avatar = personAvatar(state, botUserId);
   const tsSec = Math.floor(agentRecordTimestampMs(record) / 1000);
-  const replyTsSec = Math.floor(agentRecordReplyTimestampMs(record) / 1000);
+  const updatedTsSec = Math.floor(agentRecordUpdatedMs(record) / 1000);
+  const statusTitle = recordStatusTitle(record);
   const requester = record.requester_department_name
     ? `${record.requester_display_name}（${record.requester_department_name}）`
     : record.requester_display_name;
-  const sourceParts = [recordStatusTitle(record), requester];
+  const sourceParts = [statusTitle, requester];
   if (record.delegated_from_agent_display_name?.trim()) {
     sourceParts.push(`委托自${record.delegated_from_agent_display_name.trim()}`);
   }
   const sourceLabel = sourceParts.join(' · ');
   const questionText = record.question_text?.trim() ? record.question_text : '（原提问内容暂不可读取）';
-  const replyText = record.reply_text?.trim() ? record.reply_text : fallbackReplyText(record);
+  const hasReply = Boolean(record.reply_text?.trim());
+  const replyText = hasReply ? record.reply_text! : fallbackReplyText(record);
 
   return (
     <article
@@ -81,11 +83,14 @@ export function AgentRecordMessage({
             <p className={styles.agentRecordHead}>
               <span className={styles.agentBadge}>AI 代答</span>
               <strong>聊天记录</strong>
-              {`（2 条，来自「${sourceLabel}」）`}
+              {hasReply ? `（2 条，来自「${sourceLabel}」）` : `（来自「${sourceLabel}」）`}
             </p>
             <p><strong>{requester}</strong></p>
             <blockquote className={styles.plainText}>{questionText}</blockquote>
-            <p><strong>{agent.display_name}</strong>{` ${absoluteTime(replyTsSec)}`}</p>
+            <p>
+              <strong>{agent.display_name}</strong>
+              {hasReply ? ` 更新于 ${absoluteTime(updatedTsSec)}` : ` · ${statusTitle}`}
+            </p>
             <blockquote className={styles.plainText}>{replyText}</blockquote>
           </div>
           <button
