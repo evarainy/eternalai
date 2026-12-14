@@ -351,6 +351,7 @@ def _user_skill_message(payload: dict[str, Any]) -> str:
     return f"「{name}」没有查询成功：{payload.get('reason_label') or '处理失败'}"
 
 
+_MAX_ATTACHMENT_HEADER_PROMPT_BYTES = 128 * 1024
 _MAX_ATTACHMENT_SAMPLE_PROMPT_BYTES = 64 * 1024
 
 
@@ -369,13 +370,18 @@ def _header_columns(header: tuple[str, ...]) -> dict[str, str]:
     }
 
 
+def _json_utf8_len(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
 def _project_attachments(
     attachments: tuple[ChatAttachmentDescriptor, ...],
 ) -> list[dict[str, object]]:
     """Project attachment headers and context-bounded sample rows for the model message."""
 
-    sample_bytes_left = _MAX_ATTACHMENT_SAMPLE_PROMPT_BYTES
+    header_bytes_left = _MAX_ATTACHMENT_HEADER_PROMPT_BYTES
     projected: list[dict[str, object]] = []
+    sheet_items: list[tuple[dict[str, object], list[dict[str, object]], bool]] = []
     for attachment in attachments:
         sheets: list[dict[str, object]] = []
         for sheet in attachment.sheets:
@@ -385,44 +391,20 @@ def _project_attachments(
                 "max_column": sheet.max_column,
             }
             if sheet.header is not None:
-                entry["header"] = _header_columns(sheet.header)
-                entry["header_row_end"] = sheet.header_row_end
-            truncated = sheet.sample_rows_truncated
-            if sheet.sample_rows:
-                rows_json = [
-                    {"row": sample.row, "cells": dict(sample.cells)}
-                    for sample in sheet.sample_rows
-                ]
-                fitted: list[dict[str, object]] = []
-                if sample_bytes_left > 0:
-                    tail = rows_json[-1] if len(rows_json) > 1 else None
-                    tail_size = (
-                        len(json.dumps(tail, ensure_ascii=False).encode("utf-8"))
-                        if tail is not None else 0
-                    )
-                    for idx, row_item in enumerate(rows_json):
-                        size = len(json.dumps(row_item, ensure_ascii=False).encode("utf-8"))
-                        reserve = tail_size if tail is not None and idx < len(rows_json) - 1 else 0
-                        if size + reserve <= sample_bytes_left:
-                            fitted.append(row_item)
-                            sample_bytes_left -= size
-                        elif (
-                            tail is not None
-                            and tail not in fitted
-                            and tail_size <= sample_bytes_left
-                        ):
-                            fitted.append(tail)
-                            sample_bytes_left -= tail_size
-                            break
-                        else:
-                            break
-                if len(fitted) < len(rows_json):
-                    truncated = True
-                if fitted:
-                    entry["rows"] = fitted
-            if truncated:
-                entry["rows_truncated"] = True
+                header_map = _header_columns(sheet.header)
+                header_size = _json_utf8_len(header_map)
+                if header_size <= header_bytes_left:
+                    entry["header"] = header_map
+                    entry["header_row_end"] = sheet.header_row_end
+                    header_bytes_left -= header_size
+                else:
+                    entry["header_truncated"] = True
+            rows_json = [
+                {"row": sample.row, "cells": dict(sample.cells)}
+                for sample in sheet.sample_rows
+            ]
             sheets.append(entry)
+            sheet_items.append((entry, rows_json, sheet.sample_rows_truncated))
         projected.append(
             {
                 "attachment_id": str(attachment.artifact_id),
@@ -430,6 +412,43 @@ def _project_attachments(
                 "sheets": sheets,
             }
         )
+
+    sample_bytes_left = min(_MAX_ATTACHMENT_SAMPLE_PROMPT_BYTES, header_bytes_left)
+    # Pass 1: reserve each sheet's tail row first so one large sheet cannot starve another's footer.
+    reserved_tails: list[dict[str, object] | None] = []
+    for _, rows_json, _ in sheet_items:
+        if rows_json:
+            tail = rows_json[-1]
+            tail_size = _json_utf8_len(tail)
+            if tail_size <= sample_bytes_left:
+                reserved_tails.append(tail)
+                sample_bytes_left -= tail_size
+                continue
+        reserved_tails.append(None)
+
+    # Pass 2: fill leading rows with remaining budget, then append each reserved tail row.
+    for (entry, rows_json, was_truncated), reserved_tail in zip(
+        sheet_items, reserved_tails, strict=True
+    ):
+        truncated = was_truncated
+        if rows_json:
+            leading = rows_json[:-1] if reserved_tail is not None else rows_json
+            fitted: list[dict[str, object]] = []
+            for row_item in leading:
+                size = _json_utf8_len(row_item)
+                if size <= sample_bytes_left:
+                    fitted.append(row_item)
+                    sample_bytes_left -= size
+                else:
+                    break
+            if reserved_tail is not None:
+                fitted.append(reserved_tail)
+            if len(fitted) < len(rows_json):
+                truncated = True
+            if fitted:
+                entry["rows"] = fitted
+        if truncated:
+            entry["rows_truncated"] = True
     return projected
 
 
