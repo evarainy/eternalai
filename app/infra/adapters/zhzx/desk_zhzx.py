@@ -411,6 +411,8 @@ class DeskZhzxReader:
                     cookies = await self._web_login(principal, key, client)
                     pages = {}
                     for index in range(0, len(dates), 4):
+                        if index:
+                            await self._check_scope(principal, key)
                         batch = dates[index:index + 4]
                         results = await asyncio.gather(
                             *(dashboard.read(client, day) for day in batch),
@@ -419,6 +421,11 @@ class DeskZhzxReader:
                         for day, value in zip(batch, results, strict=True):
                             if isinstance(value, BaseException):
                                 raise value
+                            if value.totals is None or value.units is None:
+                                _LOG.warning(
+                                    "op=dashboard status=protocol_error totals_ok=%s units_ok=%s",
+                                    value.totals is not None, value.units is not None,
+                                )
                             pages[day] = value
                     status = "ok"
                     return pages
@@ -451,16 +458,29 @@ class DeskZhzxReader:
         dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
         # A page covers one day of unit rows but seven days of official totals.
         pages = await self._boards(principal, key, dates if unit else dates[::-7])
-        totals = {d: counts for page in pages.values() for d, counts in page.totals.items()}
+        totals: dict[date, dashboard.Counts] = {}
+        if unit:
+            matches = [
+                row for rows in grouped.values() for row in _unit_rows(rows)
+                if row["unit"].strip() == unit.strip()
+            ]
+            if len({_text(row.get("prison")) for row in matches}) > 1:
+                raise _ReadError("protocol_error")
+        else:
+            for page in pages.values():
+                if page.totals is None:
+                    raise _ReadError("protocol_error")
+                totals.update(page.totals)
         items = []
         for day in dates:
             label = day.isoformat()
             rows = grouped.get(label, [])
             if unit:
                 rows = [row for row in _unit_rows(rows) if row["unit"].strip() == unit.strip()]
-                if len(rows) > 1:
+                units = pages[day].units
+                if units is None:
                     raise _ReadError("protocol_error")
-                counts = pages[day].units.get(unit.strip(), dashboard.Counts())
+                counts = units.get(unit.strip(), dashboard.Counts())
             else:
                 counts = totals[day]
             item = _daily_totals(label, rows, unit_filtered=bool(unit))
@@ -659,10 +679,16 @@ class DeskZhzxReader:
                 except _ReadError as error:
                     if error.status == "unbound":
                         raise
-                    notices.append("人数展板读取失败。" + _MESSAGES[error.status])
+                    notices.append(
+                        "无权读取人数展板。" if error.status == "permission_denied"
+                        else "人数展板读取失败。" + _MESSAGES[error.status]
+                    )
                 await self._check_scope(principal, key)
-            current = board.totals[target] if board else dashboard.Counts()
-            prev = board.totals[previous] if board else dashboard.Counts()
+            totals = board.totals if board else None
+            if board and totals is None:
+                notices.append("展板汇总人数格式异常。")
+            current = totals[target] if totals else dashboard.Counts()
+            prev = totals[previous] if totals else dashboard.Counts()
             prisons = _prison_rows(rows)
             districts = _district_rows(rows)
             roster_items = roster.items if isinstance(roster, ZhzxRosterResult) else []
@@ -678,18 +704,21 @@ class DeskZhzxReader:
             roster_row = roster_item["rows"][0] if roster_item else {}
             leaders = _names(roster_row.get("leaders"))
             units = _units(rows)
-            unit_counts = board.units if board else {}
             by_name = {item.unit for item in units}
-            if board and len(by_name) != len(units):
-                raise _ReadError("protocol_error")
+            unit_counts = board.units if board and len(by_name) == len(units) else None
+            if board and unit_counts is None:
+                notices.append("展板单位人数无法匹配。")
+            unit_counts = unit_counts or {}
             for item in units:
                 counts = unit_counts.get(item.unit, dashboard.Counts())
                 item.registered, item.in_custody = counts.registered, counts.in_custody
-            for name, counts in unit_counts.items():
-                if name not in by_name:
-                    units.append(ZhzxUnitItem(
-                        unit=name, registered=counts.registered, in_custody=counts.in_custody,
-                    ))
+            # The duty checker distinguishes invisible daily data from a missing duty entry.
+            if units or ((prisons or districts) and not isinstance(roster, _ReadError)):
+                for name, counts in unit_counts.items():
+                    if name not in by_name:
+                        units.append(ZhzxUnitItem(
+                            unit=name, registered=counts.registered, in_custody=counts.in_custody,
+                        ))
             if isinstance(daily, _ReadError) or isinstance(roster, _ReadError):
                 notices.append(_MESSAGES["permission_denied"])
             return ZhzxSituationResult(

@@ -6,7 +6,6 @@ import json
 from dataclasses import dataclass
 from datetime import date, timedelta
 from html.parser import HTMLParser
-from typing import Any
 
 import httpx
 
@@ -29,8 +28,8 @@ class Counts:
 
 @dataclass
 class Dashboard:
-    totals: dict[date, Counts]
-    units: dict[str, Counts]
+    totals: dict[date, Counts] | None
+    units: dict[str, Counts] | None
 
 
 class _Page(HTMLParser):
@@ -40,7 +39,7 @@ class _Page(HTMLParser):
         self.day = ""
         self._login_form = False
         self._script = ""
-        self.data: dict[str, Any] = {}
+        self.data: dict[str, str] = {}
         self.feed(html)
         self.close()
 
@@ -64,7 +63,7 @@ class _Page(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if self._script in {"dailyTrendData", "dailyUnitsData"}:
-            self.data[self._script] = json.loads(data)
+            self.data[self._script] = data
 
 
 def _check(response: httpx.Response) -> None:
@@ -113,21 +112,39 @@ async def read(client: httpx.AsyncClient, day: date) -> Dashboard:
         raise ReadError("expired")
     if page.day != day.isoformat():
         raise ReadError("protocol_error")
-    trend = page.data["dailyTrendData"]
-    days = [day - timedelta(days=i) for i in reversed(range(7))]
-    if trend["labels"] != [d.strftime("%m-%d") for d in days]:
-        raise ReadError("protocol_error")
-    # Upstream in_custody means registered, actual means physically present.
-    totals = {
-        d: _counts(registered, actual)
-        for d, registered, actual in zip(days, trend["in_custody"], trend["actual"], strict=True)
-    }
+    return Dashboard(_totals(page, day), _units(page))
+
+
+def _totals(page: _Page, day: date) -> dict[date, Counts] | None:
+    try:
+        trend = json.loads(page.data["dailyTrendData"])
+        days = [day - timedelta(days=i) for i in reversed(range(7))]
+        if trend["labels"] != [d.strftime("%m-%d") for d in days]:
+            return None
+        # in_custody means registered, actual means physically present.
+        return {
+            d: _counts(registered, actual)
+            for d, registered, actual in zip(
+                days, trend["in_custody"], trend["actual"], strict=True,
+            )
+        }
+    except (KeyError, ValueError, TypeError, ReadError):
+        return None
+
+
+def _units(page: _Page) -> dict[str, Counts] | None:
     units: dict[str, Counts] = {}
-    for row in page.data["dailyUnitsData"]:
-        name = row["unit"]
-        if not isinstance(name, str) or not name.strip() or name.strip() in units:
-            raise ReadError("protocol_error")
-        units[name.strip()] = (
-            _counts(row["in_custody"], row["actual"]) if row["reported"] else Counts()
-        )
-    return Dashboard(totals, units)
+    try:
+        rows = json.loads(page.data["dailyUnitsData"])
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            name = row["unit"]
+            if not isinstance(name, str) or not name.strip() or name.strip() in units:
+                return None
+            units[name.strip()] = (
+                _counts(row["in_custody"], row["actual"]) if row["reported"] else Counts()
+            )
+        return units
+    except (KeyError, ValueError, TypeError, ReadError):
+        return None
