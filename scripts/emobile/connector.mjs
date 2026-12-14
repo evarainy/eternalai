@@ -214,9 +214,21 @@ function plainChatText(value, maximum) {
   return sliceCodePoints(value.replace(/\s+/gu, ' ').trim(), maximum);
 }
 
+function isSerializedJsonContainer(text) {
+  if (!/^\s*[\[{]/u.test(text)) return false;
+  try {
+    const parsed = JSON.parse(text);
+    return Boolean(parsed && typeof parsed === 'object');
+  } catch {
+    return false;
+  }
+}
+
 function safeSummaryText(value, maximum) {
-  const text = plainChatText(value, maximum);
-  return /^\s*[\[{]/u.test(text) ? '' : text;
+  if (typeof value !== 'string') return '';
+  const normalized = value.replace(/\s+/gu, ' ').trim();
+  if (!normalized || isSerializedJsonContainer(normalized)) return '';
+  return sliceCodePoints(normalized, maximum);
 }
 
 function nativeChatVisibility(row) {
@@ -307,7 +319,7 @@ function nativeTargetType(value) {
 function displayableMessage(message) {
   return message.conversationId && ['text', 'business', 'unsupported-private'].includes(message.kind)
     && ![messageTypes.status, messageTypes.clear, messageTypes.system].includes(message.objectName)
-    && !(message.objectName === messageTypes.share && String(message.extra?.show_in_pc) === '0');
+    && !(message.objectName !== messageTypes.lbs && String(message.extra?.show_in_pc) === '0');
 }
 
 function messageText(message, attachment) {

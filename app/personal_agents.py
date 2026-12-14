@@ -100,18 +100,11 @@ def _format_owner_record(
     q = q_norm[:1500] + _QUESTION_SUFFIX if len(q_norm) > 1500 else q_norm
     r = r_norm[:7000] + _REPLY_SUFFIX if len(r_norm) > 7000 else r_norm
     text = render(q, r)
-    while len(text) > _OWNER_MSG_MAX_LEN:
+    while len(text) > _OWNER_MSG_MAX_LEN and len(r) > len(_REPLY_SUFFIX):
         overflow = len(text) - _OWNER_MSG_MAX_LEN
-        if len(r) > len(_REPLY_SUFFIX):
-            r = _truncate_with_suffix(
-                r, max(len(_REPLY_SUFFIX), len(r) - overflow), _REPLY_SUFFIX,
-            )
-        elif len(q) > len(_QUESTION_SUFFIX):
-            q = _truncate_with_suffix(
-                q, max(len(_QUESTION_SUFFIX), len(q) - overflow), _QUESTION_SUFFIX,
-            )
-        else:
-            break
+        r = _truncate_with_suffix(
+            r, max(len(_REPLY_SUFFIX), len(r) - overflow), _REPLY_SUFFIX,
+        )
         text = render(q, r)
     return text
 

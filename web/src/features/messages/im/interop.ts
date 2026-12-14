@@ -75,6 +75,9 @@ function resolvedOldSummary(target: OldTarget | undefined, latest: OldMessage | 
   const latestText = oldMessageSummary(latest);
   const latestTime = latest.timestamp ?? latest.receivedAt;
   const targetTime = target?.timestamp ?? 0;
+  if (hasExplicitSummary && targetSummary === '') {
+    return latestTime > targetTime ? latestText : '';
+  }
   if (latestTime >= targetTime) return latestText;
   return hasExplicitSummary ? targetSummary : latestText;
 }
@@ -102,7 +105,7 @@ export function workspaceRows(
       && state.subscriptions[conversation.streamId]?.pin_to_top === true;
     const pinRank = isOwnBot ? 3 : isPinnedStream ? 1 : 0;
     const legacyCleared = legacyTime > timestamp && legacy?.summary === ''
-      && (!recent || (recent.timestamp ?? recent.receivedAt) < legacyTime);
+      && (!recent || (recent.timestamp ?? recent.receivedAt) <= legacyTime);
     const legacySummary = resolvedOldSummary(legacy, recent);
     return {
       ...row, origin: 'new' as const, isNotification: false, legacy, botUserId,
