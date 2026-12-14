@@ -176,6 +176,7 @@ class ReadGoals:
     clarify: str | None = None
     police: tuple[str, ...] = ()
     periods: tuple[str, ...] = ()
+    prioritize_todo: bool = False
 
     @property
     def all_units(self) -> bool:
@@ -186,6 +187,7 @@ class ReadGoals:
         return (
             *((PERSON,) if PERSON in self.capabilities else ()),
             *((SITUATION, SUMMARY) if self.reference else ()),
+            *(("work.list_assigned",) if self.prioritize_todo else ()),
         )
 
 
@@ -398,7 +400,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         ("emobile.latest_notifications", "旧版?IM.{0,6}通知|系统消息和通知|E-Mobile.{0,6}通知"),
         ("work.list_assigned", "要办的事|我的待办里|到期的事|工作台待办"),
         ("work.list_sent", "我交办"), ("work.list_completed", "我办结|办结.{0,4}事项"),
-        ("desk.list_memos", "备忘录"), ("desk.list_applications", "常用应用|软件里的事"),
+        ("desk.list_memos", "备忘录"), ("desk.list_applications", "常用应用"),
         ("u8.get_budget", "预算|账套"), ("erp.get_staff_counts", "员工在册|在册员工|员工分布"),
         ("erp.get_task_progress", "预估人均|月、周任务|生产任务进度"),
         ("erp.list_line_progress", "产线.{0,6}(?:离目标|进度|排行|达标)"),
@@ -418,6 +420,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
                        and not re.search(r"综合业务|指挥中心|只查|仅查", facts)),
         creative=creative, clarify=clarify, police=tuple(police),
         periods=tuple(periods), share=share,
+        prioritize_todo=card_id == "todo" and "work.list_assigned" in caps,
     )
 
 
