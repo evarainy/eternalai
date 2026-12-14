@@ -69,12 +69,14 @@ export function selectOld(target: OldTarget, userId: number | null, sourceAnchor
 }
 
 function resolvedOldSummary(target: OldTarget | undefined, latest: OldMessage | undefined): string {
+  const hasExplicitSummary = target?.summary !== undefined;
   const targetSummary = target?.summary?.trim() ?? '';
   if (!latest) return targetSummary;
   const latestText = oldMessageSummary(latest);
   const latestTime = latest.timestamp ?? latest.receivedAt;
   const targetTime = target?.timestamp ?? 0;
-  return latestTime >= targetTime ? latestText : targetSummary || latestText;
+  if (latestTime >= targetTime) return latestText;
+  return hasExplicitSummary ? targetSummary : latestText;
 }
 
 export function workspaceRows(
@@ -99,6 +101,8 @@ export function workspaceRows(
     const isPinnedStream = conversation?.kind === 'stream'
       && state.subscriptions[conversation.streamId]?.pin_to_top === true;
     const pinRank = isOwnBot ? 3 : isPinnedStream ? 1 : 0;
+    const legacyCleared = legacyTime > timestamp && legacy?.summary === ''
+      && (!recent || (recent.timestamp ?? recent.receivedAt) < legacyTime);
     const legacySummary = resolvedOldSummary(legacy, recent);
     return {
       ...row, origin: 'new' as const, isNotification: false, legacy, botUserId,
@@ -107,7 +111,7 @@ export function workspaceRows(
       pinned: pinRank > 0,
       pinRank,
       time: legacyTime > timestamp ? listTime(legacyTime / 1000) : row.time,
-      summary: legacyTime > timestamp && !row.draft && legacySummary
+      summary: legacyTime > timestamp && !row.draft && (legacySummary || legacyCleared)
         ? legacySummary
         : row.summary || legacySummary || (isOwnBot ? '个人 AI 助手' : ''),
       unread: row.unread + (legacyKey ? old.unread[legacyKey] ?? 0 : 0),

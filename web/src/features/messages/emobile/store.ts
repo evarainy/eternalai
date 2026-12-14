@@ -743,9 +743,11 @@ function remember(items: OldTarget[], listed: boolean) {
             : incomingPreview ?? previousNotification?.notificationPreview,
           notificationLink: nextLink,
         } : {
-          summary: prevTargetTs > nextTs && previous?.summary
+          summary: prevTargetTs > nextTs && previous?.summary !== undefined
             ? previous.summary
-            : target.summary || previous?.summary,
+            : target.summary !== undefined
+              ? target.summary
+              : previous?.summary,
           notificationLink: undefined,
         }),
         unresolved: undefined,

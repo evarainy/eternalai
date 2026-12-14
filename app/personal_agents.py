@@ -61,8 +61,11 @@ def _escape_markdown(text: str) -> str:
     return _MD_ESCAPE_RE.sub(r"\\\1", text)
 
 
-def _quote_block(raw: str) -> str:
-    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+def _normalize_newlines(raw: str) -> str:
+    return raw.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _quote_block(normalized: str) -> str:
     longest = max((len(match.group(0)) for match in re.finditer(r"`+", normalized)), default=0)
     fence = "`" * max(3, longest + 1)
     return f"{fence}quote\n{normalized}\n{fence}"
@@ -74,10 +77,6 @@ def _format_owner_time(value: datetime) -> str:
 
 
 def _truncate_with_suffix(value: str, limit: int, suffix: str) -> str:
-    if len(value) <= limit:
-        return value
-    if limit <= len(suffix):
-        return suffix[:max(0, limit)]
     return value[: limit - len(suffix)] + suffix
 
 
@@ -85,9 +84,9 @@ def _format_owner_record(
     *, source_label: str, actor: str, agent_name: str, reply_time: str,
     question: str, reply: str,
 ) -> str:
-    header = f"**聊天记录**（2 条，来自「{_escape_markdown(source_label)}」）"
-    ask_heading = f"**{_escape_markdown(actor)}**"
-    reply_heading = f"**{_escape_markdown(agent_name)}** {reply_time}"
+    header = f"**聊天记录**（2 条，来自「{_escape_markdown(source_label[:120])}」）"
+    ask_heading = f"**{_escape_markdown(actor[:80])}**"
+    reply_heading = f"**{_escape_markdown(agent_name[:80])}** {reply_time}"
 
     def render(q: str, r: str) -> str:
         return (
@@ -96,8 +95,10 @@ def _format_owner_record(
             f"{reply_heading}\n{_quote_block(r)}"
         )
 
-    q = question[:1500] + _QUESTION_SUFFIX if len(question) > 1500 else question
-    r = reply[:7000] + _REPLY_SUFFIX if len(reply) > 7000 else reply
+    q_norm = _normalize_newlines(question)
+    r_norm = _normalize_newlines(reply)
+    q = q_norm[:1500] + _QUESTION_SUFFIX if len(q_norm) > 1500 else q_norm
+    r = r_norm[:7000] + _REPLY_SUFFIX if len(r_norm) > 7000 else r_norm
     text = render(q, r)
     while len(text) > _OWNER_MSG_MAX_LEN:
         overflow = len(text) - _OWNER_MSG_MAX_LEN
@@ -111,10 +112,7 @@ def _format_owner_record(
             )
         else:
             break
-        next_text = render(q, r)
-        if len(next_text) >= len(text):
-            break
-        text = next_text
+        text = render(q, r)
     return text
 
 
