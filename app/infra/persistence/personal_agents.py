@@ -1101,7 +1101,7 @@ class PostgreSQLPersonalAgentStore:
             if not self._identities_valid(ctx):
                 return None
             row = (await session.execute(text(
-                "SELECT d.state,d.card_content,"
+                "SELECT d.state,d.card_content,d.accepted_at,d.attempt_started_at,d.updated_at,"
                 "org.display_name AS actor_display_name,"
                 "org.department_names[1] AS actor_department_name "
                 "FROM public.im_deliveries d "
@@ -1122,6 +1122,7 @@ class PostgreSQLPersonalAgentStore:
                 ),
                 delivery_state=row["state"],
                 card_content=row["card_content"],
+                sent_at=row["accepted_at"] or row["attempt_started_at"] or row["updated_at"],
             )
 
     async def records(
