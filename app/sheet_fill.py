@@ -1404,9 +1404,8 @@ class SheetFillAdmission:
                         for row in reversed(sheet_info.sample_rows)
                         if mapping.first_row <= row.row
                         and any(
-                            token in text
+                            re.sub(r"\s+", "", text).rstrip("：:") in {"合计", "总计", "小计"}
                             for _, text in row.cells
-                            for token in ("合计", "总计", "小计")
                         )
                     ),
                     None,

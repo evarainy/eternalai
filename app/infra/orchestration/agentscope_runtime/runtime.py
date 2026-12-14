@@ -57,6 +57,7 @@ from app.chat_sources import (
 )
 from app.contracts.sdui.models import UserAction
 from app.infra.llm.agentscope_chat import (
+    ATTACHMENT_TURN_LIMITS,
     M1_TURN_LIMITS,
     AgentScopeModelError,
     TurnLimits,
@@ -767,6 +768,13 @@ class AgentScopeRuntime:
             str(uuid4()), task_id, session_id, text, text, str(uuid4()), status=status
         )
 
+    def _limits_for(self, attachments: tuple[ChatAttachmentDescriptor, ...]) -> TurnLimits:
+        return (
+            ATTACHMENT_TURN_LIMITS
+            if attachments and self._limits == M1_TURN_LIMITS
+            else self._limits
+        )
+
     async def _accept(
         self,
         scope: ReadToolScope,
@@ -799,9 +807,11 @@ class AgentScopeRuntime:
                 and (browser is None or not browser.handoff_active)
             ):
                 captured_owner = MemoryOwner(scope.tenant_id, scope.ai_user_id)
-            deadline = new_turn_deadline(self._limits)
+            attachments = chat_attachment_context.get()
+            turn_limits = self._limits_for(attachments)
+            deadline = new_turn_deadline(turn_limits)
             ordinary = chat_read_request.get() is not None
-            reserve = min(_READ_SETTLEMENT_SECONDS, self._limits.turn_timeout_seconds / 5)
+            reserve = min(_READ_SETTLEMENT_SECONDS, turn_limits.turn_timeout_seconds / 5)
             turn = _Turn(
                 scope=scope,
                 owner=owner,
@@ -814,7 +824,7 @@ class AgentScopeRuntime:
                 settlement_deadline=deadline if ordinary else None,
                 browser=browser,
                 document=document,
-                attachments=chat_attachment_context.get(),
+                attachments=attachments,
                 memory_owner=captured_owner,
             )
             if browser is not None and record is not None:
@@ -1092,8 +1102,9 @@ class AgentScopeRuntime:
             return prepared
         catalog, visible, agent = prepared
         browser = self._browser_coordinator(turn, ledger, catalog, message)
+        turn_limits = self._limits_for(turn.attachments)
         proposals = ProposalCoordinator.from_catalog(
-            catalog, scope=turn.scope, deps=self._deps, ledger=ledger, limits=self._limits,
+            catalog, scope=turn.scope, deps=self._deps, ledger=ledger, limits=turn_limits,
             owner=turn.owner, browser=browser,
         )
         model_message = message
@@ -1659,13 +1670,14 @@ class AgentScopeRuntime:
         _RUNTIME_LOGGER.info(
             "agentscope_knowledge items=%s turn=%s", len(knowledge), turn.turn_id
         )
+        turn_limits = self._limits_for(turn.attachments)
         hint = deps.mcp_authorization_hint
         kit = await build_turn_toolkit(
             catalog,
             scope=scope,
             deps=deps,
             ledger=ledger,
-            limits=self._limits,
+            limits=turn_limits,
             model=model,
             prompt_version=ORDINARY_READ_PROMPT_VERSION if ordinary else M1_PROMPT_VERSION,
             knowledge=knowledge,
@@ -1745,7 +1757,7 @@ class AgentScopeRuntime:
             model=model,
             toolkit=kit.toolkit,
             state=state,
-            limits=self._limits,
+            limits=turn_limits,
             extra_middlewares=(
                 [kit.middleware, memory_prompt] if memory_prompt is not None else [kit.middleware]
             ),
@@ -1802,7 +1814,7 @@ class AgentScopeRuntime:
             )
             if deps.first_turn_reads:
                 await kit.middleware.expose_first_turn_reads(
-                    agent, model, self._limits.max_tool_tokens,
+                    agent, model, turn_limits.max_tool_tokens,
                 )
         return catalog, visible.capabilities, agent
 

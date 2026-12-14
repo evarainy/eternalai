@@ -142,7 +142,7 @@ CONTROL_TOOLS = frozenset(
         PROPOSE_USER_SKILL,
     }
 )
-SHEET_FILL_MAX_ATTEMPTS = 3
+SHEET_FILL_MAX_ATTEMPTS = 6
 RESET_TOOLS = "reset_tools"
 # Reset results report the activated groups and any rejected declarations.
 # Usage rules reach the model through the system prompt while their group is active.

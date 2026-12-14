@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     from app.user_skills.service import UserSkillService
 
 MAX_TOOL_RESULT_BYTES = 8192
+ATTACHMENT_MAX_TOOL_RESULT_BYTES = 32768
 _CONCURRENT_READ_SOURCES = frozenset({"menjin", "zhzx", "u8", "oa", "zhyw", "erp", "tijian"})
 _READ_FAILED_TEXT = "读取失败。"
 _CLOSE_TIMEOUT_SECONDS = 5.0
@@ -1212,14 +1213,14 @@ def _model_text(
     payload: dict[str, Any] = {"status": execution.status, "message": message}
     if execution.error_code is not None:
         payload["error_code"] = execution.error_code
+    has_attachments = bool(chat_attachment_context.get())
     if execution.status == "completed":
-        payload["note"] = (
-            _ATTACHMENT_COMPLETED_NOTE if chat_attachment_context.get() else _COMPLETED_NOTE
-        )
+        payload["note"] = _ATTACHMENT_COMPLETED_NOTE if has_attachments else _COMPLETED_NOTE
     payload["data"] = data
     text = json.dumps(payload, ensure_ascii=False, default=str)
     raw = text.encode("utf-8")
-    truncated = len(raw) > MAX_TOOL_RESULT_BYTES
+    max_bytes = ATTACHMENT_MAX_TOOL_RESULT_BYTES if has_attachments else MAX_TOOL_RESULT_BYTES
+    truncated = len(raw) > max_bytes
     final_text = text
     if truncated:
         projected = copy.deepcopy(data) or {}
@@ -1237,16 +1238,17 @@ def _model_text(
         ]
         rows = [value for key, value in lists if key not in overview_fields]
         overview = [value for key, value in lists if key in overview_fields]
+        initial_keep = 64 if has_attachments else 16
         for group in rows:
-            del group[16:]
+            del group[initial_keep:]
         final_text = json.dumps(payload, ensure_ascii=False, default=str)
-        while len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES and (
+        while len(final_text.encode("utf-8")) > max_bytes and (
             any(rows) or any(overview)
         ):
             largest = max(rows if any(rows) else overview, key=len)
             del largest[len(largest) // 2:]
             final_text = json.dumps(payload, ensure_ascii=False, default=str)
-        if len(final_text.encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
+        if len(final_text.encode("utf-8")) > max_bytes:
             payload["data"] = {
                 key: projected[key] for key in ("coverage", "observed_at", "read_at")
                 if key in projected

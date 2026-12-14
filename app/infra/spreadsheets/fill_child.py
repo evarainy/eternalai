@@ -9,10 +9,12 @@ by the parent.
 
 * ``extract``: checks the bytes against the plan digest and returns, per mapping and row,
   the lookup key text (empty for append) and whether each target cell is blank.
-* ``fill``: checks the digest again, writes each text into a still blank target cell as a
-  string (``data_type='s'``, so "=..." never becomes a formula), shades marks, saves to
-  memory, reopens the result read-only and verifies every written cell (value and string
-  type) and every non-blank target cell (value and type unchanged).
+* ``fill``: checks the digest again, optionally clears confirmed example rows and relocates a
+  footer block (``replace_existing`` / ``footer_row``), writes each plain finite number (<= 15
+  digits, no leading zero) as numeric (``data_type='n'``) and all other values as strings
+  (``data_type='s'``, so "=..." never becomes a formula), shades marks, saves to memory, reopens
+  the result read-only and verifies every written cell (value and type) and every preserved
+  non-blank target cell (value and type unchanged).
 
 Writable blank cells have ``value is None or value == ""`` and are outside merged ranges.
 Results are closed codes only, never cell text.
@@ -406,24 +408,12 @@ def _prepare_append_layout(
                 sheet.row_dimensions[dest_row].height = row_height
             for col, value, data_type, style in saved_cells:
                 dest_cell = sheet.cell(row=dest_row, column=col)
-                is_stale_formula = (
-                    orig_row == footer_row
-                    and col not in footer_merge_cols
-                    and data_type == "f"
-                )
-                is_stale_total = (
+                clear_for_footer_write = (
                     orig_row == footer_row
                     and col in footer_write_cols
                     and col not in footer_merge_cols
-                    and (
-                        (isinstance(value, (int, float)) and not isinstance(value, bool))
-                        or (
-                            isinstance(value, str)
-                            and _parse_numeric(value.strip()) is not None
-                        )
-                    )
                 )
-                if value is not None and not (is_stale_formula or is_stale_total):
+                if value is not None and not clear_for_footer_write:
                     dest_cell.value = value
                     if data_type == "s" and isinstance(value, str):
                         dest_cell.data_type = "s"
