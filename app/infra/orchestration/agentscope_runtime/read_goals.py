@@ -246,12 +246,11 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
     for part in clauses:
         # A field supplied after punctuation belongs to the lookup. Its value is not
         # a separate instruction, even if it contains a word used in writing requests.
-        if (
-            parts and re.match(_PERSON_IDENTIFIER, part) and _PERSON.search(parts[-1])
-            and not _AGGREGATE.search(parts[-1] + part)
-        ):
-            parts[-1] += part
-            continue
+        if parts and _PERSON.search(parts[-1]):
+            field = re.sub(rf"^(?:.{{1,6}}?的|其|该)(?={_PERSON_IDENTIFIER})", "", part)
+            if re.match(_PERSON_IDENTIFIER, field) and not _AGGREGATE.search(parts[-1] + field):
+                parts[-1] += field
+                continue
         creation = _CREATION.search(part)
         creative = creative or bool(creation)
         if not _EXPLANATION.search(part) and (
@@ -290,7 +289,10 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
                     caps.append(PERSON)
                     continue
                 if re.search(_LOOKUP, part) and not re.search(r"在押|在册|释放|监内", part):
+                    # Clarification still carries a private lookup, even without a tool call.
+                    caps.append(PERSON)
                     clarify = "请提供要查询的罪犯姓名或业务编号。"
+                    continue
         other_parts.append(part)
     facts = "".join(other_parts)
     today = zhzx_today()
