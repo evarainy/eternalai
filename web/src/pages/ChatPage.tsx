@@ -1221,6 +1221,22 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           setRetrySubmission(submission);
         }
         useAIDockStore.getState().applyConfirmationResult(sessionId, reference, result);
+        if (
+          !unconfirmedSuccess
+          && result.presentationKind !== 'unconfirmed'
+          && submission.attachments.length > 0
+          && result.sheetFillPlan === undefined
+          && useAIDockStore.getState().draftAttachments.length === 0
+        ) {
+          const now = Date.now();
+          const live = submission.attachments.filter(
+            (item) => item.expires_at === undefined
+              || (Number.isFinite(Date.parse(item.expires_at)) && Date.parse(item.expires_at) > now),
+          );
+          if (live.length > 0) {
+            useAIDockStore.getState().setDraftAttachments(live);
+          }
+        }
         const skillResult = result.userSkill;
         // Refused as renamed: the card carries the flow's current name, not the one on the tag.
         if (submission.userSkill !== null && skillResult?.kind === 'result'

@@ -277,7 +277,10 @@ def _read_sheets(path: str) -> list[dict[str, object]]:
 
 HEADER_COLUMNS = 50
 HEADER_CELL_CHARACTERS = 64
+SAMPLE_CELL_CHARACTERS = 200
 _HEADER_SCAN_ROWS = 10
+_SAMPLE_SCAN_ROWS = 200
+_MAX_SAMPLE_ROWS = 100
 TRUNCATION_MARK = "…"
 # Parts an openpyxl load/save would drop or rewrite. Legacy VML drawings only carry cell
 # comments here (controls are refused at upload) and openpyxl rewrites those itself.
@@ -312,6 +315,13 @@ def _header_text(value: object) -> str:
     text = cell_text(value)
     if len(text) > HEADER_CELL_CHARACTERS:
         return text[:HEADER_CELL_CHARACTERS] + TRUNCATION_MARK
+    return text
+
+
+def _sample_text(value: object) -> str:
+    text = cell_text(value)
+    if len(text) > SAMPLE_CELL_CHARACTERS:
+        return text[:SAMPLE_CELL_CHARACTERS] + TRUNCATION_MARK
     return text
 
 
@@ -353,14 +363,18 @@ def _header_start(
             for first_row, col, last_row, last_col in merges
             if first_row == row == last_row and col < last_col
         ]
-        if len(horizontal) != 1:
-            break
-        first_col, last_col = horizontal[0]
-        if min(columns) < first_col or max(columns) > min(last_col, HEADER_COLUMNS):
-            break
-        if sum(first_col <= col <= last_col for col in next_columns) < 2:
-            break
-        start = next_row
+        if len(horizontal) == 1:
+            first_col, last_col = horizontal[0]
+            if min(columns) < first_col or max(columns) > min(last_col, HEADER_COLUMNS):
+                break
+            if sum(first_col <= col <= last_col for col in next_columns) < 2:
+                break
+            start = next_row
+            continue
+        if not horizontal and len(columns) == 1 and len(next_columns) >= 2:
+            start = next_row
+            continue
+        break
     return start
 
 
@@ -402,21 +416,77 @@ def _has_grouped_header(
     return has_group
 
 
-def _multi_header(sheet: Any) -> tuple[list[str], int]:
+def _column_letter(index: int) -> str:
+    letters: list[str] = []
+    value = index
+    while value > 0:
+        value, remainder = divmod(value - 1, 26)
+        letters.append(chr(ord("A") + remainder))
+    return "".join(reversed(letters))
+
+
+def _row_cells(raw: list[list[str]], row_index: int) -> dict[str, str]:
+    return {
+        _column_letter(col): _sample_text(raw[row_index][col])
+        for col in range(1, HEADER_COLUMNS + 1)
+        if raw[row_index][col].strip()
+    }
+
+
+def _sample_rows(
+    raw: list[list[str]], header_start: int, header_end: int,
+) -> list[dict[str, object]]:
+    """Return non-empty title rows before the header and content rows after the header."""
+
+    samples: list[dict[str, object]] = []
+    for row_index in range(1, min(header_start, len(raw))):
+        row_cells = _row_cells(raw, row_index)
+        if row_cells:
+            samples.append({"row": row_index, "cells": row_cells})
+            if len(samples) >= _MAX_SAMPLE_ROWS:
+                return samples
+    for row_index in range(header_end + 1, len(raw)):
+        row_cells = _row_cells(raw, row_index)
+        if not row_cells:
+            continue
+        samples.append({"row": row_index, "cells": row_cells})
+        if len(samples) >= _MAX_SAMPLE_ROWS:
+            break
+    # Keep the last non-empty row in the scanned window so footer rows (e.g. 合计) stay visible.
+    last_nonempty = next(
+        (
+            row_index
+            for row_index in range(len(raw) - 1, header_end, -1)
+            if any(raw[row_index][col].strip() for col in range(1, HEADER_COLUMNS + 1))
+        ),
+        None,
+    )
+    if (
+        last_nonempty is not None
+        and samples
+        and all(entry["row"] != last_nonempty for entry in samples)
+    ):
+        row_cells = _row_cells(raw, last_nonempty)
+        if row_cells:
+            samples[-1] = {"row": last_nonempty, "cells": row_cells}
+    return samples
+
+
+def _multi_header(sheet: Any) -> tuple[list[str], int, list[dict[str, object]]]:
     merges = _header_merges(sheet)
-    raw = [[""] * (HEADER_COLUMNS + 1) for _ in range(_HEADER_SCAN_ROWS + 1)]
-    nonempty_columns: list[set[int]] = [set() for _ in raw]
+    raw = [[""] * (HEADER_COLUMNS + 1) for _ in range(_SAMPLE_SCAN_ROWS + 1)]
+    nonempty_columns: list[set[int]] = [set() for _ in range(_HEADER_SCAN_ROWS + 1)]
     # A stored dimension can omit populated cells to the right of the header window.
     sheet.reset_dimensions()
     rows = sheet.iter_rows(
-        min_row=1, max_row=_HEADER_SCAN_ROWS, min_col=1, values_only=True,
+        min_row=1, max_row=_SAMPLE_SCAN_ROWS, min_col=1, values_only=True,
     )
     for index, row in enumerate(rows, start=1):
         for col, value in enumerate(row, start=1):
             text = cell_text(value)
             if col <= HEADER_COLUMNS:
                 raw[index][col] = text
-            if text.strip():
+            if index <= _HEADER_SCAN_ROWS and text.strip():
                 nonempty_columns[index].add(col)
 
     first_row = [_header_text(text) for text in raw[1][1:]]
@@ -427,17 +497,22 @@ def _multi_header(sheet: Any) -> tuple[list[str], int]:
             if not start <= row <= end < last_row:
                 continue
             if last_row > _HEADER_SCAN_ROWS:
-                return first_row, 1
+                return first_row, 1, _sample_rows(raw, 1, 1)
             # A blank merged anchor supplies no header text for the rows below.
             if col in nonempty_columns[row]:
                 extended = max(extended, last_row)
         if extended == end:
             break
         end = extended
-    if end == start or not _has_grouped_header(start, end, nonempty_columns, merges):
-        return first_row, 1
+    if end == start:
+        if start > 1:
+            header_row = [_header_text(text) for text in raw[start][1:]]
+            return header_row, start, _sample_rows(raw, start, start)
+        return first_row, 1, _sample_rows(raw, 1, 1)
+    if not _has_grouped_header(start, end, nonempty_columns, merges):
+        return first_row, 1, _sample_rows(raw, 1, 1)
 
-    expanded = [row.copy() for row in raw]
+    expanded = [row.copy() for row in raw[: _HEADER_SCAN_ROWS + 1]]
     for row, col, last_row, last_col in merges:
         if start <= row <= end:
             right = min(last_col, HEADER_COLUMNS)
@@ -453,7 +528,7 @@ def _multi_header(sheet: Any) -> tuple[list[str], int]:
             if value.strip() and (not parts or parts[-1] != value):
                 parts.append(value)
         cells.append(_header_text("/".join(parts)))
-    return cells, end
+    return cells, end, _sample_rows(raw, start, end)
 
 
 def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, object]:
@@ -475,9 +550,10 @@ def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, obj
                     sheet = workbook[name]
                     cells: list[str] = []
                     header_end = 1
+                    samples: list[dict[str, object]] = []
                     if multi_row_headers:
                         if hasattr(sheet, "_get_source"):
-                            cells, header_end = _multi_header(sheet)
+                            cells, header_end, samples = _multi_header(sheet)
                     elif hasattr(sheet, "iter_rows"):
                         for row in sheet.iter_rows(
                             min_row=1, max_row=1, min_col=1, max_col=HEADER_COLUMNS,
@@ -489,6 +565,8 @@ def read_headers(path: str, *, multi_row_headers: bool = False) -> dict[str, obj
                     header: dict[str, object] = {"name": name, "cells": cells}
                     if multi_row_headers:
                         header["header_row_end"] = header_end
+                        if samples:
+                            header["sample_rows"] = samples
                     headers.append(header)
             finally:
                 workbook.close()

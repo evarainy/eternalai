@@ -31,7 +31,7 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
 from agentscope.middleware import MiddlewareBase
@@ -68,6 +68,12 @@ from app.chat_sources import (
     chat_read_request,
     source_display_data,
     source_retention,
+)
+from app.dataset_export import (
+    CHAT_DATASET_EXPORT_KIND,
+    EXPORT_DATASET_INPUT_SCHEMA,
+    DatasetExportAdmission,
+    DatasetExportProposal,
 )
 from app.infra.llm.agentscope_chat import (
     COMPOUND_READ_MAX_BATCH,
@@ -124,9 +130,17 @@ AGENT_PROMPT_RESOURCE_ID = "runtime.agentscope_agent"
 REPORT_UNSUPPORTED = "report_unsupported"
 ASK_USER = "ask_user"
 EXPORT_OA_PENDING_REPORT = "export_oa_pending_report"
+EXPORT_DATASET_XLSX = "export_dataset_xlsx"
 PROPOSE_SHEET_FILL = "propose_sheet_fill"
 CONTROL_TOOLS = frozenset(
-    {REPORT_UNSUPPORTED, ASK_USER, EXPORT_OA_PENDING_REPORT, PROPOSE_SHEET_FILL, PROPOSE_USER_SKILL}
+    {
+        REPORT_UNSUPPORTED,
+        ASK_USER,
+        EXPORT_OA_PENDING_REPORT,
+        EXPORT_DATASET_XLSX,
+        PROPOSE_SHEET_FILL,
+        PROPOSE_USER_SKILL,
+    }
 )
 SHEET_FILL_MAX_ATTEMPTS = 3
 RESET_TOOLS = "reset_tools"
@@ -151,8 +165,9 @@ DISCOVERY_CODES = frozenset(
         "control_call_conflict",
         "duplicate_success_call",
         "write_proposal_conflict",
-        # A rejected sheet fill proposal: the model may correct it and call again.
+        # A rejected sheet fill or dataset export proposal: the model may correct and call again.
         "sheet_fill_proposal_rejected",
+        "dataset_export_rejected",
         "user_skill_proposal_rejected",
     }
 )
@@ -260,6 +275,7 @@ async def build_turn_toolkit(
         )
     controls: list[ToolBase] = [ReportUnsupported(ledger), AskUser(ledger)]
     client_request_id = chat_client_request_id.get()
+    attachments = chat_attachment_context.get()
     if (
         deps.report_jobs is not None
         and scope.im_source is None
@@ -268,7 +284,21 @@ async def build_turn_toolkit(
         controls.append(
             ExportOAPendingReport(ledger, scope, deps.report_jobs, client_request_id)
         )
-    attachments = chat_attachment_context.get()
+        if deps.dataset_export is not None:
+            export_names = {
+                tool.capability_id: tool.description.split("：", 1)[0]
+                for tool in catalog.tools if tool.kind == "read"
+            }
+            controls.append(
+                ExportDatasetReport(
+                    ledger,
+                    scope,
+                    deps.report_jobs,
+                    deps.dataset_export,
+                    client_request_id,
+                    capability_names=export_names,
+                )
+            )
     if attachments:
         # Exposure facts only: counts and flags, never names or headers.
         _REPORT_LOGGER.info(
@@ -705,8 +735,156 @@ class ExportOAPendingReport(_ControlTool):
         )
 
 
+def _collect_turn_datasets(
+    ledger: TurnLedger, capability_names: Mapping[str, str]
+) -> tuple[bool, list[tuple[int, str, str, dict[str, Any], bool]]]:
+    request = chat_read_request.get()
+    temporary = request is not None and request.temporary
+    selected_memo = request is not None and request.selected_memo is not None
+    eligible: list[tuple[int, str, str, dict[str, Any], bool]] = []
+    if not temporary:
+        for item in ledger.executions:
+            capability = item.capability_id
+            if (
+                item.execution.status != "completed"
+                or item.projected is None
+                or capability not in capability_names
+                or source_retention(capability) == "temporary"
+                or (selected_memo and capability == "desk.list_memos")
+            ):
+                continue
+            eligible.append((
+                len(eligible) + 1,
+                capability,
+                capability_names[capability],
+                source_display_data(item.projected),
+                capability in LOCAL_READS,
+            ))
+    return temporary, eligible
+
+
+class ExportDatasetReport(_ControlTool):
+    """Fixed tool: generate a new downloadable Excel workbook from verified turn query data."""
+
+    name: str = EXPORT_DATASET_XLSX
+    description: str = (
+        "用户要求把本轮查到的业务数据导出、生成或下载为新的 Excel 表格文件时调用。"
+        "先在本轮调用相关只读查询工具拿到真实数据，再单独调用本工具。"
+        "支持用 transform 做分组汇总（group_by + aggregations）、"
+        "行转列透视（pivot）和排序（sort_by）。"
+        "columns 指定要导出的字段名（field，须来自真实结果或 transform 后字段）"
+        "和中文列标题（label）。"
+        "默认自动加序号列（include_seq=true）；"
+        "汇总统计表可将 include_total_row 设为 true 自动在表尾汇总各数值列。"
+        "只导出本人 OA 待办时用 export_oa_pending_report；"
+        "若用户要求填回本轮上传的附件表格，请用 propose_sheet_fill"
+        "（校验未通过时请修正 propose_sheet_fill 参数重试，不要改用本工具）；"
+        "只是查看回答不需要文件时不要调用。"
+        "不要和其他工具同时调用；参数校验未通过会返回可用字段，可修正后重试。"
+    )
+    input_schema: dict[str, Any] = EXPORT_DATASET_INPUT_SCHEMA
+
+    def __init__(
+        self,
+        ledger: TurnLedger,
+        scope: ReadToolScope,
+        service: BackgroundJobService,
+        admission: DatasetExportAdmission,
+        client_request_id: str,
+        *,
+        capability_names: Mapping[str, str],
+    ) -> None:
+        super().__init__(ledger)
+        self._scope = scope
+        self._service = service
+        self._admission = admission
+        self._client_request_id = client_request_id
+        self._capability_names = capability_names
+        self._attempts = 0
+
+    async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
+        ledger = self._ledger
+        if _control_conflict(ledger, self.name):
+            return _error("导出表格要单独调用，不能和其他工具一起用。", "control_call_conflict")
+        self._attempts += 1
+        if self._attempts > SHEET_FILL_MAX_ATTEMPTS:
+            return _error(
+                "本轮导出表格重试次数已用完，请向用户说明原因。", "dataset_export_exhausted"
+            )
+        session = authenticated_session.get()
+        if session is None or not session_matches(self._scope):
+            return _error(_SESSION_TEXT, "session_invalid")
+        try:
+            proposal = DatasetExportProposal.model_validate(kwargs)
+        except ValidationError:
+            return _error(_PROPOSAL_FORMAT_TEXT, "dataset_export_rejected")
+        temporary, eligible = _collect_turn_datasets(ledger, self._capability_names)
+        try:
+            plan = await self._admission.prepare(
+                session.principal,
+                self._scope.session_id,
+                proposal,
+                datasets=extract_turn_datasets(eligible),
+                blocked_temporary=temporary,
+                dataset_calls={index: capability for index, capability, *_ in eligible},
+            )
+        except SheetFillRejected as rejected:
+            _REPORT_LOGGER.info(
+                "dataset_export stage=rejected job=- rows=- elapsed_ms=- code=%s", rejected.code
+            )
+            return _error(rejected.message, "dataset_export_rejected")
+        principal = session.principal
+        key = uuid5(
+            NAMESPACE_URL,
+            f"eternalai:dataset-export:{principal.org_ctx.tenant_id}:{principal.ai_user_id}"
+            f":{self._scope.session_id}:{self._client_request_id}",
+        )
+        ledger.terminal = ReportJobSettled("unconfirmed", "submit_interrupted")
+        params = plan.model_dump(mode="json")
+        for attempt in (1, 2):
+            try:
+                accepted = await self._service.submit(
+                    principal,
+                    kind=CHAT_DATASET_EXPORT_KIND,
+                    params=params,
+                    idempotency_key=key,
+                    session_id=self._scope.session_id,
+                )
+            except BackgroundJobError as error:
+                if error.code == _UNKNOWN_OUTCOME and attempt == 1:
+                    continue
+                _REPORT_LOGGER.info(
+                    "dataset_export stage=failed job=- rows=- elapsed_ms=- code=%s", error.code
+                )
+                ledger.terminal = (
+                    ReportJobSettled("unconfirmed", _UNKNOWN_OUTCOME)
+                    if attempt == 2
+                    else ReportJobSettled("refused", error.code)
+                )
+                break
+            job_id = str(accepted.job.job_id)
+            _REPORT_LOGGER.info(
+                "dataset_export stage=accepted job=%s rows=%s elapsed_ms=- code=%s",
+                job_id,
+                plan.dataset_rows,
+                "deduplicated" if accepted.deduplicated else "accepted",
+            )
+            ledger.terminal = ReportJobSettled(
+                "accepted",
+                "accepted",
+                job_id,
+                accepted_message="已开始生成 Excel 表格，生成后可在下方卡片下载。",
+            )
+            break
+        halt_tool_use(_agent_state, "turn_terminal")
+        return ToolChunk(
+            content=[TextBlock(text="Excel 导出任务已提交，本轮结束。")],
+            state=ToolResultState.SUCCESS,
+        )
+
+
 _PROPOSAL_FORMAT_TEXT = "提案参数格式不正确，请按工具 schema 重新提交。"
-_ATTACHMENT_TEXT = "attachment_id 不是本轮附件，请使用 untrusted_attachments 里的 attachment_id。"
+_ATTACHMENT_TEXT = "attachment_id 不是本轮附件，请使用 attachments 里的 attachment_id。"
 _SESSION_TEXT = "登录状态已变化，本轮不能提交填表提案。"
 
 
@@ -720,8 +898,8 @@ class ProposeSheetFill(_ControlTool):
     name: str = PROPOSE_SHEET_FILL
     description: str = (
         "用户要求把本轮上传的 Excel 表格填好、补全或回填时调用，提交“列 → 字段”的映射提案。"
-        "untrusted_attachments 给出 attachment_id、工作表名、行数、表头（列字母 → 列名）"
-        "和表头末行 header_row_end。"
+        "attachments 给出 attachment_id、工作表名、行数、表头（列字母 → 列名）、"
+        "表头末行 header_row_end 和表内行内容 rows。"
         "可用来源：oa_pending（本人 OA 待办，key_column 为待办标题所在列；可填 status 状态、"
         "received_at 接收时间、created_at 创建时间、workflow_type_id 流程类型编号、"
         "todo_id 待办编号）；"
@@ -741,7 +919,11 @@ class ProposeSheetFill(_ControlTool):
         "每个工作表最多一个映射，fills 的列必须是表头非空的空白待填列。"
         "first_row 默认 header_row_end + 1。非 append 的 last_row 默认工作表末行。"
         "指定的目标行范围全为空白时可以用 append，省略 last_row 则按整理后的数据行数自动对齐。"
-        "表头后有示例行时，可将 first_row 指定为下方的空白起始行。"
+        "表头后有示例行或预置序号行需替换重填时，传 replace_existing=true（默认 false），"
+        "first_row 设为示例行号；表头有“序号”列时传 seq_column（如 A）自动填 1..N"
+        "（不要把序号列放进 fills）；"
+        "若 rows 显示底部已有合计/总计行（如第 6 行含“合计”），传 footer_row=该行号，"
+        "系统会自动把合计行整体下移并计算各数值列总计。"
         "按已有姓名/科室/单号等索引键回填时，用 lookup 并提供 key_column 和 key_field。"
         "系统校验通过后会给用户一张确认卡，用户确认后才在后台填写，只填空白格；"
         "不需要先查询 OA 待办或文档，取数由系统在确认后完成；"
@@ -786,24 +968,7 @@ class ProposeSheetFill(_ControlTool):
             return self._rejected("sheet_fill_proposal_invalid", _ATTACHMENT_TEXT)
         try:
             if any(mapping.source == "dataset" for mapping in proposal.mappings):
-                request = chat_read_request.get()
-                temporary = request is not None and request.temporary
-                selected_memo = request is not None and request.selected_memo is not None
-                eligible: list[tuple[int, str, str, dict[str, Any], bool]] = []
-                if not temporary:
-                    for item in ledger.executions:
-                        capability = item.capability_id
-                        if (
-                            item.execution.status != "completed" or item.projected is None
-                            or capability not in self._capability_names
-                            or source_retention(capability) == "temporary"
-                            or (selected_memo and capability == "desk.list_memos")
-                        ):
-                            continue
-                        eligible.append((
-                            len(eligible) + 1, capability, self._capability_names[capability],
-                            source_display_data(item.projected), capability in LOCAL_READS,
-                        ))
+                temporary, eligible = _collect_turn_datasets(ledger, self._capability_names)
                 plan = await self._admission.propose(
                     session.principal, self._scope.session_id, proposal,
                     datasets=extract_turn_datasets(eligible), blocked_temporary=temporary,
@@ -831,6 +996,7 @@ class ProposeSheetFill(_ControlTool):
         )
 
     def _rejected(self, code: str, message: str) -> ToolChunk:
+        self._ledger.sheet_fill_rejected_reason = message
         _REPORT_LOGGER.info(
             "sheet_fill stage=rejected job=- rows=- filled=- marked=- elapsed_ms=- code=%s",
             code,
@@ -925,8 +1091,12 @@ class M1Middleware(MiddlewareBase):
                 type(value) is bool and (not value or key in ledger.pure_read_groups)
                 for key, value in requested.items()
             )
-        if names == [ASK_USER] and ledger.compound_read and ledger.executions:
-            # One terminal question may use the remaining read turn to preserve partial results.
+        if (
+            names in ([ASK_USER], [PROPOSE_SHEET_FILL], [EXPORT_DATASET_XLSX])
+            and ledger.compound_read
+            and ledger.executions
+        ):
+            # One terminal follow-up may use the remaining read turn after compound reads.
             return True
         if len(names) > COMPOUND_READ_MAX_BATCH or any(
             ledger.batch_read_source(name) is None for name in names
@@ -1040,7 +1210,12 @@ class M1Middleware(MiddlewareBase):
                 request is not None
                 and request.progress is not None
                 and any(
-                    name in {EXPORT_OA_PENDING_REPORT, PROPOSE_SHEET_FILL, PROPOSE_USER_SKILL}
+                    name in {
+                        EXPORT_OA_PENDING_REPORT,
+                        EXPORT_DATASET_XLSX,
+                        PROPOSE_SHEET_FILL,
+                        PROPOSE_USER_SKILL,
+                    }
                     or name in ledger.browser_tools
                     or name in ledger.user_skill_tools
                     for name in names
@@ -1155,6 +1330,7 @@ __all__ = (
     "ASK_USER",
     "CONTROL_TOOLS",
     "DISCOVERY_CODES",
+    "EXPORT_DATASET_XLSX",
     "EXPORT_OA_PENDING_REPORT",
     "PROPOSE_SHEET_FILL",
     "M1_TEMPLATE",
@@ -1165,6 +1341,7 @@ __all__ = (
     "AskUser",
     "AuthorizationPlaceholder",
     "BrowserTool",
+    "ExportDatasetReport",
     "ExportOAPendingReport",
     "M1ResetTools",
     "ProposeSheetFill",

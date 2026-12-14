@@ -385,6 +385,7 @@ const BROWSER_ALLOWED_MEDIA_TYPES = new Set<string>([
 const JOB_KIND_LABELS: Record<string, string> = {
   'report.oa_pending_workflows_xlsx': 'OA 待办报表',
   'report.user_skill_xlsx': '功能导出报表',
+  'report.chat_dataset_xlsx': '查询结果导出表',
   'sheet.fill_blank_xlsx': '表格填写结果',
 };
 const JOB_STATUS_LABELS: Record<string, string> = {

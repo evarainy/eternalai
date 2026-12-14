@@ -59,6 +59,7 @@ from app.credential_polling import (
     OASessionKeeper,
     prepare_active_oa_read,
 )
+from app.dataset_export import DatasetExportAdmission, chat_dataset_export_kind
 from app.db.session import make_async_session_factory
 from app.dependency_checks import build_readonly_checks
 from app.emobile import EMobileService
@@ -827,6 +828,7 @@ def _build_agentscope_runtime(
     mcp_authorization_hint: Callable[[str, str, RequestOrgContext], bool] | None = None,
     report_jobs: BackgroundJobService | None = None,
     sheet_fill: SheetFillAdmission | None = None,
+    dataset_export: DatasetExportAdmission | None = None,
     user_skills: UserSkillService | None = None,
     chat_history: ConversationHistoryPort | None = None,
     personal_memory: PersonalMemory | None = None,
@@ -894,6 +896,7 @@ def _build_agentscope_runtime(
             mcp_authorization_hint=mcp_authorization_hint,
             report_jobs=report_jobs,
             sheet_fill=sheet_fill,
+            dataset_export=dataset_export,
             user_skills=user_skills,
             chat_history=chat_history,
             personal_memory=personal_memory,
@@ -1360,6 +1363,10 @@ def build_production_components(
         )
         if settings.file_artifacts is not None else None
     )
+    dataset_export = (
+        DatasetExportAdmission(dataset_store=sheet_fill_dataset_store)
+        if sheet_fill_dataset_store is not None else None
+    )
     sheet_fill = (
         SheetFillAdmission(
             files=file_artifacts,
@@ -1437,6 +1444,11 @@ def build_production_components(
     if sheet_fill is not None:
         sheet_kind = sheet_fill_kind(settings.source_tenant_id, admission=sheet_fill)
         job_kinds[sheet_kind.name] = sheet_kind
+    if dataset_export is not None:
+        dataset_export_kind = chat_dataset_export_kind(
+            settings.source_tenant_id, admission=dataset_export
+        )
+        job_kinds[dataset_export_kind.name] = dataset_export_kind
     if user_skills is not None:
         export_kind = user_skill_report_kind(
             settings.source_tenant_id, service=user_skills,
@@ -1483,6 +1495,7 @@ def build_production_components(
             session_idle_ttl_seconds=settings.session_cookie_ttl_seconds,
             report_jobs=background_jobs,
             sheet_fill=sheet_fill,
+            dataset_export=dataset_export,
             user_skills=user_skills,
             chat_history=chat_history,
             first_turn_reads=settings.agentscope_first_turn_reads,

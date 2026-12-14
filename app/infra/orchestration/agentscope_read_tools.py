@@ -97,7 +97,7 @@ from app.ports.response_projection_contract import (
     ApprovedResponseProjectionError,
     ProjectionContractSnapshot,
 )
-from app.ports.runtime import ConfirmationCoordinatorPort
+from app.ports.runtime import ConfirmationCoordinatorPort, chat_attachment_context
 from app.ports.task_store import (
     DFormCollectionStorePort,
     SessionStorePort,
@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     from agentscope.model import ChatModelBase
 
     from app.background_jobs import BackgroundJobService
+    from app.dataset_export import DatasetExportAdmission
     from app.infra.orchestration.agentscope_runtime.personal_memory import PersonalMemory
     from app.sheet_fill import SheetFillAdmission
     from app.user_skills.service import UserSkillService
@@ -130,6 +131,11 @@ _COMPLETED_NOTE = (
     "查询已成功。如已满足用户这次的请求，请直接回答，不要再调用工具。"
     "用户之后的消息如果是新的查询、要求刷新、给出新条件或要看还没读过的页，须重新调用工具；"
     "只是复述或解释已有结果时可以直接回答。"
+)
+_ATTACHMENT_COMPLETED_NOTE = (
+    "查询已成功。如果用户要求把结果填回上传的表格，请接着单独调用 propose_sheet_fill；"
+    "如果用户要求导出为新的 Excel 文件，请接着单独调用 export_dataset_xlsx；"
+    "如果用户只是查询核对而不需要生成表格，请直接如实回答。"
 )
 _DUPLICATE_TEXT = "本轮已用相同参数成功查询过，结果见上文，请直接回答。"
 
@@ -169,6 +175,8 @@ class AgentScopeRuntimeDependencies:
     report_jobs: BackgroundJobService | None = None
     # Checks sheet fill proposals over this turn's attachment; None hides the fill tool.
     sheet_fill: SheetFillAdmission | None = None
+    # Prepares verified query-result Excel export jobs; None hides export_dataset_xlsx.
+    dataset_export: DatasetExportAdmission | None = None
     # Personal saved flows; None hides recording, the save tool and saved-flow tools.
     user_skills: UserSkillService | None = None
     chat_history: ConversationHistoryPort | None = None
@@ -1205,7 +1213,9 @@ def _model_text(
     if execution.error_code is not None:
         payload["error_code"] = execution.error_code
     if execution.status == "completed":
-        payload["note"] = _COMPLETED_NOTE
+        payload["note"] = (
+            _ATTACHMENT_COMPLETED_NOTE if chat_attachment_context.get() else _COMPLETED_NOTE
+        )
     payload["data"] = data
     text = json.dumps(payload, ensure_ascii=False, default=str)
     raw = text.encode("utf-8")

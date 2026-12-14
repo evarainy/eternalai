@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-from app.ports.file_artifacts import FileArtifactError, WorkbookHeaders
+from app.ports.file_artifacts import FileArtifactError, SheetSampleRow, WorkbookHeaders
 
 INSPECTION_TIMEOUT_SECONDS = 20.0
 _CHILD = Path(__file__).with_name("inspect_child.py").resolve()
@@ -23,10 +24,14 @@ _MAX_OUTPUT_BYTES = 16 * 1024
 _MAX_SHEETS = 64
 _MAX_SHEET_NAME = 31
 _MAX_INSPECTION_BYTES = 6 * 1024
-_MAX_HEADER_OUTPUT_BYTES = 2 * 1024 * 1024
+_MAX_HEADER_OUTPUT_BYTES = 4 * 1024 * 1024
 _HEADER_SCAN_ROWS = 10
+_SAMPLE_SCAN_ROWS = 200
+_MAX_SAMPLE_ROWS = 100
 _HEADER_COLUMNS = 50
 _HEADER_CELL_CHARACTERS = 65  # 64 plus the truncation mark
+_SAMPLE_CELL_CHARACTERS = 201  # 200 plus the truncation mark
+_COLUMN_RE = re.compile(r"^[A-Z]{1,2}$")
 _REJECTIONS = frozenset(
     {
         "chat_upload_type_invalid",
@@ -118,18 +123,49 @@ def _run_child(arguments: list[str], timeout: float) -> bytes:
     return completed.stdout
 
 
+def _parse_sample_rows(raw: object) -> tuple[SheetSampleRow, ...]:
+    if not isinstance(raw, list) or len(raw) > _MAX_SAMPLE_ROWS:
+        raise ValueError
+    parsed: list[SheetSampleRow] = []
+    for entry in raw:
+        if not isinstance(entry, dict) or set(entry) != {"row", "cells"}:
+            raise ValueError
+        row_num, cells = entry["row"], entry["cells"]
+        if (
+            type(row_num) is not int
+            or not 1 <= row_num <= _SAMPLE_SCAN_ROWS
+            or not isinstance(cells, dict)
+            or not 1 <= len(cells) <= _HEADER_COLUMNS
+        ):
+            raise ValueError
+        pairs: list[tuple[str, str]] = []
+        for col, text in cells.items():
+            if (
+                type(col) is not str
+                or _COLUMN_RE.fullmatch(col) is None
+                or type(text) is not str
+                or len(text) > _SAMPLE_CELL_CHARACTERS
+            ):
+                raise ValueError
+            pairs.append((col, text))
+        parsed.append(SheetSampleRow(row=row_num, cells=tuple(pairs)))
+    return tuple(parsed)
+
+
 def read_workbook_headers(
     path: Path, timeout: float = INSPECTION_TIMEOUT_SECONDS, *, multi_row: bool = False
 ) -> WorkbookHeaders:
     """Read headers of an already inspected upload; blocks, run it in a thread.
 
-    Defaults to row 1. The multi-row mode also returns the last row of each header.
+    Defaults to row 1. The multi-row mode also returns the last row of each header and
+    non-empty title/content rows in the scanned window.
     Raises ``FileArtifactError("chat_upload_unreadable")`` for any malformed child result
     and ``FileArtifactError("chat_upload_inspection_timeout")`` on timeout.
     """
 
     mode = "--multi-headers" if multi_row else "--headers"
-    item_keys = {"name", "cells", "header_row_end"} if multi_row else {"name", "cells"}
+    required_keys = {"name", "cells", "header_row_end"} if multi_row else {"name", "cells"}
+    allowed_keys = required_keys | ({"sample_rows"} if multi_row else set())
     try:
         stdout = _run_child([mode, str(path)], timeout)
         if len(stdout) > _MAX_HEADER_OUTPUT_BYTES:
@@ -146,8 +182,12 @@ def read_workbook_headers(
             raise ValueError
         headers: dict[str, tuple[str, ...]] = {}
         header_row_ends: dict[str, int] = {}
+        sample_rows: dict[str, tuple[SheetSampleRow, ...]] = {}
         for item in output["headers"]:
-            if not isinstance(item, dict) or set(item) != item_keys:
+            if (
+                not isinstance(item, dict)
+                or not required_keys <= set(item) <= allowed_keys
+            ):
                 raise ValueError
             name, cells = item["name"], item["cells"]
             if (
@@ -168,12 +208,17 @@ def read_workbook_headers(
                 if type(end) is not int or not 1 <= end <= _HEADER_SCAN_ROWS:
                     raise ValueError
                 header_row_ends[name] = end
+                if "sample_rows" in item:
+                    sample_rows[name] = _parse_sample_rows(item["sample_rows"])
     except subprocess.TimeoutExpired:
         raise FileArtifactError("chat_upload_inspection_timeout") from None
     except (ValueError, TypeError):
         raise FileArtifactError("chat_upload_unreadable") from None
     return WorkbookHeaders(
-        headers=headers, unsupported_objects=output["objects"], header_row_ends=header_row_ends
+        headers=headers,
+        unsupported_objects=output["objects"],
+        header_row_ends=header_row_ends,
+        sample_rows=sample_rows,
     )
 
 
