@@ -1,4 +1,4 @@
-"""Owner-confirmed publication/grants and requester-only processing status."""
+"""Owner publication, grants and read-only answer records, plus requester status."""
 
 from __future__ import annotations
 
@@ -6,16 +6,17 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel
 
 from app.api.v1.csrf import PrincipalDependency
 from app.personal_agents import PersonalAgentService
 from app.ports.auth import Principal
 from app.ports.im_context import IMContextError
 from app.ports.personal_agents import (
+    AgentRecordView,
     AgentView,
     GranteeView,
     GrantLiveQuery,
@@ -85,6 +86,11 @@ class RequestList(BaseModel):
     requests: list[RequestView]
 
 
+class RecordList(BaseModel):
+    records: list[AgentRecordView]
+    has_more: bool
+
+
 def make_router(
     service: PersonalAgentService | None, require_principal: PrincipalDependency,
 ) -> APIRouter:
@@ -102,6 +108,21 @@ def make_router(
     @router.get("/requests", response_model=RequestList, operation_id="listPersonalAgentRequests")
     async def requests(principal: Principal = Depends(require_principal)) -> RequestList:
         return RequestList(requests=await configured().store.requests(principal))
+
+    @router.get("/{agent_id}/records", response_model=RecordList,
+                operation_id="listPersonalAgentRecords")
+    async def records(
+        agent_id: UUID, principal: Principal = Depends(require_principal),
+        requester_ai_user_id: str | None = None, exclude_owner_self: bool = False,
+        before_received_at: AwareDatetime | None = None, before_inbox_id: UUID | None = None,
+        limit: int = Query(default=50, ge=1, le=50),
+    ) -> RecordList:
+        items, has_more = await configured().records(
+            principal, agent_id, requester_ai_user_id=requester_ai_user_id,
+            exclude_owner_self=exclude_owner_self, before_received_at=before_received_at,
+            before_inbox_id=before_inbox_id, limit=limit,
+        )
+        return RecordList(records=items, has_more=has_more)
 
     @router.get("/{agent_id}/materials", response_model=MaterialList,
                 operation_id="listPersonalAgentMaterials")

@@ -249,6 +249,7 @@ const PROJECTS = [
       { path: '/api/v1/personal-agents/{agent_id}/query-grants/{grant_id}/revoke', method: 'post', operationId: 'revokePersonalAgentQueryGrant' },
       { path: '/api/v1/personal-agents/{agent_id}/query-sources', method: 'get', operationId: 'listPersonalAgentQuerySources' },
       { path: '/api/v1/personal-agents/{agent_id}/recipients', method: 'get', operationId: 'listPersonalAgentRecipients' },
+      { path: '/api/v1/personal-agents/{agent_id}/records', method: 'get', operationId: 'listPersonalAgentRecords' },
     ],
   },
 ] as const;

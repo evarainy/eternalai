@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import fields
+import re
+from dataclasses import fields, replace
+from datetime import datetime
+from typing import cast
 from uuid import UUID, uuid4
 
 from app.personal_agent_live_query import (
@@ -30,6 +33,7 @@ from app.ports.personal_agent_runtime import (
 )
 from app.ports.personal_agents import (
     REFUSAL_TEXT,
+    AgentRecordView,
     AnswerMode,
     AuthorizedMaterial,
     GrantLiveQuery,
@@ -46,6 +50,16 @@ from app.ports.personal_agents import (
 from app.ports.request_context import RequestOrgContext
 
 _LOGGER = logging.getLogger("uvicorn.error.personal_agents")
+
+
+def _strip_delivery_footer(content: str, delivery_id: UUID) -> str:
+    return content.removesuffix(f"\n\n投递编号：{delivery_id}")
+
+
+def _safe_text(value: str | None) -> str | None:
+    if value is not None and has_credential_leak(value):
+        return "[内容包含凭据信息，未予展示]"
+    return value
 
 
 def _reader_binding(binding: DeliveryBinding) -> IMAccountBinding:
@@ -132,6 +146,46 @@ class PersonalAgentService:
         self, principal: Principal, agent_id: UUID, grant_id: UUID,
     ) -> QueryGrantView:
         return await self.store.revoke_query_grant(principal, agent_id, grant_id)
+
+    async def records(
+        self, principal: Principal, agent_id: UUID, *,
+        requester_ai_user_id: str | None = None, exclude_owner_self: bool = False,
+        before_received_at: datetime | None = None, before_inbox_id: UUID | None = None,
+        limit: int = 50,
+    ) -> tuple[list[AgentRecordView], bool]:
+        bot_id, rows, has_more = await self.store.records(
+            principal, agent_id, requester_ai_user_id=requester_ai_user_id,
+            exclude_owner_self=exclude_owner_self, before_received_at=before_received_at,
+            before_inbox_id=before_inbox_id, limit=limit,
+        )
+        if not rows:
+            return [], has_more
+        questions = await self._inbound.read_bot_messages(
+            bot_id=bot_id, events=[row.inbound_event for row in rows],
+        )
+        views = []
+        for row in rows:
+            event = row.inbound_event
+            question = questions.get((event.source_message_id, event.payload_fingerprint))
+            reply = None
+            if (row.delivery_state != "cancelled" and row.raw_card_content is not None
+                    and row.delivery_id is not None):
+                reply = _strip_delivery_footer(row.raw_card_content, row.delivery_id)
+            views.append(AgentRecordView(
+                inbox_id=row.inbox_id, requester_ai_user_id=row.requester_ai_user_id,
+                requester_display_name=row.requester_display_name,
+                requester_department_name=row.requester_department_name,
+                requester_im_user_id=row.requester_im_user_id,
+                requester_binding_changed=row.requester_binding_changed,
+                is_owner_self=row.is_owner_self, conversation_kind=event.conversation_kind,
+                trigger_kind=event.trigger_kind,
+                delegated_from_agent_display_name=row.delegated_from_agent_display_name,
+                state=row.state, answer_mode=row.answer_mode, result_code=row.result_code,
+                received_at=row.received_at, updated_at=row.updated_at,
+                question_text=_safe_text(question), reply_text=_safe_text(reply),
+                delivery_state=row.delivery_state,
+            ))
+        return views, has_more
 
     async def receive(self, agent_id: UUID, payload: dict[str, object]) -> ReceiveResult:
         agent = await self.store.agent(agent_id)
@@ -320,6 +374,73 @@ class PersonalAgentService:
         return await self.store.claim_reply(
             context, delivery_id, source_valid=valid, refusal=self._refusal(context, delivery_id),
         )
+
+    async def notify_owner(self, record: DeliveryRecord) -> None:
+        inbox_id = cast(UUID, record.origin_inbox_id)
+        try:
+            ctx = await self.store.owner_notification(inbox_id, record.delivery_id)
+            if ctx is None or ctx.delivery_state == "cancelled":
+                return
+            inbox = ctx.inbox
+            if inbox.actor.binding_id == inbox.execution_owner.binding_id:
+                return
+
+            bot_id = inbox.execution_agent.bot_user_id
+            event = inbox.event
+            questions = await self._inbound.read_bot_messages(bot_id=bot_id, events=(event,))
+            question = _safe_text(
+                questions.get((event.source_message_id, event.payload_fingerprint))
+            )
+            question = re.sub(
+                r"!?\[[^\[\]\r\n]*\]\(/user_uploads/[^)\r\n]*\)"
+                r"|/user_uploads/[^\s<>()\[\]，。；！？、（）]*",
+                "（附件链接已省略，请在原消息查看）",
+                question if question is not None else "（原提问内容暂不可读取）",
+            )
+            if len(question) > 1500:
+                question = question[:1500] + "…（完整提问请在个人助手「代答记录」查看）"
+            reply = _safe_text(_strip_delivery_footer(ctx.card_content, record.delivery_id))
+            if reply is not None and len(reply) > 7500:
+                reply = reply[:7500] + "…（完整回复请在个人助手「代答记录」查看）"
+            state = ctx.delivery_state
+            if state == "accepted":
+                title = {
+                    "completed": "助手已回复",
+                    "refused": "助手已拒答",
+                    "failed": "助手已回复（处理异常说明）",
+                }[inbox.state]
+            elif state == "unknown":
+                title = "助手已尝试回复（送达结果待核实）"
+            elif state == "known_rejected":
+                title = "助手回复未送达对方"
+            else:
+                return
+
+            actor = ctx.actor_display_name
+            if ctx.actor_department_name:
+                actor += f"（{ctx.actor_department_name}）"
+            lines = [title, f"提问人：{actor}"]
+            if ctx.delegated_from_agent_display_name:
+                lines.append(f"委托来源：{ctx.delegated_from_agent_display_name}")
+            text = "\n".join(lines) + f"\n\n提问：{question}\n\n回复：{reply}"
+            message = self._sender.prepare_agent_reply(
+                delivery_id=record.delivery_id, sender_bot_id=bot_id,
+                recipient_im_user_id=inbox.execution_owner.im_user_id, text=text,
+            )
+            notify_result = await self._sender.send_message_once(
+                replace(message, card_content=text)
+            )
+            if notify_result.state != "accepted":
+                _LOGGER.warning(
+                    "owner_notification_failed inbox_id=%s delivery_id=%s state=%s code=%s",
+                    inbox_id, record.delivery_id, notify_result.state, notify_result.result_code,
+                )
+        except Exception as error:
+            # The private delivery has already finished. Never retry it for a notification.
+            _LOGGER.warning(
+                "owner_notification_failed inbox_id=%s delivery_id=%s error=%s",
+                inbox_id, record.delivery_id, type(error).__name__,
+            )
 
     async def maintain_inbox(self) -> None:
         await self.store.maintain_inbox()

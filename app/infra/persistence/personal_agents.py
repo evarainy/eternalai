@@ -24,6 +24,7 @@ from app.ports.auth import Principal
 from app.ports.communication import DeliveryMessage, InboundEvent
 from app.ports.im_deliveries import DeliveryBinding, DeliveryRecord
 from app.ports.personal_agents import (
+    AgentRecordRow,
     AgentView,
     AnswerMode,
     AuthorizedMaterial,
@@ -37,6 +38,7 @@ from app.ports.personal_agents import (
     GrantView,
     InboxContext,
     MaterialView,
+    OwnerNotificationContext,
     OwnerSourceBindingSnapshot,
     PersonalAgent,
     PersonalAgentError,
@@ -49,6 +51,9 @@ from app.ports.personal_agents import (
 )
 
 _BINDING_COLUMNS = ", ".join(item.name for item in fields(DeliveryBinding))
+_ACTOR_COLUMNS = ", ".join(
+    f"b.{item.name} AS binding_{item.name}" for item in fields(DeliveryBinding)
+)
 _AGENT_FIELDS = tuple(item.name for item in fields(PersonalAgent))
 _EVENT_KEY = (
     "tenant_id=:tenant_id AND provider=:provider AND im_instance_id=:im_instance_id "
@@ -57,7 +62,7 @@ _EVENT_KEY = (
 )
 
 
-_ORG_JOIN = """
+_ORG_SUBQUERY = """
     LEFT JOIN (
         SELECT m.user_id, min(NULLIF(btrim(m.display_name), '')) AS display_name,
                min(NULLIF(btrim(m.job_title), '')) AS job_title,
@@ -68,8 +73,9 @@ _ORG_JOIN = """
         FROM public.organization_user_memberships m
         LEFT JOIN public.organization_departments d ON d.department_id=m.department_id
         GROUP BY m.user_id
-    ) org ON org.user_id=b.directory_user_id
+    ) org
 """
+_ORG_JOIN = _ORG_SUBQUERY + " ON org.user_id=b.directory_user_id"
 _BINDING_REALM_SCOPE = (
     "b.tenant_id=:tenant AND b.provider=:provider AND b.im_instance_id=:instance "
     "AND b.realm_id=:realm"
@@ -123,6 +129,22 @@ def _agent(row: RowMapping) -> PersonalAgent:
     values = {name: row[name] for name in _AGENT_FIELDS}
     values["owner_binding_version"] = bytes(values["owner_binding_version"])
     return PersonalAgent(**values)
+
+
+def _actor(row: RowMapping) -> DeliveryBinding:
+    return DeliveryBinding(**{
+        item.name: row[f"binding_{item.name}"] for item in fields(DeliveryBinding)
+    })
+
+
+def _inbox_event(row: RowMapping, actor: DeliveryBinding) -> InboundEvent:
+    return InboundEvent(
+        **{name: row[name] for name in (
+            "provider", "im_instance_id", "realm_id", "target_bot_id", "source_message_id",
+            "trigger_kind", "conversation_ref", "conversation_kind",
+        )}, sender_id=actor.im_user_id,
+        payload_fingerprint=bytes(row["payload_fingerprint"]),
+    )
 
 
 def _material(row: RowMapping) -> MaterialView:
@@ -690,13 +712,7 @@ class PostgreSQLPersonalAgentStore:
             delegation = DelegationContext(
                 target, await self._binding(session, target.owner_binding_id),
             )
-        event = InboundEvent(
-            **{name: row[name] for name in (
-                "provider", "im_instance_id", "realm_id", "target_bot_id", "source_message_id",
-                "trigger_kind", "conversation_ref", "conversation_kind",
-            )}, sender_id=actor.im_user_id,
-            payload_fingerprint=bytes(row["payload_fingerprint"]),
-        )
+        event = _inbox_event(row, actor)
         return InboxContext(
             inbox_id, agent, actor, owner, bytes(row["actor_binding_version"]), event,
             row["grant_id"], row["state"], delegation,
@@ -1077,13 +1093,126 @@ class PostgreSQLPersonalAgentStore:
             )
             return record, message
 
+    async def owner_notification(
+        self, inbox_id: UUID, delivery_id: UUID,
+    ) -> OwnerNotificationContext | None:
+        async with self._session() as session:
+            ctx = await self._context(session, inbox_id)
+            if not self._identities_valid(ctx):
+                return None
+            row = (await session.execute(text(
+                "SELECT d.state,d.card_content,"
+                "org.display_name AS actor_display_name,"
+                "org.department_names[1] AS actor_department_name "
+                "FROM public.im_deliveries d "
+                f"{_ORG_SUBQUERY} ON org.user_id=:directory "
+                "WHERE d.delivery_id=:delivery_id AND d.origin_inbox_id=:inbox_id "
+                "AND d.reply_slot='private'"
+            ), {
+                "directory": ctx.actor.directory_user_id,
+                "delivery_id": delivery_id, "inbox_id": inbox_id,
+            })).mappings().one_or_none()
+            if row is None:
+                return None
+            return OwnerNotificationContext(
+                inbox=ctx, actor_display_name=row["actor_display_name"] or ctx.actor.ai_user_id,
+                actor_department_name=row["actor_department_name"],
+                delegated_from_agent_display_name=(
+                    ctx.agent.display_name if ctx.delegation is not None else None
+                ),
+                delivery_state=row["state"],
+                card_content=row["card_content"],
+            )
+
+    async def records(
+        self, principal: Principal, agent_id: UUID, *,
+        requester_ai_user_id: str | None = None, exclude_owner_self: bool = False,
+        before_received_at: datetime | None = None, before_inbox_id: UUID | None = None,
+        limit: int = 50,
+    ) -> tuple[str, list[AgentRecordRow], bool]:
+        if (before_received_at is None) != (before_inbox_id is None):
+            raise PersonalAgentError("personal_agent_request_invalid", 422)
+        async with self._session() as session:
+            agent = await self._owned(session, principal, agent_id)
+            requester = (requester_ai_user_id or "").strip()
+            params = self._scope_params(agent)
+            params.update(agent_id=agent_id, window=limit + 1)
+            query = (
+                f"SELECT i.*,{_ACTOR_COLUMNS},"
+                "COALESCE(org.display_name,b.ai_user_id) AS requester_display_name,"
+                "org.department_names[1] AS requester_department_name,"
+                "d.delivery_id,d.state AS delivery_state,d.card_content,"
+                "src.display_name AS delegated_from_agent_display_name "
+                "FROM public.im_inbox i "
+                "JOIN public.im_account_bindings b ON b.binding_id=i.actor_binding_id "
+                f"{_ORG_JOIN} "
+                "LEFT JOIN public.im_deliveries d ON d.origin_inbox_id=i.inbox_id "
+                "AND d.reply_slot='private' "
+                "LEFT JOIN public.personal_agents src ON src.agent_id=i.agent_id "
+                "AND i.delegate_agent_id IS NOT NULL "
+                "WHERE i.tenant_id=:tenant AND i.provider=:provider "
+                "AND i.im_instance_id=:instance AND i.realm_id=:realm "
+                "AND COALESCE(i.delegate_agent_id,i.agent_id)=:agent_id"
+            )
+            if exclude_owner_self:
+                query += " AND i.actor_binding_id <> :owner_binding_id"
+                params["owner_binding_id"] = agent.owner_binding_id
+            if requester:
+                query += " AND b.ai_user_id=:requester"
+                params["requester"] = requester
+
+            records: list[AgentRecordRow] = []
+            while True:
+                cursor = ""
+                if before_received_at is not None:
+                    cursor = (
+                        " AND (i.received_at,i.inbox_id) < (:before_received_at,:before_inbox_id)"
+                    )
+                    params.update(
+                        before_received_at=before_received_at, before_inbox_id=before_inbox_id,
+                    )
+                rows = (await session.execute(text(
+                    query + cursor + " ORDER BY i.received_at DESC,i.inbox_id DESC LIMIT :window"
+                ), params)).mappings().all()
+                for row in rows:
+                    actor = _actor(row)
+                    actor_valid = (
+                        (actor.tenant_id, actor.provider, actor.im_instance_id, actor.realm_id)
+                        == (agent.tenant_id, agent.provider, agent.im_instance_id, agent.realm_id)
+                        and actor.version == bytes(row["actor_binding_version"])
+                    )
+                    if requester and not actor_valid:
+                        continue
+                    if len(records) == limit:
+                        return agent.bot_user_id, records, True
+                    records.append(AgentRecordRow(
+                        inbox_id=row["inbox_id"], inbound_event=_inbox_event(row, actor),
+                        requester_ai_user_id=actor.ai_user_id if actor_valid else None,
+                        requester_display_name=(
+                            row["requester_display_name"] if actor_valid else "原提问账号已变更"
+                        ),
+                        requester_department_name=(
+                            row["requester_department_name"] if actor_valid else None
+                        ),
+                        requester_im_user_id=actor.im_user_id if actor_valid else None,
+                        requester_binding_changed=not actor_valid,
+                        is_owner_self=actor.binding_id == agent.owner_binding_id,
+                        delegated_from_agent_display_name=row["delegated_from_agent_display_name"],
+                        state=row["state"], answer_mode=row["answer_mode"],
+                        result_code=row["result_code"], received_at=row["received_at"],
+                        updated_at=row["updated_at"], delivery_state=row["delivery_state"],
+                        delivery_id=row["delivery_id"], raw_card_content=row["card_content"],
+                    ))
+                if len(rows) < limit + 1:
+                    return agent.bot_user_id, records, False
+                # Filtered rows count towards the SQL window, but not the caller's page.
+                before_received_at = rows[-1]["received_at"]
+                before_inbox_id = rows[-1]["inbox_id"]
+
     async def requests(self, principal: Principal) -> list[RequestView]:
         async with self._session() as session:
-            binding_columns = ", ".join(
-                f"b.{item.name} AS binding_{item.name}" for item in fields(DeliveryBinding)
-            )
             rows = (await session.execute(text(
-                f"SELECT i.*,a.display_name AS agent_display_name,{binding_columns},"
+                f"SELECT i.*,a.display_name AS agent_display_name,{_ACTOR_COLUMNS},"
                 "d.display_name AS delegate_display_name "
                 "FROM public.im_inbox i "
                 "JOIN public.personal_agents a ON a.agent_id=i.agent_id "
@@ -1096,9 +1225,7 @@ class PostgreSQLPersonalAgentStore:
                 "directory": principal.org_ctx.directory_user_id})).mappings().all()
             result = []
             for row in rows:
-                actor = DeliveryBinding(**{
-                    item.name: row[f"binding_{item.name}"] for item in fields(DeliveryBinding)
-                })
+                actor = _actor(row)
                 if actor.version != bytes(row["actor_binding_version"]):
                     continue
                 replies = (await session.execute(text(

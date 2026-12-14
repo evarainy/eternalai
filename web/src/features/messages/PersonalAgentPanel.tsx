@@ -4,8 +4,8 @@ import { useAuthStore } from '../../stores/authStore';
 import { DELIVERY_STATE_LABELS, deliveryTime } from './deliveryApi';
 import {
   ANSWER_MODE_LABELS, formatGranteeLabel, grantAgentMaterial, grantPersonalAgentLiveQuery,
-  listPersonalAgentQueryGrants, listPersonalAgentQuerySources, personalAgentError,
-  publishAgentMaterial, QUERY_GRANT_STATUS_LABELS, QUERY_SOURCE_STATUS_LABELS,
+  listPersonalAgentQueryGrants, listPersonalAgentQuerySources, listPersonalAgentRecords,
+  personalAgentError, publishAgentMaterial, QUERY_GRANT_STATUS_LABELS, QUERY_SOURCE_STATUS_LABELS,
   readAgentGrants, readAgentMaterials, readAgentRecipients, readAgentRequests,
   readPersonalAgents, REQUEST_STATE_LABELS, requestResultNote, revokeAgentGrant,
   revokePersonalAgentQueryGrant, SOURCE_SYSTEM_LABELS, withdrawAgentMaterial,
@@ -15,6 +15,7 @@ import type {
   AgentRequest, GrantLiveQuery, GrantMaterial, PersonalAgent, PublishMaterial,
   QueryGrantViewStatus, QuerySourceViewOwnerStatus,
 } from './personalAgentApi';
+import { AgentRecordsTab } from './AgentRecordsTab';
 import { RecipientPicker } from './RecipientPicker';
 import { useImStore } from './zulip/imStore';
 import styles from './personalAgent.module.css';
@@ -899,8 +900,11 @@ function AgentMaterials({ agent }: { agent: PersonalAgent }) {
   );
 }
 
+const readAgentRecipientList = (agentId: string) =>
+  readAgentRecipients(agentId).then((result) => result.recipients);
+
 function OwnedAgentWorkspace({ agent }: { agent: PersonalAgent }) {
-  const [innerTab, setInnerTab] = useState<'live-query' | 'materials'>('live-query');
+  const [innerTab, setInnerTab] = useState<'live-query' | 'materials' | 'records'>('live-query');
   return (
     <div className={styles.sectionStack}>
       <div className={styles.agentHeader}>
@@ -914,7 +918,8 @@ function OwnedAgentWorkspace({ agent }: { agent: PersonalAgent }) {
       <Tabs
         activeKey={innerTab}
         destroyOnHidden
-        onChange={(key) => setInnerTab(key === 'materials' ? 'materials' : 'live-query')}
+        onChange={(key) =>
+          setInnerTab(key === 'materials' || key === 'records' ? key : 'live-query')}
         items={[
           {
             key: 'live-query',
@@ -925,6 +930,17 @@ function OwnedAgentWorkspace({ agent }: { agent: PersonalAgent }) {
             key: 'materials',
             label: '资料代答',
             children: <AgentMaterials agent={agent} />,
+          },
+          {
+            key: 'records',
+            label: '代答记录',
+            children: (
+              <AgentRecordsTab
+                agent={agent}
+                fetchRecords={listPersonalAgentRecords}
+                fetchRecipients={readAgentRecipientList}
+              />
+            ),
           },
         ]}
       />

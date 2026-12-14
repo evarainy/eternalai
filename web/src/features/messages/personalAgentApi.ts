@@ -2,9 +2,9 @@ import { ApiError } from '../../api/mutator';
 import {
   grantPersonalAgentLiveQuery, grantPersonalAgentMaterial, listPersonalAgentGrants,
   listPersonalAgentMaterials, listPersonalAgentQueryGrants, listPersonalAgentQuerySources,
-  listPersonalAgentRecipients, listPersonalAgentRequests, listPersonalAgents,
-  publishPersonalAgentMaterial, revokePersonalAgentGrant, revokePersonalAgentQueryGrant,
-  withdrawPersonalAgentMaterial,
+  listPersonalAgentRecipients, listPersonalAgentRecords, listPersonalAgentRequests,
+  listPersonalAgents, publishPersonalAgentMaterial, revokePersonalAgentGrant,
+  revokePersonalAgentQueryGrant, withdrawPersonalAgentMaterial,
 } from '../../generated/personal-agents/personal-agents';
 import type { ImState } from './zulip/imStore';
 import { userDept, userTitle } from './im/viewModel';
@@ -13,12 +13,14 @@ export {
   grantPersonalAgentLiveQuery,
   listPersonalAgentQueryGrants,
   listPersonalAgentQuerySources,
+  listPersonalAgentRecords,
   revokePersonalAgentQueryGrant,
 };
 
 export type {
   GrantLiveQuery,
   ListPersonalAgentRecipientsParams,
+  ListPersonalAgentRecordsParams,
   QueryCapabilityOption,
   QueryGrantView,
   QueryGrantViewSourceSystem,
@@ -26,6 +28,7 @@ export type {
   QuerySourceView,
   QuerySourceViewOwnerStatus,
   QuerySourceViewScopeKind,
+  RecordList,
   RequestViewAnswerMode,
 } from '../../generated/personal-agents/personal-agents.schemas';
 
@@ -43,6 +46,7 @@ export type PersonalAgent = Awaited<ReturnType<typeof readPersonalAgents>>['agen
 export type AgentMaterial = Awaited<ReturnType<typeof readAgentMaterials>>['materials'][number];
 export type AgentGrant = Awaited<ReturnType<typeof readAgentGrants>>['grants'][number];
 export type AgentRecipient = Awaited<ReturnType<typeof readAgentRecipients>>['recipients'][number];
+export type AgentRecord = Awaited<ReturnType<typeof listPersonalAgentRecords>>['records'][number];
 export type AgentRequest = Awaited<ReturnType<typeof readAgentRequests>>['requests'][number];
 export type AgentQuerySource = Awaited<ReturnType<typeof listPersonalAgentQuerySources>>['sources'][number];
 export type AgentQueryGrant = Awaited<ReturnType<typeof listPersonalAgentQueryGrants>>['grants'][number];
@@ -133,9 +137,26 @@ const REQUEST_RESULT_NOTES: Record<string, string> = {
   personal_agent_reply_contains_credential: '系统检测到回复包含凭据片段，已自动停止发送。',
 };
 
+const RECORD_RESULT_NOTE_OVERRIDES: Record<string, string> = {
+  worker_interrupted: '处理已中断，原提问人可重新发起咨询。',
+  delegation_expired: '委托已超时，原提问人可重新发起咨询。',
+  u8_captcha_required: 'U8 会话已失效，请在工作台 U8 卡片完成验证码验证后，由原提问人重新发起咨询。',
+  source_session_required: '目标业务系统会话需要重新验证，完成后原提问人可重新发起咨询。',
+  identity_expired: '目标业务系统会话已过期，重新验证后原提问人可重新发起咨询。',
+  mapping_changed: 'IM 身份映射已变化，核对后原提问人可重新发起咨询。',
+  personal_agent_model_response_invalid: '未能生成有效答复，原提问人可重新发起咨询。',
+};
+
 export function requestResultNote(code: string | null): string | null {
   if (code === null || code === 'answered') return null;
   return REQUEST_RESULT_NOTES[code] ?? '本次代答未能取得有效结果，请在 IM 中核对条件或稍后重试。';
+}
+
+export function recordResultNote(code: string | null): string | null {
+  if (code === null || code === 'answered') return null;
+  return RECORD_RESULT_NOTE_OVERRIDES[code]
+    ?? REQUEST_RESULT_NOTES[code]
+    ?? '本次代答未能取得有效结果，可核对授权与系统状态或由原提问人稍后重新咨询。';
 }
 
 export interface ResolvedPerson {

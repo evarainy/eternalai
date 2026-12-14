@@ -314,6 +314,137 @@
   overflow-wrap: anywhere;
 }
 
+.recordsToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.recordsFilterField {
+  display: grid;
+  gap: 6px;
+  flex: 1 1 280px;
+  max-width: 440px;
+  min-width: 0;
+}
+
+.recordsFilterField label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.recordsFilterField :global(.ant-select) {
+  width: 100%;
+}
+
+.recordHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.recordRequester {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.recordTime {
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.recordDialogue {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.recordQuestion,
+.recordReply,
+.recordReplyMuted {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: var(--r-ctl);
+  min-width: 0;
+}
+
+.recordQuestion {
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+}
+
+.recordReply {
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-ring);
+  border-left: 3px solid var(--primary);
+}
+
+.recordReplyMuted {
+  background: var(--paper-2);
+  border: 1px dashed var(--line-2);
+}
+
+.recordSpeaker {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  letter-spacing: 0.02em;
+}
+
+.recordContent {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  line-height: 1.65;
+  color: var(--text);
+}
+
+.recordMuted {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+  line-height: 1.55;
+}
+
+.recordInlineNote {
+  margin: 0;
+  font-size: 13px;
+  color: var(--warn);
+  line-height: 1.5;
+}
+
+.recordsEmpty {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  padding: 16px;
+  border: 1px dashed var(--line-2);
+  border-radius: var(--r-card);
+  background: var(--paper-2);
+}
+
+.recordsFooter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding-top: 4px;
+}
+
 @media (max-width: 840px) {
   .columns {
     grid-template-columns: minmax(0, 1fr);
@@ -321,5 +452,14 @@
 
   .workspace {
     padding: 16px;
+  }
+
+  .recordsToolbar {
+    align-items: stretch;
+  }
+
+  .recordsFilterField {
+    max-width: none;
+    flex-basis: 100%;
   }
 }
