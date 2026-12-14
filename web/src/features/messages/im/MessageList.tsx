@@ -1,13 +1,49 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../../../shared/ui/Icon';
+import { useAuthStore } from '../../../stores/authStore';
+import { listPersonalAgentRecords, personalAgentError } from '../personalAgentApi';
+import type { AgentRecord, PersonalAgent } from '../personalAgentApi';
 import { clearAnchor, loadOlderMessages, markVisibleRead, openConversation, retryConversation, returnToLatest } from '../zulip/imStore';
 import type { ImState, MessageWindow } from '../zulip/imStore';
 import type { ConversationKey } from '../zulip/narrow';
 import { loadOldHistory, markOldIncomingRead, targetKey, useEMobile } from '../emobile/store';
 import type { OldMessage, OldTarget } from '../emobile/store';
+import { AgentRecordMessage } from './AgentRecordMessage';
+import { agentRecordTimestampMs, matchOwnerSyncNotices } from './agentRecordTimeline';
 import { MessageItem } from './MessageItem';
 import { needsSeparator, separatorTime, streamTopicNames } from './viewModel';
 import styles from './ChatPane.module.css';
+
+const AGENT_RECORDS_PAGE_LIMIT = 50;
+
+interface AgentRecordsState {
+  records: AgentRecord[];
+  hasMore: boolean;
+  initialized: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  error: string | null;
+  loadedOlderPages: boolean;
+}
+
+const EMPTY_AGENT_RECORDS: AgentRecordsState = {
+  records: [],
+  hasMore: false,
+  initialized: false,
+  loading: false,
+  loadingMore: false,
+  error: null,
+  loadedOlderPages: false,
+};
+
+function mergeAgentRecords(existing: AgentRecord[], incoming: AgentRecord[]): AgentRecord[] {
+  const byId = new Map<string, AgentRecord>();
+  for (const item of existing) byId.set(item.inbox_id, item);
+  for (const item of incoming) byId.set(item.inbox_id, item);
+  return [...byId.values()].sort(
+    (a, b) => (agentRecordTimestampMs(b) - agentRecordTimestampMs(a)) || b.inbox_id.localeCompare(a.inbox_id),
+  );
+}
 
 /** 每个会话离开时的滚动位置，只放内存（FE_PLAN §5.2「本机持久化」）。 */
 const positions = new Map<string, number>();
@@ -63,13 +99,16 @@ function foreground(): boolean {
  * 只有点「回到最新」或「N 条新消息」才主动滚到底，贴底时新消息跟随。翻看历史时显示「N 条新消息 ↓」，
  * 视口外（上方或下方）有未读 @ 时显示「有人@你」。消息进入可见区域且页面在前台时批量标为已读。
  */
-export function MessageList({ conversationKey, state, messageWindow, old, ownAvatarPath }: {
+export function MessageList({ conversationKey, state, messageWindow, old, ownAgent = null, ownAvatarPath }: {
   conversationKey: ConversationKey | null;
   state: ImState;
   messageWindow: MessageWindow | undefined;
   old?: OldTarget;
+  ownAgent?: PersonalAgent | null;
   ownAvatarPath?: string | null;
 }) {
+  const authGeneration = useAuthStore((auth) => auth.generation);
+  const authStatus = useAuthStore((auth) => auth.status);
   const oldKey = old ? targetKey(old) : '';
   const oldPage = useEMobile((legacy) => legacy.histories[oldKey]);
   const oldReady = useEMobile((legacy) => legacy.status.phase === 'ready');
@@ -86,6 +125,120 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
   const placedKey = useRef<string | null>(null);
   const seenLastId = useRef<number | undefined>(undefined);
   const lastOld = useRef<OldMessage | undefined>(undefined);
+  const lastAgentRecordId = useRef<string | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const agentEpochRef = useRef(0);
+  const agentRefreshSeqRef = useRef(0);
+  const agentOlderInFlightRef = useRef(false);
+  const botMsgBaselineReady = useRef(false);
+  const prevLatestBotMsgId = useRef(0);
+  const [agentState, setAgentState] = useState<AgentRecordsState>(EMPTY_AGENT_RECORDS);
+  const agentRecordsRef = useRef<AgentRecord[]>([]);
+  agentRecordsRef.current = agentState.records;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      agentEpochRef.current += 1;
+    };
+  }, []);
+
+  const fetchAgentPage = useCallback(async (
+    agentId: string,
+    mode: 'initial' | 'refresh' | 'older',
+    expectedEpoch: number,
+    expectedAuthGeneration: number,
+  ) => {
+    const isStillCurrent = () =>
+      mountedRef.current
+      && agentEpochRef.current === expectedEpoch
+      && useAuthStore.getState().generation === expectedAuthGeneration
+      && useAuthStore.getState().status === 'authenticated';
+
+    if (!isStillCurrent()) return;
+
+    if (mode === 'older') {
+      if (agentOlderInFlightRef.current) return;
+      const current = agentRecordsRef.current;
+      const oldest = current[current.length - 1];
+      if (!oldest) return;
+      agentOlderInFlightRef.current = true;
+      setAgentState((prev) => ({ ...prev, loadingMore: true, error: null }));
+      try {
+        const page = await listPersonalAgentRecords(agentId, {
+          exclude_owner_self: true,
+          limit: AGENT_RECORDS_PAGE_LIMIT,
+          before_received_at: oldest.received_at,
+          before_inbox_id: oldest.inbox_id,
+        });
+        if (!isStillCurrent()) return;
+        setAgentState((prev) => ({
+          ...prev,
+          records: mergeAgentRecords(prev.records, page.records),
+          hasMore: page.has_more,
+          initialized: true,
+          loadingMore: false,
+          loadedOlderPages: true,
+          error: null,
+        }));
+      } catch (failure) {
+        if (!isStillCurrent()) return;
+        setAgentState((prev) => ({
+          ...prev,
+          loadingMore: false,
+          error: personalAgentError(failure),
+        }));
+      } finally {
+        if (agentEpochRef.current === expectedEpoch) agentOlderInFlightRef.current = false;
+      }
+      return;
+    }
+
+    const reqSeq = ++agentRefreshSeqRef.current;
+    if (mode === 'initial') {
+      setAgentState((prev) => ({ ...prev, loading: true, error: null }));
+    }
+    try {
+      const page = await listPersonalAgentRecords(agentId, {
+        exclude_owner_self: true,
+        limit: AGENT_RECORDS_PAGE_LIMIT,
+      });
+      if (!isStillCurrent() || agentRefreshSeqRef.current !== reqSeq) return;
+      setAgentState((prev) => ({
+        records: mode === 'refresh' ? mergeAgentRecords(prev.records, page.records) : mergeAgentRecords([], page.records),
+        hasMore: mode === 'refresh' && prev.loadedOlderPages ? prev.hasMore : page.has_more,
+        initialized: true,
+        loading: false,
+        loadingMore: prev.loadingMore,
+        error: null,
+        loadedOlderPages: mode === 'refresh' ? prev.loadedOlderPages : false,
+      }));
+    } catch (failure) {
+      if (!isStillCurrent() || agentRefreshSeqRef.current !== reqSeq) return;
+      setAgentState((prev) => ({
+        ...prev,
+        loading: false,
+        error: mode === 'refresh' && prev.initialized ? prev.error : personalAgentError(failure),
+      }));
+    }
+  }, []);
+
+  const ownAgentId = ownAgent?.agent_id ?? null;
+  const ownBotUserId = ownAgent ? Number(ownAgent.bot_user_id) : null;
+
+  useEffect(() => {
+    const epoch = ++agentEpochRef.current;
+    agentRefreshSeqRef.current += 1;
+    agentOlderInFlightRef.current = false;
+    botMsgBaselineReady.current = false;
+    prevLatestBotMsgId.current = 0;
+    lastAgentRecordId.current = undefined;
+    setAgentState(EMPTY_AGENT_RECORDS);
+    if (ownAgentId && authStatus === 'authenticated') {
+      void fetchAgentPage(ownAgentId, 'initial', epoch, authGeneration);
+    }
+  }, [ownAgentId, authGeneration, authStatus, fetchAgentPage]);
   // 程序贴底触发的 scroll 事件不能改写「是否在底部」：它可能在图片撑高之后才到达。
   const autoTop = useRef(-1);
   const [newCount, setNewCount] = useState(0);
@@ -108,7 +261,38 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     : loaded.filter((message) => message.type === 'stream' && message.subject.toLowerCase() === topicFilter.toLowerCase());
   const lastId = messages[messages.length - 1]?.id;
   const latestOld = oldPage?.messages[oldPage.messages.length - 1];
-  const hasMessages = lastId !== undefined || latestOld !== undefined;
+  const latestBotMsgId = useMemo(() => {
+    if (ownBotUserId === null) return 0;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]!.sender_id === ownBotUserId) return messages[i]!.id;
+    }
+    return 0;
+  }, [messages, ownBotUserId]);
+
+  useEffect(() => {
+    if (!ownAgentId || authStatus !== 'authenticated') return;
+    if (!botMsgBaselineReady.current) {
+      if (messageWindow?.status === 'ready' || agentState.initialized) {
+        prevLatestBotMsgId.current = latestBotMsgId;
+        botMsgBaselineReady.current = true;
+      }
+      return;
+    }
+    if (latestBotMsgId > prevLatestBotMsgId.current) {
+      prevLatestBotMsgId.current = latestBotMsgId;
+      void fetchAgentPage(ownAgentId, 'refresh', agentEpochRef.current, authGeneration);
+    }
+  }, [ownAgentId, authStatus, authGeneration, latestBotMsgId, messageWindow?.status, agentState.initialized, fetchAgentPage]);
+
+  const { suppressedMessageIds, matchedMessageIdByInbox } = useMemo(() => {
+    if (!ownAgent || ownBotUserId === null || !agentState.initialized || agentState.error !== null || agentState.records.length === 0) {
+      return { suppressedMessageIds: new Set<number>(), matchedMessageIdByInbox: new Map<string, number>() };
+    }
+    return matchOwnerSyncNotices(messages, ownBotUserId, agentState.records, agentState.hasMore);
+  }, [ownAgent, ownBotUserId, agentState.initialized, agentState.error, agentState.records, agentState.hasMore, messages]);
+
+  const latestAgentRecordId = ownAgent && agentState.records.length > 0 ? agentState.records[0]!.inbox_id : undefined;
+  const hasMessages = lastId !== undefined || latestOld !== undefined || latestAgentRecordId !== undefined;
   const anchorId = state.anchor?.key === conversationKey ? state.anchor.messageId : null;
   const oldAnchorKey = oldAnchor && oldPage?.messages.some((item) =>
     item.key === oldAnchor.messageKey && item.sourceKey === oldAnchor.sourceKey) ? oldAnchor.messageKey : null;
@@ -206,6 +390,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
       placedKey.current = viewKey;
       seenLastId.current = lastId;
       lastOld.current = latestOld;
+      lastAgentRecordId.current = latestAgentRecordId;
       setNewCount(0);
       setUnreadLine(messages.find((message) => !message.flags.includes('read') && message.sender_id !== state.selfId)?.id ?? null);
       const anchored = anchorSelector ? element.querySelector(anchorSelector) : null;
@@ -225,16 +410,24 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     }
     const previous = seenLastId.current;
     const arrivedOld = latestOld !== undefined && latestOld.key !== lastOld.current?.key;
+    const previousAgentRecord = lastAgentRecordId.current;
+    const arrivedAgentRecord = latestAgentRecordId !== undefined && latestAgentRecordId !== previousAgentRecord;
     lastOld.current = latestOld;
     seenLastId.current = lastId;
+    lastAgentRecordId.current = latestAgentRecordId;
     const arrived = lastId === undefined || lastId === previous ? 0
       : previous === undefined ? 1 : messages.filter((message) => message.id > previous).length;
-    if (!arrivedOld && !arrived) return;
+    if (!arrivedOld && !arrived && !arrivedAgentRecord) return;
     if (nearBottom.current) stickToBottom(element);
-    else setNewCount((count) => count + arrived + Number(arrivedOld));
+    else {
+      const freshUnmatchedAgentRecord = arrivedAgentRecord && previousAgentRecord !== undefined
+        && !matchedMessageIdByInbox.has(latestAgentRecordId!) ? 1 : 0;
+      const delta = arrived + Number(arrivedOld) + freshUnmatchedAgentRecord;
+      if (delta > 0) setNewCount((count) => count + delta);
+    }
     // messages/state 每次渲染都变；这里只在会话或最后一条变化时定位。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewKey, lastId, latestOld?.key, anchorSelector]);
+  }, [viewKey, lastId, latestOld?.key, latestAgentRecordId, anchorSelector]);
 
   // 锚点在已加载窗口里时直接定位（搜索命中、消息链接）。
   useLayoutEffect(() => {
@@ -245,7 +438,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     anchored.scrollIntoView({ block: 'center' });
     autoTop.current = element.scrollTop;
     nearBottom.current = false;
-  }, [anchorSelector, oldAnchor, viewKey, zulipAnchorLastId]);
+  }, [anchorSelector, oldAnchor, viewKey, zulipAnchorLastId, latestAgentRecordId]);
 
   useLayoutEffect(() => {
     if (!unreadJump || !unreadDestination || !oldReady) return;
@@ -338,7 +531,7 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
       intersectingOld.clear();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationKey, messageWindow?.messages, oldKey, oldPage?.messages, trackOldIncoming, bindingEpoch, connection, generation]);
+  }, [conversationKey, messageWindow?.messages, oldKey, oldPage?.messages, trackOldIncoming, bindingEpoch, connection, generation, agentState.records]);
 
   // 页面回到前台时补报。
   useEffect(() => {
@@ -383,7 +576,10 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     const previousTop = first?.getBoundingClientRect().top;
     await Promise.all([
       old && oldReady ? loadOldHistory(oldKey, true) : undefined,
-      conversationKey ? loadOlderMessages(conversationKey) : undefined,
+      conversationKey && messageWindow?.status === 'ready' && !messageWindow.foundOldest
+        ? loadOlderMessages(conversationKey) : undefined,
+      ownAgentId && agentState.hasMore
+        ? fetchAgentPage(ownAgentId, 'older', agentEpochRef.current, authGeneration) : undefined,
     ]);
     if (element && previousTop !== undefined && first?.isConnected) {
       requestAnimationFrame(() => { element.scrollTop += first.getBoundingClientRect().top - previousTop; });
@@ -401,8 +597,9 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < BOTTOM_SLACK;
     if (nearBottom.current) setNewCount(0);
     const moreOld = oldReady && oldPage?.cursor != null && !oldPage.loading && !oldPage.failed;
-    const moreNew = old && messageWindow?.status === 'ready' && !messageWindow.foundOldest;
-    if (element.scrollTop < 150 && (moreOld || moreNew)) void loadEarlier();
+    const moreNew = (old || ownAgent !== null) && messageWindow?.status === 'ready' && !messageWindow.foundOldest;
+    const moreAgent = ownAgent !== null && agentState.hasMore && !agentState.loadingMore && !agentState.loading && !agentState.error;
+    if (element.scrollTop < 150 && (moreOld || moreNew || moreAgent)) void loadEarlier();
   };
 
   const jumpToLatest = () => {
@@ -432,10 +629,10 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
     ? (state.unread[conversationKey] ?? []).filter((id) => id > lastId).length
     : newCount;
 
-  if (!old && (!messageWindow || (messageWindow.status === 'loading' && messages.length === 0))) {
+  if (!old && !hasMessages && ((!messageWindow || messageWindow.status === 'loading') || (ownAgent !== null && !agentState.initialized && agentState.loading))) {
     return <div className={styles.messages}><p className={styles.state} role="status">正在读取消息…</p></div>;
   }
-  if (!old && conversationKey && messageWindow?.status === 'failed' && messages.length === 0) {
+  if (!old && !hasMessages && conversationKey && messageWindow?.status === 'failed') {
     return (
       <div className={styles.messages}>
         <p className={styles.state} role="alert">
@@ -445,20 +642,29 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
       </div>
     );
   }
-  if (!old && messages.length === 0) {
+  if (!old && !hasMessages && !(ownAgent !== null && agentState.error !== null)) {
     return <div className={styles.messages}><p className={styles.state}>还没有消息，说点什么吧。</p></div>;
   }
 
   const timeline = [
-    ...messages.map((message, index) => ({
-      source: 'new' as const, time: message.timestamp * 1000, message, index,
-    })),
+    ...messages
+      .filter((message) => !suppressedMessageIds.has(message.id))
+      .map((message) => ({
+        source: 'new' as const, time: message.timestamp * 1000, message,
+      })),
     ...(oldPage?.messages ?? []).map((item) => ({
       source: 'old' as const, time: item.timestamp ?? item.receivedAt, item,
     })),
+    ...(ownAgent ? agentState.records.map((record) => ({
+      source: 'agent' as const,
+      time: agentRecordTimestampMs(record),
+      record,
+      matchedMessageId: matchedMessageIdByInbox.get(record.inbox_id),
+    })) : []),
   ].sort((a, b) => a.time - b.time);
 
   const hasUnreadJump = unreadJump !== null && unreadJump.phase !== 'shown';
+  let prevTimelineSec: number | undefined;
 
   return (
     <>
@@ -478,6 +684,33 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
         role="log"
       >
         <div className={styles.track} ref={track}>
+          {ownAgent && agentState.error ? (
+            <p className={styles.state} role="alert">
+              历史代答记录读取失败（{agentState.error}）。
+              <button
+                onClick={() => void fetchAgentPage(
+                  ownAgent.agent_id,
+                  agentState.initialized ? 'older' : 'initial',
+                  agentEpochRef.current,
+                  authGeneration,
+                )}
+                type="button"
+              >
+                重试
+              </button>
+            </p>
+          ) : null}
+          {ownAgent && agentState.hasMore ? (
+            <p className={styles.state}>
+              <button
+                disabled={agentState.loadingMore}
+                onClick={() => void loadEarlier()}
+                type="button"
+              >
+                {agentState.loadingMore ? '正在加载更早的代答记录…' : '加载更早的代答记录'}
+              </button>
+            </p>
+          ) : null}
           {old && oldPage?.failed ? <p className={styles.state}>
             旧端历史读取失败。<button type="button" onClick={() => void loadOldHistory(oldKey, false)}>重试</button>
           </p> : null}
@@ -496,22 +729,49 @@ export function MessageList({ conversationKey, state, messageWindow, old, ownAva
                   item={entry.item} target={old} ownAvatarPath={ownAvatarPath} state={state} />
               </Fragment>
             ) : null;
-            const { message, index } = entry;
+            if (entry.source === 'agent') {
+              if (!ownAgent) return null;
+              const curSec = Math.floor(entry.time / 1000);
+              const showSep = needsSeparator(
+                prevTimelineSec !== undefined ? { timestamp: prevTimelineSec } : undefined,
+                { timestamp: curSec },
+              );
+              prevTimelineSec = curSec;
+              return (
+                <Fragment key={'agent:' + entry.record.inbox_id}>
+                  {showSep ? <div className={styles.separator}>{separatorTime(curSec)}</div> : null}
+                  {entry.matchedMessageId !== undefined && entry.matchedMessageId === unreadLine ? (
+                    <div className={styles.unreadLine}>以下为新消息</div>
+                  ) : null}
+                  <AgentRecordMessage
+                    agent={ownAgent}
+                    highlighted={entry.matchedMessageId !== undefined && entry.matchedMessageId === anchorId}
+                    matchedMessageId={entry.matchedMessageId}
+                    record={entry.record}
+                    state={state}
+                  />
+                </Fragment>
+              );
+            }
+            const { message } = entry;
             if (!conversationKey) return null;
+            const showSep = needsSeparator(
+              prevTimelineSec !== undefined ? { timestamp: prevTimelineSec } : undefined,
+              message,
+            );
+            prevTimelineSec = message.timestamp;
             return (
-            <Fragment key={message.id}>
-              {needsSeparator(messages[index - 1], message) ? (
-                <div className={styles.separator}>{separatorTime(message.timestamp)}</div>
-              ) : null}
-              {message.id === unreadLine ? <div className={styles.unreadLine}>以下为新消息</div> : null}
-              <MessageItem
-                conversationKey={conversationKey}
-                highlighted={message.id === anchorId}
-                message={message}
-                state={state}
-                topic={showTopic && message.type === 'stream' ? message.subject : null}
-              />
-            </Fragment>
+              <Fragment key={message.id}>
+                {showSep ? <div className={styles.separator}>{separatorTime(message.timestamp)}</div> : null}
+                {message.id === unreadLine ? <div className={styles.unreadLine}>以下为新消息</div> : null}
+                <MessageItem
+                  conversationKey={conversationKey}
+                  highlighted={message.id === anchorId}
+                  message={message}
+                  state={state}
+                  topic={showTopic && message.type === 'stream' ? message.subject : null}
+                />
+              </Fragment>
             );
           })}
         </div>
