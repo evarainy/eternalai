@@ -127,6 +127,7 @@ app/infra/adapters/zhzx/*
 !app/infra/adapters/erp/production.py
 !app/infra/adapters/erp/people.py
 !app/infra/adapters/zhzx/__init__.py
+!app/infra/adapters/zhzx/dashboard.py
 !app/infra/adapters/zhzx/desk_zhzx.py
 !app/infra/auth/__init__.py
 !app/infra/auth/background.py
