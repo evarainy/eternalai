@@ -15,6 +15,7 @@ from playwright.async_api import (
     ElementHandle,
     Frame,
     Page,
+    Request,
 )
 from playwright.async_api import Error as PWError
 
@@ -111,6 +112,7 @@ class PortalFlow(Flow):
         # One-shot fixed portal entry after verified login; independent of menu_pending.
         self.entry_attempted = False
         self.entry_settled = False
+        self._reused_entry: tuple[Page, str, str] | None = None
         cast(dict[str, object], self.summary).update(
             popup_closed=False, menu_opened=False, form_ready=False
         )
@@ -371,21 +373,67 @@ class PortalFlow(Flow):
     async def prepare_page(self) -> None:
         await self.prepare()
 
-    async def entry_is_ready(self, entry_url: str) -> bool:
+    async def _entry_document(self) -> tuple[Page, str, str]:
         page, cdp = cast(Page, self.page), cast(CDPSession, self.cdp)
-        if page.url != entry_url:
-            return False
-        before = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
-        if before["url"] != entry_url or not before.get("loaderId"):
-            return False
-        if await self.ready_control() == "none":
-            return False
-        await self.sources(page, cdp)
-        after = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
-        # A reload can keep the same URL while replacing the ready document.
-        return page.url == entry_url and (after["url"], after.get("loaderId")) == (
-            entry_url, before["loaderId"]
+        frame = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]
+        need(self.violation is None, self.violation or "PAGE_CHANGED")
+        need(not self.cancel.is_set(), "CANCELLED")
+        need(not page.is_closed(), "PAGE_TARGET_CLOSED")
+        need(self.page is page and self.cdp is cdp, "PAGE_CHANGED")
+        document_url = frame["url"]
+        fragment = frame.get("urlFragment", "")
+        loader = frame.get("loaderId")
+        need(
+            "#" not in document_url
+            and isinstance(fragment, str)
+            and (not fragment or fragment.startswith("#")),
+            "PAGE_CHANGED",
         )
+        url = document_url + fragment
+        need(url == page.url and loader and not frame.get("unreachableUrl"), "PAGE_CHANGED")
+        return page, url, cast(str, loader)
+
+    async def classify_entry(
+        self, entry_url: str
+    ) -> Literal["outside_entry", "bare_unconfirmed", "already_ready", "home_committed"]:
+        page, cdp = cast(Page, self.page), cast(CDPSession, self.cdp)
+        changing = False
+
+        def frame_navigated(frame: Frame) -> None:
+            nonlocal changing
+            if frame is page.main_frame:
+                changing = True
+
+        def request_started(request: Request) -> None:
+            nonlocal changing
+            if request.is_navigation_request():
+                try:
+                    if request.frame is page.main_frame:
+                        changing = True
+                except PWError:
+                    changing = True  # The navigation cannot be attributed yet.
+
+        page.on("framenavigated", frame_navigated)
+        page.on("request", request_started)
+        try:
+            initial_url = page.url
+            document = await self._entry_document()
+            need(not changing and document[:2] == (page, initial_url), "PAGE_CHANGED")
+            if initial_url == entry_url + "#/main":
+                self._reused_entry = document
+                return "home_committed"
+            if initial_url != entry_url:
+                return "outside_entry"
+            ready = await self.ready_control()
+            await self.sources(page, cdp)
+            need(await self._entry_document() == document and not changing, "PAGE_CHANGED")
+            if ready == "none":
+                return "bare_unconfirmed"
+            self._reused_entry = document
+            return "already_ready"
+        finally:
+            page.remove_listener("request", request_started)
+            page.remove_listener("framenavigated", frame_navigated)
 
     async def ready_control(self) -> Literal["menu", "form", "none"]:
         page = cast(Page, self.page)
@@ -403,7 +451,7 @@ class PortalFlow(Flow):
     async def wait_ready(self) -> None:
         """The portal renders its menu or the form after the document loads.
 
-        Bounded wait only; a page that never shows either is judged by the steps below.
+        A reused entry must still be ready on the same document before preparation.
         """
         page = cast(Page, self.page)
         rounds = 0
@@ -414,13 +462,20 @@ class PortalFlow(Flow):
                 rounds += 1
                 need(self.violation is None, self.violation or "PAGE_CHANGED")
                 need(not self.cancel.is_set(), "CANCELLED")
+                if self._reused_entry is not None:
+                    need(await self._entry_document() == self._reused_entry, "PAGE_CHANGED")
                 try:
                     ready = await self.ready_control()
-                    if ready != "none":
-                        return
                 except PWError:
-                    pass  # A frame replaced while the page is still loading.
+                    ready = "none"  # A frame replaced while the page is still loading.
+                if ready != "none":
+                    if self._reused_entry is not None:
+                        await self.sources(page, cast(CDPSession, self.cdp))
+                        need(await self._entry_document() == self._reused_entry, "PAGE_CHANGED")
+                    return
                 await asyncio.sleep(0.25)
+            if self._reused_entry is not None:
+                raise Stop("CONTROL_MISSING")
         finally:
             if self._diagnostics is not None:
                 self._diagnostics.mark("portal_ready_probe", ready, rounds=rounds)
