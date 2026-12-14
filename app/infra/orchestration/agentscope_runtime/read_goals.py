@@ -147,15 +147,16 @@ _AGGREGATE = re.compile(
     r"(?:在押|在册|监内)(?:罪犯|犯人|人员)(?:的?情况|$)"
 )
 # Check only whether a lookup contains an identifier. Never extract it or supply it to a tool.
+_PERSON_IDENTIFIER = r"姓名|(?:业务)?编号|犯号"
 _PERSON_FIELD = (
-    r"姓名|(?:业务)?编号|犯号|所在监区|所属监区|"
+    rf"{_PERSON_IDENTIFIER}|所在监区|所属监区|"
     rf"(?:入监|收押|(?:预计)?释放)(?:日期|时间|日|是?(?:{_WHEN}))|"
     rf"(?:{_WHEN})(?:入监|收押|(?:预计)?释放)"
 )
 _NO_IDENTIFIER = re.compile(
     rf"(?:{_PERSON.pattern}|{_PERSON_FIELD}|查询|快查|{_LOOKUP}|{_QUESTION}|"
     r"一下|请|帮我|麻烦|我想|要|一个|单个|某个|本人|的|信息|情况|详情|资料|状态|监区|"
-    r"监内|在押|在册|今天|今日|现在|目前|当前|(?:预计)?释放|吗|呢|了|有|无|是|：|:)++"
+    r"监内|在押|在册|今天|今日|现在|目前|当前|(?:预计)?释放|吗|呢|了|有|无|是|为|：|:)++"
 )
 _DATE = re.compile(r"(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})[日号]?")
 _UNIT = re.compile(r"第?[一二三四五六七八九十百零〇\d]+监区|[各每](?:个)?(?:单位|监区)")
@@ -240,17 +241,29 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         r"[，,；;。！？?!]|(?:然后|顺便|并且|并|再|以及|同时|和|、)"
         r"(?=查|写|讲|核对|核实|罪犯|犯人|今天|今日|昨天|昨日|全监)", text
     )
-    parts = [
-        part for part in clauses if not _EXPLANATION.search(part) and (
-            not _CREATION.search(part) or re.search(
+    parts: list[str] = []
+    creative = False
+    for part in clauses:
+        # A field supplied after punctuation belongs to the lookup. Its value is not
+        # a separate instruction, even if it contains a word used in writing requests.
+        if (
+            parts and re.match(_PERSON_IDENTIFIER, part) and _PERSON.search(parts[-1])
+            and not _AGGREGATE.search(parts[-1] + part)
+        ):
+            parts[-1] += part
+            continue
+        creation = _CREATION.search(part)
+        creative = creative or bool(creation)
+        if not _EXPLANATION.search(part) and (
+            not creation or re.search(
                 r"^(?:请|先|帮我)*(?:查|核实|核对|根据|基于|结合|用(?:今天|今日|当前))", part
             )
-        )
-    ]
+        ):
+            parts.append(part)
     facts = "".join(parts)
     if not _QUERY.search(facts) or not (_RECORD_ANCHOR.search(facts) or _DATE.search(facts)):
         return None
-    if _CREATION.search(text) and not re.search(
+    if creative and not re.search(
         rf"{_LOOKUP}|{_QUESTION}|根据|基于|结合|用(?:今天|今日|当前)", facts
     ):
         # A statement used as writing material is not a request to verify it.
@@ -401,7 +414,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         summary=tuple(dict.fromkeys(summary)), days=days, unit=unit, difference=difference,
         reference=bool(custody and days == (today.isoformat(),) and unit is None
                        and not re.search(r"综合业务|指挥中心|只查|仅查", facts)),
-        creative=bool(_CREATION.search(text)), clarify=clarify, police=tuple(police),
+        creative=creative, clarify=clarify, police=tuple(police),
         periods=tuple(periods), share=share,
     )
 
