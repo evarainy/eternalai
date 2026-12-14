@@ -454,6 +454,15 @@ def _custody_line(
     return f"{label} " + "，".join(parts), {key for key in counts if counts[key] is None}
 
 
+def _outside_scope(branch: SourceBranch, notice: str) -> None:
+    # The client renders data and continuation actions independently of the summary.
+    branch.status = "not_run"
+    branch.summary = notice
+    branch.data = branch.coverage = None
+    branch.actions = []
+    branch.scope = {}
+
+
 def _situation(
     goals: ReadGoals, branch: SourceBranch, data: dict[str, Any],
 ) -> tuple[list[str], set[str]]:
@@ -469,9 +478,17 @@ def _situation(
                 if goals.all_units or row.get("unit") == goals.unit
             ]
             if not units or len(units) > 1 and not goals.all_units:
+                if not goals.police:
+                    return [], set()
                 missing.update(goals.custody)
                 lines.append(f"{day} 未匹配到准确单位，人数未知。")
-            for row in units if not missing else ():
+                units = []
+            # Keep any separate duty goal without showing prison totals as unit counts.
+            branch.data = {
+                "date": day, "units": units,
+                **{field: data.get(field) for field in goals.police},
+            }
+            for row in units:
                 line, absent = _custody_line(goals, f"{day} {row['unit']}", row)
                 lines.append(line)
                 missing.update(absent)
@@ -543,7 +560,7 @@ def evidence_answer(
         if branch.status != "completed" or branch.error_code or not cap:
             continue
         data = branch.data or {}
-        if cap == SUMMARY:
+        if cap == SUMMARY and (goals.custody or SUMMARY in goals.capabilities):
             summaries.append(branch)
             continue
         if cap not in goals.capabilities:
@@ -551,14 +568,17 @@ def evidence_answer(
         if cap == SITUATION:
             facts, absent = _situation(goals, branch, data)
             if not facts:
+                _outside_scope(branch, goals.clarify or "本次未取得指定日期或单位的监管态势。")
                 continue
             missing.update(absent)
             branch.summary = "；".join(facts)
         elif cap == TREND:
             facts, complete = _trend(goals, branch, data)
             if not facts:
-                if data.get("message"):
-                    branch.summary = data["message"]
+                _outside_scope(
+                    branch,
+                    data.get("message") or goals.clarify or "未取得指定日期和单位的逐日汇总。",
+                )
                 continue
             if not complete:
                 missing.add(TREND)
@@ -577,13 +597,20 @@ def evidence_answer(
         counts = (branch.data or {}).get("counts", {})
         requested = set(goals.summary)
         if SUMMARY in goals.capabilities and not requested:
-            requested.update(counts)
+            requested.update(counts.keys() - goals.custody)
         if goals.reference and SITUATION in matched and not any(
             b.capability_id == SITUATION and (b.data or {}).get("message")
             for b in sources.branches
         ):
             requested.update(missing & CUSTODY.keys())
         keys = [key for key in counts if key in requested]
+        if not keys:
+            _outside_scope(branch, "综合业务当前快照未提供所问范围的指标。")
+            continue
+        branch.data = {
+            "counts": {key: counts[key] for key in keys},
+            "metric_labels": {key: labels[key] for key in keys},
+        }
         values = []
         for key in keys:
             value = _size(counts[key])
@@ -602,9 +629,6 @@ def evidence_answer(
         prefix = f"综合业务当前快照（{scope}）"
         if goals.custody or goals.clarify:
             prefix += "，仅供参考"
-        if not values:
-            branch.summary = prefix + "，不作为所问指标的依据。"
-            continue
         if (
             SUMMARY in goals.capabilities and not goals.clarify
             and (not goals.summary or set(keys) & set(goals.summary))

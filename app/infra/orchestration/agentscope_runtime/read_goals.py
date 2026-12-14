@@ -113,7 +113,8 @@ TREND = "zhzx.list_daily_reports"
 SUMMARY = "zhyw.get_summary"
 CUSTODY = {"zc": "registered", "zy": "in_custody"}
 _LOOKUP = r"查|检索|搜[索一下]|找[一下]|核[实对]|读取|刷新|统计|列[出举]|梳理|看看|调取"
-_QUESTION = r"多少|几[人名辆个]|有谁|哪些|哪[个天条类位件]|谁[在值]|是谁|情况怎么样|有[无没]"
+_WHEN = r"哪一?[天日]|何时|什么时候"
+_QUESTION = rf"{_WHEN}|多少|几[人名辆个]|有谁|哪些|哪[个条类位件]|谁[在值]|是谁|情况怎么样|有[无没]"
 _QUERY = re.compile(
     rf"{_LOOKUP}|{_QUESTION}|"
     r"问(?:一下)?(?:民警|分公司|门禁|指挥中心|综合业务)|(?:今天|今日).{0,12}进出情况|"
@@ -129,7 +130,8 @@ _EXPLANATION = re.compile(
     r"(?:如何|怎么|怎样|哪里|在哪).{0,12}(?:查|检索|使用|搜)|查询口径|核查要点|"
     r"(?:哪里|哪儿|如何|怎么).{0,12}(?:操作|进入)|(?:上次|刚才|上轮|之前).{0,12}(?:结果|筛选|查询)|"
     r"区别|含义|什么意思|何谓|概念|定义|使用说明|功能介绍|怎么用|如何用|"
-    r"注意事项|要注意|有哪些(?:步骤|功能|原则|要求|方法)|操作步骤|"
+    r"注意事项|要注意|操作步骤|(?:什么|哪些|何种|怎样的).{0,4}"
+    r"(?:条件|标准|规定|政策|依据|步骤|功能|原则|要求|方法)|"
     r"(?:复述|重述|解释|总结|概括|根据|基于).{0,8}"
     r"(?:上次|刚才|之前|上轮|上一次|上述|前面|刚刚)|"
     r"(?:根据|基于|按|把).{0,6}(?:我提供|所给|以下|下面|这段|这份|上述|给定)|"
@@ -140,17 +142,20 @@ _PERSON = re.compile(r"罪犯|犯人|服刑人员|在押人员|押犯|囚犯")
 _AGGREGATE = re.compile(
     r"人数|多少|几[人名]|总[量数]|统计|分布|占比|比例|差额|相差|趋势|走势|变化|"
     r"名单|明细表|列表|有哪些|各单位|各监区|重点罪[类犯]|押犯情况|收押|释放预警|"
-    r"预计释放|寄押|不在押|在押人员情况|在册人员情况|在押情况|在册情况|"
+    r"(?:\d+天内?|[本下]月)(?:预计)?释放|寄押|不在押|在押人员情况|在册人员情况|"
+    r"在押情况|在册情况|"
     r"(?:在押|在册|监内)(?:罪犯|犯人|人员)(?:的?情况|$)"
 )
 # Check only whether a lookup contains an identifier. Never extract it or supply it to a tool.
 _PERSON_FIELD = (
-    r"姓名|(?:业务)?编号|犯号|所在监区|所属监区|(?:入监|收押|(?:预计)?释放)(?:日期|时间|日|是哪天)"
+    r"姓名|(?:业务)?编号|犯号|所在监区|所属监区|"
+    rf"(?:入监|收押|(?:预计)?释放)(?:日期|时间|日|是?(?:{_WHEN}))|"
+    rf"(?:{_WHEN})(?:入监|收押|(?:预计)?释放)"
 )
 _NO_IDENTIFIER = re.compile(
     rf"(?:{_PERSON.pattern}|{_PERSON_FIELD}|查询|快查|{_LOOKUP}|{_QUESTION}|"
     r"一下|请|帮我|麻烦|我想|要|一个|单个|某个|本人|的|信息|情况|详情|资料|状态|监区|"
-    r"监内|在押|在册|今天|今日|现在|目前|当前|释放|吗|呢|了|有|无|是|：|:)++"
+    r"监内|在押|在册|今天|今日|现在|目前|当前|(?:预计)?释放|吗|呢|了|有|无|是|：|:)++"
 )
 _DATE = re.compile(r"(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})[日号]?")
 _UNIT = re.compile(r"第?[一二三四五六七八九十百零〇\d]+监区|[各每](?:个)?(?:单位|监区)")
@@ -266,9 +271,9 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
             # An individual field takes precedence over generic wording such as "多少".
             personal_field = re.search(_PERSON_FIELD, part)
             if personal_field or not _AGGREGATE.search(part):
-                if not _NO_IDENTIFIER.fullmatch(part) and (
-                    personal_field or re.search(rf"{_LOOKUP}|有[无没]|哪[个位]|是谁", facts)
-                ):
+                # The full instruction already passed _QUERY. The object and question
+                # can be in separate clauses, so do not require a second, narrower verb.
+                if not _NO_IDENTIFIER.fullmatch(part):
                     caps.append(PERSON)
                     continue
                 if re.search(_LOOKUP, part) and not re.search(r"在押|在册|释放|监内", part):
