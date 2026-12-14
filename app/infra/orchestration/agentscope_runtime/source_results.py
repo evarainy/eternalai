@@ -555,6 +555,10 @@ def evidence_answer(
     missing: set[str] = set()
     lines: list[str] = []
     summaries: list[SourceBranch] = []
+    # Other reads can answer independent parts of a mixed request even when the
+    # recognizer has no goal for them. Only rule out competing inmate lookups.
+    inmate_reads = {PERSON, SITUATION, TREND, SUMMARY}
+    inmate_goals = inmate_reads.intersection(goals.capabilities)
     for branch in sources.branches:
         cap = branch.capability_id
         if branch.status != "completed" or branch.error_code or not cap:
@@ -564,6 +568,8 @@ def evidence_answer(
             summaries.append(branch)
             continue
         if cap not in goals.capabilities:
+            if inmate_goals and cap in inmate_reads:
+                _outside_scope(branch, "该来源未查询本轮所问的人员或统计范围。")
             continue
         if cap == SITUATION:
             facts, absent = _situation(goals, branch, data)
