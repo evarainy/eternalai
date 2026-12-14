@@ -2,8 +2,8 @@ import { conversationDrafts, openConversation, ensureDirect, useImStore } from '
 import type { ImState } from '../zulip/imStore';
 import { dmConversation } from '../zulip/narrow';
 import type { ConversationKey } from '../zulip/narrow';
-import type { OldSourceAnchor, OldTarget } from '../emobile/store';
-import { SYSTEM_NOTIFICATIONS_KEY, targetKey, useEMobile } from '../emobile/store';
+import type { OldMessage, OldSourceAnchor, OldTarget } from '../emobile/store';
+import { SYSTEM_NOTIFICATIONS_KEY, oldMessageSummary, targetKey, useEMobile } from '../emobile/store';
 import { conversationRows, listTime, userName } from './viewModel';
 
 export interface Channels {
@@ -68,6 +68,20 @@ export function selectOld(target: OldTarget, userId: number | null, sourceAnchor
   }
 }
 
+function resolvedOldSummary(target: OldTarget | undefined, latest: OldMessage | undefined): string {
+  const hasExplicitSummary = target?.summary !== undefined;
+  const targetSummary = target?.summary?.trim() ?? '';
+  if (!latest) return targetSummary;
+  const latestText = oldMessageSummary(latest);
+  const latestTime = latest.timestamp ?? latest.receivedAt;
+  const targetTime = target?.timestamp ?? 0;
+  if (hasExplicitSummary && targetSummary === '') {
+    return latestTime > targetTime ? latestText : '';
+  }
+  if (latestTime >= targetTime) return latestText;
+  return hasExplicitSummary ? targetSummary : latestText;
+}
+
 export function workspaceRows(
   state: ImState,
   old: ReturnType<typeof useEMobile.getState>,
@@ -90,6 +104,9 @@ export function workspaceRows(
     const isPinnedStream = conversation?.kind === 'stream'
       && state.subscriptions[conversation.streamId]?.pin_to_top === true;
     const pinRank = isOwnBot ? 3 : isPinnedStream ? 1 : 0;
+    const legacyCleared = legacyTime > timestamp && legacy?.summary === ''
+      && (!recent || (recent.timestamp ?? recent.receivedAt) <= legacyTime);
+    const legacySummary = resolvedOldSummary(legacy, recent);
     return {
       ...row, origin: 'new' as const, isNotification: false, legacy, botUserId,
       timestamp: Math.max(timestamp, legacyTime),
@@ -97,9 +114,9 @@ export function workspaceRows(
       pinned: pinRank > 0,
       pinRank,
       time: legacyTime > timestamp ? listTime(legacyTime / 1000) : row.time,
-      summary: legacyTime > timestamp && !row.draft && recent
-        ? recent.text ?? '[消息]'
-        : row.summary || (isOwnBot ? '个人 AI 助手' : ''),
+      summary: legacyTime > timestamp && !row.draft && (legacySummary || legacyCleared)
+        ? legacySummary
+        : row.summary || legacySummary || (isOwnBot ? '个人 AI 助手' : ''),
       unread: row.unread + (legacyKey ? old.unread[legacyKey] ?? 0 : 0),
     };
   });
@@ -143,7 +160,7 @@ export function workspaceRows(
         key, origin: 'old' as const, target, title: target.title, timestamp: target.timestamp ?? 0,
         order: 0, pinned: false, pinRank: 0,
         time: target.timestamp ? listTime(target.timestamp / 1000) : '',
-        summary: latest ? latest.card?.title || latest.text || '[消息]' : '',
+        summary: resolvedOldSummary(target, latest),
         unread: old.unread[key] ?? 0, mentioned: false, draft: false, muted: false, isGroup: target.isGroup,
         isNotification: false,
       };

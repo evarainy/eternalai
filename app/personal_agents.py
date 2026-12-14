@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import fields, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -50,6 +50,63 @@ from app.ports.personal_agents import (
 from app.ports.request_context import RequestOrgContext
 
 _LOGGER = logging.getLogger("uvicorn.error.personal_agents")
+_BJ_TZ = timezone(timedelta(hours=8))
+_MD_ESCAPE_RE = re.compile(r"([\\*_`\[\]])")
+_OWNER_MSG_MAX_LEN = 9800
+_QUESTION_SUFFIX = "…（完整提问请在个人助手「代答记录」查看）"
+_REPLY_SUFFIX = "…（完整回复请在个人助手「代答记录」查看）"
+
+
+def _escape_markdown(text: str) -> str:
+    return _MD_ESCAPE_RE.sub(r"\\\1", text)
+
+
+def _normalize_newlines(raw: str) -> str:
+    return raw.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _quote_block(normalized: str) -> str:
+    longest = max((len(match.group(0)) for match in re.finditer(r"`+", normalized)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}quote\n{normalized}\n{fence}"
+
+
+def _format_owner_time(value: datetime) -> str:
+    current = value.astimezone(_BJ_TZ) if value.tzinfo is not None else value
+    return current.strftime("%Y年%m月%d日 %H:%M")
+
+
+def _truncate_with_suffix(value: str, limit: int, suffix: str) -> str:
+    return value[: limit - len(suffix)] + suffix
+
+
+def _format_owner_record(
+    *, source_label: str, actor: str, agent_name: str, reply_time: str,
+    question: str, reply: str,
+) -> str:
+    header = f"**聊天记录**（2 条，来自「{_escape_markdown(source_label[:120])}」）"
+    ask_heading = f"**{_escape_markdown(actor[:80])}**"
+    reply_heading = f"**{_escape_markdown(agent_name[:80])}** {reply_time}"
+
+    def render(q: str, r: str) -> str:
+        return (
+            f"{header}\n\n"
+            f"{ask_heading}\n{_quote_block(q)}\n\n"
+            f"{reply_heading}\n{_quote_block(r)}"
+        )
+
+    q_norm = _normalize_newlines(question)
+    r_norm = _normalize_newlines(reply)
+    q = q_norm[:1500] + _QUESTION_SUFFIX if len(q_norm) > 1500 else q_norm
+    r = r_norm[:7000] + _REPLY_SUFFIX if len(r_norm) > 7000 else r_norm
+    text = render(q, r)
+    while len(text) > _OWNER_MSG_MAX_LEN and len(r) > len(_REPLY_SUFFIX):
+        overflow = len(text) - _OWNER_MSG_MAX_LEN
+        r = _truncate_with_suffix(
+            r, max(len(_REPLY_SUFFIX), len(r) - overflow), _REPLY_SUFFIX,
+        )
+        text = render(q, r)
+    return text
 
 
 def _strip_delivery_footer(content: str, delivery_id: UUID) -> str:
@@ -397,11 +454,7 @@ class PersonalAgentService:
                 "（附件链接已省略，请在原消息查看）",
                 question if question is not None else "（原提问内容暂不可读取）",
             )
-            if len(question) > 1500:
-                question = question[:1500] + "…（完整提问请在个人助手「代答记录」查看）"
-            reply = _safe_text(_strip_delivery_footer(ctx.card_content, record.delivery_id))
-            if reply is not None and len(reply) > 7500:
-                reply = reply[:7500] + "…（完整回复请在个人助手「代答记录」查看）"
+            reply = _safe_text(_strip_delivery_footer(ctx.card_content, record.delivery_id)) or ""
             state = ctx.delivery_state
             if state == "accepted":
                 title = {
@@ -419,10 +472,21 @@ class PersonalAgentService:
             actor = ctx.actor_display_name
             if ctx.actor_department_name:
                 actor += f"（{ctx.actor_department_name}）"
-            lines = [title, f"提问人：{actor}"]
+            source_parts = [title, actor]
             if ctx.delegated_from_agent_display_name:
-                lines.append(f"委托来源：{ctx.delegated_from_agent_display_name}")
-            text = "\n".join(lines) + f"\n\n提问：{question}\n\n回复：{reply}"
+                source_parts.append(f"委托自{ctx.delegated_from_agent_display_name}")
+            source_label = " · ".join(source_parts)
+            reply_time = _format_owner_time(
+                ctx.sent_at or record.attempt_started_at or record.created_at,
+            )
+            text = _format_owner_record(
+                source_label=source_label,
+                actor=actor,
+                agent_name=inbox.execution_agent.display_name,
+                reply_time=reply_time,
+                question=question,
+                reply=reply,
+            )
             message = self._sender.prepare_agent_reply(
                 delivery_id=record.delivery_id, sender_bot_id=bot_id,
                 recipient_im_user_id=inbox.execution_owner.im_user_id, text=text,

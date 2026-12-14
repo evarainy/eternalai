@@ -162,6 +162,16 @@ export function settleOldDraftSend(key: string, id: string, phase?: DraftSend['p
 export const targetKey = (target: { targetId: string; isGroup: boolean }) => JSON.stringify([target.isGroup, target.targetId]);
 export const SYSTEM_NOTIFICATIONS_KEY = 'old:notifications';
 
+export function oldMessageSummary(item: OldMessage): string {
+  if (item.card?.title) return item.card.title;
+  if (item.text) return item.text;
+  if (item.attachment?.kind === 'image') return '[图片]';
+  if (item.attachment?.kind === 'file') {
+    return item.attachment.name ? `[文件] ${item.attachment.name}` : '[文件]';
+  }
+  return item.card?.description || '[消息]';
+}
+
 export function safeNotificationLink(link: string | null | undefined): string | null {
   const trimmed = link?.trim();
   if (!trimmed) return null;
@@ -613,6 +623,7 @@ function applyEvents(events: OldMessage[]) {
     const fallbackTitle = item.isGroup ? '旧群聊' : unresolved ? '旧端会话' : '旧联系人';
     const previousNotification = old?.isNotification ? old : undefined;
     const prevTs = previousNotification ? (previousNotification.timestamp ?? 0) : 0;
+    const prevTargetTs = old?.timestamp ?? 0;
     const target: OldTarget = {
       ...old,
       targetId: item.targetId, isGroup: item.isGroup,
@@ -625,7 +636,12 @@ function applyEvents(events: OldMessage[]) {
           : previousNotification.summary,
         notificationPreview: previousNotification?.notificationPreview,
         notificationLink: previousNotification && timestamp <= prevTs ? previousNotification.notificationLink : undefined,
-      } : { notificationLink: undefined }),
+      } : {
+        summary: !old || (old.summary === '' ? timestamp > prevTargetTs : timestamp >= prevTargetTs)
+          ? oldMessageSummary(item)
+          : old.summary,
+        notificationLink: undefined,
+      }),
       listed: true,
       timestamp: Math.max(old?.timestamp ?? 0, timestamp),
     };
@@ -702,6 +718,7 @@ function remember(items: OldTarget[], listed: boolean) {
       const keepApplication = Boolean(previousNotification && !target.isNotification);
       const notification = Boolean(previousNotification || target.isNotification === true);
       const prevTs = previousNotification ? (previousNotification.timestamp ?? 0) : 0;
+      const prevTargetTs = previous?.timestamp ?? 0;
       const nextTs = target.timestamp ?? 0;
       const incomingPreview = target.isNotification && target.notificationPreview !== undefined
         ? target.notificationPreview.trim() : undefined;
@@ -725,7 +742,14 @@ function remember(items: OldTarget[], listed: boolean) {
           notificationPreview: keepOlderPreview ? previousNotification?.notificationPreview
             : incomingPreview ?? previousNotification?.notificationPreview,
           notificationLink: nextLink,
-        } : { notificationLink: undefined }),
+        } : {
+          summary: prevTargetTs > nextTs && previous?.summary !== undefined
+            ? previous.summary
+            : target.summary !== undefined
+              ? target.summary
+              : previous?.summary,
+          notificationLink: undefined,
+        }),
         unresolved: undefined,
         listed: listed || previous?.listed,
         timestamp: Math.max(previous?.timestamp ?? 0, target.timestamp ?? 0) || null,

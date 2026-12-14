@@ -269,6 +269,7 @@ class OwnerNotificationContext:
     delegated_from_agent_display_name: str | None
     delivery_state: DeliveryState
     card_content: str = field(repr=False)
+    sent_at: datetime | None = None
 
 
 @dataclass(frozen=True)

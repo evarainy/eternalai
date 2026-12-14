@@ -205,6 +205,112 @@ function nativeNotificationPreview(row, origin) {
   return { preview: notificationText(legacy, 512, nav), link };
 }
 
+function sliceCodePoints(value, maximum) {
+  return Array.from(value.toWellFormed()).slice(0, maximum).join('');
+}
+
+function plainChatText(value, maximum) {
+  if (typeof value !== 'string') return '';
+  return sliceCodePoints(value.replace(/\s+/gu, ' ').trim(), maximum);
+}
+
+function isSerializedJsonContainer(text) {
+  if (!/^\s*[\[{]/u.test(text)) return false;
+  try {
+    const parsed = JSON.parse(text);
+    return Boolean(parsed && typeof parsed === 'object');
+  } catch {
+    return false;
+  }
+}
+
+function safeSummaryText(value, maximum) {
+  if (typeof value !== 'string') return '';
+  const normalized = value.replace(/\s+/gu, ' ').trim();
+  if (!normalized || isSerializedJsonContainer(normalized)) return '';
+  return sliceCodePoints(normalized, maximum);
+}
+
+function nativeChatVisibility(row) {
+  if (!row || row.isPrivate || String(row.show_in_pc) === '0') return { allowed: false, summary: '' };
+  const { objectName, content, msgcontent } = row;
+  if ([messageTypes.status, messageTypes.clear, messageTypes.system].includes(objectName)) {
+    return { allowed: false, summary: '' };
+  }
+  const textType = objectName === messageTypes.text;
+  let body = content;
+  if (typeof body === 'string' && /^\s*[\[{]/u.test(body)) {
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (!textType || 'content' in parsed || 'objectName' in parsed || 'isPrivate' in parsed
+          || 'show_in_pc' in parsed || 'extra' in parsed) {
+          body = parsed;
+        }
+      } else if (!textType) {
+        body = null;
+      }
+    } catch {
+      if (!textType) body = null;
+    }
+  }
+  if (body && typeof body === 'object' && (body.isPrivate || String(body.show_in_pc) === '0')) {
+    return { allowed: false, summary: '' };
+  }
+  const innerType = body && typeof body === 'object' && typeof body.objectName === 'string' ? body.objectName : '';
+  if ([messageTypes.status, messageTypes.clear, messageTypes.system].includes(innerType)) {
+    return { allowed: false, summary: '' };
+  }
+  const extras = [];
+  for (let extra of [body && typeof body === 'object' ? body.extra : undefined, row.extra]) {
+    if (extra === undefined || extra === null) continue;
+    if (typeof extra === 'string') {
+      const trimmed = extra.trim();
+      if (!trimmed) continue;
+      try { extra = JSON.parse(trimmed); }
+      catch { return { allowed: false, summary: '' }; }
+    }
+    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) {
+      return { allowed: false, summary: '' };
+    }
+    if (extra.isPrivate || String(extra.show_in_pc) === '0') return { allowed: false, summary: '' };
+    extras.push(extra);
+  }
+  const type = innerType || objectName;
+  if (type === messageTypes.img) return { allowed: true, summary: '[图片]' };
+  if (type === messageTypes.file) {
+    const name = body && typeof body === 'object' && typeof body.name === 'string' ? plainChatText(body.name, 80) : '';
+    return { allowed: true, summary: name ? `[文件] ${name}` : '[文件]' };
+  }
+  if (type === messageTypes.withdraw || (typeof type === 'string' && type.indexOf(messageTypes.withdraw) > 0)) {
+    return { allowed: true, summary: '撤回了一条消息' };
+  }
+  if (type === messageTypes.lbs) {
+    const place = body && typeof body === 'object' && typeof body.poi === 'string' ? plainChatText(body.poi, 80) : '';
+    return { allowed: true, summary: place ? `[位置] ${place}` : '[位置]' };
+  }
+  if (type === messageTypes.share) {
+    const title = plainChatText(notificationText(
+      (body && typeof body === 'object' && (body.title || body.content))
+      || extras.map(extra => extra.desc || extra.sharetypename).find(Boolean)
+      || row.sharetypename,
+      160,
+    ), 120);
+    return { allowed: true, summary: title || '分享消息' };
+  }
+  if (type === messageTypes.text || !type) {
+    const main = typeof body === 'string'
+      ? (textType || !/^\s*[\[{]/u.test(body) ? body : '')
+      : body && typeof body === 'object' && typeof body.content === 'string'
+        ? body.content
+        : '';
+    const text = plainChatText(main, 120);
+    if (text) return { allowed: true, summary: text };
+  }
+  if (type && MESSAGE_LABELS.has(type)) return { allowed: true, summary: MESSAGE_LABELS.get(type) };
+  return { allowed: true, summary: safeSummaryText(msgcontent, 120) };
+}
+
 function nativeTargetType(value) {
   if (typeof value === 'string' && /^\d+$/u.test(value)) value = Number(value);
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -213,7 +319,7 @@ function nativeTargetType(value) {
 function displayableMessage(message) {
   return message.conversationId && ['text', 'business', 'unsupported-private'].includes(message.kind)
     && ![messageTypes.status, messageTypes.clear, messageTypes.system].includes(message.objectName)
-    && !(message.objectName === messageTypes.share && String(message.extra?.show_in_pc) === '0');
+    && !(message.objectName !== messageTypes.lbs && String(message.extra?.show_in_pc) === '0');
 }
 
 function messageText(message, attachment) {
@@ -758,19 +864,29 @@ class Connection {
   }
 
   nativeConversations({ conversations }) {
-    const rows = new Map();
+    const exact = new Map();
+    const byPeer = new Map();
     for (const row of Array.isArray(conversations) ? conversations : []) {
       const targetType = nativeTargetType(row?.targettype);
       if (targetType === null || String(row.isdel) === '1') continue;
       const { targetid, unreadcount } = row;
       if (typeof targetid !== 'string' && !Number.isSafeInteger(targetid)) continue;
       const count = typeof unreadcount === 'string' && /^\d+$/.test(unreadcount) ? Number(unreadcount) : unreadcount;
-      rows.set(this.targetKey(String(targetid), targetType === 1), {
+      const entry = {
         row, targetType, unread: Number.isSafeInteger(count) && count >= 0 ? count : undefined,
         summary: notificationText(row.sharetypename, 80),
-      });
+      };
+      const nativeId = String(targetid);
+      exact.set(this.targetKey(nativeId, targetType === 1), entry);
+      if (targetType === 0 && nativeId.includes(',')) {
+        const peer = this.directPeerId(nativeId);
+        if (peer) {
+          const peerKey = this.targetKey(peer, false);
+          if (!byPeer.has(peerKey)) byPeer.set(peerKey, entry);
+        }
+      }
     }
-    return rows;
+    return { exact, byPeer };
   }
 
   remember(items, snapshotSequence, nativeRows) {
@@ -779,7 +895,7 @@ class Connection {
     const remembered = [];
     for (const { targetId: rawTargetId, isGroup, title, personKey, timestamp, unread, isNotification, targetType, summary } of items) {
       const rawKey = this.targetKey(rawTargetId, isGroup);
-      const native = nativeRows?.get(rawKey);
+      const native = nativeRows?.exact.get(rawKey);
       const rawPrevious = this.targets.get(rawKey);
       const sourceId = isGroup ? null : this.notificationSourceId(rawTargetId);
       const canonical = sourceId ? this.targets.get(this.targetKey(sourceId, false)) : undefined;
@@ -804,13 +920,35 @@ class Connection {
       const preview = notification && native && (timestamp ?? 0) >= (previous?.timestamp ?? 0)
         ? nativeNotificationPreview(native.row, this.notificationOrigin)
         : { preview: previous?.notificationPreview, link: previous?.notificationLink };
+      let chatSummary;
+      if (!notification) {
+        const peerAlias = !isGroup && !native
+          ? nativeRows?.byPeer.get(this.targetKey(this.directPeerId(rawTargetId), false))
+          : undefined;
+        const summaryNative = native ?? peerAlias;
+        const chatMeta = summaryNative ? nativeChatVisibility(summaryNative.row) : { allowed: true, summary: '' };
+        const freshChatSummary = chatMeta.allowed ? (safeSummaryText(summary, 120) || chatMeta.summary) : '';
+        if ((timestamp ?? 0) >= (previous?.timestamp ?? 0)) {
+          if (!chatMeta.allowed) chatSummary = '';
+          else if (freshChatSummary) chatSummary = freshChatSummary;
+          else if (previous?.summary !== undefined) chatSummary = previous.summary;
+        } else if (previous?.summary !== undefined) {
+          chatSummary = previous.summary;
+        } else if (freshChatSummary) {
+          chatSummary = freshChatSummary;
+        }
+      }
       const item = notification ? {
         targetId, isGroup, title: previous?.isNotification && isNotification !== true && !native ? previous.title : title,
         timestamp: Math.max(timestamp ?? 0, previous?.timestamp ?? 0) || null,
         isNotification: true, summary: notificationText(summary, 160) || native?.summary || previous?.summary || '',
         notificationPreview: preview.preview ?? '', notificationLink: preview.link ?? '',
         targetType: historyType ?? (declaredType === 1 ? null : declaredType) ?? previous?.targetType ?? 0,
-      } : { targetId, isGroup, title, personKey, timestamp };
+      } : {
+        targetId, isGroup, title, personKey,
+        timestamp: Math.max(timestamp ?? 0, previous?.timestamp ?? 0) || null,
+        ...(chatSummary !== undefined && { summary: chatSummary }),
+      };
       const avatarContactId = isGroup || notification ? null : this.directPeerId(targetId);
       if (avatarContactId) item.avatarGeneration = this.generation;
       this.targets.set(key, { ...item, avatarContactId, ...(notification && { nativeType }) });
