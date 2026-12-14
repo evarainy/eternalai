@@ -159,7 +159,7 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
 |---|---|---|---|---|---|
 | 正式/试点库 `20261210_003000` 迁移与全量 desk capability 同步 | 本棒新增迁移扩展 `capabilities.ck_capabilities_target_system` 允许 `'zhzx'`，且 `SourceAction.kind` 新增 `'bind_zhzx'` 变更共享 `SourceReadView` 输出契约；目前仅在 `5173` 测试库完成升级与全量对齐 | 无 | 后续试点/生产部署窗口 | 目标库完成 `20261210_003000` 迁移并同步全部 desk capability（漂移数为 0），实测 1 次既有 desk 与 1 次指挥中心查询通过 | PR #328 验证结果；迁移脚本 [20261210_003000_zhzx_read_target.py](../../alembic/versions/20261210_003000_zhzx_read_target.py) |
-| 指挥中心上游非空「在册 / 实际在押」真实数值复验 | 真实验收时上游测试库日报的在册与实际在押字段均为 `null`（当前按原口径降级展示「暂无数据」） | 指挥中心上游测试数据填充 | 上游补录真实押犯动态数据后 | 上游返回非空数值后，核对首页双卡与对话一周在押人数汇总去重合计与在押占比一致 | PR #328 验证结果 |
+| 指挥中心混合取数正式测试环境复验 | 日报人数为 null，改从本人原生展板读取；候选仅做静态检查 | P3-ZHZX-DASH-001 | 雨爷批准合并、更新 5173 及真实登录后 | 核对首页双卡、昨日对比、单位明细、七日走势与 Chat 周汇总，确认值班巡检原口径 | PR #328、P3-ZHZX-DASH-001 验证结果 |
 
 ### 职工体检接入 `P3-TIJIAN-001`（2026-12-10，PR #329）
 

@@ -1,4 +1,4 @@
-"""Read command-center data with the caller's revision-scoped bearer token."""
+"""Combine the caller's command-center API and dashboard within one binding revision."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.infra.adapters.http_log_filter import filter_transport_logs, private_transport_logs
+from app.infra.adapters.zhzx import dashboard
+from app.infra.adapters.zhzx.dashboard import ReadError as _ReadError
 from app.ports.auth import CredentialSnapshot, CredentialStoreError, Principal
 from app.ports.credential_binding import CredentialBindingStorePort, PasswordBindingCredential
 from app.ports.desk_zhzx import (
@@ -57,13 +59,6 @@ type _Owner = tuple[str, str]
 type _BindingKey = tuple[str, str, str, int]
 
 
-class _ReadError(Exception):
-    def __init__(self, status: DeskZhzxStatus, http_status: int | None = None) -> None:
-        super().__init__(status)
-        self.status = status
-        self.http_status = http_status
-
-
 class _BearerTransport(httpx.AsyncHTTPTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         # The connection pool is shared. The upstream browser session must never be shared.
@@ -71,6 +66,18 @@ class _BearerTransport(httpx.AsyncHTTPTransport):
         response = await super().handle_async_request(request)
         response.headers.pop("set-cookie", None)
         return response
+
+
+def _entry_error(error: SystemEntryError) -> _ReadError:
+    if error.code == "entry_not_bound":
+        return _ReadError("unbound")
+    if error.code == "entry_credentials_rejected":
+        return _ReadError("expired")
+    if error.code == "entry_timeout":
+        return _ReadError("timeout")
+    if error.code == "entry_invalid_response":
+        return _ReadError("protocol_error")
+    return _ReadError("upstream_error")
 
 
 def _binding_key(snapshot: CredentialSnapshot) -> _BindingKey:
@@ -236,6 +243,7 @@ class DeskZhzxReader:
         self._bindings = binding_store
         self._passwords = password_reader
         self._tokens: dict[_Owner, tuple[_BindingKey, ZhzxToken]] = {}
+        self._web_sessions: dict[_Owner, tuple[_BindingKey, httpx.Cookies]] = {}
         self._locks: dict[_Owner, asyncio.Lock] = {}
         filter_transport_logs()
         self._client = httpx.AsyncClient(
@@ -248,6 +256,7 @@ class DeskZhzxReader:
 
     async def close(self) -> None:
         self._tokens.clear()
+        self._web_sessions.clear()
         await self._client.aclose()
 
     async def verify_and_login(self, credential: PasswordBindingCredential) -> ZhzxToken:
@@ -305,6 +314,7 @@ class DeskZhzxReader:
     async def clear_bound_session(self, principal: Principal) -> None:
         owner = (principal.org_ctx.tenant_id, principal.ai_user_id)
         async with self._locks.setdefault(owner, asyncio.Lock()):
+            self._web_sessions.pop(owner, None)
             previous = self._tokens.pop(owner, None)
             if previous is not None and previous[1].expires_at > datetime.now(UTC):
                 await self._logout(previous[1])
@@ -355,6 +365,129 @@ class DeskZhzxReader:
                 "unbound" if expected_zhzx_binding_version.get() is not None else "expired",
             )
 
+    async def _credential(
+        self, principal: Principal, key: _BindingKey,
+    ) -> PasswordBindingCredential:
+        try:
+            credential = await self._passwords.load_password_for_entry(
+                principal.ai_user_id, "zhzx", tenant_id=principal.org_ctx.tenant_id,
+            )
+            await self._check_scope(principal, key)
+            return credential
+        except SystemEntryError as error:
+            raise _entry_error(error) from None
+        except (CredentialStoreError, SQLAlchemyError, InvalidTag, ValueError, TypeError):
+            raise _ReadError("upstream_error") from None
+
+    async def _web_login(
+        self, principal: Principal, key: _BindingKey, client: httpx.AsyncClient,
+    ) -> httpx.Cookies:
+        owner = (key[0], key[1])
+        async with self._locks.setdefault(owner, asyncio.Lock()):
+            await self._check_scope(principal, key)
+            cached = self._web_sessions.get(owner)
+            if cached and cached[0] == key:
+                client.cookies.update(cached[1])
+                return cached[1]
+            credential = await self._credential(principal, key)
+            await dashboard.login(client, credential)
+            await self._check_scope(principal, key)
+            cookies = httpx.Cookies(client.cookies)
+            self._web_sessions[owner] = (key, cookies)
+            return cookies
+
+    async def _boards(
+        self, principal: Principal, key: _BindingKey, dates: list[date],
+    ) -> dict[date, dashboard.Dashboard]:
+        started = monotonic()
+        cookies = None
+        status: DeskZhzxStatus = "upstream_error"
+        try:
+            with private_transport_logs():
+                async with httpx.AsyncClient(
+                    base_url=self._base_url, timeout=self._client.timeout,
+                    trust_env=False, follow_redirects=False,
+                ) as client:
+                    cookies = await self._web_login(principal, key, client)
+                    pages = {}
+                    for index in range(0, len(dates), 4):
+                        if index:
+                            await self._check_scope(principal, key)
+                        batch = dates[index:index + 4]
+                        results = await asyncio.gather(
+                            *(dashboard.read(client, day) for day in batch),
+                            return_exceptions=True,
+                        )
+                        for day, value in zip(batch, results, strict=True):
+                            if isinstance(value, BaseException):
+                                raise value
+                            if value.totals is None or value.units is None:
+                                _LOG.warning(
+                                    "op=dashboard status=protocol_error totals_ok=%s units_ok=%s",
+                                    value.totals is not None, value.units is not None,
+                                )
+                            pages[day] = value
+                    status = "ok"
+                    return pages
+        except _ReadError as error:
+            status = error.status
+            if status == "expired" and cookies is not None:
+                owner = (key[0], key[1])
+                current = self._web_sessions.get(owner)
+                if current and current[1] is cookies:
+                    self._web_sessions.pop(owner)
+            raise
+        except httpx.TimeoutException:
+            status = "timeout"
+            raise _ReadError(status) from None
+        except (ValueError, KeyError, TypeError, OverflowError, httpx.DecodingError):
+            status = "protocol_error"
+            raise _ReadError(status) from None
+        except (httpx.RequestError, httpx.InvalidURL):
+            raise _ReadError(status) from None
+        finally:
+            _LOG.info(
+                "op=dashboard status=%s pages=%d elapsed_ms=%d",
+                status, len(dates), (monotonic() - started) * 1000,
+            )
+
+    async def _trend_days(
+        self, principal: Principal, key: _BindingKey, grouped: dict[str, list[_Json]],
+        start: date, end: date, unit: str | None,
+    ) -> list[ZhzxCustodyDayItem]:
+        dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        # A page covers one day of unit rows but seven days of official totals.
+        pages = await self._boards(principal, key, dates if unit else dates[::-7])
+        totals: dict[date, dashboard.Counts] = {}
+        if unit:
+            matches = [
+                row for rows in grouped.values() for row in _unit_rows(rows)
+                if row["unit"].strip() == unit.strip()
+            ]
+            if len({_text(row.get("prison")) for row in matches}) > 1:
+                raise _ReadError("protocol_error")
+        else:
+            for page in pages.values():
+                if page.totals is None:
+                    raise _ReadError("protocol_error")
+                totals.update(page.totals)
+        items = []
+        for day in dates:
+            label = day.isoformat()
+            rows = grouped.get(label, [])
+            if unit:
+                rows = [row for row in _unit_rows(rows) if row["unit"].strip() == unit.strip()]
+                units = pages[day].units
+                if units is None:
+                    raise _ReadError("protocol_error")
+                counts = units.get(unit.strip(), dashboard.Counts())
+            else:
+                counts = totals[day]
+            item = _daily_totals(label, rows, unit_filtered=bool(unit))
+            item.registered, item.in_custody = counts.registered, counts.in_custody
+            items.append(item)
+        return items
+
     async def _session(
         self, principal: Principal, key: _BindingKey, *, rejected: ZhzxToken | None = None,
     ) -> ZhzxToken:
@@ -367,24 +500,11 @@ class DeskZhzxReader:
                 token = cached[1]
                 if token is not rejected and token.expires_at > datetime.now(UTC) + _EARLY_REFRESH:
                     return token
+            credential = await self._credential(principal, key)
             try:
-                credential = await self._passwords.load_password_for_entry(
-                    principal.ai_user_id, "zhzx", tenant_id=principal.org_ctx.tenant_id,
-                )
-                await self._check_scope(principal, key)
                 token = await self.verify_and_login(credential)
             except SystemEntryError as error:
-                if error.code == "entry_not_bound":
-                    raise _ReadError("unbound") from None
-                if error.code == "entry_credentials_rejected":
-                    raise _ReadError("expired") from None
-                if error.code == "entry_timeout":
-                    raise _ReadError("timeout") from None
-                if error.code == "entry_invalid_response":
-                    raise _ReadError("protocol_error") from None
-                raise _ReadError("upstream_error") from None
-            except (CredentialStoreError, SQLAlchemyError, InvalidTag, ValueError, TypeError):
-                raise _ReadError("upstream_error") from None
+                raise _entry_error(error) from None
             try:
                 await self._check_scope(principal, key)
             except _ReadError:
@@ -536,7 +656,7 @@ class DeskZhzxReader:
             key = await self._scope(principal)
             daily, roster = await asyncio.gather(
                 self._daily_rows(
-                    principal, key, {"date_from": previous.isoformat(), "date_to": day},
+                    principal, key, {"date": day},
                 ),
                 self._roster(principal, key, year=target.year, month=target.month, day=day),
                 return_exceptions=True,
@@ -551,10 +671,24 @@ class DeskZhzxReader:
             await self._check_scope(principal, key)
             grouped = _group_days(daily) if isinstance(daily, list) else {}
             rows = grouped.get(day, [])
-            current = _daily_totals(day, rows)
-            prev_day = previous.isoformat()
-            previous_rows = grouped.get(prev_day, []) if previous < target else []
-            prev = _daily_totals(prev_day, previous_rows)
+            board = None
+            notices = []
+            if isinstance(daily, list):
+                try:
+                    board = (await self._boards(principal, key, [target]))[target]
+                except _ReadError as error:
+                    if error.status == "unbound":
+                        raise
+                    notices.append(
+                        "无权读取人数展板。" if error.status == "permission_denied"
+                        else "人数展板读取失败。" + _MESSAGES[error.status]
+                    )
+                await self._check_scope(principal, key)
+            totals = board.totals if board else None
+            if board and totals is None:
+                notices.append("展板汇总人数格式异常。")
+            current = totals[target] if totals else dashboard.Counts()
+            prev = totals[previous] if totals else dashboard.Counts()
             prisons = _prison_rows(rows)
             districts = _district_rows(rows)
             roster_items = roster.items if isinstance(roster, ZhzxRosterResult) else []
@@ -570,7 +704,21 @@ class DeskZhzxReader:
             roster_row = roster_item["rows"][0] if roster_item else {}
             leaders = _names(roster_row.get("leaders"))
             units = _units(rows)
-            notices = [_partial_count_message((rows, previous_rows))]
+            by_name = {item.unit for item in units}
+            unit_counts = board.units if board and len(by_name) == len(units) else None
+            if board and unit_counts is None:
+                notices.append("展板单位人数无法匹配。")
+            unit_counts = unit_counts or {}
+            for item in units:
+                counts = unit_counts.get(item.unit, dashboard.Counts())
+                item.registered, item.in_custody = counts.registered, counts.in_custody
+            # The duty checker distinguishes invisible daily data from a missing duty entry.
+            if units or ((prisons or districts) and not isinstance(roster, _ReadError)):
+                for name, counts in unit_counts.items():
+                    if name not in by_name:
+                        units.append(ZhzxUnitItem(
+                            unit=name, registered=counts.registered, in_custody=counts.in_custody,
+                        ))
             if isinstance(daily, _ReadError) or isinstance(roster, _ReadError):
                 notices.append(_MESSAGES["permission_denied"])
             return ZhzxSituationResult(
@@ -578,7 +726,9 @@ class DeskZhzxReader:
                 registered_total=current.registered, in_custody_total=current.in_custody,
                 prev_registered_total=prev.registered, prev_in_custody_total=prev.in_custody,
                 commander=_text(roster_row.get("commander")),
-                duty_leader=current.duty_leader or ("，".join(leaders) if leaders else None),
+                duty_leader=_daily_totals(day, rows).duty_leader or (
+                    "，".join(leaders) if leaders else None
+                ),
                 duty_police=_police(prisons or districts, "duty_police", prison=bool(prisons)),
                 reserve_police=_police(
                     prisons or districts, "reserve_police", prison=bool(prisons),
@@ -605,27 +755,13 @@ class DeskZhzxReader:
         try:
             key = await self._scope(principal)
             rows = await self._daily_rows(principal, key, params)
-            if unit is not None:
-                rows = [
-                    row for row in rows
-                    if row.get("row_level") != "prison"
-                    and (row_unit := _text(row.get("unit"))) is not None
-                    and row_unit.strip() == unit.strip()
-                ]
-            grouped = _group_days(rows)
+            days = await self._trend_days(
+                principal, key, _group_days(rows), date_from, date_to, unit,
+            )
             await self._check_scope(principal, key)
-            dates = [
-                (date_from + timedelta(days=offset)).isoformat()
-                for offset in range((date_to - date_from).days + 1)
-            ]
             return ZhzxCustodyTrendResult(
                 status="ok", date_from=start, date_to=end, unit=unit,
-                days=[
-                    _daily_totals(day, grouped.get(day, []), unit_filtered=unit is not None)
-                    for day in dates
-                ],
-                synced_at=datetime.now(UTC).isoformat(),
-                message=_partial_count_message(grouped.values()),
+                days=days, synced_at=datetime.now(UTC).isoformat(),
             )
         except _ReadError as error:
             return ZhzxCustodyTrendResult(
@@ -724,10 +860,34 @@ class DeskZhzxReader:
                     if result.has_more or page > 1 else result.items
                 )
                 grouped = _group_days(rows)
-                result.daily_totals = [
-                    _daily_totals(day, items) for day, items in sorted(grouped.items())
-                ]
-                result.message = _partial_count_message(grouped.values())
+                start = date.fromisoformat(str(params["date_from"]))
+                end = date.fromisoformat(str(params["date_to"]))
+                unit = _text(params.get("unit"))
+                # API unit search is fuzzy. Only an exact, unique scope maps to the board.
+                exact_scope = not params.get("unit") or (
+                    unit is not None and bool(rows) and all(
+                        row.get("row_level") == "district"
+                        and str(row.get("unit") or "").strip() == unit.strip()
+                        for row in rows
+                    )
+                )
+                if (
+                    exact_scope and not params.get("period") and not params.get("row_level")
+                    and 0 <= (end - start).days < 31
+                ):
+                    try:
+                        result.daily_totals = await self._trend_days(
+                            principal, key, grouped, start, end, unit,
+                        )
+                    except _ReadError as error:
+                        if error.status == "unbound":
+                            raise
+                        result.message = "人数展板读取失败。" + _MESSAGES[error.status]
+                else:
+                    result.daily_totals = [
+                        _daily_totals(day, items) for day, items in sorted(grouped.items())
+                    ]
+                    result.message = _partial_count_message(grouped.values())
             await self._check_scope(principal, key)
             return result
         except _ReadError as error:
