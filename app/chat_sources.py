@@ -1121,7 +1121,7 @@ _ERP_READS = (
     ),
     _platform_read(
         "erp.get_duty", "ERP 值班与分管劳务",
-        "查指定日期的值班领导和分管劳务副职，默认允许回退至前一日。",
+        "查分公司指定日期的值班领导和分管劳务副职，默认允许回退至前一日。",
         {
             **_ERP_DEPT, "date": _ERP_DATE,
             "mode": {"type": "string", "enum": ["today", "yesterday_fallback"]},
@@ -1129,7 +1129,7 @@ _ERP_READS = (
     ),
     _platform_read(
         "erp.get_staff_counts", "ERP 员工分布",
-        "查最新一期在册、开工、住院、外出、值班、辅岗和新员工人数。",
+        "查最新一期员工在册、开工、住院、外出、值班、辅岗和新员工人数。",
         _ERP_DEPT,
     ),
 )
@@ -1149,7 +1149,7 @@ LOCAL_READS = {
         _read(
             "zhyw.get_summary",
             "综合业务押犯态势",
-            "在押、在册、寄押、重点类别和释放预警人数。",
+            "本人范围当前寄押、不在押、今日收押、重点罪类和释放预警。在册和实际在押总数先查指挥中心。",
             source="zhyw",
             target="zhyw",
             properties={"metric_key": _METRIC_ARGUMENT},
@@ -1165,7 +1165,7 @@ LOCAL_READS = {
         _read(
             "zhyw.search_inmates",
             "综合业务人员查询",
-            "按姓名或业务编号查询本人范围内的人员。",
+            "罪犯快查，按姓名或业务编号查本人范围内单个罪犯或犯人的监区、状态。",
             source="zhyw",
             target="zhyw",
             properties={"query": _NAME_ARGUMENT, "page": _PAGE},
@@ -1204,7 +1204,7 @@ LOCAL_READS = {
         _read(
             "menjin.get_in_prison",
             "智能门禁当前在内",
-            "门岗当前在内的外来人员、内部人员和车辆。",
+            "门岗当前在内的外来人员、内部人员和车辆，区别期间进出人次和在押罪犯。",
             source="menjin",
             target="menjin",
             properties=_GATE_ARGUMENTS,
@@ -1226,7 +1226,7 @@ LOCAL_READS = {
         _read(
             "zhzx.get_situation",
             "指挥中心监管态势",
-            "指定日期或今天的在册在押、指挥长、值班长、警力和各单位主班领导姓名。",
+            "今日或指定日在册与实际在押罪犯人数、单位差额、指挥长、值班长、警力和主班领导。",
             source="zhzx", target="zhzx",
             properties={"date": _ZHZX_DATE},
         ),
@@ -1290,7 +1290,7 @@ LOCAL_READS = {
         _read(
             "u8.get_budget",
             "U8 预算执行",
-            "本账套预算总览、月度走势、指标排名和表合计。",
+            "本账套年度预算额、执行额、结余、执行率、月度走势、指标排名和表合计。",
             source="u8",
             target="u8",
             properties={
@@ -1322,7 +1322,7 @@ LOCAL_READS = {
         _read(
             "work.list_assigned",
             "工作台到期与待办分类",
-            "今日、超期、明天、未来七天及办理方式统计。",
+            "本人今日要办、逾期、明天和未来七天到期事项及办理类型统计。",
             source="work",
             target=None,
         ),
