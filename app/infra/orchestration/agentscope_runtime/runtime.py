@@ -329,7 +329,7 @@ _REPORT_REFUSED_DEFAULT = "报表任务暂时无法提交，请稍后重试。"
 SHEET_FILL_PROPOSED_MESSAGE = "请确认填表内容，确认后在后台开始填写。"
 SHEET_FILL_PROPOSED_WITH_OBJECTS_MESSAGE = (
     "请确认填表内容，确认后在后台开始填写"
-    "（原表含图片、图形或图表等对象，生成的新文件会完整保留数据与单元格样式，部分浮动对象可能无法原样保留）。"
+    "（原表含图片、图形、图表等对象，生成文件时这些对象可能丢失或发生变化，请下载后核对）。"
 )
 USER_SKILL_MESSAGES = {
     "proposal": "请确认要保存的功能内容，试运行成功后再保存。",
@@ -351,8 +351,11 @@ def _user_skill_message(payload: dict[str, Any]) -> str:
     return f"「{name}」没有查询成功：{payload.get('reason_label') or '处理失败'}"
 
 
+_MAX_ATTACHMENT_SAMPLE_PROMPT_BYTES = 64 * 1024
+
+
 def _header_columns(header: tuple[str, ...]) -> dict[str, str]:
-    """Non-blank header cells keyed by column letter (A..AX)."""
+    """Non-blank header cells keyed by column letter (A..CV)."""
 
     def letters(index: int) -> str:
         text = ""
@@ -364,6 +367,70 @@ def _header_columns(header: tuple[str, ...]) -> dict[str, str]:
     return {
         letters(index): text for index, text in enumerate(header, start=1) if text.strip()
     }
+
+
+def _project_attachments(
+    attachments: tuple[ChatAttachmentDescriptor, ...],
+) -> list[dict[str, object]]:
+    """Project attachment headers and context-bounded sample rows for the model message."""
+
+    sample_bytes_left = _MAX_ATTACHMENT_SAMPLE_PROMPT_BYTES
+    projected: list[dict[str, object]] = []
+    for attachment in attachments:
+        sheets: list[dict[str, object]] = []
+        for sheet in attachment.sheets:
+            entry: dict[str, object] = {
+                "name": sheet.name,
+                "max_row": sheet.max_row,
+                "max_column": sheet.max_column,
+            }
+            if sheet.header is not None:
+                entry["header"] = _header_columns(sheet.header)
+                entry["header_row_end"] = sheet.header_row_end
+            truncated = sheet.sample_rows_truncated
+            if sheet.sample_rows:
+                rows_json = [
+                    {"row": sample.row, "cells": dict(sample.cells)}
+                    for sample in sheet.sample_rows
+                ]
+                fitted: list[dict[str, object]] = []
+                if sample_bytes_left > 0:
+                    tail = rows_json[-1] if len(rows_json) > 1 else None
+                    tail_size = (
+                        len(json.dumps(tail, ensure_ascii=False).encode("utf-8"))
+                        if tail is not None else 0
+                    )
+                    for idx, row_item in enumerate(rows_json):
+                        size = len(json.dumps(row_item, ensure_ascii=False).encode("utf-8"))
+                        reserve = tail_size if tail is not None and idx < len(rows_json) - 1 else 0
+                        if size + reserve <= sample_bytes_left:
+                            fitted.append(row_item)
+                            sample_bytes_left -= size
+                        elif (
+                            tail is not None
+                            and tail not in fitted
+                            and tail_size <= sample_bytes_left
+                        ):
+                            fitted.append(tail)
+                            sample_bytes_left -= tail_size
+                            break
+                        else:
+                            break
+                if len(fitted) < len(rows_json):
+                    truncated = True
+                if fitted:
+                    entry["rows"] = fitted
+            if truncated:
+                entry["rows_truncated"] = True
+            sheets.append(entry)
+        projected.append(
+            {
+                "attachment_id": str(attachment.artifact_id),
+                "filename": attachment.filename,
+                "sheets": sheets,
+            }
+        )
+    return projected
 
 
 def _intent_failure_message(reason: _IntentReason) -> tuple[str, str]:
@@ -1109,37 +1176,7 @@ class AgentScopeRuntime:
         ):
             data: dict[str, object] = {}
             if turn.attachments:
-                data["attachments"] = [
-                    {
-                        "attachment_id": str(attachment.artifact_id),
-                        "filename": attachment.filename,
-                        "sheets": [
-                            {
-                                "name": sheet.name,
-                                "max_row": sheet.max_row,
-                                "max_column": sheet.max_column,
-                                **(
-                                    {
-                                        "header": _header_columns(sheet.header),
-                                        "header_row_end": sheet.header_row_end,
-                                    }
-                                    if sheet.header is not None else {}
-                                ),
-                                **(
-                                    {
-                                        "rows": [
-                                            {"row": sample.row, "cells": dict(sample.cells)}
-                                            for sample in sheet.sample_rows
-                                        ]
-                                    }
-                                    if sheet.sample_rows else {}
-                                ),
-                            }
-                            for sheet in attachment.sheets
-                        ],
-                    }
-                    for attachment in turn.attachments
-                ]
+                data["attachments"] = _project_attachments(turn.attachments)
             if turn.scope.im_source is not None:
                 data["untrusted_im_source"] = [
                     {"message_id": m.message_id, "text": m.text}

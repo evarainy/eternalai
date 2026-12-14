@@ -1288,17 +1288,6 @@ class SheetFillAdmission:
             )
         return None
 
-    async def propose(
-        self, principal: Principal, session_id: str, proposal: SheetFillProposal, *,
-        datasets: tuple[TurnDataset, ...] = (), blocked_temporary: bool = False,
-        dataset_calls: Mapping[int, str] | None = None,
-    ) -> SheetFillPlan:
-        plan, _ = await self.propose_checked(
-            principal, session_id, proposal,
-            datasets=datasets, blocked_temporary=blocked_temporary, dataset_calls=dataset_calls,
-        )
-        return plan
-
     async def propose_checked(
         self, principal: Principal, session_id: str, proposal: SheetFillProposal, *,
         datasets: tuple[TurnDataset, ...] = (), blocked_temporary: bool = False,
@@ -1479,7 +1468,7 @@ class SheetFillAdmission:
                         )
             if hints:
                 raise _dataset_rejection("；".join(hints) + "。", (sheet_ds,))
-        digest = plan_digest(plan) if refs else ""
+        digest = plan_digest(plan)
         refused = await self._source_refusal(
             principal, plan, session_probe=self._oa_session_probe,
             session_keeper=self._oa_session_keeper,
@@ -1523,7 +1512,7 @@ class SheetFillAdmission:
             for mapping in dataset_mappings
         }
         try:
-            encoded = _plan_json(params) if dataset_mappings else None
+            encoded = _plan_json(params)
             inspection = await self._inspect(principal, session_id, params.artifact_id)
             if inspection.sha256 != params.sha256:
                 return "sheet_fill_source_changed"
@@ -1538,7 +1527,6 @@ class SheetFillAdmission:
         if refusal := await self._source_refusal(principal, plan):
             return refusal
         if dataset_mappings:
-            assert encoded is not None
             if self._dataset_store is None:
                 return "sheet_fill_dataset_unavailable"
             owner = FileArtifactOwner(principal.org_ctx.tenant_id, principal.ai_user_id)
