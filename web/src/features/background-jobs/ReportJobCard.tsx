@@ -1,7 +1,7 @@
 /** Background job card (OA pending report or sheet fill): polls the caller's own job, offers
  * cancel and the download link. */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Flex, Space, Tag, Typography } from 'antd';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiError } from '../../api/mutator';
@@ -128,11 +128,15 @@ interface ReportJobCardProps {
   jobId: string;
   /** Removes a finished card from this tab's recovery list. */
   onDismiss?: () => void;
+  /** Reports whether the job is currently active or already in a terminal/missing state. */
+  onStatusChange?: (jobId: string, terminal: boolean) => void;
 }
 
-export function ReportJobCard({ jobId, onDismiss }: ReportJobCardProps) {
+export function ReportJobCard({ jobId, onDismiss, onStatusChange }: ReportJobCardProps) {
   const navigate = useNavigate();
   const draftSession = useDraftSession();
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
   const [job, setJob] = useState<BackgroundJobResponse | null>(null);
   const [readState, setReadState] = useState<'ok' | 'missing' | 'retrying'>('ok');
   const [cancelling, setCancelling] = useState(false);
@@ -147,15 +151,19 @@ export function ReportJobCard({ jobId, onDismiss }: ReportJobCardProps) {
         if (stopped) return;
         if (next.job_id !== jobId || !KINDS.has(next.kind)) {
           setReadState('missing');
+          onStatusChangeRef.current?.(jobId, true);
           return;
         }
         setJob(next);
         setReadState('ok');
-        if (isActive(next)) timer = window.setTimeout(() => void poll(), ACTIVE_POLL_MS);
+        const active = isActive(next);
+        onStatusChangeRef.current?.(jobId, !active);
+        if (active) timer = window.setTimeout(() => void poll(), ACTIVE_POLL_MS);
       } catch (error) {
         if (stopped) return;
         if (error instanceof ApiError && error.status === 404) {
           setReadState('missing');
+          onStatusChangeRef.current?.(jobId, true);
           return;
         }
         setReadState('retrying');
@@ -174,7 +182,10 @@ export function ReportJobCard({ jobId, onDismiss }: ReportJobCardProps) {
     setCancelFailed(false);
     try {
       const next = await cancelJob(jobId);
-      if (next.job_id === jobId) setJob(next);
+      if (next.job_id === jobId) {
+        setJob(next);
+        onStatusChangeRef.current?.(jobId, !isActive(next));
+      }
     } catch {
       setCancelFailed(true);
     } finally {
