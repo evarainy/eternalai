@@ -135,35 +135,45 @@ interface ReportJobCardProps {
 export function ReportJobCard({ jobId, onDismiss, onStatusChange }: ReportJobCardProps) {
   const navigate = useNavigate();
   const draftSession = useDraftSession();
-  const onStatusChangeRef = useRef(onStatusChange);
-  onStatusChangeRef.current = onStatusChange;
+  const activeJobIdRef = useRef<string | null>(jobId);
+  activeJobIdRef.current = jobId;
+  const terminalRef = useRef(false);
   const [job, setJob] = useState<BackgroundJobResponse | null>(null);
   const [readState, setReadState] = useState<'ok' | 'missing' | 'retrying'>('ok');
   const [cancelling, setCancelling] = useState(false);
   const [cancelFailed, setCancelFailed] = useState(false);
 
+  useEffect(() => () => {
+    activeJobIdRef.current = null;
+  }, []);
+
   useEffect(() => {
     let stopped = false;
     let timer: number | undefined;
+    terminalRef.current = false;
     const poll = async () => {
       try {
         const next = await readJob(jobId);
         if (stopped) return;
         if (next.job_id !== jobId || !KINDS.has(next.kind)) {
+          terminalRef.current = true;
           setReadState('missing');
-          onStatusChangeRef.current?.(jobId, true);
+          onStatusChange?.(jobId, true);
           return;
         }
+        const active = isActive(next);
+        if (active && terminalRef.current) return;
+        if (!active) terminalRef.current = true;
         setJob(next);
         setReadState('ok');
-        const active = isActive(next);
-        onStatusChangeRef.current?.(jobId, !active);
+        onStatusChange?.(jobId, !active);
         if (active) timer = window.setTimeout(() => void poll(), ACTIVE_POLL_MS);
       } catch (error) {
         if (stopped) return;
         if (error instanceof ApiError && error.status === 404) {
+          terminalRef.current = true;
           setReadState('missing');
-          onStatusChangeRef.current?.(jobId, true);
+          onStatusChange?.(jobId, true);
           return;
         }
         setReadState('retrying');
@@ -175,21 +185,26 @@ export function ReportJobCard({ jobId, onDismiss, onStatusChange }: ReportJobCar
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [jobId]);
+  }, [jobId, onStatusChange]);
 
   const cancel = async () => {
+    const targetJobId = jobId;
     setCancelling(true);
     setCancelFailed(false);
     try {
-      const next = await cancelJob(jobId);
-      if (next.job_id === jobId) {
+      const next = await cancelJob(targetJobId);
+      if (activeJobIdRef.current !== targetJobId) return;
+      if (next.job_id === targetJobId) {
+        const active = isActive(next);
+        if (active && terminalRef.current) return;
+        if (!active) terminalRef.current = true;
         setJob(next);
-        onStatusChangeRef.current?.(jobId, !isActive(next));
+        onStatusChange?.(targetJobId, !active);
       }
     } catch {
-      setCancelFailed(true);
+      if (activeJobIdRef.current === targetJobId) setCancelFailed(true);
     } finally {
-      setCancelling(false);
+      if (activeJobIdRef.current === targetJobId) setCancelling(false);
     }
   };
 

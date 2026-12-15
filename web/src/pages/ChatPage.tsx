@@ -935,6 +935,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const settleSheetFill = useAIDockStore((state) => state.settleSheetFill);
   const attachReportJob = useAIDockStore((state) => state.attachReportJob);
   const acceptSheetFill = (responseId: string, jobId: string) => {
+    reportJobStatusRef.current.set(jobId, 'active');
     settleSheetFill(responseId, { jobId });
     const scope = recoveryScopeRef.current;
     setReportJobIds(scope === null ? [] : loadReportJobs(scope));
@@ -1585,25 +1586,23 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
 
   const startFreshSession = () => {
     const scope = recoveryScopeRef.current;
-    const leftSessionId = useAIDockStore.getState().sessionId;
     if (scope !== null) {
-      for (const jobId of loadReportJobs(scope)) {
+      const storedJobs = new Set(loadReportJobs(scope));
+      const visibleJobs = new Set(transcriptReportJobs);
+      if (!viewingSaved) {
+        for (const jobId of reportJobIds) visibleJobs.add(jobId);
+      }
+      for (const jobId of visibleJobs) {
+        if (!storedJobs.has(jobId)) continue;
         const status = reportJobStatusRef.current.get(jobId);
         if (status === 'terminal') {
           forgetReportJob(scope, jobId);
           reportJobStatusRef.current.delete(jobId);
-          retireIfInitiallyTerminalRef.current.delete(jobId);
         } else if (status === undefined) {
           retireIfInitiallyTerminalRef.current.add(jobId);
         }
       }
       setReportJobIds(loadReportJobs(scope));
-      if (leftSessionId !== null) {
-        for (const item of loadPendingSheetFills(scope)) {
-          if (item.sessionId === leftSessionId) forgetPendingSheetFill(scope, item.responseId);
-        }
-        setPendingSheetFills(loadPendingSheetFills(scope));
-      }
     }
     leaveConversation();
     startNewSession();
@@ -1934,6 +1933,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             sessionId={currentSessionId}
                             onAsk={askFromDesk}
                             onExportAccepted={(jobId) => {
+                              reportJobStatusRef.current.set(jobId, 'active');
                               attachReportJob(entry, jobId);
                               rememberReportJob(recoveryScope, jobId);
                               setReportJobIds(recoveryScope === null ? [] : loadReportJobs(recoveryScope));
