@@ -352,16 +352,13 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
   openConversation: (historyId, clientSessionId, transcript, reportJobIds) =>
     set((state) => {
       const sessionId = clientSessionId ?? newSessionId();
-      const savedReportJobIds = reportJobIds && reportJobIds.length > 0
-        ? Array.from(new Set(reportJobIds))
-        : undefined;
       return {
         conversationGeneration: state.conversationGeneration + 1,
         savedConversation: {
           sessionId,
           continuable: clientSessionId !== null,
           historyId,
-          ...(savedReportJobIds === undefined ? {} : { reportJobIds: savedReportJobIds }),
+          reportJobIds: reportJobIds ?? [],
         },
         imSource: null,
         contextNotice: null,
@@ -757,6 +754,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
   startNewSession: () =>
     set((state) => ({
       conversationGeneration: state.conversationGeneration + 1,
+      savedConversation: null,
       imSource: null,
       contextNotice: '已新建通用会话；当前上下文不带工作事项引用。',
       draft: '',

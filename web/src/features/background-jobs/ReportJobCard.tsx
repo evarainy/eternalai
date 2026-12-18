@@ -195,23 +195,22 @@ export function ReportJobCard({
   }, [jobId, onStatusChange]);
 
   const cancel = async () => {
-    const targetJobId = jobId;
     setCancelling(true);
     setCancelFailed(false);
     try {
-      const next = await cancelJob(targetJobId);
-      if (activeJobIdRef.current !== targetJobId) return;
-      if (next.job_id === targetJobId) {
+      const next = await cancelJob(jobId);
+      if (activeJobIdRef.current !== jobId) return;
+      if (next.job_id === jobId) {
         const active = isActive(next);
         if (active && terminalRef.current) return;
         if (!active) terminalRef.current = true;
         setJob(next);
-        onStatusChange?.(targetJobId, !active);
+        onStatusChange?.(jobId, !active);
       }
     } catch {
-      if (activeJobIdRef.current === targetJobId) setCancelFailed(true);
+      if (activeJobIdRef.current === jobId) setCancelFailed(true);
     } finally {
-      if (activeJobIdRef.current === targetJobId) setCancelling(false);
+      if (activeJobIdRef.current === jobId) setCancelling(false);
     }
   };
 

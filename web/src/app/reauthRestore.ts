@@ -769,9 +769,10 @@ function storedSavedConversation(value: unknown): SavedConversation | null {
     ? Array.from(new Set(value.reportJobIds.filter((item): item is string => typeof item === 'string')))
     : [];
   return {
-    sessionId: value.sessionId, continuable: value.continuable,
+    sessionId: value.sessionId,
+    continuable: value.continuable,
     historyId: typeof value.historyId === 'string' ? value.historyId : null,
-    ...(reportJobIds.length > 0 ? { reportJobIds } : {}),
+    reportJobIds,
   };
 }
 

@@ -788,14 +788,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const currentSessionId = useAIDockStore((state) => state.sessionId);
   const conversationGeneration = useAIDockStore((state) => state.conversationGeneration);
   // A saved conversation opened from history: account-wide recovery cards belong elsewhere.
-  const viewingSaved = useAIDockStore((state) => state.savedConversation !== null
-    && state.savedConversation.sessionId === state.sessionId);
-  const currentHistoryId = useAIDockStore((state) => state.savedConversation !== null
-    && state.savedConversation.sessionId === state.sessionId
-    ? state.savedConversation.historyId : null);
-  const savedReportJobIds = useAIDockStore((state) => state.savedConversation !== null
-    && state.savedConversation.sessionId === state.sessionId
-    ? state.savedConversation.reportJobIds ?? EMPTY_REPORT_JOB_IDS : EMPTY_REPORT_JOB_IDS);
+  const activeSavedConversation = useAIDockStore((state) => state.savedConversation !== null
+    && state.savedConversation.sessionId === state.sessionId ? state.savedConversation : null);
+  const viewingSaved = activeSavedConversation !== null;
+  const currentHistoryId = activeSavedConversation?.historyId ?? null;
+  const savedReportJobIds = activeSavedConversation?.reportJobIds ?? EMPTY_REPORT_JOB_IDS;
   const viewOnly = useAIDockStore(isViewOnlyConversation);
   const appendTranscript = useAIDockStore((state) => state.appendTranscript);
   const setDraft = useAIDockStore((state) => state.setDraft);
@@ -1592,18 +1589,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const startFreshSession = () => {
     const scope = recoveryScopeRef.current;
     if (scope !== null) {
-      const storedJobs = new Set(loadReportJobs(scope));
-      const visibleJobs = new Set(transcriptReportJobs);
-      if (!viewingSaved) {
-        for (const jobId of reportJobIds) visibleJobs.add(jobId);
-      }
-      for (const jobId of visibleJobs) {
-        if (!storedJobs.has(jobId)) continue;
+      for (const jobId of loadReportJobs(scope)) {
         const status = reportJobStatusRef.current.get(jobId);
         if (status === 'terminal') {
           forgetReportJob(scope, jobId);
           reportJobStatusRef.current.delete(jobId);
-        } else if (status === undefined) {
+        } else if (status === undefined || (viewingSaved && !transcriptReportJobs.has(jobId))) {
           retireIfInitiallyTerminalRef.current.add(jobId);
         }
       }
@@ -1672,7 +1663,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   // 只要有任何要给用户看的东西（消息、进行中的任务、待恢复的作业），就有一张对话纸。
   const inConversation = transcript.length > 0 || turnBusy
     || visibleBrowserTarget !== null || pendingSubmission !== null || retrySubmission !== null
-    || recoveredReportJobIds.length > 0 || recoveredSheetFills.length > 0
+    || savedReportJobIds.length > 0 || recoveredReportJobIds.length > 0 || recoveredSheetFills.length > 0
     || (!browserIdentityReady && browserTarget !== null);
   const sheetShown = inConversation && chatSheetOpen;
   const composerOpen = draft.trim() !== '' || pendingDeskContext !== null || attachmentsOpen || historyOpen;
