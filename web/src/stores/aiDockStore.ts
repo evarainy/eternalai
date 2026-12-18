@@ -93,6 +93,8 @@ export interface SavedConversation {
   continuable: boolean;
   /** Id of the history row it was opened from (the bound server session); null in older copies. */
   historyId: string | null;
+  /** Spreadsheet/report background job ids belonging to this saved conversation. */
+  reportJobIds?: readonly string[];
 }
 
 /** Composer notice of a saved conversation that can only be viewed. */
@@ -197,7 +199,10 @@ interface AIDockState {
    * null opens it view-only.
    */
   openConversation: (
-    historyId: string, clientSessionId: string | null, transcript: TranscriptEntry[],
+    historyId: string,
+    clientSessionId: string | null,
+    transcript: TranscriptEntry[],
+    reportJobIds?: readonly string[],
   ) => void;
   /** An export accepted from this live entry: its progress card shows on the entry. */
   attachReportJob: (entry: TranscriptEntry, jobId: string) => void;
@@ -344,12 +349,20 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
     })),
   conversationGeneration: 0,
   savedConversation: null,
-  openConversation: (historyId, clientSessionId, transcript) =>
+  openConversation: (historyId, clientSessionId, transcript, reportJobIds) =>
     set((state) => {
       const sessionId = clientSessionId ?? newSessionId();
+      const savedReportJobIds = reportJobIds && reportJobIds.length > 0
+        ? Array.from(new Set(reportJobIds))
+        : undefined;
       return {
         conversationGeneration: state.conversationGeneration + 1,
-        savedConversation: { sessionId, continuable: clientSessionId !== null, historyId },
+        savedConversation: {
+          sessionId,
+          continuable: clientSessionId !== null,
+          historyId,
+          ...(savedReportJobIds === undefined ? {} : { reportJobIds: savedReportJobIds }),
+        },
         imSource: null,
         contextNotice: null,
         draft: '',

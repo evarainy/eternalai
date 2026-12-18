@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
 from uuid import UUID
@@ -72,6 +72,7 @@ class ConversationMessages:
     session_id: str
     title: str
     messages: list[ConversationMessage]
+    report_job_ids: list[UUID] = field(default_factory=list)
 
 
 class ConversationHistoryPort(Protocol):

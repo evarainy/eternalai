@@ -31,6 +31,7 @@ export interface ConversationMessage {
 
 export interface ConversationMessages {
   messages: ConversationMessage[];
+  report_job_ids?: string[];
   session_id: string;
   title: string;
 }

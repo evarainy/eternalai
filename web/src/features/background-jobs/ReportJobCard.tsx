@@ -130,9 +130,16 @@ interface ReportJobCardProps {
   onDismiss?: () => void;
   /** Reports whether the job is currently active or already in a terminal/missing state. */
   onStatusChange?: (jobId: string, terminal: boolean) => void;
+  /** History view: shows status and Excel download only; hides cancel, dismiss and handoff actions. */
+  readOnly?: boolean;
 }
 
-export function ReportJobCard({ jobId, onDismiss, onStatusChange }: ReportJobCardProps) {
+export function ReportJobCard({
+  jobId,
+  onDismiss,
+  onStatusChange,
+  readOnly = false,
+}: ReportJobCardProps) {
   const navigate = useNavigate();
   const draftSession = useDraftSession();
   const activeJobIdRef = useRef<string | null>(jobId);
@@ -214,7 +221,7 @@ export function ReportJobCard({ jobId, onDismiss, onStatusChange }: ReportJobCar
   if (readState === 'missing') {
     return (
       <Alert type="warning" showIcon title="没有找到这项后台任务"
-        action={onDismiss ? <Button size="small" onClick={onDismiss}>移除</Button> : undefined} />
+        action={!readOnly && onDismiss ? <Button size="small" onClick={onDismiss}>移除</Button> : undefined} />
     );
   }
 
@@ -241,27 +248,34 @@ export function ReportJobCard({ jobId, onDismiss, onStatusChange }: ReportJobCar
           <Title level={5} style={{ margin: 0 }}>{title}</Title>
           {status === null ? <Tag>读取中</Tag> : <Tag color={status.color}>{status.label}</Tag>}
         </Space>
-        <Space>
-          {active && currentJob?.status !== 'cancel_requested' ? (
-            <Button loading={cancelling} disabled={cancelling} onClick={() => void cancel()}>
-              {view?.cancelText ?? '取消'}
-            </Button>
-          ) : null}
-          {currentJob !== null && !active && onDismiss ? (
-            <Button onClick={onDismiss}>移除</Button>
-          ) : null}
-        </Space>
+        {readOnly ? null : (
+          <Space>
+            {active && currentJob?.status !== 'cancel_requested' ? (
+              <Button loading={cancelling} disabled={cancelling} onClick={() => void cancel()}>
+                {view?.cancelText ?? '取消'}
+              </Button>
+            ) : null}
+            {currentJob !== null && !active && onDismiss ? (
+              <Button onClick={onDismiss}>移除</Button>
+            ) : null}
+          </Space>
+        )}
       </Flex>
 
       {active && view !== null ? <p role="status">{view.activeText}</p> : null}
       {result !== null ? (
         <p>
           <Text>{result.text}</Text>{' '}
-          <a href={reportDownloadUrl(result.artifactId)} download>下载 Excel</a>{' '}
-          <Link to={prepareDeliveryHref(result.artifactId, jobId)}>准备送核</Link>{' '}
-          <Button size="small" type="link" style={{ paddingInline: 0 }} disabled={draftSession === null} onClick={toDispatch}>
-            转为交办
-          </Button>
+          <a href={reportDownloadUrl(result.artifactId)} download>下载 Excel</a>
+          {readOnly ? null : (
+            <>
+              {' '}
+              <Link to={prepareDeliveryHref(result.artifactId, jobId)}>准备送核</Link>{' '}
+              <Button size="small" type="link" style={{ paddingInline: 0 }} disabled={draftSession === null} onClick={toDispatch}>
+                转为交办
+              </Button>
+            </>
+          )}
         </p>
       ) : null}
       {currentJob?.status === 'succeeded' && result === null && view !== null ? (

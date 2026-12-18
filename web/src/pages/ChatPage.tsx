@@ -163,6 +163,8 @@ const PRE_ACCEPTANCE_503_CODES = new Set([
   'desk_memo_unavailable',
 ]);
 
+const EMPTY_REPORT_JOB_IDS: readonly string[] = [];
+
 interface ChatPageProps {
   /** A trusted server configuration must supply the one published skill ID. */
   browserSkillId?: string;
@@ -791,6 +793,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const currentHistoryId = useAIDockStore((state) => state.savedConversation !== null
     && state.savedConversation.sessionId === state.sessionId
     ? state.savedConversation.historyId : null);
+  const savedReportJobIds = useAIDockStore((state) => state.savedConversation !== null
+    && state.savedConversation.sessionId === state.sessionId
+    ? state.savedConversation.reportJobIds ?? EMPTY_REPORT_JOB_IDS : EMPTY_REPORT_JOB_IDS);
   const viewOnly = useAIDockStore(isViewOnlyConversation);
   const appendTranscript = useAIDockStore((state) => state.appendTranscript);
   const setDraft = useAIDockStore((state) => state.setDraft);
@@ -1615,11 +1620,15 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const openSavedConversation = (item: ConversationSummary, conversation: ConversationMessages) => {
     leaveConversation();
     stickToBottom.current = true;
-    useAIDockStore.getState().openConversation(item.session_id, item.client_session_id,
+    useAIDockStore.getState().openConversation(
+      item.session_id,
+      item.client_session_id,
       conversation.messages.map((message) =>
-      message.role === 'user'
-        ? { role: 'user' as const, text: message.text }
-        : projectHistoryReply(message.text, message.envelope)));
+        message.role === 'user'
+          ? { role: 'user' as const, text: message.text }
+          : projectHistoryReply(message.text, message.envelope)),
+      conversation.report_job_ids,
+    );
     setHistoryOpen(false);
   };
 
@@ -2051,6 +2060,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                 </ol>
               )}
 
+              {savedReportJobIds.filter((jobId) => !transcriptReportJobs.has(jobId)).map((jobId) => (
+                <ReportJobCard key={`saved-${jobId}`} jobId={jobId} readOnly />
+              ))}
               {recoveredReportJobIds.filter((jobId) => !transcriptReportJobs.has(jobId)).map((jobId) => (
                 <ReportJobCard
                   key={jobId}

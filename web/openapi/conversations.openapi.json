@@ -77,6 +77,14 @@
             "title": "Messages",
             "type": "array"
           },
+          "report_job_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Report Job Ids",
+            "type": "array"
+          },
           "session_id": {
             "title": "Session Id",
             "type": "string"
