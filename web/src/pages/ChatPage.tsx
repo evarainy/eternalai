@@ -2293,6 +2293,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             </button>
           </div>
         </form>
+        {customizing ? null : (
+          <p className={styles.aiDisclaimer}>AI辅助生成，仅供参考</p>
+        )}
         <MySkillsPanel open={skillsPanelOpen} onClose={() => setSkillsPanelOpen(false)}
           onUse={(item) => mention.insert(item)} />
       </div>
