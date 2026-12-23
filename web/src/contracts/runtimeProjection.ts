@@ -686,6 +686,50 @@ export function shouldShowMultiSourceAnswer(entry: ProjectedResponse): boolean {
   );
 }
 
+/**
+ * 助手正文展示文本：独立回答直接展示；确认卡、追问与空历史由来源/确认卡片承载；
+ * 确定性来源汇总仅保留业务结论或受限提示，不把原始来源名与读取时间明细铺在折叠区外。
+ */
+export function visibleAssistantText(entry: ProjectedResponse): string | null {
+  if (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)) {
+    return entry.text.trim() ? entry.text : null;
+  }
+  if (
+    entry.confirm !== null
+    || entry.multiSource.clarification !== undefined
+    || entry.multiSource.branches.length === 0
+  ) {
+    return null;
+  }
+  if (!isDeterministicMultiSourceText(entry.text, entry.multiSource)) {
+    return entry.text.trim() ? entry.text : null;
+  }
+  const lines: string[] = [];
+  let tempCount = 0;
+  let tempReturned = 0;
+  let hasTempReturned = false;
+  for (const branch of entry.multiSource.branches) {
+    if (branch.retention === 'temporary') {
+      tempCount += 1;
+      if (branch.coverage?.returnedCount != null) {
+        tempReturned += branch.coverage.returnedCount;
+        hasTempReturned = true;
+      }
+      continue;
+    }
+    const summary = branch.summary.trim();
+    if (summary) lines.push(summary);
+  }
+  if (tempCount > 0) {
+    lines.push(
+      hasTempReturned
+        ? `已查到 ${tempReturned} 条仅当前展示的受限结果，可点击下方「数据来源」展开查看明细。`
+        : '已返回仅当前展示的受限结果，可点击下方「数据来源」展开查看明细。',
+    );
+  }
+  return lines.length > 0 ? lines.join('\n') : null;
+}
+
 export function projectResponse(
   value: unknown,
   navigationConfig: OaNavigationConfig | null = deployedOaNavigationConfig(),

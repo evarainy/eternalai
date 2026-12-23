@@ -59,6 +59,10 @@ from app.chat_sources import (
     source_retention,
 )
 from app.contracts.sdui.models import UserAction
+from app.credential_markers import (
+    has_credential_assignment,
+    has_display_text_credential_marker,
+)
 from app.infra.llm.agentscope_chat import (
     COMPOUND_READ_EXTRA_EXECUTIONS,
     M1_TURN_LIMITS,
@@ -1518,7 +1522,7 @@ class AgentScopeRuntime:
         ledger: TurnLedger,
         progress: _Progress,
         *,
-        catalog_incomplete: bool = False,
+        catalog_incomplete: bool,
     ) -> Msg | None:
         progress.agent_ran = True
         request = chat_read_request.get()
@@ -1530,29 +1534,29 @@ class AgentScopeRuntime:
             and turn.scope.im_source is None
             and not catalog_incomplete
             and not request.temporary
-            and not (
-                ledger.goals is not None
-                and (
-                    ledger.goals.custody
-                    or ledger.goals.summary
-                    or ledger.goals.police
-                    or ledger.goals.creative
-                )
-            )
+            and ledger.goals is None
+            and not has_personal_number(message)
+            and not has_display_text_credential_marker(message)
+            and not has_credential_assignment(message)
         )
         stream_token = None
         if can_stream:
             assert request is not None
-            streamed_text = ""
+            holdback_chars = 32
+            raw_text = ""
+            released_len = 0
             stream_muted = False
 
             async def emit_stream_text(delta: str, reset: bool) -> None:
-                nonlocal streamed_text, stream_muted
+                nonlocal raw_text, released_len, stream_muted
                 if reset:
-                    streamed_text = ""
-                    await request.emit("streaming", reset=True)
+                    had_released = released_len > 0
+                    raw_text = ""
+                    released_len = 0
+                    if had_released:
+                        await request.emit("streaming", reset=True)
                     return
-                if stream_muted or not delta:
+                if stream_muted:
                     return
                 if (
                     request.temporary
@@ -1560,21 +1564,34 @@ class AgentScopeRuntime:
                     or ledger.staged is not None
                 ):
                     stream_muted = True
-                    if streamed_text:
-                        streamed_text = ""
+                    had_released = released_len > 0
+                    raw_text = ""
+                    released_len = 0
+                    if had_released:
                         await request.emit("streaming", reset=True)
                     return
-                candidate = streamed_text + delta
-                if has_personal_number(candidate):
+                flushing = not delta
+                if delta:
+                    raw_text += delta
+                if (
+                    has_personal_number(raw_text)
+                    or has_display_text_credential_marker(raw_text)
+                    or has_credential_assignment(raw_text)
+                ):
                     stream_muted = True
-                    if streamed_text:
-                        streamed_text = ""
+                    had_released = released_len > 0
+                    raw_text = ""
+                    released_len = 0
+                    if had_released:
                         await request.emit("streaming", reset=True)
                     return
-                streamed_text = candidate
-                await request.emit("streaming", text=delta)
+                safe_end = len(raw_text) if flushing else len(raw_text) - holdback_chars
+                if safe_end > released_len:
+                    chunk = raw_text[released_len:safe_end]
+                    released_len = safe_end
+                    await request.emit("streaming", text=chunk)
 
-            stream_token = bind_stream_text_emitter(emit_stream_text)
+            stream_token = bind_stream_text_emitter(agent.model, emit_stream_text)
         try:
             # One absolute deadline covers the reply, every parked-call check,
             # every ERROR continuation and the proposal core with its marks.

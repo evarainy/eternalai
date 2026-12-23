@@ -177,7 +177,12 @@ export function useChatProgress(
               } else if (event.text !== undefined) {
                 streamText = `${prev.streamText}${event.text}`;
               }
-            } else if (event.stage === 'discovering' || event.stage === 'reading') {
+            } else if (
+              event.stage === 'discovering'
+              || event.stage === 'reading'
+              || event.stage === 'cancelled'
+              || (event.stage === 'finished' && event.status !== 'completed')
+            ) {
               streamText = '';
             }
             return {

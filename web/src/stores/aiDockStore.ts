@@ -581,11 +581,14 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
     set((state) => {
       const applyDraft = state.draft.length === 0 && restored.draft.length > 0;
       const draftUpdate = applyDraft ? { draft: restored.draft } : {};
-      if (state.sessionId !== null) {
-        return state.sessionId === restored.sessionId && restored.chatSheetOpen !== undefined
-          ? { ...draftUpdate, chatSheetOpen: restored.chatSheetOpen }
-          : draftUpdate;
-      }
+      const occupiedEmptySameSession =
+        state.sessionId !== null
+        && state.sessionId === restored.sessionId
+        && state.transcript.length === 0
+        && state.savedConversation === null
+        && state.collection === null
+        && Object.keys(state.confirmationResults).length === 0;
+      if (state.sessionId !== null && !occupiedEmptySameSession) return draftUpdate;
       const current = state.pageContextDeclaration;
       if (current !== null && (restored.pageContext === null
           || authorityScopeChanged(restored.pageContext, current)

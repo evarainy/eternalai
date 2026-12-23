@@ -29,6 +29,7 @@ import {
   projectTextResponse,
   isRecord,
   isTemporaryChatReply,
+  visibleAssistantText,
   type PresentationKind,
   type ProjectedResponse,
   type DFormCollectionReference,
@@ -1663,6 +1664,16 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const topic = transcript.find((entry) => entry.role === 'user')?.text ?? null;
   const askedCount = transcript.filter((entry) => entry.role === 'user').length;
 
+  const syncScrollBottom = useCallback(() => {
+    const element = transcriptRef.current;
+    if (element === null) {
+      setShowScrollBottom(false);
+      return;
+    }
+    const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
+    setShowScrollBottom(distanceFromBottom > 140);
+  }, []);
+
   // 仅在用户主动发送新消息后滚动一次以展示刚发出的问题；流式输出、助手回复与重新摊开均不自动向下滚动。
   useEffect(() => {
     const element = transcriptRef.current;
@@ -1678,9 +1689,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       setShowScrollBottom(false);
       return;
     }
-    const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
-    setShowScrollBottom(distanceFromBottom > 140);
-  }, [sheetShown, transcript, progress.streamText, turnBusy]);
+    syncScrollBottom();
+  }, [sheetShown, transcript, progress.streamText, turnBusy, syncScrollBottom]);
 
   const scrollToBottom = () => {
     const container = transcriptRef.current;
@@ -1723,6 +1733,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       const dockHeight = Math.ceil(dockEl.getBoundingClientRect().height);
       const clearance = Math.max(260, dockHeight + 72);
       pageEl.style.setProperty('--sheet-bottom-clearance', `${clearance}px`);
+      syncScrollBottom();
     };
     updateClearance();
     const dockObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(updateClearance) : null;
@@ -1733,7 +1744,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       window.removeEventListener('resize', updateClearance);
       pageEl.style.removeProperty('--sheet-bottom-clearance');
     };
-  }, [sheetShown]);
+  }, [sheetShown, syncScrollBottom]);
 
   // 对话纸摊开时，后面的首页既不进读屏的树，也不能被 Tab 到；组件照常挂着。
   useEffect(() => {
@@ -1873,12 +1884,14 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             >
               {transcript.length === 0 ? null : (
                 <ol className={styles.messageList}>
-                  {transcript.map((entry, index) => (
+                  {transcript.map((entry, index) => {
+                    const assistantText = entry.role === 'assistant' ? visibleAssistantText(entry) : null;
+                    return (
                     <li
                       className={`${styles.messageRow} ${
                         entry.role === 'user' ? styles.userRow : styles.assistantRow
                       }`}
-                      key={`${entry.role}-${index}`}
+                      key={`${conversationGeneration}-${entry.role}-${index}`}
                     >
                       <article
                         className={`${styles.message} ${
@@ -1912,10 +1925,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           </ul>
                         ) : null}
                         {entry.role === 'assistant'
-                          ? (entry.text.trim()
-                            && !(entry.multiSource?.clarification !== undefined
-                              && entry.multiSource.branches.length === 0)
-                            ? <AnswerText className={styles.messageText} text={entry.text} />
+                          ? (assistantText !== null
+                            ? <AnswerText className={styles.messageText} text={assistantText} />
                             : null)
                           : <p className={styles.messageText}>{entry.text}</p>}
                         {entry.role === 'assistant' && entry.reportJobId !== undefined ? (
@@ -2055,7 +2066,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                         })()}
                       </article>
                     </li>
-                  ))}
+                    );
+                  })}
                 </ol>
               )}
 

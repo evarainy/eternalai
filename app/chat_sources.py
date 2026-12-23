@@ -147,9 +147,6 @@ class ChatReadRequestConflict(RuntimeError):
 
 
 class ChatRequestProgressPort(ChatTurnProgressPort, Protocol):
-    @property
-    def started(self) -> bool: ...
-
     async def finish(self) -> ProgressControlState: ...
 
     async def cancel(self) -> ProgressControlState: ...

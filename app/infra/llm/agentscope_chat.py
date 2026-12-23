@@ -13,7 +13,6 @@ import asyncio
 import logging
 import re
 import secrets
-from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar, Token
@@ -126,9 +125,10 @@ _EXPECTED_MODEL: ContextVar[str | None] = ContextVar("eternalai_expected_model",
 # One random id per turn, shared by every model, tool, stop and turn log line
 # so a single turn can be followed across loggers; carries no request data.
 _TURN_ID: ContextVar[str | None] = ContextVar("eternalai_turn_id", default=None)
-# Optional per-turn callback for streaming ordinary web text deltas: (delta_text, reset).
+# Optional per-turn callback bound to one primary model instance: (delta_text, reset).
+# An empty delta with reset=False signals clean end-of-response flush.
 StreamTextEmitter: TypeAlias = Callable[[str, bool], Awaitable[None]]
-_STREAM_TEXT_EMITTER: ContextVar[StreamTextEmitter | None] = ContextVar(
+_STREAM_TEXT_EMITTER: ContextVar[tuple[ChatModelBase, StreamTextEmitter] | None] = ContextVar(
     "eternalai_stream_text_emitter", default=None
 )
 _STREAM_FLUSH_CHARS = 12
@@ -137,6 +137,7 @@ _STREAM_SHELL_PREFIXES = ("<tool_call", "<function=", "<tool_code", "tool_code>"
 _STREAM_SHELL_LINE = re.compile(
     r"(?m)^ {0,3}(?:<tool_call>|<function=[A-Za-z0-9_.\-]+|<?tool_code>)"
 )
+_STREAM_VALID_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call"})
 
 # Same convention as uvicorn.error.mcp_stages: lines reach the server log through
 # uvicorn's handler. Only codes, counts, timings and ids are ever logged here.
@@ -163,9 +164,9 @@ read_generation: ContextVar[ReadGeneration | None] = ContextVar("read_generation
 
 def _might_be_shell_prefix(text: str) -> bool:
     stripped = text.lstrip()
-    if not stripped or len(stripped) >= 12:
-        return False
-    return any(prefix.startswith(stripped) for prefix in _STREAM_SHELL_PREFIXES)
+    return bool(stripped) and any(
+        prefix.startswith(stripped) for prefix in _STREAM_SHELL_PREFIXES
+    )
 
 
 def _has_shell_opener(text: str) -> bool:
@@ -189,8 +190,13 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
         tool_choice: ToolChoice | None = None,
         **generate_kwargs: Any,
     ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
-        emitter = _STREAM_TEXT_EMITTER.get()
-        if emitter is None or self.stream:
+        bound = _STREAM_TEXT_EMITTER.get()
+        if (
+            bound is None
+            or bound[0] is not self
+            or self.stream
+            or generate_kwargs.get("response_format") is not None
+        ):
             return await super()._call_api(
                 model_name,
                 messages=messages,
@@ -203,7 +209,7 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
             messages=messages,
             tools=tools,
             tool_choice=tool_choice,
-            emitter=emitter,
+            emitter=bound[1],
             **generate_kwargs,
         )
 
@@ -252,7 +258,7 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
         usage: ChatUsage | None = None
         text_parts: list[str] = []
         thinking_parts: list[str] = []
-        tool_calls: OrderedDict[int, list[Any]] = OrderedDict()
+        tool_calls: dict[int, list[Any]] = {}
 
         pending_buf = ""
         last_flush = monotonic()
@@ -353,27 +359,38 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
                 "stop", "tool_calls", "length", "content_filter", "function_call"
             } else "other"
             generation.output_tokens = usage.output_tokens if usage is not None else None
-            if finish_reason in {"length", "content_filter"}:
-                if emitted_any:
-                    await emitter("", True)
-                raise AgentScopeModelError("query_truncated")
 
-        if not has_tool_calls and not suppressed and pending_buf:
-            await emitter(pending_buf, False)
+        if finish_reason in {"length", "content_filter"}:
+            if emitted_any:
+                await emitter("", True)
+            raise AgentScopeModelError("query_truncated")
+        if finish_reason not in _STREAM_VALID_FINISH_REASONS:
+            if emitted_any:
+                await emitter("", True)
+            raise AgentScopeModelError("provider_error")
 
         content_blocks: list[TextBlock | ToolCallBlock | ThinkingBlock] = []
         if thinking_parts:
             content_blocks.append(ThinkingBlock(thinking="".join(thinking_parts)))
         if text_parts:
             content_blocks.append(TextBlock(text="".join(text_parts)))
-        for idx, (tc_id, tc_name, tc_args) in tool_calls.items():
+        seen_call_ids: set[str] = set()
+        for tc_id, tc_name, tc_args in tool_calls.values():
+            if not tc_id or not tc_name or tc_id in seen_call_ids:
+                if emitted_any:
+                    await emitter("", True)
+                raise AgentScopeModelError("provider_error")
+            seen_call_ids.add(tc_id)
             content_blocks.append(
-                ToolCallBlock(
-                    id=tc_id or f"call_{idx}",
-                    name=tc_name or "unknown",
-                    input="".join(tc_args),
-                )
+                ToolCallBlock(id=tc_id, name=tc_name, input="".join(tc_args))
             )
+
+        if not has_tool_calls and not suppressed:
+            if pending_buf:
+                await emitter(pending_buf, False)
+            if emitted_any or pending_buf:
+                await emitter("", False)
+
         resp_kwargs: dict[str, Any] = {
             "content": content_blocks,
             "is_last": True,
@@ -406,14 +423,17 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
 
 
 def bind_stream_text_emitter(
-    emitter: StreamTextEmitter | None,
-) -> Token[StreamTextEmitter | None]:
-    """Bind an optional text-delta streaming callback for the current turn."""
+    model: ChatModelBase,
+    emitter: StreamTextEmitter,
+) -> Token[tuple[ChatModelBase, StreamTextEmitter] | None]:
+    """Bind a text-delta streaming callback to one specific primary model instance."""
 
-    return _STREAM_TEXT_EMITTER.set(emitter)
+    return _STREAM_TEXT_EMITTER.set((model, emitter))
 
 
-def reset_stream_text_emitter(token: Token[StreamTextEmitter | None]) -> None:
+def reset_stream_text_emitter(
+    token: Token[tuple[ChatModelBase, StreamTextEmitter] | None],
+) -> None:
     _STREAM_TEXT_EMITTER.reset(token)
 
 

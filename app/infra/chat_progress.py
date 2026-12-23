@@ -181,12 +181,15 @@ class ChatProgressSession:
                     return
             if not rows and cursor > 0:
                 try:
-                    last = await cast(
-                        Awaitable[list[bytes]], self._redis.lrange(self._events_key, -1, -1)
+                    tail = await cast(
+                        Awaitable[list[bytes]],
+                        self._redis.lrange(self._events_key, cursor - 1, -1),
                     )
                 except RedisError:
                     return
-                if last and json.loads(last[0])["stage"] in {"finished", "cancelled"}:
+                if len(tail) > 1:
+                    continue
+                if tail and json.loads(tail[0])["stage"] in {"finished", "cancelled"}:
                     return
             if now() >= heartbeat:
                 yield ": keep-alive\n\n"
