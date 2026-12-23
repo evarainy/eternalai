@@ -12,6 +12,7 @@ import { ApiError } from '../api/mutator';
 import { ConfirmCard } from '../components/ConfirmCard';
 import { ChatProgressPanel } from '../features/chat-progress/ChatProgressPanel';
 import { MultiSourceResultCard } from '../features/chat-progress/MultiSourceResultCard';
+import { SheetFillResultCard } from '../features/sheet-workbench/SheetFillResultCard';
 import { IMSourcePreview } from '../features/messages/IMSourcePreview';
 import { returnToIMSource } from '../features/messages/hostBridge';
 import type { PageContextDeclaration } from '../contracts/pageContext';
@@ -668,6 +669,13 @@ export function AIDock({ suppressed = false }: AIDockProps) {
                       readOnly={entry.readOnly === true}
                       result={entry.multiSource}
                       sessionId={entry.readOnly === true ? null : currentSessionId}
+                    />
+                  ) : null}
+                  {entry.role === 'assistant' && entry.sheetFillResult !== undefined ? (
+                    <SheetFillResultCard
+                      compact
+                      readOnly={entry.readOnly === true}
+                      result={entry.sheetFillResult}
                     />
                   ) : null}
                   {entry.role === 'assistant' && entry.confirm !== null && entry.readOnly !== true ? (

@@ -1,0 +1,138 @@
+.wrap {
+  display: flex;
+  max-width: min(760px, 100%);
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.bar {
+  display: inline-flex;
+  max-width: 100%;
+  height: 2.2rem;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0 0.45rem 0 0.72rem;
+  color: var(--text);
+  font-size: 0.84rem;
+  line-height: 1;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  box-shadow: 0 4px 14px -8px rgb(10 16 29 / 28%);
+}
+
+:global(html[data-fx='lite']) .bar {
+  box-shadow: 0 1px 3px rgb(10 16 29 / 10%);
+}
+
+.icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--primary);
+}
+
+.prefix {
+  flex: none;
+  color: var(--text-3);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dot {
+  flex: none;
+  color: var(--text-3);
+}
+
+.filename {
+  min-width: 0;
+  max-width: 22rem;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version {
+  flex: none;
+  padding: 0.14rem 0.44rem;
+  color: var(--primary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--primary-soft);
+  border-radius: 999px;
+}
+
+.actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25rem;
+  margin-left: 0.15rem;
+}
+
+.downloadLink,
+.removeBtn {
+  display: inline-flex;
+  height: 1.6rem;
+  align-items: center;
+  gap: 0.24rem;
+  padding: 0 0.56rem;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  border-radius: 999px;
+  transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.downloadLink {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border: 1px solid rgb(36 80 200 / 20%);
+}
+
+.downloadLink:hover {
+  color: #fff;
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.removeBtn {
+  color: var(--text-2);
+  background: transparent;
+  border: 1px solid transparent;
+}
+
+.removeBtn:hover:not(:disabled) {
+  color: var(--seal);
+  background: var(--seal-soft);
+  border-color: rgb(201 58 38 / 22%);
+}
+
+.removeBtn:disabled {
+  color: var(--text-3);
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
+.error {
+  margin: 0;
+  color: var(--seal);
+  font-size: 0.78rem;
+  line-height: 1.3;
+}
+
+@media (max-width: 720px) {
+  .prefix {
+    display: none;
+  }
+
+  .filename {
+    max-width: 11rem;
+  }
+}
