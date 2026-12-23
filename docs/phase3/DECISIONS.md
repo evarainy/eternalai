@@ -44,3 +44,10 @@
 - **默认思考强度**：此后所有由 `gpt-6.3-astra` 执行的静态 Review（包括 plan 独立评审与代码跨模型静态评审），思考强度统一默认设为 **`high`**（`-c model_reasoning_effort="high"`，且不开启 `fast` 模式）；除非当次另有明确指定，不再默认使用 `max` 跑静态评审。
 - **收敛停点**：静态 Review 上一轮无新增/未决 P0 问题时，不再进入下一轮 Review；核实为真的 P1/P2 或过度防御项直接修完并验证后即可推进交付，避免陷入无限评审循环。
 - **其余不变**：反复未达验收的专门根因分析仍按当次需要选择 `high`/`max`；模型分工、跨模型原则与三轮硬上限不变。
+
+## 2026-12-24 — 裁决：通用智能填表采用扁平 JSON 工具 + 宿主隔离子进程（FALLBACK）与旧路径无删解耦
+
+**来源**：`P3-SHEET-SPIKE-27B` 5 表 15 问真内网 `glm-4.7` Spike 实测与 `gpt-6.3-astra (xhigh)` 架构咨询终裁（仓库外 `P3-SHEET-SPIKE-27B/json_spike/JSON_SPIKE_REPORT.md`）；由 `P3-SHEET-REFACTOR-A-CORE-001`（PR #381）、`P3-SHEET-REFACTOR-B-001`（PR #382）与 `P3-SHEET-REFACTOR-C-001`（PR #383）落地执行。
+
+1. **采用 FALLBACK 路线（零 Docker、零 pandas、零 DB 迁移）**：5 表 15 问真内网 `glm-4.7` Spike 实测显示，模型直接生成 Python 填表代码通过率为 `0/15`（对照 `0/5`），而以 3 个扁平 JSON 工具（`fill_table` 含 `group_by+$count`、`lookup_fill`、`pivot_fill`）驱动同一 `sheet_kit` 纯内核 + 宿主 `python -I` 隔离子进程 + 独立 `verify_child` 核验器，首轮通过率达 `15/15`（`100%`，中位耗时 `2.30s`）。按 `gpt-6.3-astra (xhigh)` 架构咨询定案采用 FALLBACK 路线，零 Docker、零 pandas、零 DB 迁移；Phase A 原始含 Docker 沙箱分支（`phase3/P3-SHEET-REFACTOR-A-001`）保留不删。
+2. **默认口径落地与旧路径无删解耦**：数据源与样表口径不一致时，默认先产出新版本副本，并在结果卡片与 `kit.note` 中双标注提醒；旧 `propose_sheet_fill` 生产入口已断开，共享数据集能力抽离至 `app/turn_datasets.py` 保护无样表 `export_dataset_xlsx` 零回归。严守删除红线未物理删除任何旧文件，待退役 3 个旧文件的物理删除清单登记于 [PLAN 第 4 节](PHASE3_PLAN.md#4-p3-新增欠债) 留待雨爷审批。
