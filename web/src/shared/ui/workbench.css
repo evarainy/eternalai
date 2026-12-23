@@ -487,7 +487,7 @@ html[data-fx='lite'] .wb-stamp {
     radial-gradient(72% 4px at 50% 1px, rgb(63 116 255 / 95%) 0%, rgb(139 92 246 / 86%) 34%, rgb(236 95 155 / 72%) 62%, transparent 94%),
     radial-gradient(64% 18px at 52% 0%, rgb(139 92 246 / 26%) 0%, rgb(63 116 255 / 14%) 46%, transparent 78%);
   transform: translate3d(-105%, 0, 0);
-  animation: wb-beam-intro-top 2.4s var(--ease) 1 both;
+  animation: wb-beam-intro-top 8s var(--ease) 1 both;
 }
 
 .wb-ringfx > b {
@@ -497,27 +497,27 @@ html[data-fx='lite'] .wb-stamp {
     radial-gradient(72% 4px at 50% calc(100% - 1px), rgb(18 181 165 / 92%) 0%, rgb(63 116 255 / 84%) 38%, rgb(245 165 36 / 70%) 66%, transparent 94%),
     radial-gradient(64% 18px at 48% 100%, rgb(18 181 165 / 24%) 0%, rgb(245 165 36 / 13%) 48%, transparent 78%);
   transform: translate3d(245%, 0, 0);
-  animation: wb-beam-intro-bottom 2.4s var(--ease) 0.4s 1 both;
+  animation: wb-beam-intro-bottom 8s var(--ease) 1.3s 1 both;
 }
 
 .wb-ring:is(:hover, :focus-within) .wb-ringfx > i {
   opacity: 1;
-  animation: wb-beam-top 3.6s linear infinite;
+  animation: wb-beam-top 12s linear infinite;
 }
 
 .wb-ring:is(:hover, :focus-within) .wb-ringfx > b {
   opacity: 0.92;
-  animation: wb-beam-bottom 3.6s linear -1.8s infinite;
+  animation: wb-beam-bottom 12s linear -6s infinite;
 }
 
 .wb-ring[data-busy='true'] .wb-ringfx > i {
   opacity: 1;
-  animation: wb-beam-top 1.9s linear infinite;
+  animation: wb-beam-top 6.4s linear infinite;
 }
 
 .wb-ring[data-busy='true'] .wb-ringfx > b {
   opacity: 1;
-  animation: wb-beam-bottom 1.9s linear -0.95s infinite;
+  animation: wb-beam-bottom 6.4s linear -3.2s infinite;
 }
 
 @keyframes wb-beam-intro-top {

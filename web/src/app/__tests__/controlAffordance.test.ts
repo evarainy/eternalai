@@ -358,8 +358,8 @@ describe('一个控件同一时刻只画一个焦点环', () => {
     expect(rule(shared, '.wb-ring {')).toContain('border: 2px solid transparent');
     expect(rule(shared, '.wb-ringfx {')).toContain('linear-gradient(');
     expect(rule(shared, '.wb-ringfx > i {')).toContain('radial-gradient(');
-    expect(rule(shared, '.wb-ring:is(:hover, :focus-within) .wb-ringfx > i {')).toContain('animation: wb-beam-top 3.6s linear infinite');
-    expect(rule(shared, ".wb-ring[data-busy='true'] .wb-ringfx > i {")).toContain('animation: wb-beam-top 1.9s linear infinite');
+    expect(rule(shared, '.wb-ring:is(:hover, :focus-within) .wb-ringfx > i {')).toContain('animation: wb-beam-top 12s linear infinite');
+    expect(rule(shared, ".wb-ring[data-busy='true'] .wb-ringfx > i {")).toContain('animation: wb-beam-top 6.4s linear infinite');
   });
 
   it.each([
