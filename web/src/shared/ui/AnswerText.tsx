@@ -1,4 +1,4 @@
-import { Fragment } from 'react';
+import { Fragment, memo, useMemo } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { Pager } from './Pager';
@@ -167,8 +167,8 @@ function TableCard({ head, rows }: { head: string[]; rows: string[][] }) {
   );
 }
 
-export function AnswerText({ className, text }: { className?: string; text: string }) {
-  const blocks = parseBlocks(text);
+export const AnswerText = memo(function AnswerText({ className, text }: { className?: string; text: string }) {
+  const blocks = useMemo(() => parseBlocks(text), [text]);
   // 什么都没解析出来：要么本来就是空白，要么只有分隔线（不显示）。
   if (blocks.length === 0) return text.trim() === '' ? <p className={className}>{text}</p> : null;
   return (
@@ -181,4 +181,4 @@ export function AnswerText({ className, text }: { className?: string; text: stri
       })}
     </>
   );
-}
+});

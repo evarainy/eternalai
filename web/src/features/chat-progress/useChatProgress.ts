@@ -66,6 +66,8 @@ interface ActiveRun {
   readonly close: () => void;
 }
 
+const STREAM_FLUSH_MS = 33;
+
 export function useChatProgress(
   authGeneration: number,
   sessionId: string | null,
@@ -74,15 +76,26 @@ export function useChatProgress(
   const [state, setState] = useState<ChatProgressState>(IDLE_STATE);
   const runRef = useRef<ActiveRun | null>(null);
   const tokenCounter = useRef(0);
+  const pendingDeltaRef = useRef('');
+  const flushTimerRef = useRef<number | null>(null);
+
+  const clearPendingDelta = useCallback(() => {
+    pendingDeltaRef.current = '';
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+  }, []);
 
   const stop = useCallback((expectedRequestId?: string) => {
     const current = runRef.current;
     if (current === null) return;
     if (expectedRequestId !== undefined && current.requestId !== expectedRequestId) return;
+    clearPendingDelta();
     runRef.current = null;
     current.close();
     setState(IDLE_STATE);
-  }, []);
+  }, [clearPendingDelta]);
 
   // Tear down only when the active stream no longer belongs to the current login/session/conversation.
   // Keeping streams whose bound sessionId matches allows `ensureSession()` (null -> uuid) on turn 1.
@@ -109,12 +122,42 @@ export function useChatProgress(
       generation: number,
       convGeneration: number,
     ) => {
+      clearPendingDelta();
       const previous = runRef.current;
       if (previous !== null) {
         runRef.current = null;
         previous.close();
       }
       const token = ++tokenCounter.current;
+      let hasStreamedChunk = false;
+      const flushBufferedDelta = () => {
+        if (flushTimerRef.current !== null) {
+          window.clearTimeout(flushTimerRef.current);
+          flushTimerRef.current = null;
+        }
+        const chunk = pendingDeltaRef.current;
+        if (chunk.length === 0) return;
+        pendingDeltaRef.current = '';
+        const active = runRef.current;
+        const auth = useAuthStore.getState();
+        if (
+          active === null ||
+          active.token !== token ||
+          auth.status !== 'authenticated' ||
+          auth.generation !== active.authGeneration
+        ) {
+          return;
+        }
+        setState((prev) => {
+          if (!prev.active || prev.requestId !== requestId) return prev;
+          return {
+            ...prev,
+            stage: 'streaming',
+            accepted: true,
+            streamText: `${prev.streamText}${chunk}`,
+          };
+        });
+      };
       setState({
         active: true,
         requestId,
@@ -152,6 +195,41 @@ export function useChatProgress(
             active.cancelLocked = true;
             active.cancelling = false;
           }
+          const isPureTextDelta =
+            event.stage === 'streaming'
+            && event.reset !== true
+            && event.text !== undefined
+            && event.branch_id === undefined;
+          if (isPureTextDelta) {
+            // 首段立即上屏，后续连续分片按 ~30fps 合帧提交，减少长回答期 React 协调和 Markdown 重复解析。
+            if (hasStreamedChunk) {
+              pendingDeltaRef.current += event.text;
+              if (flushTimerRef.current === null) {
+                flushTimerRef.current = window.setTimeout(flushBufferedDelta, STREAM_FLUSH_MS);
+              }
+              return;
+            }
+            hasStreamedChunk = true;
+          }
+          let buffered = '';
+          if (pendingDeltaRef.current.length > 0 || flushTimerRef.current !== null) {
+            if (flushTimerRef.current !== null) {
+              window.clearTimeout(flushTimerRef.current);
+              flushTimerRef.current = null;
+            }
+            buffered = pendingDeltaRef.current;
+            pendingDeltaRef.current = '';
+          }
+          if (
+            (event.stage === 'streaming' && event.reset === true)
+            || event.stage === 'discovering'
+            || event.stage === 'reading'
+            || event.stage === 'cancelled'
+            || (event.stage === 'finished' && event.status !== 'completed')
+          ) {
+            hasStreamedChunk = false;
+            buffered = '';
+          }
           setState((prev) => {
             if (!prev.active || prev.requestId !== requestId) return prev;
             let branches = prev.branches;
@@ -170,12 +248,12 @@ export function useChatProgress(
                   ? [...branches, nextEntry]
                   : branches.map((item, idx) => (idx === existingIndex ? nextEntry : item));
             }
-            let streamText = prev.streamText;
+            let streamText = buffered.length > 0 ? `${prev.streamText}${buffered}` : prev.streamText;
             if (event.stage === 'streaming') {
               if (event.reset === true) {
                 streamText = '';
               } else if (event.text !== undefined) {
-                streamText = `${prev.streamText}${event.text}`;
+                streamText = `${streamText}${event.text}`;
               }
             } else if (
               event.stage === 'discovering'
@@ -209,7 +287,7 @@ export function useChatProgress(
         close: subscription.close,
       };
     },
-    [],
+    [clearPendingDelta],
   );
 
   const cancel = useCallback(async () => {

@@ -19,6 +19,7 @@
 }
 
 .aiBadge {
+  position: relative;
   display: grid;
   width: 28px;
   height: 28px;
@@ -30,26 +31,43 @@
 }
 
 .aiBadge[data-running='true'] {
-  box-shadow: 0 0 0 3px rgba(36, 80, 200, 0.14);
-  animation: ai-breathe 1.8s ease-in-out infinite;
+  box-shadow: 0 0 0 2px rgba(36, 80, 200, 0.14);
 }
 
-@keyframes ai-breathe {
+/* 独立合成层光环：只动 transform + opacity，避免每帧重绘 box-shadow。 */
+.aiBadge[data-running='true']::after {
+  position: absolute;
+  inset: -4px;
+  content: '';
+  pointer-events: none;
+  border: 2px solid rgba(36, 80, 200, 0.34);
+  border-radius: 13px;
+  animation: ai-halo 1.8s ease-in-out infinite;
+}
+
+@keyframes ai-halo {
   0%,
   100% {
-    box-shadow: 0 0 0 2px rgba(36, 80, 200, 0.12);
-    opacity: 1;
+    opacity: 0.38;
+    transform: scale(0.92);
   }
 
   50% {
-    box-shadow: 0 0 0 5px rgba(36, 80, 200, 0.22);
-    opacity: 0.88;
+    opacity: 0.92;
+    transform: scale(1.08);
   }
 }
 
-:global(html[data-fx='lite']) .aiBadge[data-running='true'] {
+:global(html[data-fx='lite']) .aiBadge[data-running='true']::after {
+  display: none;
   animation: none;
-  box-shadow: 0 0 0 2px rgba(36, 80, 200, 0.16);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aiBadge[data-running='true']::after {
+    display: none;
+    animation: none;
+  }
 }
 
 .content {

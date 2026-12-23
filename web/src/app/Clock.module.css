@@ -48,13 +48,11 @@
   display: inline-block;
   margin: 0 0.05em;
   transform: translateY(-0.09em);
-  animation: blink 2s steps(1) infinite;
+  transition: opacity 0.22s ease;
 }
 
-@keyframes blink {
-  50% {
-    opacity: 0.3;
-  }
+.colon[data-dim='true'] {
+  opacity: 0.34;
 }
 
 .digits i {
@@ -150,6 +148,6 @@
   stroke-width: 1;
 }
 
-:global(html[data-fx='lite']) .colon {
-  animation: none;
+:global(html[data-fx='lite']) .colon[data-dim='true'] {
+  opacity: 1;
 }

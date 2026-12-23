@@ -51,16 +51,36 @@ const DialFace = memo(function DialFace() {
 function useNow(): Date {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
-    let timer: number;
+    let timer: number | undefined;
+    const clear = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
     const schedule = () => {
+      clear();
+      if (document.hidden) return;
       // 对齐到下一个整秒，避免长时间运行后秒针与系统时间错开。
       timer = window.setTimeout(() => {
         setNow(new Date());
         schedule();
       }, 1000 - (Date.now() % 1000));
     };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clear();
+      } else {
+        setNow(new Date());
+        schedule();
+      }
+    };
     schedule();
-    return () => window.clearTimeout(timer);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clear();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, []);
   return now;
 }
@@ -95,7 +115,7 @@ export function Clock({ hideWhenNarrow = false }: { hideWhenNarrow?: boolean }) 
         <span aria-hidden="true" className={styles.digits}>
           <b>
             {pad(hours)}
-            <span className={styles.colon}>:</span>
+            <span className={styles.colon} data-dim={seconds % 2 === 1 ? 'true' : 'false'}>:</span>
             {pad(minutes)}
           </b>
           <i>{pad(seconds)}</i>

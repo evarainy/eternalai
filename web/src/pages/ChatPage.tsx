@@ -1820,7 +1820,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       ) : null}
 
       {/* 首页一直在；对话纸摊开时它退到后面。 */}
-      <div className={styles.scroll} ref={deskRef}>
+      <div
+        className={styles.scroll}
+        data-desk-occluded={sheetShown ? 'true' : 'false'}
+        ref={deskRef}
+      >
         <div className={styles.deskWrap}>
           <Desk oldNotifications={oldNotifications} onAsk={askFromDesk} />
         </div>
@@ -2234,6 +2238,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         <form
           className={`${styles.composer} wb-ring`}
           hidden={customizing}
+          data-busy={turnBusy ? 'true' : 'false'}
           data-focus-ring="host"
           data-open={composerOpen ? 'true' : 'false'}
           onClick={(event) => {
@@ -2241,7 +2246,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           }}
           onSubmit={handleSubmit}
         >
-          <span aria-hidden="true" className="wb-ringfx"><i /></span>
+          <span aria-hidden="true" className="wb-ringfx"><i /><b /></span>
           {attachmentsOpen ? (
             <div className={styles.attachments}>
               <ChatAttachmentBar controller={chatAttachments} allowed={attachmentsAllowed} />

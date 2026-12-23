@@ -26,40 +26,51 @@
   border-radius: 50%;
 }
 
+/* 1/4 降采样光晕层 + scale(4) 升采样：像素内存降 16 倍且借双线性插值更柔和，同时避免 Chrome 101 color-mix 失效。 */
 .backdrop > i:nth-child(1) {
-  top: -26vmax;
-  left: -18vmax;
-  width: 70vmax;
-  height: 70vmax;
-  background: radial-gradient(closest-side, color-mix(in srgb, var(--primary) 52%, transparent), transparent);
+  top: 0;
+  left: 8vmax;
+  width: 17.5vmax;
+  height: 17.5vmax;
+  background: radial-gradient(closest-side, rgb(36 80 200 / 52%), transparent);
+  transform: scale(4);
   animation: drift-a 24s ease-in-out infinite alternate;
 }
 
 .backdrop > i:nth-child(2) {
-  right: -6vmax;
-  bottom: -30vmax;
-  width: 60vmax;
-  height: 60vmax;
+  right: 16.5vmax;
+  bottom: -7.5vmax;
+  width: 15vmax;
+  height: 15vmax;
   background: radial-gradient(closest-side, rgb(86 170 255 / 24%), transparent);
+  transform: scale(4);
   animation: drift-b 30s ease-in-out infinite alternate;
 }
 
 @keyframes drift-a {
+  from {
+    transform: translate3d(0, 0, 0) scale(4);
+  }
+
   to {
-    transform: translate(9vmax, 7vmax) scale(1.12);
+    transform: translate3d(9vmax, 7vmax, 0) scale(4.48);
   }
 }
 
 @keyframes drift-b {
+  from {
+    transform: translate3d(0, 0, 0) scale(4);
+  }
+
   to {
-    transform: translate(-11vmax, -8vmax) scale(0.9);
+    transform: translate3d(-11vmax, -8vmax, 0) scale(3.6);
   }
 }
 
 /* 一层细点阵，往四周淡出：墨面有了纵深。 */
 .backdrop > span {
   position: absolute;
-  background-image: radial-gradient(color-mix(in srgb, var(--rail-fg-on) 20%, transparent) 1px, transparent 1.5px);
+  background-image: radial-gradient(rgb(255 255 255 / 20%) 1px, transparent 1.5px);
   background-size: 28px 28px;
   inset: 0;
   mask-image: radial-gradient(60% 70% at 28% 62%, #000, transparent);
@@ -368,7 +379,14 @@
   }
 }
 
-:global(html[data-fx='lite']) :is(.backdrop > i, .hero > p, .product::before, .clock > i, .card, .notice, .submit > svg) {
+:global(html[data-fx='lite']) :is(.hero > p, .card, .notice),
+:global(html[data-fx='lite']) .product::before {
+  animation-duration: 0s;
+  animation-delay: 0s;
+}
+
+:global(html[data-fx='lite']) :is(.backdrop > i, .clock > i, .submit > svg),
+:global(html[data-gpu='soft']) .backdrop > i {
   animation: none;
 }
 

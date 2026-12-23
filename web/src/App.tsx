@@ -208,6 +208,28 @@ interface AppProps {
   routes?: LazyRouteComponents;
 }
 
+/** 独立同步 <html> 外观与前台可见状态：换肤或切时钟时不触发根 App 重渲染。 */
+function AppearanceDomSync() {
+  const skin = useAppearanceStore((state) => state.skin);
+  const size = useAppearanceStore((state) => state.size);
+  const clock = useAppearanceStore((state) => state.clock);
+  const fx = useAppearanceStore((state) => state.fx);
+  useEffect(() => {
+    applyAppearance({ skin, size, clock, fx });
+  }, [skin, size, clock, fx]);
+  useEffect(() => {
+    const syncVisibility = () => {
+      document.documentElement.dataset.pageHidden = document.hidden ? 'true' : 'false';
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+    };
+  }, []);
+  return null;
+}
+
 export default function App({ routes = lazyRouteComponents }: AppProps) {
   const {
     LazyAuthenticatedAppShell,
@@ -228,14 +250,9 @@ export default function App({ routes = lazyRouteComponents }: AppProps) {
     LazyWorkObjectSeriesPage,
     LazyWorkObjectsPage,
   } = routes;
-  // 外观选择（皮肤、字号、时钟、动效）写到 <html> 上，登录页也跟着变；antd 的字号与动效同步切换。
-  const skin = useAppearanceStore((state) => state.skin);
+  // 根组件只订阅影响 AntD ConfigProvider 的字号与动效，皮肤与时钟由 AppearanceDomSync 独立同步。
   const size = useAppearanceStore((state) => state.size);
-  const clock = useAppearanceStore((state) => state.clock);
   const fx = useAppearanceStore((state) => state.fx);
-  useEffect(() => {
-    applyAppearance({ skin, size, clock, fx });
-  }, [skin, size, clock, fx]);
   const fxMode = resolveFxMode(fx);
   const theme = useMemo(() => buildWorkbenchTheme(size, fxMode), [size, fxMode]);
   const wave = useMemo(() => ({ disabled: fxMode === 'lite' }), [fxMode]);
@@ -246,6 +263,7 @@ export default function App({ routes = lazyRouteComponents }: AppProps) {
       theme={theme}
       wave={wave}
     >
+      <AppearanceDomSync />
       <QueryClientProvider client={queryClient}>
         <BrowserRouter>
           <AuthenticationEffects />

@@ -166,7 +166,8 @@
 
 :global(html[data-fx='lite']) .veil,
 :global(html[data-fx='lite']) .sheet {
-  animation: none;
+  animation-duration: 0s;
+  animation-delay: 0s;
 }
 
 .sheetHead {
@@ -261,7 +262,8 @@
 }
 
 :global(html[data-fx='lite']) .messageRow {
-  animation: none;
+  animation-duration: 0s;
+  animation-delay: 0s;
 }
 
 .userRow {
@@ -583,7 +585,8 @@
 }
 
 :global(html[data-fx='lite']) .scrollBottomBtn {
-  animation: none;
+  animation-duration: 0s;
+  animation-delay: 0s;
   box-shadow: 0 1px 4px rgba(10, 16, 29, 0.12);
 }
 

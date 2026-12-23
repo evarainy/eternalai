@@ -131,6 +131,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
   const analyzedIMSource = useRef<string | null>(null);
   const dockRef = useRef<HTMLElement | null>(null);
   const dragOrigin = useRef<DragOrigin | null>(null);
+  const pendingDragPosition = useRef<DockPosition | null>(null);
   const [position, setPosition] = useState<DockPosition | null>(null);
   const [dragging, setDragging] = useState(false);
   const { progress, beginProgress, stopProgress, cancelProgress } = useChatProgress(
@@ -303,27 +304,56 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     if (!dragging) {
       return;
     }
+    const dockNode = dockRef.current;
+    let frameId: number | null = null;
+    const applyTransform = () => {
+      frameId = null;
+      const origin = dragOrigin.current;
+      const next = pendingDragPosition.current;
+      if (origin === null || next === null || dockNode === null) return;
+      dockNode.style.transform = `translate3d(${next.left - origin.left}px, ${next.top - origin.top}px, 0)`;
+    };
     const move = (event: MouseEvent) => {
       const origin = dragOrigin.current;
       if (origin === null) {
         return;
       }
-      setPosition(
-        clampToViewport(
-          origin.left + event.clientX - origin.pointerLeft,
-          origin.top + event.clientY - origin.pointerTop,
-          origin.width,
-          origin.height,
-        ),
+      pendingDragPosition.current = clampToViewport(
+        origin.left + event.clientX - origin.pointerLeft,
+        origin.top + event.clientY - origin.pointerTop,
+        origin.width,
+        origin.height,
       );
+      if (frameId === null) {
+        frameId = window.requestAnimationFrame(applyTransform);
+      }
     };
     const stop = () => {
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId);
+        frameId = null;
+      }
+      if (dockNode !== null) {
+        dockNode.style.transform = '';
+      }
+      const committed = pendingDragPosition.current;
+      pendingDragPosition.current = null;
       dragOrigin.current = null;
+      if (committed !== null) {
+        setPosition(committed);
+      }
       setDragging(false);
     };
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', stop);
     return () => {
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId);
+      }
+      if (dockNode !== null) {
+        dockNode.style.transform = '';
+      }
+      pendingDragPosition.current = null;
       window.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', stop);
     };
@@ -453,6 +483,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
     <aside
       aria-label="AI 助手"
       className={hidden ? undefined : dockClassName}
+      data-dragging={dragging ? 'true' : undefined}
       data-floating="true"
       data-mode={mode}
       data-positioned={position === null ? 'false' : 'true'}

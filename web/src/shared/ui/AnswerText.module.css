@@ -61,7 +61,8 @@
 }
 
 :global(html[data-fx='lite']) .list > li {
-  animation: none;
+  animation-duration: 0s;
+  animation-delay: 0s;
 }
 
 /* 小标题：比正文略大、加粗，上面多留一点空。 */
@@ -125,5 +126,6 @@
 }
 
 :global(html[data-fx='lite']) .table tbody tr {
-  animation: none;
+  animation-duration: 0s;
+  animation-delay: 0s;
 }

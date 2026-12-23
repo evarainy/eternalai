@@ -15,11 +15,11 @@
   z-index: 30;
   min-width: 0;
   color: var(--workbench-text);
-  background: var(--workbench-glass-fill);
-  backdrop-filter: blur(32px) saturate(190%);
+  background: rgb(251 252 255 / 86%);
+  backdrop-filter: blur(12px) saturate(135%);
   border: 1px solid var(--workbench-edge);
   border-radius: 30px;
-  box-shadow: var(--workbench-lift), var(--workbench-sheen);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 94%), var(--workbench-lift), var(--workbench-sheen);
 }
 
 /* 画板给的浮动窗尺寸就是 420×600。原来是 420×720，比画板高了 120px。 */
@@ -259,8 +259,10 @@
   font-weight: 700;
 }
 
-/* 动效：精简——问 AI 面板改实色，不做模糊。 */
-:global(html[data-fx='lite']) .dock {
-  background: #f7f9fd;
+/* 动效精简、软件渲染或拖拽瞬间切为冰晶静面，避免反复采样背景模糊。 */
+:global(html[data-fx='lite']) .dock,
+:global(html[data-gpu='soft']) .dock,
+.dock[data-dragging='true'] {
+  background: var(--glass-bg-soft);
   backdrop-filter: none;
 }
