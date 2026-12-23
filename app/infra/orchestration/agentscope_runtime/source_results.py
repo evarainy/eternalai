@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import date, timedelta
 from math import isfinite
 from typing import Any, Literal, TypedDict
 
@@ -530,6 +531,51 @@ def _trend(goals: ReadGoals, branch: SourceBranch, data: dict[str, Any]) -> tupl
     return lines, complete
 
 
+def _work_peak(branch: SourceBranch, field: Literal["handling", "week"]) -> tuple[str, bool]:
+    rows = (branch.data or {}).get(field)
+    if not isinstance(rows, list):
+        return "未取得待办统计，无法核实最多项。", False
+    coverage = branch.coverage
+    complete = coverage is not None and not coverage.truncated
+    key = "date" if field == "week" else "label"
+    counts: dict[str, int | None] = {}
+    for row in rows:
+        label = row.get(key)
+        if not label:
+            complete = False
+            continue
+        counts[label] = _size(row.get("count")) if label not in counts else None
+    verified = {label: count for label, count in counts.items() if count is not None}
+    complete = complete and len(verified) == len(rows)
+    if field == "week":
+        try:
+            start = date.fromisoformat(branch.scope["business_date"])
+        except (KeyError, TypeError, ValueError):
+            return "未取得准确业务日期，无法核实未来 7 天的到期分布。", False
+        days = [(start + timedelta(days=i)).isoformat() for i in range(7)]
+        complete = complete and set(verified) == set(days)
+        verified = {day: verified[day] for day in days if day in verified}
+        title = "未来 7 天逐日到期"
+    else:
+        if coverage and coverage.returned_count is not None:
+            complete = complete and sum(verified.values()) == coverage.returned_count
+        title = "待办分类"
+    details = "，".join(f"{label} {count} 件" for label, count in verified.items())
+    if not complete:
+        return f"{title}未完整统计，无法确定最多项。" + (
+            f"已核实部分为{details}。" if details else ""
+        ), False
+    peak = max(verified.values(), default=0)
+    if peak:
+        leaders = [label for label, count in verified.items() if count == peak]
+        result = "、".join(leaders) + (
+            f"并列最多，各 {peak} 件。" if len(leaders) > 1 else f"最多，共 {peak} 件。"
+        )
+    else:
+        result = "未来 7 天均无到期事项。" if field == "week" else "当前没有待办事项。"
+    return result + (f"\n{title}为{details}。" if details else ""), True
+
+
 def _extra_text(text: str | None) -> str:
     # Only a separately delimited creative passage may follow the verified facts.
     passage = re.search(r"(?m)^【(创作|分析)】\s*(.+)\Z", text or "", re.S)
@@ -589,6 +635,10 @@ def evidence_answer(
             if not complete:
                 missing.add(TREND)
             branch.summary = "\n".join(facts)
+        elif cap == "work.list_assigned" and goals.work_peak:
+            branch.summary, complete = _work_peak(branch, goals.work_peak)
+            if not complete:
+                missing.add(cap)
         elif cap == "menjin.get_stats":
             periods.add(branch.scope.get("period", ""))
         elif cap == PERSON:
@@ -671,7 +721,9 @@ def evidence_answer(
         )
         if incomplete:
             lines.append("部分指标或所问范围未核实，缺项未知。")
-    elif text and not (goals.custody or goals.summary or goals.creative or goals.police):
+    elif text and not (
+        goals.custody or goals.summary or goals.creative or goals.police or goals.work_peak
+    ):
         return text
     if goals.creative and matched:
         if missing and not metrics and len(missing) == len(goals.custody) and goals.custody:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import Literal
 
 from app.chat_sources import (
     LOCAL_READS,
@@ -106,7 +107,7 @@ def is_restricted_original(message: str) -> bool:
     )
 
 
-# Evidence requirements for explicit reads only. These never supply tool arguments.
+# Evidence requirements for explicit reads, independent of the model's tool selection.
 PERSON = "zhyw.search_inmates"
 SITUATION = "zhzx.get_situation"
 TREND = "zhzx.list_daily_reports"
@@ -177,6 +178,7 @@ class ReadGoals:
     police: tuple[str, ...] = ()
     periods: tuple[str, ...] = ()
     prioritize_todo: bool = False
+    work_peak: Literal["handling", "week"] | None = None
 
     @property
     def all_units(self) -> bool:
@@ -408,6 +410,19 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
     ):
         if re.search(pattern, facts, re.I):
             caps.append(capability)
+    work_peak: Literal["handling", "week"] | None = None
+    if not creative and not clarify and re.search(r"最多(?:$|的|是|有|呢|吗)", facts):
+        assigned = "work.list_assigned" in caps or "我的待办" in facts
+        if (
+            re.search(r"(?:未来|接下来|今后)(?:一周|[7七]天)", facts)
+            and "到期" in facts and re.search(r"哪一?[天日]|每天|逐日", facts)
+            and (assigned or re.search(r"哪一?[天日]到期(?:的待办|的任务)?最多", facts))
+        ):
+            work_peak = "week"
+        elif assigned and re.search(r"哪一?[类种]|哪[个一]?(?:类别|类型|分类)", facts):
+            work_peak = "handling"
+        if work_peak and "work.list_assigned" not in caps:
+            caps.append("work.list_assigned")
     if not caps and not clarify:
         if re.search(r"(?:根据|结合|基于)(?:今天|今日|当前)的?数据", facts):
             clarify = "请指定要核实的业务指标或数据来源。"
@@ -421,6 +436,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         creative=creative, clarify=clarify, police=tuple(police),
         periods=tuple(periods), share=share,
         prioritize_todo=card_id == "todo" and "work.list_assigned" in caps,
+        work_peak=work_peak,
     )
 
 
