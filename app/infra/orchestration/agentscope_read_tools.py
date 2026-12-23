@@ -405,8 +405,9 @@ class _CallKey:
 
     # Capability fingerprint in the exposure snapshot of the issuing call.
     fingerprint: str
-    # sha256 of the canonical SDK-parsed arguments.
+    # Digest includes the internal summary projection when one is requested.
     args_digest: str
+    effective_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,9 +500,25 @@ class ToolExecutor:
         if request is not None and request.card_context is not None and ledger.supplement is None:
             if self._binding.capability_id in request.card_capabilities:
                 arguments = self._card_arguments(arguments, request.card_context.model_dump())
+        goals = ledger.goals
+        effective_keys: tuple[str, ...] = ()
+        if (
+            self._binding.capability_id == "zhyw.get_summary" and ledger.supplement is None
+            and goals is not None and goals.clarify is None and goals.summary
+        ):
+            effective_keys = goals.summary
+            if goals.share and "zc" not in effective_keys:
+                effective_keys += ("zc",)
+            # The gateway accepts only a single metric or the owner's snapshot.
+            if len(effective_keys) == 1:
+                arguments["metric_key"] = effective_keys[0]
+            else:
+                arguments.pop("metric_key", None)
+        identity = (arguments, effective_keys) if effective_keys else arguments
         call = _CallKey(
             snapshot.capability_fingerprints[self._name],
-            sha256(canonical_json(arguments).encode("utf-8")).hexdigest(),
+            sha256(canonical_json(identity).encode("utf-8")).hexdigest(),
+            effective_keys,
         )
         call_lock = ledger.call_locks.setdefault(
             (call.fingerprint, call.args_digest), asyncio.Lock(),
@@ -515,7 +532,8 @@ class ToolExecutor:
             if any(
                 item.execution.status == "completed"
                 and item.capability_id == self._binding.capability_id
-                and _CallKey(item.exposed_fingerprint, item.args_digest) == call
+                and item.exposed_fingerprint == call.fingerprint
+                and item.args_digest == call.args_digest
                 for item in ledger.executions
             ):
                 # Strictly the same arguments already completed in this turn:
@@ -646,7 +664,8 @@ class ToolExecutor:
                 event_type="intent_parsed", status="ok", attributes=attributes,
             )
             outcome = await self._run_with_read_deadline(
-                ledger.task_id, ledger.trace_id, ledger.response_id, snapshot, arguments
+                ledger.task_id, ledger.trace_id, ledger.response_id, snapshot, arguments,
+                call.effective_keys,
             )
         except Exception:
             ledger.failures.append(
@@ -699,7 +718,7 @@ class ToolExecutor:
                 },
             )
             outcome = await self._run_with_read_deadline(
-                task_id, trace_id, str(uuid4()), snapshot, arguments,
+                task_id, trace_id, str(uuid4()), snapshot, arguments, call.effective_keys,
             )
         except asyncio.CancelledError:
             execution = outcome.execution if outcome else _failed("internal_error", trace_id)
@@ -862,15 +881,19 @@ class ToolExecutor:
 
     async def _run_with_read_deadline(
         self, task_id: str, trace_id: str, response_id: str, snapshot: CallSnapshot,
-        arguments: dict[str, Any],
+        arguments: dict[str, Any], effective_keys: tuple[str, ...],
     ) -> _TaskOutcome:
         remaining = turn_seconds_remaining()
         if self._name not in self._ledger.read_sources or remaining is None:
-            return await self._run_task(task_id, trace_id, response_id, snapshot, arguments)
+            return await self._run_task(
+                task_id, trace_id, response_id, snapshot, arguments, effective_keys,
+            )
         # Settle the source's task and ledger before the work deadline cancels the batch.
         try:
             async with asyncio.timeout(max(0.0, remaining - min(1.0, remaining / 5))):
-                return await self._run_task(task_id, trace_id, response_id, snapshot, arguments)
+                return await self._run_task(
+                    task_id, trace_id, response_id, snapshot, arguments, effective_keys,
+                )
         except TimeoutError:
             return self._failed_outcome(
                 task_id, trace_id, response_id, "adapter_timeout", "来源查询超时。",
@@ -883,6 +906,7 @@ class ToolExecutor:
         response_id: str,
         snapshot: CallSnapshot,
         arguments: dict[str, Any],
+        effective_keys: tuple[str, ...],
     ) -> _TaskOutcome:
         # Neither mode records response_envelope_created or closes here.
         scope, deps = self._scope, self._deps
@@ -1042,6 +1066,16 @@ class ToolExecutor:
         try:
             if definition is not None and execution.data is not None:
                 view = SourceReadView.model_validate(execution.data)
+                if effective_keys and view.data is not None:
+                    counts = view.data["counts"]
+                    labels = view.data["metric_labels"]
+                    counts = {key: counts[key] for key in effective_keys if key in counts}
+                    view.data["counts"] = counts
+                    view.data["metric_labels"] = {key: labels[key] for key in counts}
+                    view.summary = "；".join(
+                        f"{labels[key]} {value} 人" if value is not None else f"{labels[key]}未知"
+                        for key, value in counts.items()
+                    ) or "综合业务当前快照未提供所问范围的指标。"
                 cursor = view.data.pop("next_cursor", None) if view.data is not None else None
                 next_arguments = arguments
                 if capability_id == "zulip.history" and "target_name" in arguments:

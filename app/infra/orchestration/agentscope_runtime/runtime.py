@@ -2071,7 +2071,13 @@ class AgentScopeRuntime:
                 admitted_mask=first_turn_read_mask(admitted.values()),
             )
         defaults = ledger.first_turn_read_trace is not None and deps.first_turn_reads
-        priority = ledger.goals.initial_reads if ledger.goals else ()
+        goals = ledger.goals
+        priority = goals.initial_reads if goals else ()
+        if goals is not None and goals.clarify is None:
+            targets = goals.capabilities
+            if request is not None and request.card_context is not None:
+                targets = tuple(cap for cap in targets if cap in request.card_capabilities)
+            priority = tuple(dict.fromkeys((*priority, *targets)))
         if priority or defaults:
             await kit.middleware.expose_first_turn_reads(
                 agent, model, self._limits.max_tool_tokens,
