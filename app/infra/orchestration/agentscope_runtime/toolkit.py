@@ -14,9 +14,8 @@ after construction and checked (uv.lock pins the version; re-check on upgrade).
 When the turn has a trusted client request id and the job service is configured, a
 fixed ``export_oa_pending_report`` control tool accepts the requester's OA pending report
 as a background job on the verified bound session; the model sees only fixed text.
-A turn that also carries chat attachments gets the fixed ``propose_sheet_fill`` tool: a
-valid mapping proposal ends the turn on a confirmation card (no job until the user
-confirms); an invalid one returns a fixed, recoverable text (at most three attempts).
+Workbook turns use the workbench tools. The legacy proposal tool requires an
+explicit sheet-fill admission and is absent from production composition.
 
 An MCP authorization placeholder never invokes the provider. A single selection
 keeps the original authorization card. An admitted compound read records only
@@ -121,14 +120,9 @@ from app.knowledge.capability_selection import canonical_json
 from app.ports.auth import authenticated_session
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.runtime import chat_attachment_context, chat_client_request_id
-from app.sheet_fill import (
-    PROPOSAL_INPUT_SCHEMA,
-    SheetFillAdmission,
-    SheetFillProposal,
-    SheetFillRejected,
-    extract_turn_datasets,
-)
+from app.sheet_fill import PROPOSAL_INPUT_SCHEMA, SheetFillAdmission, SheetFillProposal
 from app.sheet_workbench.schemas import FILL_TOOLS
+from app.turn_datasets import SheetFillRejected, extract_turn_datasets
 from app.version_binding import prompt_version_binding
 
 if TYPE_CHECKING:

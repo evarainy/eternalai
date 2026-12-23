@@ -39,7 +39,6 @@ from app.api.v1.work_objects import (
 from app.background_jobs import (
     BackgroundJobService,
     build_job_kinds,
-    build_oa_session_probe,
     oa_pending_report_kind,
 )
 from app.chat_sources import SourceCoverage, SourceReadView, worker_exportable_local_capabilities
@@ -272,9 +271,9 @@ from app.ports.user_profile import UserProfilePort
 from app.ports.workflow_store import McpRecoveryPolicyPort
 from app.runtime.document_qa import DocumentQAService
 from app.runtime.runtime import RuntimeImpl
-from app.sheet_fill import RedisSheetFillDatasetStore, SheetFillAdmission, sheet_fill_kind
 from app.sheet_workbench.service import SheetWorkbench, fill_kind
 from app.system_entry.service import SystemEntryService
+from app.turn_datasets import RedisSheetFillDatasetStore
 from app.user_skills.runner import UserSkillRunner
 from app.user_skills.service import UserSkillService
 from app.work_dispatch.attachments import WorkObjectAttachmentService
@@ -831,7 +830,6 @@ def _build_agentscope_runtime(
     session_idle_ttl_seconds: int,
     mcp_authorization_hint: Callable[[str, str, RequestOrgContext], bool] | None = None,
     report_jobs: BackgroundJobService | None = None,
-    sheet_fill: SheetFillAdmission | None = None,
     sheet_workbench: SheetWorkbench | None = None,
     dataset_export: DatasetExportAdmission | None = None,
     user_skills: UserSkillService | None = None,
@@ -900,7 +898,6 @@ def _build_agentscope_runtime(
             document_qa=document_qa,
             mcp_authorization_hint=mcp_authorization_hint,
             report_jobs=report_jobs,
-            sheet_fill=sheet_fill,
             sheet_workbench=sheet_workbench,
             dataset_export=dataset_export,
             user_skills=user_skills,
@@ -1370,8 +1367,6 @@ def build_production_components(
             RedisSheetWorkbenchStore(workbench_redis, settings.file_artifacts.mac_key),
             HostExecutor(),
         )
-    # Sheet filling needs the uploaded chat input; the proposal tool and a direct POST
-    # share one admission.
     sheet_fill_dataset_store = (
         RedisSheetFillDatasetStore(
             make_entry_redis(settings.redis_url), settings.file_artifacts.mac_key,
@@ -1381,27 +1376,6 @@ def build_production_components(
     dataset_export = (
         DatasetExportAdmission(dataset_store=sheet_fill_dataset_store)
         if sheet_fill_dataset_store is not None else None
-    )
-    sheet_fill = (
-        SheetFillAdmission(
-            files=file_artifacts,
-            identity_mapping=resolved_identity_mapping,
-            document_qa=document_qa,
-            oa_session_probe=(
-                build_oa_session_probe(
-                    credential_store,
-                    OASessionHeartbeat(
-                        base_url=settings.oa_base_url,
-                        heartbeat_path=settings.oa_heartbeat_path,
-                        timeout_seconds=settings.oa_timeout_seconds,
-                    ),
-                )
-                if settings.oa_read_adapter_mode == "live" else None
-            ),
-            oa_session_keeper=oa_session_keeper,
-            dataset_store=sheet_fill_dataset_store,
-        )
-        if file_artifacts is not None else None
     )
     desk_menjin = (
         DeskMenjinReader(settings=settings.menjin) if settings.menjin is not None else None
@@ -1456,9 +1430,6 @@ def build_production_components(
         **build_job_kinds(settings.background_self_check_max_hold_seconds),
         report_kind.name: report_kind,
     }
-    if sheet_fill is not None:
-        sheet_kind = sheet_fill_kind(settings.source_tenant_id, admission=sheet_fill)
-        job_kinds[sheet_kind.name] = sheet_kind
     if sheet_workbench is not None:
         table_kind = fill_kind(settings.source_tenant_id)
         job_kinds[table_kind.name] = table_kind
@@ -1512,7 +1483,6 @@ def build_production_components(
             model_name=settings.llm_model,
             session_idle_ttl_seconds=settings.session_cookie_ttl_seconds,
             report_jobs=background_jobs,
-            sheet_fill=sheet_fill,
             sheet_workbench=sheet_workbench,
             dataset_export=dataset_export,
             user_skills=user_skills,

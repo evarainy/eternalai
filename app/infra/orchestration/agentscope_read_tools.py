@@ -146,8 +146,7 @@ _COMPLETED_NOTE = (
     "只是复述或解释已有结果时可以直接回答。"
 )
 _ATTACHMENT_COMPLETED_NOTE = (
-    "查询已成功。如果用户要求把结果填回上传的表格，请接着单独调用 propose_sheet_fill；"
-    "如果用户要求导出为新的 Excel 文件，请按本轮实际开放的导出工具单独调用"
+    "查询已成功。如果用户要求导出为新的 Excel 文件，请按本轮实际开放的导出工具单独调用"
     "（仅导出本人 OA 待办用 export_oa_pending_report，其余业务数据用 export_dataset_xlsx）；"
     "如果用户只是查询核对而不需要生成表格，请直接如实回答。"
 )
