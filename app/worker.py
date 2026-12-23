@@ -253,7 +253,7 @@ async def run_worker(settings: WorkerSettings) -> None:
         if file_artifacts is not None:
             from app.infra.jobs.dataset_export import build_worker_dataset_export_kind
             from app.infra.jobs.sheet_fill import build_worker_sheet_fill_kind
-            from app.sheet_fill import RedisSheetFillDatasetStore
+            from app.turn_datasets import RedisSheetFillDatasetStore
 
             assert settings.file_artifacts is not None
             sheet_fill_dataset_store = RedisSheetFillDatasetStore(
