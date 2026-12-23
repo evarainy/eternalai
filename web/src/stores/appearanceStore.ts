@@ -103,6 +103,15 @@ export function appearanceChoices({ skin, size, clock, fx }: AppearanceChoices):
 
 let softwareRendering: boolean | undefined;
 
+function releaseWebGLContext(gl: WebGLRenderingContext | null): void {
+  if (gl === null) return;
+  try {
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+  } catch {
+    // 部分受限环境不提供释放扩展，忽略即可。
+  }
+}
+
 /**
  * 本机是否在用软件渲染（没有显卡加速，常见于远程桌面和老电脑）。只探测一次。
  *
@@ -113,22 +122,27 @@ export function isSoftwareRendering(): boolean {
   if (softwareRendering !== undefined) return softwareRendering;
   softwareRendering = false;
   if (typeof WebGLRenderingContext === 'undefined') return softwareRendering;
+  let strict: WebGLRenderingContext | null = null;
+  let lenient: WebGLRenderingContext | null = null;
   try {
     // 两次探测各用一张新画布：同一张画布拿到过上下文后，参数不同的第二次请求不会重新创建。
-    const strict = document
+    strict = document
       .createElement('canvas')
       .getContext('webgl', { failIfMajorPerformanceCaveat: true });
-    const lenient = strict ?? document.createElement('canvas').getContext('webgl');
+    lenient = strict ?? document.createElement('canvas').getContext('webgl');
     if (lenient === null) {
       // 两种都建不了说明 WebGL 不可用，不下结论。
       return softwareRendering;
     }
     const info = lenient.getExtension('WEBGL_debug_renderer_info');
     const renderer = info === null ? '' : String(lenient.getParameter(info.UNMASKED_RENDERER_WEBGL));
-    // 宽松模式能建、严格模式不能建，或渲染器名字就是软件实现，都按软件渲染处理。
-    softwareRendering = strict === null || /swiftshader|llvmpipe|software/i.test(renderer);
+    // 宽松模式能建、严格模式不能建，或渲染器名字属于软件/虚拟光栅实现，都按软件渲染处理。
+    softwareRendering = strict === null
+      || /swiftshader|llvmpipe|softpipe|software|basic render driver|warp|vmware|virtualbox/i.test(renderer);
   } catch {
     softwareRendering = false;
+  } finally {
+    releaseWebGLContext(lenient ?? strict);
   }
   return softwareRendering;
 }
@@ -138,11 +152,12 @@ export function resolveFxMode(fx: FxMode | null): FxMode {
   return fx ?? (isSoftwareRendering() ? 'lite' : 'full');
 }
 
-/** 把外观选择写到 `<html>` 上，样式表按这四个属性取值。 */
+/** 把外观选择与渲染能力写到 `<html>` 上，样式表按这些属性取值。 */
 export function applyAppearance(choices: AppearanceChoices): void {
   const root = document.documentElement;
   root.dataset.skin = choices.skin;
   root.dataset.size = choices.size;
   root.dataset.clock = choices.clock;
   root.dataset.fx = resolveFxMode(choices.fx);
+  root.dataset.gpu = isSoftwareRendering() ? 'soft' : 'hw';
 }

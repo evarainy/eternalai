@@ -583,11 +583,16 @@ function AnimatedNumber({ value }: { value: number }) {
       return undefined;
     }
     const start = from.current;
+    let lastRendered = start;
     const startedAt = performance.now();
     let frame = requestAnimationFrame(function tick(now: number) {
       const progress = Math.min(1, (now - startedAt) / 700);
       const eased = 1 - (1 - progress) ** 3;
-      setShown(Math.round(start + (value - start) * eased));
+      const next = Math.round(start + (value - start) * eased);
+      if (next !== lastRendered) {
+        lastRendered = next;
+        setShown(next);
+      }
       if (progress < 1) frame = requestAnimationFrame(tick);
       else from.current = value;
     });

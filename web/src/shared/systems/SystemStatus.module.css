@@ -22,13 +22,24 @@
   box-shadow: 0 0 0 3px rgb(31 165 88 / 18%), 0 0 10px rgb(31 165 88 / 70%);
 }
 
-.light[data-state='on']::after {
+/* 在线连通时柔和扩散 2 圈收束，悬停通过独立伪元素泛起单圈涟漪，移出不重播入场动画。 */
+.light[data-state='on']::after,
+.light[data-state='on']::before {
   position: absolute;
   content: '';
   border: 1.5px solid #1fa558;
   border-radius: 50%;
-  animation: halo 2.4s ease-out infinite;
+  opacity: 0;
+  pointer-events: none;
   inset: -1px;
+}
+
+.light[data-state='on']::after {
+  animation: halo 2.2s ease-out 2;
+}
+
+.status:hover .light[data-state='on']::before {
+  animation: halo-hover 1.4s ease-out 1;
 }
 
 @keyframes halo {
@@ -40,6 +51,18 @@
   to {
     opacity: 0;
     transform: scale(2.6);
+  }
+}
+
+@keyframes halo-hover {
+  from {
+    opacity: 0.65;
+    transform: scale(1);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(2.5);
   }
 }
 
@@ -75,13 +98,16 @@
   }
 }
 
-:global(html[data-fx='lite']) :is(.light, .light::after) {
-  animation: none;
+:global(html[data-fx='lite']) .light,
+:global(html[data-fx='lite']) .light::before,
+:global(html[data-fx='lite']) .light::after {
+  animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .light,
+  .light::before,
   .light::after {
-    animation: none;
+    animation: none !important;
   }
 }

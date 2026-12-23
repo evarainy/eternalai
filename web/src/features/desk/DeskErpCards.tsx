@@ -93,10 +93,9 @@ function getFallbackPortraitUri(name: string | null | undefined): string {
     + `<linearGradient id="c" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${f.coat}" stop-opacity=".86"/><stop offset="1" stop-color="${f.coat}"/></linearGradient>`
     + '<radialGradient id="l" cx="28%" cy="18%" r="70%"><stop offset="0" stop-color="#fff" stop-opacity=".38"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>'
     + '<radialGradient id="v" cx="50%" cy="42%" r="72%"><stop offset=".62" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".34"/></radialGradient>'
-    + '<filter id="p" x="-5%" y="-5%" width="110%" height="110%"><feGaussianBlur stdDeviation=".45"/></filter>'
     + '</defs>'
     + '<rect width="120" height="150" fill="url(#b)"/>'
-    + `<g filter="url(#p)">${back}`
+    + `<g>${back}`
     + '<path d="M6 150C8 123 28 110 46 105L74 105C92 110 112 123 114 150Z" fill="url(#c)"/>'
     + `<path d="M50 90L50 107Q60 114 70 107L70 90Z" fill="${f.sh}"/>`
     + `<path d="M46 105L60 127L74 105L69 103L60 117L51 103Z" fill="${f.shirt}"/>${tie}`
@@ -1309,17 +1308,31 @@ function CockpitRing({
         <svg viewBox="0 0 128 128">
           <circle cx="64" cy="64" fill="none" r={R} stroke="rgba(255, 255, 255, 0.08)" strokeWidth="11" />
           {clamped > 0 ? (
-            <circle
-              cx="64"
-              cy="64"
-              fill="none"
-              r={R}
-              stroke={color}
-              strokeDasharray={`${(C * clamped).toFixed(1)} ${C.toFixed(1)}`}
-              strokeLinecap="round"
-              strokeWidth="11"
-              transform="rotate(-90 64 64)"
-            />
+            <>
+              <circle
+                cx="64"
+                cy="64"
+                fill="none"
+                r={R}
+                stroke={color}
+                strokeDasharray={`${(C * clamped).toFixed(1)} ${C.toFixed(1)}`}
+                strokeLinecap="round"
+                strokeOpacity="0.24"
+                strokeWidth="18"
+                transform="rotate(-90 64 64)"
+              />
+              <circle
+                cx="64"
+                cy="64"
+                fill="none"
+                r={R}
+                stroke={color}
+                strokeDasharray={`${(C * clamped).toFixed(1)} ${C.toFixed(1)}`}
+                strokeLinecap="round"
+                strokeWidth="11"
+                transform="rotate(-90 64 64)"
+              />
+            </>
           ) : null}
           {paceAngle !== null ? (
             <line
@@ -2176,6 +2189,48 @@ function CockpitBody({
   );
 }
 
+/** 大屏独立时钟子组件：每秒只更新自身，不带动大屏图表重渲染；后台标签页自动暂停。 */
+function CockpitClock() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    let id: number | undefined;
+    const stop = () => {
+      if (id !== undefined) {
+        window.clearInterval(id);
+        id = undefined;
+      }
+    };
+    const start = () => {
+      stop();
+      if (document.hidden) return;
+      id = window.setInterval(() => setNow(new Date()), 1000);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setNow(new Date());
+        start();
+      }
+    };
+    start();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+  const pad2 = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  const timeText = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+  const dateText = `${now.getMonth() + 1} 月 ${now.getDate()} 日 ${WEEKDAY_NAMES[now.getDay()] ?? ''}`;
+  return (
+    <div className={styles.shClk}>
+      <b className={styles.numFont}>{timeText}</b>
+      <small>{dateText}</small>
+    </div>
+  );
+}
+
 export function ErpDashboardModal({
   erpDept,
   initialDay,
@@ -2210,7 +2265,6 @@ export function ErpDashboardModal({
   const [selectedLine, setSelectedLine] = useState<string | null>(initialLine ?? null);
   const [selectedDay, setSelectedDay] = useState<string | null>(initialDay ?? null);
   const [autoRotate, setAutoRotate] = useState(false);
-  const [now, setNow] = useState(() => new Date());
   const daysRef = useRef<HTMLElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -2233,7 +2287,6 @@ export function ErpDashboardModal({
     setSelectedLine(initialLine ?? null);
     setSelectedDay(initialDay ?? null);
     setAutoRotate(false);
-    setNow(new Date());
   }, [open, initialLine, initialDay, activeDept]);
 
   // 点击近 7 日柱条打开大屏时滚到日报区
@@ -2244,13 +2297,6 @@ export function ErpDashboardModal({
     }, 60);
     return () => window.clearTimeout(timer);
   }, [open, initialDay, dashboard?.status]);
-
-  // 实时时钟
-  useEffect(() => {
-    if (!open) return;
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, [open]);
 
   // 自动轮播产线
   useEffect(() => {
@@ -2323,9 +2369,6 @@ export function ErpDashboardModal({
 
   if (!open) return null;
 
-  const pad2 = (n: number) => (n < 10 ? `0${n}` : `${n}`);
-  const timeText = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
-  const dateText = `${now.getMonth() + 1} 月 ${now.getDate()} 日 ${WEEKDAY_NAMES[now.getDay()] ?? ''}`;
   const period = dashboard?.period ?? null;
   const tp = dashboard?.task_progress ?? null;
   const titleText = period?.dashboard_title || (activeDept ? `${activeDept} · 生产挂图作战大屏` : '生产挂图作战大屏');
@@ -2384,10 +2427,7 @@ export function ErpDashboardModal({
           value={activeDept}
         />
 
-        <div className={styles.shClk}>
-          <b className={styles.numFont}>{timeText}</b>
-          <small>{dateText}</small>
-        </div>
+        <CockpitClock />
 
         <button
           aria-label="刷新数据"

@@ -291,12 +291,13 @@
 /* ── 玻璃：只给浮在内容之上的一层 ── */
 .wb-glass {
   background: var(--glass-bg);
-  backdrop-filter: blur(22px) saturate(1.7);
+  backdrop-filter: blur(12px) saturate(1.35);
   box-shadow: var(--glass-edge), var(--float);
 }
 
-html[data-fx='lite'] .wb-glass {
-  background: #f7f9fd;
+html[data-fx='lite'] .wb-glass,
+html[data-gpu='soft'] .wb-glass {
+  background: var(--glass-bg-soft);
   backdrop-filter: none;
 }
 
@@ -400,7 +401,8 @@ html[data-clock='dial'] .wb-page-body {
 
 html[data-fx='lite'] .wb-enter,
 html[data-fx='lite'] .wb-stamp {
-  animation: none;
+  animation-duration: 0s;
+  animation-delay: 0s;
 }
 
 @media (max-width: 1100px) {
@@ -417,9 +419,12 @@ html[data-fx='lite'] .wb-stamp {
 }
 
 /*
- * ── AI 入口的统一记号：一圈缓慢旋转的多色细边 ──
- * 只用在「对 AI 说话」的输入框上。做法是一张固定的渐变图在旋转（只动 transform，由显卡合成），
- * 外面用圆角裁掉，中间盖一块白底。14 秒一圈，点进去时加速一倍。
+ * ── AI 入口的统一记号：静态极光彩边 + 紧凑边缘流光束 ──
+ * 只用在「对 AI 说话」的输入框上。参考 Border Beam 光学层次（静态多色边 + 亮白核炫彩游走光束 +
+ * 柔和内漫反射微辉光），但用纯 CSS 局部合成实现：
+ * - 外层 `.wb-ringfx` 绘制静态多色光斑边，`::after` 盖住内部白纸面；
+ * - 顶/底两条紧凑流光束（`> i` 与 `> b`）仅动画 `transform` 与 `opacity`，不使用 `@property` 渐变重绘或实时 `filter: blur()`；
+ * - 静息态仅运行一次进场轻扫后停稳（不挂无限循环动画），悬停 / 聚焦进入巡航，AI 处理中（data-busy）提速。
  */
 .wb-ring {
   position: relative;
@@ -433,58 +438,154 @@ html[data-fx='lite'] .wb-stamp {
   z-index: -1;
   overflow: hidden;
   pointer-events: none;
+  background:
+    radial-gradient(120px 36px at 14% 0%, rgb(63 116 255 / 72%), transparent 72%),
+    radial-gradient(130px 36px at 38% 0%, rgb(236 95 155 / 62%), transparent 72%),
+    radial-gradient(130px 36px at 84% 0%, rgb(245 165 36 / 62%), transparent 72%),
+    radial-gradient(150px 36px at 72% 100%, rgb(139 92 246 / 68%), transparent 72%),
+    radial-gradient(130px 36px at 26% 100%, rgb(18 181 165 / 66%), transparent 72%),
+    linear-gradient(112deg, #4b78ff 0%, #8b5cf6 26%, #ec5f9b 50%, #f5a524 74%, #12b5a5 100%);
   border-radius: inherit;
   inset: -2px;
 }
 
-.wb-ringfx > i {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 130%;
-  margin: -65% 0 0 -65%;
-  background: conic-gradient(
-    #3f74ff,
-    #8b5cf6,
-    #ec5f9b,
-    #f5a524,
-    #12b5a5,
-    #3f74ff,
-    #8b5cf6,
-    #ec5f9b,
-    #f5a524,
-    #12b5a5,
-    #3f74ff
-  );
-  aspect-ratio: 1;
-  animation: wb-spin 14s linear infinite;
-  will-change: transform;
-}
-
-.wb-ring:focus-within .wb-ringfx > i {
-  animation-duration: 7s;
-}
-
 .wb-ringfx::after {
   position: absolute;
+  z-index: 1;
   content: '';
   background: #fff;
   border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgb(16 26 46 / 4%);
   inset: 2px;
+  transition: box-shadow 0.28s var(--ease);
 }
 
-@keyframes wb-spin {
-  to {
-    transform: rotate(360deg);
+.wb-ring:focus-within .wb-ringfx::after,
+.wb-ring[data-busy='true'] .wb-ringfx::after {
+  box-shadow: inset 0 0 14px rgb(99 102 241 / 12%);
+}
+
+/*
+ * 顶/底双流光束精灵：最外 2px 呈现高亮白核+炫彩边框光束，内延 20px 呈现极淡漫反射内辉光。
+ * 单条宽 42%、高 22px，仅动画 translate3d 与 opacity；进场/退出与巡航使用独立关键帧名，失焦时自然滑出淡出。
+ */
+.wb-ringfx > :is(i, b) {
+  position: absolute;
+  z-index: 2;
+  left: 0;
+  width: 42%;
+  height: 22px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.36s ease;
+}
+
+.wb-ringfx > i {
+  top: 0;
+  background-image:
+    radial-gradient(46% 3px at 56% 1px, rgb(255 255 255 / 96%) 0%, rgb(255 255 255 / 60%) 35%, transparent 78%),
+    radial-gradient(72% 4px at 50% 1px, rgb(63 116 255 / 95%) 0%, rgb(139 92 246 / 86%) 34%, rgb(236 95 155 / 72%) 62%, transparent 94%),
+    radial-gradient(64% 18px at 52% 0%, rgb(139 92 246 / 26%) 0%, rgb(63 116 255 / 14%) 46%, transparent 78%);
+  transform: translate3d(-105%, 0, 0);
+  animation: wb-beam-intro-top 8s var(--ease) 1 both;
+}
+
+.wb-ringfx > b {
+  bottom: 0;
+  background-image:
+    radial-gradient(46% 3px at 44% calc(100% - 1px), rgb(255 255 255 / 96%) 0%, rgb(255 255 255 / 58%) 35%, transparent 78%),
+    radial-gradient(72% 4px at 50% calc(100% - 1px), rgb(18 181 165 / 92%) 0%, rgb(63 116 255 / 84%) 38%, rgb(245 165 36 / 70%) 66%, transparent 94%),
+    radial-gradient(64% 18px at 48% 100%, rgb(18 181 165 / 24%) 0%, rgb(245 165 36 / 13%) 48%, transparent 78%);
+  transform: translate3d(245%, 0, 0);
+  animation: wb-beam-intro-bottom 8s var(--ease) 1.3s 1 both;
+}
+
+.wb-ring:is(:hover, :focus-within) .wb-ringfx > i {
+  opacity: 1;
+  animation: wb-beam-top 12s linear infinite;
+}
+
+.wb-ring:is(:hover, :focus-within) .wb-ringfx > b {
+  opacity: 0.92;
+  animation: wb-beam-bottom 12s linear -6s infinite;
+}
+
+.wb-ring[data-busy='true'] .wb-ringfx > i {
+  opacity: 1;
+  animation: wb-beam-top 6.4s linear infinite;
+}
+
+.wb-ring[data-busy='true'] .wb-ringfx > b {
+  opacity: 1;
+  animation: wb-beam-bottom 6.4s linear -3.2s infinite;
+}
+
+@keyframes wb-beam-intro-top {
+  0% {
+    opacity: 0;
+    transform: translate3d(-105%, 0, 0);
+  }
+
+  18%,
+  72% {
+    opacity: 0.9;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translate3d(245%, 0, 0);
   }
 }
 
-html[data-fx='lite'] .wb-ringfx > i {
+@keyframes wb-beam-intro-bottom {
+  0% {
+    opacity: 0;
+    transform: translate3d(245%, 0, 0);
+  }
+
+  18%,
+  72% {
+    opacity: 0.85;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translate3d(-105%, 0, 0);
+  }
+}
+
+@keyframes wb-beam-top {
+  from {
+    transform: translate3d(-105%, 0, 0);
+  }
+
+  to {
+    transform: translate3d(245%, 0, 0);
+  }
+}
+
+@keyframes wb-beam-bottom {
+  from {
+    transform: translate3d(245%, 0, 0);
+  }
+
+  to {
+    transform: translate3d(-105%, 0, 0);
+  }
+}
+
+html[data-fx='lite'] .wb-ringfx > i,
+html[data-fx='lite'] .wb-ringfx > b,
+html[data-gpu='soft'] .wb-ringfx > i,
+html[data-gpu='soft'] .wb-ringfx > b {
+  display: none;
   animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .wb-ringfx > i {
+  .wb-ringfx > i,
+  .wb-ringfx > b {
+    display: none;
     animation: none;
   }
 }

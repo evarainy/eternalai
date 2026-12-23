@@ -89,6 +89,7 @@
   flex-direction: column;
   padding: 0.75rem 1.1rem 0.85rem;
   overflow: hidden;
+  contain: layout style;
   background: var(--cardbg);
   border: 1px solid var(--line);
   border-radius: var(--r-card);
@@ -736,8 +737,18 @@
   transform: scale(1.06);
 }
 
-:global(html[data-fx='lite']) :is(.slot, .barTrack i, .meter div i, .columnBar i, .mjBtrk i, .stat[data-hot='true'] b::after) {
+:global(html[data-fx='lite']) :is(.slot, .barTrack i, .meter div i, .columnBar i, .mjBtrk i) {
+  animation-duration: 0s;
+  animation-delay: 0s;
+}
+
+:global(html[data-fx='lite']) .stat[data-hot='true'] b::after {
   animation: none;
+}
+
+/* 对话纸摊开遮住首页时，暂停背后不可见的呼吸点动画。 */
+:global([data-desk-occluded='true']) .stat[data-hot='true'] b::after {
+  animation-play-state: paused;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -54,7 +54,8 @@
   --r-sheet: 20px;
   --float: 0 28px 64px -24px rgb(10 16 29 / 42%), 0 8px 20px -8px rgb(10 16 29 / 18%);
   --card-shadow: 0 1px 2px rgb(16 26 46 / 4%), 0 8px 24px -18px rgb(16 26 46 / 18%);
-  --glass-bg: rgb(247 249 253 / 66%);
+  --glass-bg: rgb(247 249 253 / 78%);
+  --glass-bg-soft: linear-gradient(180deg, rgb(252 253 255 / 98%), rgb(244 247 253 / 97%));
   --glass-edge: inset 0 1px 0 rgb(255 255 255 / 95%), 0 0 0 1px rgb(16 26 46 / 18%);
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --spring: cubic-bezier(0.3, 1.4, 0.5, 1);
@@ -240,9 +241,17 @@ html[data-fx='lite'] * {
   transition-duration: 0.01ms !important;
 }
 
+/* 标签页退到后台时暂停装饰动画，切回前台自动续播。 */
+html[data-page-hidden='true'] *,
+html[data-page-hidden='true'] *::before,
+html[data-page-hidden='true'] *::after {
+  animation-play-state: paused !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *:not([data-spinner='true']) {
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
 

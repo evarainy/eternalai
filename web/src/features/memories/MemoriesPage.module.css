@@ -148,7 +148,8 @@
 }
 
 :global(html[data-fx='lite']) .group {
-  animation: none;
+  animation-duration: 0s;
+  animation-delay: 0s;
 }
 
 @media (prefers-reduced-motion: reduce) {

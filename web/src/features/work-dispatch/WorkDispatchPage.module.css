@@ -21,7 +21,8 @@
 }
 
 :global(html[data-fx='lite']) .composer {
-  animation: none;
+  animation-duration: 0s;
+  animation-delay: 0s;
 }
 
 .form {

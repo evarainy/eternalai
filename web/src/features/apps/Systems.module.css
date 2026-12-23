@@ -203,14 +203,25 @@
   box-shadow: 0 0 0 3px rgb(31 165 88 / 18%), 0 0 10px rgb(31 165 88 / 70%);
 }
 
-/* 亮着的灯外面一圈缓缓散开的光晕：它是活的，系统连着。 */
-.light[data-state='on']::after {
+/* 亮着的灯在连通/入场时柔和散开 2 圈后平稳常亮，悬停卡片通过独立伪元素轻泛涟漪。 */
+.light[data-state='on']::after,
+.light[data-state='on']::before {
   position: absolute;
   content: '';
   border: 1.5px solid #1fa558;
   border-radius: 50%;
-  animation: halo 2.4s ease-out infinite;
+  opacity: 0;
+  pointer-events: none;
   inset: -1px;
+}
+
+.light[data-state='on']::after {
+  animation: halo 2.2s ease-out 2;
+}
+
+.card:hover .light[data-state='on']::before,
+.row:hover .light[data-state='on']::before {
+  animation: halo-hover 1.4s ease-out 1;
 }
 
 @keyframes halo {
@@ -222,6 +233,18 @@
   to {
     opacity: 0;
     transform: scale(2.6);
+  }
+}
+
+@keyframes halo-hover {
+  from {
+    opacity: 0.65;
+    transform: scale(1);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(2.5);
   }
 }
 
@@ -594,8 +617,16 @@
   animation-delay: calc(var(--i, 0) * 60ms);
 }
 
-:global(html[data-fx='lite']) :is(.card, .addCard, .row, .wide, .settings, .light, .light::after, .spin) {
-  animation: none;
+:global(html[data-fx='lite']) :is(.card, .addCard, .row, .wide, .settings) {
+  animation-duration: 0s;
+  animation-delay: 0s;
+}
+
+:global(html[data-fx='lite']) .light,
+:global(html[data-fx='lite']) .light::before,
+:global(html[data-fx='lite']) .light::after,
+:global(html[data-fx='lite']) .spin {
+  animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -605,8 +636,9 @@
   .wide,
   .settings,
   .light,
+  .light::before,
   .light::after {
-    animation: none;
+    animation: none !important;
   }
 }
 
