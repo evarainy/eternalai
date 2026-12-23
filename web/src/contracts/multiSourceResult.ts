@@ -415,23 +415,51 @@ function deterministicBranchLine(branch: SourceBranchView, firstLineOnly: boolea
   return line;
 }
 
+function deterministicMultiSourceCandidates(result: MultiSourceResultView): readonly string[] {
+  const fullFallback = result.branches
+    .map((branch) => deterministicBranchLine(branch, false))
+    .join('\n')
+    .trim();
+  const compactFallback = result.branches
+    .map((branch) => deterministicBranchLine(branch, true))
+    .join('\n')
+    .trim();
+  const safeSummary = multiSourceSafeSummaryText(result).trim();
+  return [fullFallback, compactFallback, safeSummary].filter((item) => item.length > 0);
+}
+
 export function isDeterministicMultiSourceText(
   text: string,
   result: MultiSourceResultView,
 ): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.startsWith('本轮含仅临时展示的来源，受限内容未保存。')) return true;
-  if (trimmed === multiSourceSafeSummaryText(result).trim()) return true;
-  const compactFallback = result.branches
-    .map((branch) => deterministicBranchLine(branch, true))
-    .join('\n')
-    .trim();
-  if (trimmed === compactFallback) return true;
-  const fullFallback = result.branches
-    .map((branch) => deterministicBranchLine(branch, false))
-    .join('\n')
-    .trim();
-  return trimmed === fullFallback;
+  return deterministicMultiSourceCandidates(result).includes(trimmed);
+}
+
+/**
+ * Strip the backend-appended deterministic source suffix from composite replies
+ * (e.g. sheet fill conclusion + `_source_text(sources)`) so collapsed source lines
+ * do not leak back outside `MultiSourceResultCard`.
+ */
+export function stripDeterministicMultiSourceSuffix(
+  text: string,
+  result: MultiSourceResultView,
+): string {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.startsWith('本轮含仅临时展示的来源，受限内容未保存。')) return '';
+  const tempMarkerIndex = trimmed.indexOf('\n本轮含仅临时展示的来源，受限内容未保存。');
+  if (tempMarkerIndex !== -1) {
+    return trimmed.slice(0, tempMarkerIndex).trim();
+  }
+  for (const candidate of deterministicMultiSourceCandidates(result)) {
+    if (trimmed === candidate) return '';
+    if (trimmed.endsWith(candidate)) {
+      const prefix = trimmed.slice(0, trimmed.length - candidate.length);
+      if (prefix.endsWith('\n')) return prefix.trim();
+    }
+  }
+  return trimmed;
 }
 
 export function isValidSourceActionRef(value: unknown): value is string {

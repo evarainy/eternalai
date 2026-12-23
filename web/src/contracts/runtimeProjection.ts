@@ -16,6 +16,7 @@ import {
   isValidSourceActionRef,
   multiSourceSafeSummaryText,
   parseMultiSourceResult,
+  stripDeterministicMultiSourceSuffix,
   type MultiSourceResultView,
 } from './multiSourceResult';
 
@@ -694,6 +695,13 @@ export function shouldShowMultiSourceAnswer(entry: ProjectedResponse): boolean {
  * 确定性来源汇总仅保留业务结论或受限提示，不把原始来源名与读取时间明细铺在折叠区外。
  */
 export function visibleAssistantText(entry: ProjectedResponse): string | null {
+  if (entry.multiSource !== undefined && entry.sheetFillResult !== undefined) {
+    if (entry.confirm !== null || entry.multiSource.clarification !== undefined) {
+      return null;
+    }
+    const stripped = stripDeterministicMultiSourceSuffix(entry.text, entry.multiSource);
+    return stripped.length > 0 ? stripped : null;
+  }
   if (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)) {
     return entry.text.trim() ? entry.text : null;
   }
@@ -853,7 +861,11 @@ export function projectResponse(
     return { ...base, records: null, presentationKind: 'completed', sheetFillPlan: plan };
   }
 
-  if (isRecord(value.data) && Object.prototype.hasOwnProperty.call(value.data, 'sheet_fill_result')) {
+  if (
+    isRecord(value.data)
+    && value.data.kind !== 'multi_source_result'
+    && Object.prototype.hasOwnProperty.call(value.data, 'sheet_fill_result')
+  ) {
     const sheetFillResult = parseSheetFillResult(value.data.sheet_fill_result);
     if (
       sheetFillResult === null
@@ -1019,7 +1031,6 @@ function historyDataSummary(data: Record<string, unknown>): string | undefined {
   }
   if ('user_skill' in data) return '当时展示了「我的功能」卡片，这里只能查看。';
   if ('sheet_fill_plan' in data) return '当时给出了表格填写方案，这里只能查看。';
-  if ('sheet_fill_result' in data) return undefined;
   if (data.kind === 'd_form_collection') return '当时在追问报修信息，这里不能继续填写。';
   if (data.kind === 'multi_source_result') return undefined;
   return undefined;

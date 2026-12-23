@@ -226,13 +226,9 @@ function onlyAllowedKeys(record: Record<string, unknown>, allowed: ReadonlySet<s
   return Object.keys(record).every((key) => allowed.has(key));
 }
 
-function charLength(value: string): number {
-  return Array.from(value).length;
-}
-
 function boundedString(value: unknown, min: number, max: number): value is string {
   if (typeof value !== 'string') return false;
-  const len = charLength(value);
+  const len = Array.from(value).length;
   return len >= min && len <= max;
 }
 
@@ -262,7 +258,7 @@ function nullableUuid(value: unknown): string | null | undefined {
 
 function parseSummary(value: unknown): SheetDiffSummary | null {
   if (!isPlainRecord(value) || !onlyAllowedKeys(value, SUMMARY_KEYS)) return null;
-  const rawSheets = value.sheets_modified ?? [];
+  const rawSheets = value.sheets_modified === undefined ? [] : value.sheets_modified;
   if (
     !Array.isArray(rawSheets)
     || rawSheets.length > 64

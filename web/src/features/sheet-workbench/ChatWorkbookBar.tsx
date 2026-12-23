@@ -1,10 +1,10 @@
 import { attachmentDownloadUrl } from '../../api/chatUpload';
-import type { SessionWorkbook } from '../../api/sheetWorkbench';
 import { Icon } from '../../shared/ui/Icon';
+import type { SessionWorkbookBarItem } from './useSessionWorkbook';
 import styles from './ChatWorkbookBar.module.css';
 
 export interface ChatWorkbookBarProps {
-  readonly workbook: SessionWorkbook;
+  readonly workbook: SessionWorkbookBarItem;
   readonly busy: boolean;
   readonly removing: boolean;
   readonly removeError?: string | null;

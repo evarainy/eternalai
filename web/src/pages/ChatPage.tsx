@@ -1271,10 +1271,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         if (result.sheetFillResult?.status === 'published') {
           sessionWorkbook.applyPublished(result.sheetFillResult);
         } else if (
-          (submission.attachments.length > 0 || result.sheetFillResult !== undefined)
-          && !unconfirmedSuccess
+          !unconfirmedSuccess
           && result.presentationKind !== 'unconfirmed'
-          && result.presentationKind !== 'cancelled'
+          && (
+            submission.attachments.length > 0
+            || (result.sheetFillResult !== undefined && result.presentationKind !== 'cancelled')
+          )
         ) {
           sessionWorkbook.refresh();
         }
@@ -1465,7 +1467,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const submit = (retry?: ChatSubmission, checked?: MentionResolution) => {
     const message = retry?.message ?? draft.trim();
     const flight = inFlight.current;
-    if (!message || viewOnly || progress.active || (flight !== null && submissionIsCurrent(flight))
+    if (!message || viewOnly || progress.active || sessionWorkbook.removing
+        || (flight !== null && submissionIsCurrent(flight))
         || mention.isChecking() || currentIdentityPending() === 'switching') {
       return;
     }
@@ -1678,7 +1681,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const attachmentsOpen = (attachmentsToggled && attachmentsAllowed)
     || chatAttachments.attachments.length > 0 || chatAttachments.uploads.length > 0;
   const turnBusy = requestPending || progress.active;
-  const canSend = Boolean(draft.trim()) && !turnBusy && !viewOnly && !identitySwitching
+  const canSend = Boolean(draft.trim()) && !turnBusy && !sessionWorkbook.removing
+    && !viewOnly && !identitySwitching
     && !browserSubmissionBlocked && requestMetadataReady && !chatAttachments.busy
     && (attachmentsAllowed || chatAttachments.attachments.length === 0);
 
@@ -2208,13 +2212,13 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               ) : null}
               {pendingSubmission !== null && submissionIsCurrent(pendingSubmission) ? (
                 <Alert type="info" showIcon title="浏览器任务正在准备，尚未生成运行记录"
-                  action={<Button disabled={requestPending || !browserIdentityReady}
+                  action={<Button disabled={requestPending || sessionWorkbook.removing || !browserIdentityReady}
                     onClick={() => submit(pendingSubmission)}>继续检查</Button>} />
               ) : null}
               {retrySubmission !== null && submissionIsCurrent(retrySubmission) ? (
                 <Alert type="warning" showIcon title={browserTarget?.originalSubmission === retrySubmission
                   ? '原任务恢复结果尚未确认，可重试原请求' : '提交结果尚未确认，可使用原请求继续检查'}
-                  action={<Button disabled={requestPending || !browserIdentityReady}
+                  action={<Button disabled={requestPending || sessionWorkbook.removing || !browserIdentityReady}
                     onClick={() => submit(retrySubmission)}>检查原请求</Button>} />
               ) : null}
 

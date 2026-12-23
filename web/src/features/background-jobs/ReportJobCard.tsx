@@ -6,7 +6,10 @@ import { Alert, Button, Card, Flex, Space, Tag, Typography } from 'antd';
 import { Link, useNavigate } from 'react-router-dom';
 import { ApiError } from '../../api/mutator';
 import { prepareDeliveryHref } from '../../api/delivery';
-import { sheetFillResultErrorMessage } from '../../contracts/sheetFillResult';
+import {
+  parseSheetFillResult,
+  sheetFillResultErrorMessage,
+} from '../../contracts/sheetFillResult';
 import type { BackgroundJobResponse } from '../../generated/background-jobs/background-jobs.schemas';
 import { randomUuid } from '../../shared/lib/randomUuid';
 import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
@@ -75,15 +78,18 @@ function sheetWorkbenchJobResult(
     return null;
   }
   const values = summary as Record<string, unknown>;
-  const artifactId = values.artifact_id;
-  if (!isReportJobId(artifactId) || values.verified === false) return null;
-  const filename = typeof values.filename === 'string' && values.filename.trim().length > 0
-    ? values.filename.trim()
-    : null;
+  const parsed = parseSheetFillResult(values.sheet_fill_result);
+  const artifactId = parsed?.artifactId
+    ?? (isReportJobId(values.artifact_id) ? values.artifact_id : null);
+  if (artifactId === null || values.verified === false) return null;
+  const filename = parsed?.filename
+    ?? (typeof values.filename === 'string' && values.filename.trim().length > 0
+      ? values.filename.trim()
+      : null);
   const cellsChanged = typeof values.cells_changed === 'number'
     && Number.isSafeInteger(values.cells_changed) && values.cells_changed >= 0
     ? values.cells_changed
-    : null;
+    : parsed?.summary?.cellsChanged ?? null;
   const parts = [filename !== null ? `已生成「${filename}」` : '表格副本已生成'];
   if (cellsChanged !== null) parts.push(`变更 ${cellsChanged} 格`);
   return { artifactId, text: `${parts.join('，')}。` };
@@ -106,6 +112,15 @@ interface KindView {
   result: (job: BackgroundJobResponse) => { artifactId: string; text: string } | null;
   failureText: (code: string | null) => string;
 }
+
+const SHEET_WORKBENCH_KIND_VIEW: KindView = {
+  title: '表格填写',
+  activeText: '正在后台处理表格，可以离开此页面。',
+  cancelText: '取消填写',
+  resultUnavailableText: '填表结果暂不可用，请重新填表',
+  result: sheetWorkbenchJobResult,
+  failureText: (code) => sheetFillResultErrorMessage(code),
+};
 
 const KIND_VIEWS: Record<string, KindView> = {
   [REPORT_KIND]: {
@@ -156,22 +171,8 @@ const KIND_VIEWS: Record<string, KindView> = {
     },
     failureText: sheetFillFailureText,
   },
-  [SHEET_RUN_PYTHON_KIND]: {
-    title: '表格填写',
-    activeText: '正在后台处理表格，可以离开此页面。',
-    cancelText: '取消填写',
-    resultUnavailableText: '填表结果暂不可用，请重新填表',
-    result: sheetWorkbenchJobResult,
-    failureText: (code) => sheetFillResultErrorMessage(code),
-  },
-  [SHEET_FILL_TABLE_KIND]: {
-    title: '表格填写',
-    activeText: '正在后台处理表格，可以离开此页面。',
-    cancelText: '取消填写',
-    resultUnavailableText: '填表结果暂不可用，请重新填表',
-    result: sheetWorkbenchJobResult,
-    failureText: (code) => sheetFillResultErrorMessage(code),
-  },
+  [SHEET_RUN_PYTHON_KIND]: SHEET_WORKBENCH_KIND_VIEW,
+  [SHEET_FILL_TABLE_KIND]: SHEET_WORKBENCH_KIND_VIEW,
 };
 
 interface ReportJobCardProps {

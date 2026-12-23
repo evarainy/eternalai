@@ -15,8 +15,13 @@ export interface UseSessionWorkbookOptions {
   readonly viewOnly: boolean;
 }
 
+export type SessionWorkbookBarItem = Pick<
+  SessionWorkbook,
+  'artifact_id' | 'filename' | 'version'
+>;
+
 export interface SessionWorkbookController {
-  readonly workbook: SessionWorkbook | null;
+  readonly workbook: SessionWorkbookBarItem | null;
   readonly removing: boolean;
   readonly removeError: string | null;
   readonly refresh: () => void;
@@ -37,7 +42,7 @@ export function useSessionWorkbook({
   conversationGeneration,
   viewOnly,
 }: UseSessionWorkbookOptions): SessionWorkbookController {
-  const [workbook, setWorkbook] = useState<SessionWorkbook | null>(null);
+  const [workbook, setWorkbook] = useState<SessionWorkbookBarItem | null>(null);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
 
@@ -94,10 +99,11 @@ export function useSessionWorkbook({
         ) {
           return;
         }
-        // 404 / 503 degrade silently without blocking ordinary chat.
-        if (error instanceof ApiError && (error.status === 404 || error.status === 503)) {
-          setWorkbook(null);
-          return;
+        if (!(error instanceof ApiError && error.status === 404)) {
+          console.warn('[sheet-workbench]', {
+            stage: 'workbook_load_failed',
+            status: error instanceof ApiError ? error.status : null,
+          });
         }
         setWorkbook(null);
       },
@@ -145,26 +151,11 @@ export function useSessionWorkbook({
       return;
     }
     const publishedArtifactId = result.artifactId;
-    setWorkbook((prev) => {
-      const nextVersion = result.workbookVersion ?? (prev !== null ? prev.version + 1 : 1);
-      const nextSheets = prev !== null && prev.sheets.length > 0
-        ? prev.sheets
-        : (result.summary?.sheetsModified ?? []).map((name) => ({
-            name,
-            max_row: null,
-            max_column: null,
-          }));
-      return {
-        artifact_id: publishedArtifactId,
-        original_artifact_id: prev?.original_artifact_id ?? publishedArtifactId,
-        filename: result.filename,
-        version: nextVersion,
-        sheets: nextSheets,
-        updated_at: new Date().toISOString(),
-        expires_at: prev?.expires_at ?? '',
-        can_undo: nextVersion > 1,
-      };
-    });
+    setWorkbook((prev) => ({
+      artifact_id: publishedArtifactId,
+      filename: result.filename,
+      version: result.workbookVersion ?? (prev !== null ? prev.version + 1 : 1),
+    }));
     setRemoveError(null);
     fetchWorkbook(current.sessionId);
   }, [fetchWorkbook]);
