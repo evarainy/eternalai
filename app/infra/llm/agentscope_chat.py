@@ -13,20 +13,21 @@ import asyncio
 import logging
 import re
 import secrets
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeAlias, cast
 
 from agentscope.agent import Agent, ContextConfig, InjectionConfig, ModelConfig, ReActConfig
 from agentscope.credential import OpenAICredential
 from agentscope.event import ToolResultEndEvent, ToolResultStartEvent, UserInterruptEvent
-from agentscope.message import Msg, ToolCallBlock, ToolResultState
+from agentscope.message import Msg, TextBlock, ThinkingBlock, ToolCallBlock, ToolResultState
 from agentscope.middleware import MiddlewareBase
-from agentscope.model import ChatResponse, FinishedReason, OpenAIChatModel
+from agentscope.model import ChatResponse, ChatUsage, FinishedReason, OpenAIChatModel
 from agentscope.state import AgentState
 from agentscope.tool import ToolChoice, Toolkit
 from pydantic import SecretStr
@@ -125,6 +126,17 @@ _EXPECTED_MODEL: ContextVar[str | None] = ContextVar("eternalai_expected_model",
 # One random id per turn, shared by every model, tool, stop and turn log line
 # so a single turn can be followed across loggers; carries no request data.
 _TURN_ID: ContextVar[str | None] = ContextVar("eternalai_turn_id", default=None)
+# Optional per-turn callback for streaming ordinary web text deltas: (delta_text, reset).
+StreamTextEmitter: TypeAlias = Callable[[str, bool], Awaitable[None]]
+_STREAM_TEXT_EMITTER: ContextVar[StreamTextEmitter | None] = ContextVar(
+    "eternalai_stream_text_emitter", default=None
+)
+_STREAM_FLUSH_CHARS = 12
+_STREAM_FLUSH_SECONDS = 0.06
+_STREAM_SHELL_PREFIXES = ("<tool_call", "<function=", "<tool_code", "tool_code>")
+_STREAM_SHELL_LINE = re.compile(
+    r"(?m)^ {0,3}(?:<tool_call>|<function=[A-Za-z0-9_.\-]+|<?tool_code>)"
+)
 
 # Same convention as uvicorn.error.mcp_stages: lines reach the server log through
 # uvicorn's handler. Only codes, counts, timings and ids are ever logged here.
@@ -149,12 +161,227 @@ class ReadGeneration:
 read_generation: ContextVar[ReadGeneration | None] = ContextVar("read_generation", default=None)
 
 
-class CheckedOpenAIChatModel(OpenAIChatModel):
-    """Non-streaming chat model that checks the answering model in browser-scoped turns.
+def _might_be_shell_prefix(text: str) -> bool:
+    stripped = text.lstrip()
+    if not stripped or len(stripped) >= 12:
+        return False
+    return any(prefix.startswith(stripped) for prefix in _STREAM_SHELL_PREFIXES)
 
-    Only the private ``_parse_completion_response`` hook sees the raw completion
-    and its model name (uv.lock pins the version; re-check on upgrade).
+
+def _has_shell_opener(text: str) -> bool:
+    return _STREAM_SHELL_LINE.search(text) is not None
+
+
+class CheckedOpenAIChatModel(OpenAIChatModel):
+    """Chat model that checks the answering model and optionally streams text deltas.
+
+    Only the private ``_parse_completion_response`` and ``_call_api`` hooks see raw
+    provider completions (uv.lock pins the version; re-check on upgrade). Even when
+    streaming text deltas upstream, ``_call_api`` returns a single accumulated
+    ``ChatResponse`` so guards and middleware keep one invariant shape.
     """
+
+    async def _call_api(
+        self,
+        model_name: str,
+        messages: list[Msg],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: ToolChoice | None = None,
+        **generate_kwargs: Any,
+    ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+        emitter = _STREAM_TEXT_EMITTER.get()
+        if emitter is None or self.stream:
+            return await super()._call_api(
+                model_name,
+                messages=messages,
+                tools=tools,
+                tool_choice=tool_choice,
+                **generate_kwargs,
+            )
+        return await self._call_api_streaming(
+            model_name,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            emitter=emitter,
+            **generate_kwargs,
+        )
+
+    async def _call_api_streaming(
+        self,
+        model_name: str,
+        *,
+        messages: list[Msg],
+        tools: list[dict[str, Any]] | None,
+        tool_choice: ToolChoice | None,
+        emitter: StreamTextEmitter,
+        **generate_kwargs: Any,
+    ) -> ChatResponse:
+        formatted_messages = await self.formatter.format(messages)
+        kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": formatted_messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        params = cast(OpenAIChatModel.Parameters, self.parameters)
+        if params.max_tokens is not None:
+            kwargs["max_completion_tokens"] = params.max_tokens
+        if params.temperature is not None:
+            kwargs["temperature"] = params.temperature
+        if params.top_p is not None:
+            kwargs["top_p"] = params.top_p
+        if self.extra_body is not None:
+            kwargs["extra_body"] = dict(self.extra_body)
+        kwargs.update(generate_kwargs)
+        fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
+        if fmt_tools:
+            kwargs["tools"] = fmt_tools
+            if not params.parallel_tool_calls:
+                kwargs["parallel_tool_calls"] = False
+        if fmt_tool_choice is not None:
+            kwargs["tool_choice"] = fmt_tool_choice
+
+        start_datetime = datetime.now()
+        expected = _EXPECTED_MODEL.get()
+        response_stream = await self.client.chat.completions.create(**kwargs)
+
+        response_id: str | None = None
+        saw_model = False
+        finish_reason: str | None = None
+        usage: ChatUsage | None = None
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        tool_calls: OrderedDict[int, list[Any]] = OrderedDict()
+
+        pending_buf = ""
+        last_flush = monotonic()
+        emitted_any = False
+        has_tool_calls = False
+        suppressed = False
+
+        async with response_stream as stream:
+            async for chunk in stream:
+                chunk_model = getattr(chunk, "model", None)
+                if isinstance(chunk_model, str) and chunk_model:
+                    saw_model = True
+                    if expected is not None and chunk_model != expected:
+                        if emitted_any:
+                            await emitter("", True)
+                        raise AgentScopeModelError("model_not_available")
+                chunk_id = getattr(chunk, "id", None)
+                if isinstance(chunk_id, str) and chunk_id:
+                    response_id = chunk_id
+                if chunk.usage:
+                    u = chunk.usage
+                    details = getattr(u, "prompt_tokens_details", None)
+                    usage = ChatUsage(
+                        input_tokens=u.prompt_tokens,
+                        output_tokens=u.completion_tokens,
+                        time=(datetime.now() - start_datetime).total_seconds(),
+                        cache_input_tokens=getattr(details, "cached_tokens", 0) if details else 0,
+                    )
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
+                delta = choice.delta
+                if delta is None:
+                    continue
+                delta_thinking = getattr(delta, "reasoning_content", None)
+                if not isinstance(delta_thinking, str):
+                    delta_thinking = getattr(delta, "reasoning", None)
+                if isinstance(delta_thinking, str) and delta_thinking:
+                    thinking_parts.append(delta_thinking)
+
+                delta_calls = getattr(delta, "tool_calls", None) or []
+                if delta_calls:
+                    if not has_tool_calls:
+                        has_tool_calls = True
+                        pending_buf = ""
+                        if emitted_any:
+                            emitted_any = False
+                            await emitter("", True)
+                    for tc in delta_calls:
+                        entry = tool_calls.get(tc.index)
+                        if entry is None:
+                            entry = ["", "", []]
+                            tool_calls[tc.index] = entry
+                        if tc.id:
+                            entry[0] = tc.id
+                        fn = getattr(tc, "function", None)
+                        if fn is not None:
+                            if getattr(fn, "name", None):
+                                entry[1] += fn.name
+                            if getattr(fn, "arguments", None):
+                                entry[2].append(fn.arguments)
+
+                delta_text = getattr(delta, "content", None) or ""
+                if delta_text:
+                    text_parts.append(delta_text)
+                    if not has_tool_calls and not suppressed:
+                        full_text = "".join(text_parts)
+                        if _has_shell_opener(full_text):
+                            suppressed = True
+                            pending_buf = ""
+                            if emitted_any:
+                                emitted_any = False
+                                await emitter("", True)
+                        else:
+                            pending_buf += delta_text
+                            now = monotonic()
+                            if not _might_be_shell_prefix(full_text) and (
+                                len(pending_buf) >= _STREAM_FLUSH_CHARS
+                                or "\n" in pending_buf
+                                or now - last_flush >= _STREAM_FLUSH_SECONDS
+                            ):
+                                to_emit = pending_buf
+                                pending_buf = ""
+                                last_flush = now
+                                emitted_any = True
+                                await emitter(to_emit, False)
+
+        if expected is not None and not saw_model:
+            if emitted_any:
+                await emitter("", True)
+            raise AgentScopeModelError("model_not_available")
+
+        generation = read_generation.get()
+        if generation is not None and finish_reason is not None:
+            generation.finish_reason = finish_reason if finish_reason in {
+                "stop", "tool_calls", "length", "content_filter", "function_call"
+            } else "other"
+            generation.output_tokens = usage.output_tokens if usage is not None else None
+            if finish_reason in {"length", "content_filter"}:
+                if emitted_any:
+                    await emitter("", True)
+                raise AgentScopeModelError("query_truncated")
+
+        if not has_tool_calls and not suppressed and pending_buf:
+            await emitter(pending_buf, False)
+
+        content_blocks: list[TextBlock | ToolCallBlock | ThinkingBlock] = []
+        if thinking_parts:
+            content_blocks.append(ThinkingBlock(thinking="".join(thinking_parts)))
+        if text_parts:
+            content_blocks.append(TextBlock(text="".join(text_parts)))
+        for idx, (tc_id, tc_name, tc_args) in tool_calls.items():
+            content_blocks.append(
+                ToolCallBlock(
+                    id=tc_id or f"call_{idx}",
+                    name=tc_name or "unknown",
+                    input="".join(tc_args),
+                )
+            )
+        resp_kwargs: dict[str, Any] = {
+            "content": content_blocks,
+            "is_last": True,
+            "usage": usage,
+        }
+        if response_id:
+            resp_kwargs["id"] = response_id
+        return ChatResponse(**resp_kwargs)
 
     def _parse_completion_response(
         self,
@@ -176,6 +403,18 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
             if reason in {"length", "content_filter"}:
                 raise AgentScopeModelError("query_truncated")
         return super()._parse_completion_response(start_datetime, response, audio_format)
+
+
+def bind_stream_text_emitter(
+    emitter: StreamTextEmitter | None,
+) -> Token[StreamTextEmitter | None]:
+    """Bind an optional text-delta streaming callback for the current turn."""
+
+    return _STREAM_TEXT_EMITTER.set(emitter)
+
+
+def reset_stream_text_emitter(token: Token[StreamTextEmitter | None]) -> None:
+    _STREAM_TEXT_EMITTER.reset(token)
 
 
 def expect_model(model: str | None) -> Token[str | None]:
@@ -646,9 +885,11 @@ __all__ = (
     "AgentScopeModelError",
     "BoundedModelGuard",
     "CheckedOpenAIChatModel",
+    "StreamTextEmitter",
     "ToolErrorClassifier",
     "ToolErrorKind",
     "TurnLimits",
+    "bind_stream_text_emitter",
     "bind_turn_id",
     "bounded_turn_scope",
     "build_chat_model",
@@ -661,6 +902,7 @@ __all__ = (
     "new_turn_deadline",
     "reserve_tool_execution",
     "reset_expected_model",
+    "reset_stream_text_emitter",
     "reset_turn_id",
     "run_bounded_turn",
     "start_interrupt",

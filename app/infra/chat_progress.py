@@ -24,6 +24,7 @@ from app.ports.auth import AuthenticatedSessionContext
 _LOG = logging.getLogger("uvicorn.error.chat_sources")
 _TTL = 185
 _POLL = 0.25
+_STREAM_POLL = 0.05
 _TRANSITION = """
 local state = redis.call('GET', KEYS[1])
 if state ~= ARGV[1] then return state or 'missing' end
@@ -87,10 +88,12 @@ class ChatProgressSession:
         branch_id: str | None = None,
         source: str | None = None,
         status: str | None = None,
+        text: str | None = None,
+        reset: bool = False,
     ) -> None:
         if not self.started:
             return
-        event = {"version": 1, "stage": stage, "at": datetime.now(UTC).isoformat()}
+        event: dict[str, Any] = {"version": 1, "stage": stage, "at": datetime.now(UTC).isoformat()}
         event.update(
             {
                 key: value
@@ -102,6 +105,10 @@ class ChatProgressSession:
                 if value is not None
             }
         )
+        if text:
+            event["text"] = text
+        if reset:
+            event["reset"] = True
         try:
             async with self._redis.pipeline() as pipe:
                 pipe.rpush(self._events_key, json.dumps(event, ensure_ascii=False))
@@ -150,6 +157,7 @@ class ChatProgressSession:
     async def events(self, request: ChatReadRequest, cursor: int) -> AsyncIterator[str]:
         now = asyncio.get_running_loop().time
         deadline, heartbeat, next_check = now() + _TTL, now(), now()
+        streaming = False
         while now() < deadline:
             if now() >= next_check:
                 if not await request.active():
@@ -166,7 +174,9 @@ class ChatProgressSession:
                 cursor += 1
                 event = json.loads(raw)
                 event["seq"] = cursor
-                yield f"id: {cursor}\nevent: chat_progress\ndata: {json.dumps(event)}\n\n"
+                streaming = event["stage"] == "streaming"
+                payload = json.dumps(event, ensure_ascii=False)
+                yield f"id: {cursor}\nevent: chat_progress\ndata: {payload}\n\n"
                 if event["stage"] in {"finished", "cancelled"}:
                     return
             if not rows and cursor > 0:
@@ -181,4 +191,4 @@ class ChatProgressSession:
             if now() >= heartbeat:
                 yield ": keep-alive\n\n"
                 heartbeat = now() + 10
-            await asyncio.sleep(_POLL)
+            await asyncio.sleep(_STREAM_POLL if (rows or streaming) else _POLL)

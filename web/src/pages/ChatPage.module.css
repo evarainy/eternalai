@@ -212,6 +212,7 @@
   flex: 1;
   padding: 26px 32px var(--sheet-bottom-clearance, 260px);
   overflow: hidden auto;
+  overflow-anchor: none;
   background: var(--paper);
   overscroll-behavior: contain;
   scrollbar-gutter: stable both-edges;

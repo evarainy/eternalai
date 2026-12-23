@@ -24,6 +24,7 @@ import type {
 } from '../../contracts/multiSourceResult';
 import { isRecord, MCP_CONNECTIONS_ANCHOR, oaLinkNavigation } from '../../contracts/runtimeProjection';
 import { parseShanghaiTimestampMs } from '../../shared/lib/shanghaiTime';
+import { Icon } from '../../shared/ui/Icon';
 import { deskU8BudgetQueryKey } from '../../shared/systems/passwordAccounts';
 import { U8EntryCaptcha } from '../../shared/systems/U8Captcha';
 import { useAuthStore } from '../../stores/authStore';
@@ -2377,6 +2378,16 @@ export interface MultiSourceBranchContinuationResult {
   readonly message?: string;
 }
 
+const INLINE_RECOVERY_ACTION_KINDS = new Set<SourceActionView['kind']>([
+  'u8_verify',
+  'bind_oa',
+  'bind_zhyw',
+  'bind_u8',
+  'bind_zhzx',
+  'connect_emobile',
+  'clarify_scope',
+]);
+
 export function MultiSourceResultCard({
   result,
   readOnly = false,
@@ -2399,6 +2410,7 @@ export function MultiSourceResultCard({
 }) {
   const authGeneration = useAuthStore((state) => state.generation);
   const queryClient = useQueryClient();
+  const [expanded, setExpanded] = useState(false);
   const [u8Modal, setU8Modal] = useState<{
     branchId: string;
     reference: string | null;
@@ -2680,53 +2692,114 @@ export function MultiSourceResultCard({
     );
   };
 
+  const sourceNames = [...new Set(
+    result.branches.map((branch) => SOURCE_LABELS[branch.source] ?? branch.source),
+  )];
+  const sourceSummaryLabel = sourceNames.length > 0
+    ? `${sourceNames.slice(0, 3).join('、')}${sourceNames.length > 3 ? ` 等 ${sourceNames.length} 类` : ''}（${result.branches.length}）`
+    : '';
+  const collapsedRecoveryActions = readOnly || expanded
+    ? []
+    : result.branches
+        .filter((branch) => branch.status === 'blocked')
+        .flatMap((branch) =>
+          branch.actions
+            .filter((action) => INLINE_RECOVERY_ACTION_KINDS.has(action.kind))
+            .map((action, idx) => renderAction(branch, action, idx)),
+        )
+        .filter((node): node is Exclude<ReactNode, null | undefined | boolean> => Boolean(node));
+  const collapsedNotices = expanded ? [] : Object.entries(branchNotices);
+
   return (
     <div
       className={compact ? `${styles.container} ${styles.compact}` : styles.container}
       data-completion={result.completion}
     >
-      <div className={styles.header}>
-        <span className={styles.completionBadge} data-completion={result.completion}>
-          {COMPLETION_LABELS[result.completion]}
-        </span>
-        {result.retention === 'temporary' ? (
-          <span className={styles.retentionBadge}>
-            {readOnly ? '受限来源明细未保存' : '含仅当前展示来源（不落历史/重登副本）'}
-          </span>
-        ) : null}
-      </div>
+      {!expanded && clarification !== undefined ? (
+        <p className={styles.summary}>{clarification.question}</p>
+      ) : null}
 
       {result.branches.length === 0 ? (
         clarification === undefined
           ? <p className={styles.emptyNote}>本轮来源均为仅当前展示的受限内容，历史记录中未保存明细。</p>
           : null
       ) : (
-        <div className={styles.branchList}>
-          {nonMenjinBranches.map(renderBranchSection)}
-          {showMenjinSummary ? (
+        <>
+          <button
+            aria-expanded={expanded}
+            className={styles.sourceToggle}
+            data-open={expanded ? 'true' : 'false'}
+            onClick={() => setExpanded((open) => !open)}
+            type="button"
+          >
+            <Icon
+              className={styles.sourceToggleIcon}
+              name="right"
+              size={14}
+              strokeWidth={2.2}
+            />
+            <span className={styles.sourceToggleTitle}>数据来源</span>
+            {sourceSummaryLabel ? (
+              <span className={styles.sourceToggleMeta}>{sourceSummaryLabel}</span>
+            ) : null}
+            <span className={styles.completionBadge} data-completion={result.completion}>
+              {COMPLETION_LABELS[result.completion]}
+            </span>
+            {result.retention === 'temporary' ? (
+              <span className={styles.tempTag}>
+                {readOnly ? '明细未保存' : '仅当前展示'}
+              </span>
+            ) : null}
+            <span className={styles.sourceToggleHint}>{expanded ? '收起' : '展开'}</span>
+          </button>
+
+          {!expanded && collapsedRecoveryActions.length > 0 ? (
+            <div className={styles.actions}>{collapsedRecoveryActions}</div>
+          ) : null}
+
+          {!expanded && collapsedNotices.length > 0 ? (
+            collapsedNotices.map(([branchId, notice]) => (
+              <p className={styles.branchNotice} key={branchId} role="status">{notice}</p>
+            ))
+          ) : null}
+
+          {expanded ? (
             <>
-              <MenjinAccessSummaryTable
-                branches={menjinAccessBranches}
-                readOnly={readOnly}
-              />
-              <details className={styles.rawBranches}>
-                <summary className={styles.rawBranchesSummary}>
-                  {readOnly
-                    ? `查看各人原始分支（${menjinAccessBranches.length}）`
-                    : `查看各人原始分支与翻页（${menjinAccessBranches.length}）`}
-                </summary>
-                <div className={styles.branchList}>
-                  {menjinAccessBranches.map(renderBranchSection)}
+              {result.retention === 'temporary' ? (
+                <div className={styles.header}>
+                  <span className={styles.retentionBadge}>
+                    {readOnly ? '受限来源明细未保存' : '含仅当前展示来源（不落历史/重登副本）'}
+                  </span>
                 </div>
-              </details>
+              ) : null}
+              <div className={styles.branchList}>
+                {nonMenjinBranches.map(renderBranchSection)}
+                {showMenjinSummary ? (
+                  <>
+                    <MenjinAccessSummaryTable
+                      branches={menjinAccessBranches}
+                      readOnly={readOnly}
+                    />
+                    <details className={styles.rawBranches}>
+                      <summary className={styles.rawBranchesSummary}>
+                        {readOnly
+                          ? `查看各人原始分支（${menjinAccessBranches.length}）`
+                          : `查看各人原始分支与翻页（${menjinAccessBranches.length}）`}
+                      </summary>
+                      <div className={styles.branchList}>
+                        {menjinAccessBranches.map(renderBranchSection)}
+                      </div>
+                    </details>
+                  </>
+                ) : null}
+              </div>
+              {clarification?.branchId === null ? (
+                <p className={styles.summary}>{clarification.question}</p>
+              ) : null}
             </>
           ) : null}
-        </div>
+        </>
       )}
-
-      {clarification?.branchId === null ? (
-        <p className={styles.summary}>{clarification.question}</p>
-      ) : null}
 
       {u8Modal !== null && !readOnly ? (
         <U8EntryCaptcha

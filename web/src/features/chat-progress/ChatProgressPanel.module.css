@@ -180,3 +180,49 @@
   font-size: 0.82rem;
   line-height: 1.45;
 }
+
+.streamBody {
+  max-width: 40em;
+  color: var(--text);
+  font-size: 1rem;
+  line-height: 1.65;
+}
+
+.streamText {
+  margin: 0.15rem 0 0.35rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.streamCursor {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.14em;
+  background: var(--primary);
+  border-radius: 1px;
+  animation: stream-caret 0.9s steps(1) infinite;
+}
+
+@keyframes stream-caret {
+  0%,
+  49% {
+    opacity: 1;
+  }
+
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+:global(html[data-fx='lite']) .streamCursor {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .streamCursor {
+    animation: none;
+  }
+}

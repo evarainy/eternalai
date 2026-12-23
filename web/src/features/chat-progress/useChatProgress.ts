@@ -21,6 +21,7 @@ export interface ChatProgressState {
   readonly stage: ChatProgressStage | null;
   readonly accepted: boolean;
   readonly branches: readonly LiveProgressBranch[];
+  readonly streamText: string;
   readonly cancelling: boolean;
   readonly cancelLocked: boolean;
   readonly cancelNotice: string | null;
@@ -31,6 +32,7 @@ export const CHAT_PROGRESS_STAGE_LABELS: Record<ChatProgressStage, string> = {
   discovering: '正在识别并定位数据源…',
   reading: '正在读取各来源数据…',
   settled: '正在汇总各来源结果…',
+  streaming: '正在生成回复…',
   finished: '查询已完成，正在呈现结果…',
   cancelled: '正在收口取消状态…',
 };
@@ -46,6 +48,7 @@ const IDLE_STATE: ChatProgressState = {
   stage: null,
   accepted: false,
   branches: [],
+  streamText: '',
   cancelling: false,
   cancelLocked: false,
   cancelNotice: null,
@@ -118,6 +121,7 @@ export function useChatProgress(
         stage: null,
         accepted: false,
         branches: [],
+        streamText: '',
         cancelling: false,
         cancelLocked: false,
         cancelNotice: null,
@@ -140,7 +144,8 @@ export function useChatProgress(
             event.stage === 'accepted' ||
             event.stage === 'discovering' ||
             event.stage === 'reading' ||
-            event.stage === 'settled';
+            event.stage === 'settled' ||
+            event.stage === 'streaming';
           const terminal = event.stage === 'finished' || event.stage === 'cancelled';
           if (isAcceptedStage) active.accepted = true;
           if (terminal) {
@@ -165,11 +170,22 @@ export function useChatProgress(
                   ? [...branches, nextEntry]
                   : branches.map((item, idx) => (idx === existingIndex ? nextEntry : item));
             }
+            let streamText = prev.streamText;
+            if (event.stage === 'streaming') {
+              if (event.reset === true) {
+                streamText = '';
+              } else if (event.text !== undefined) {
+                streamText = `${prev.streamText}${event.text}`;
+              }
+            } else if (event.stage === 'discovering' || event.stage === 'reading') {
+              streamText = '';
+            }
             return {
               ...prev,
               stage: event.stage,
               accepted: prev.accepted || isAcceptedStage,
               branches,
+              streamText,
               cancelLocked: prev.cancelLocked || terminal,
               cancelling: terminal ? false : prev.cancelling,
             };

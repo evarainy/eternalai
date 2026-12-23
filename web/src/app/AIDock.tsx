@@ -18,7 +18,6 @@ import type { PageContextDeclaration } from '../contracts/pageContext';
 import {
   projectResponse,
   projectTextResponse,
-  shouldShowMultiSourceAnswer,
   type ProjectedResponse,
 } from '../contracts/runtimeProjection';
 import { userActionOutcomeMessages } from '../contracts/userActionOutcome';
@@ -568,7 +567,9 @@ export function AIDock({ suppressed = false }: AIDockProps) {
                     {entry.role === 'user' ? '你' : 'AI 回复'}
                   </span>
                   {entry.role === 'assistant'
-                    ? (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)
+                    ? (entry.text.trim()
+                      && !(entry.multiSource?.clarification !== undefined
+                        && entry.multiSource.branches.length === 0)
                       ? <AnswerText className={styles.messageText} text={entry.text} />
                       : null)
                     : <p className={styles.messageText}>{entry.text}</p>}
