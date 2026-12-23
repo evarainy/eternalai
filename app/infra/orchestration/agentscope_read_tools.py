@@ -1148,6 +1148,7 @@ class ToolExecutor:
         workbook = self._ledger.workbook
         bench = deps.sheet_workbench
         hints: list[str] = []
+        snapshot_failed = False
         if (
             bench is not None and execution.status == "completed" and model_data
             and scope.channel == "web" and scope.im_source is None
@@ -1168,11 +1169,12 @@ class ToolExecutor:
                         hints.append(hint(saved))
             except WorkbenchUnavailable:
                 _TOOL_LOGGER.warning("sheet_snapshot result=unavailable")
+                snapshot_failed = True
                 if workbook is not None:
                     hints.append("本次数据快照不可用，无法据此填表。")
         text = _model_text(
             execution, model_message, model_data, capability_id, allowed=self._allowed,
-            workbook=workbook is not None, hints=hints,
+            workbook=workbook is not None, hints=hints, snapshot_failed=snapshot_failed,
         )
         if (
             current_request is not None and current_request.continuations is not None
@@ -1305,6 +1307,16 @@ def _failed(error_code: ErrorCode, trace_id: str) -> ExecutionResult:
     return ExecutionResult(status="failed", error_code=error_code, trace_id=trace_id)
 
 
+def _workbook_summary(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _workbook_summary(item) for key, item in value.items()}
+    if isinstance(value, list):
+        if len(value) > 5:
+            return {"_omitted": True, "total_items": len(value)}
+        return [_workbook_summary(item) for item in value]
+    return value
+
+
 def _model_text(
     execution: ExecutionResult,
     message: str,
@@ -1314,6 +1326,7 @@ def _model_text(
     allowed: Collection[str],
     workbook: bool = False,
     hints: list[str] | None = None,
+    snapshot_failed: bool = False,
 ) -> str:
     # Only the approved projection reaches the model, never raw provider data.
     # The completion note precedes data so truncation never cuts it.
@@ -1329,11 +1342,15 @@ def _model_text(
     if hints:
         payload["datasets"] = hints
     text = json.dumps(payload, ensure_ascii=False, default=str)
-    raw = text.encode("utf-8")
-    truncated = len(raw) > MAX_TOOL_RESULT_BYTES
+    size_before = size = len(text.encode("utf-8"))
+    if workbook and hints and not snapshot_failed:
+        payload["data"] = _workbook_summary(data)
+        text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+        size = len(text.encode("utf-8"))
+    truncated = size > MAX_TOOL_RESULT_BYTES
     final_text = text
     if truncated:
-        projected = copy.deepcopy(data) or {}
+        projected = copy.deepcopy(payload["data"]) or {}
         payload["data"] = projected
         payload["message"] = message[:500]
         payload["truncated"] = True
@@ -1370,7 +1387,7 @@ def _model_text(
         "bytes_after=%s truncated=%s turn=%s",
         capability_id if capability_id in allowed else "other",
         max(counts) if counts else "na",
-        len(raw),
+        size_before,
         len(final_text.encode("utf-8")),
         truncated,
         current_turn_id(),

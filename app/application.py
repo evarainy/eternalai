@@ -761,7 +761,7 @@ def create_production_app(
         ),
         background_job_service=components.background_jobs,
         file_artifact_service=components.file_artifacts,
-        sheet_workbench=components.sheet_workbench,
+        sheet_workbench=getattr(components, "sheet_workbench", None),
         im_delivery_service=components.im_deliveries,
         close_im_deliveries=components.close_im_deliveries,
         im_context=components.im_context,

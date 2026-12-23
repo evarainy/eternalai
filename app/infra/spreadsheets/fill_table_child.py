@@ -75,6 +75,20 @@ def _parse_number(val: Any, field_name: str) -> int | float:
     return int(f) if f.is_integer() and "." not in s else f
 
 
+def _group_rows(
+    rows: list[dict[str, Any]], group_by: str, values: dict[str, str]
+) -> list[dict[str, Any]]:
+    sums = set(values.values()) - {group_by, "$count"}
+    groups: dict[tuple[type[Any], Any], dict[str, Any]] = {}
+    for row in rows:
+        key = row.get(group_by)
+        group = groups.setdefault((type(key), key), {group_by: key, "$count": 0})
+        group["$count"] += 1
+        for field in sums:
+            group[field] = group.get(field, 0) + _parse_number(row.get(field), field)
+    return list(groups.values())
+
+
 def _write_row_totals(
     t: Any,
     row_count: int,
@@ -141,6 +155,8 @@ def execute() -> tuple[dict[str, Any], bytes]:
 
     if action == "fill_table":
         values: dict[str, str] = dict(params["values"])
+        if params.get("group_by") is not None:
+            rows = _group_rows(rows, params["group_by"], values)
         key_field: str | None = params.get("key")
         kit_key: dict[str, str] | None = None
         kit_values: dict[str, str] = dict(values)

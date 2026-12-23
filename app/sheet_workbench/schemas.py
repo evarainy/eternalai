@@ -8,13 +8,19 @@ from typing import Any
 from app.ports.sheet_workbench import SheetNote
 from app.sheet_workbench.snapshots import unsafe_text
 
+_GROUP_GUIDANCE = (
+    "若源数据集为明细行、目标表按某字段统计行数或汇总，请传 group_by 并在 values 中用 "
+    '"$count" 表示计数，严禁将 ID/编号字段映射到数量列。'
+)
+
 SYSTEM_PROMPT = (
     "你是工作簿填表助手。根据用户需求、服务端已解析的候选表结构和数据快照元信息，"
     "用户明确要求填表时，先查数，再单独调用最合适的填表工具。\n"
     "工具选择规则：\n"
-    "1. fill_table：源数据每行对应目标表一行（空白模板或覆盖 example_row 示例行）。"
+    "1. fill_table：默认源数据每行对应目标表一行（空白模板或覆盖 example_row 示例行）。"
     "values 填 {可写列字母: 精确源字段名}，涵盖所有要写入的数据列（含行名列和数值列），"
     "绝对不要放入 excluded_cols（序号列、公式/合计列、签名列、非锚点合并格）。"
+    f"{_GROUP_GUIDANCE}"
     "若候选表含 example_row，必须传 key 为示例行匹配的行名源字段名（须已出现在 values 的值中）。"
     "若候选表含 seq_col 且需要编号，传 seq 为该序号列字母。\n"
     "2. lookup_fill：目标表有预填键列，按末级/简称回填右侧空列。"
@@ -32,8 +38,9 @@ TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "fill_table",
             "description": (
-                "将宽表或明细数据集按原顺序逐行写入目标表（空白模板或覆盖示例行），"
+                "默认将宽表或明细数据集按原顺序逐行写入目标表（空白模板或覆盖示例行），"
                 "自动处理扩行、序号、示例行校准、模板公式复制与表尾纵向合计。"
+                f"{_GROUP_GUIDANCE}"
             ),
             "parameters": {
                 "type": "object",
@@ -53,6 +60,14 @@ TOOLS: list[dict[str, Any]] = [
                         "description": (
                             "列映射字典 {目标可写列字母: 源数据精确字段名}，包含要写入的全部数据列"
                             "（含行名列与数值列），不可包含序号列、公式/合计列或签名列。"
+                        ),
+                    },
+                    "group_by": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "分组源字段名，按首次出现顺序成行。values 中该字段填分组键，"
+                            '其余源字段求和。例如 group_by="app_type"，'
+                            'values={"A":"app_type","B":"$count"}。'
                         ),
                     },
                     "key": {
@@ -224,7 +239,7 @@ def validate_tool_call(
     if params_too_large(params):
         return error("sheet_fill_params_invalid", "notes", "请精简备注或列映射后重试。", [])
     for key, value in args.items():
-        if key in ("values", "notes"):
+        if key in ("values", "notes") or (key == "group_by" and value is None):
             continue
         choices = properties[key].get("enum")
         if not isinstance(value, str) or not value.strip() or (choices and value not in choices):
@@ -247,6 +262,9 @@ def validate_tool_call(
     fields = datasets.get(args["dataset_id"])
     if fields is None:
         return error("invalid_dataset_id", "dataset_id", "请选择可用数据集。", list(datasets))
+    group_by = args.get("group_by")
+    if group_by is not None and (group_by not in fields or group_by == "$count"):
+        return error("unknown_source_field", "group_by", "请使用精确源字段名。", fields)
     writable = table["writable_cols"]
     if "seq" in args and args["seq"] != table["seq_col"]:
         return error("invalid_seq_col", "seq", "请使用表内序号列或省略。", [table["seq_col"]])
@@ -280,6 +298,7 @@ def validate_tool_call(
     values = args["values"]
     if not isinstance(values, dict) or not values:
         return error("invalid_values", "values", "请传非空列映射。", writable)
+    value_fields = [*fields, "$count"] if group_by is not None else fields
     for col, field_name in values.items():
         if col == key_col or col not in writable:
             return error(
@@ -288,8 +307,8 @@ def validate_tool_call(
                 "不可覆盖此列。",
                 [c for c in writable if c != key_col],
             )
-        if not isinstance(field_name, str) or field_name not in fields:
-            return error("unknown_source_field", f"values.{col}", "请选择源字段。", fields)
+        if not isinstance(field_name, str) or field_name not in value_fields:
+            return error("unknown_source_field", f"values.{col}", "请选择源字段。", value_fields)
     if name == "fill_table" and ("key" in args or table["example_row_num"] is not None):
         if list(values.values()).count(args.get("key")) != 1:
             return error(

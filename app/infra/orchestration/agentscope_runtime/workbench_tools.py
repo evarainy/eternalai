@@ -214,6 +214,9 @@ async def fill(
             sanitize_response_data(book.tables[args["table_id"]]["headers"])
             if code == "pivot_category_unmatched" else fields[args["dataset_id"]]
         )
+        if code == "non_numeric_value" and args.get("group_by") is not None:
+            bad, message = "values", '求和请映射数值字段，统计行数请用 "$count"。'
+            choices = [*choices, "$count"]
         error = dict(error_code=code, bad_field=bad, message=message, valid_candidates=choices)
     result = failure(filename, code, attempt, job_id)
     ledger.sheet_outcome = result
