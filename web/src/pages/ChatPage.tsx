@@ -163,6 +163,8 @@ const PRE_ACCEPTANCE_503_CODES = new Set([
   'desk_memo_unavailable',
 ]);
 
+const EMPTY_REPORT_JOB_IDS: readonly string[] = [];
+
 interface ChatPageProps {
   /** A trusted server configuration must supply the one published skill ID. */
   browserSkillId?: string;
@@ -786,11 +788,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const currentSessionId = useAIDockStore((state) => state.sessionId);
   const conversationGeneration = useAIDockStore((state) => state.conversationGeneration);
   // A saved conversation opened from history: account-wide recovery cards belong elsewhere.
-  const viewingSaved = useAIDockStore((state) => state.savedConversation !== null
-    && state.savedConversation.sessionId === state.sessionId);
-  const currentHistoryId = useAIDockStore((state) => state.savedConversation !== null
-    && state.savedConversation.sessionId === state.sessionId
-    ? state.savedConversation.historyId : null);
+  const activeSavedConversation = useAIDockStore((state) => state.savedConversation !== null
+    && state.savedConversation.sessionId === state.sessionId ? state.savedConversation : null);
+  const viewingSaved = activeSavedConversation !== null;
+  const currentHistoryId = activeSavedConversation?.historyId ?? null;
+  const savedReportJobIds = activeSavedConversation?.reportJobIds ?? EMPTY_REPORT_JOB_IDS;
   const viewOnly = useAIDockStore(isViewOnlyConversation);
   const appendTranscript = useAIDockStore((state) => state.appendTranscript);
   const setDraft = useAIDockStore((state) => state.setDraft);
@@ -901,12 +903,29 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const recoveryScopeRef = useRef(recoveryScope);
   recoveryScopeRef.current = recoveryScope;
   const [reportJobIds, setReportJobIds] = useState<string[]>([]);
+  const reportJobStatusRef = useRef(new Map<string, 'active' | 'terminal'>());
+  const retireIfInitiallyTerminalRef = useRef(new Set<string>());
   // Confirmed sheet fill plans whose acceptance was never seen in this tab (shown with a retry).
   const [pendingSheetFills, setPendingSheetFills] = useState<PendingSheetFill[]>([]);
   useEffect(() => {
+    reportJobStatusRef.current.clear();
+    retireIfInitiallyTerminalRef.current.clear();
     setReportJobIds(recoveryScope === null ? [] : loadReportJobs(recoveryScope));
     setPendingSheetFills(recoveryScope === null ? [] : loadPendingSheetFills(recoveryScope));
   }, [recoveryScope, authGeneration]);
+  const handleReportJobStatus = useCallback((jobId: string, terminal: boolean) => {
+    reportJobStatusRef.current.set(jobId, terminal ? 'terminal' : 'active');
+    if (!terminal) {
+      retireIfInitiallyTerminalRef.current.delete(jobId);
+      return;
+    }
+    if (retireIfInitiallyTerminalRef.current.delete(jobId)) {
+      const scope = recoveryScopeRef.current;
+      forgetReportJob(scope, jobId);
+      reportJobStatusRef.current.delete(jobId);
+      setReportJobIds(scope === null ? [] : loadReportJobs(scope));
+    }
+  }, []);
   const transcriptSheetFills = useMemo(() => new Set(transcript.flatMap((entry) =>
     entry.role === 'assistant' && entry.sheetFillPlan !== undefined && entry.responseId !== null
       ? [entry.responseId] : [])),
@@ -918,6 +937,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const settleSheetFill = useAIDockStore((state) => state.settleSheetFill);
   const attachReportJob = useAIDockStore((state) => state.attachReportJob);
   const acceptSheetFill = (responseId: string, jobId: string) => {
+    reportJobStatusRef.current.set(jobId, 'active');
     settleSheetFill(responseId, { jobId });
     const scope = recoveryScopeRef.current;
     setReportJobIds(scope === null ? [] : loadReportJobs(scope));
@@ -1567,6 +1587,19 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   };
 
   const startFreshSession = () => {
+    const scope = recoveryScopeRef.current;
+    if (scope !== null) {
+      for (const jobId of loadReportJobs(scope)) {
+        const status = reportJobStatusRef.current.get(jobId);
+        if (status === 'terminal') {
+          forgetReportJob(scope, jobId);
+          reportJobStatusRef.current.delete(jobId);
+        } else if (status === undefined || (viewingSaved && !transcriptReportJobs.has(jobId))) {
+          retireIfInitiallyTerminalRef.current.add(jobId);
+        }
+      }
+      setReportJobIds(loadReportJobs(scope));
+    }
     leaveConversation();
     startNewSession();
   };
@@ -1578,11 +1611,15 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const openSavedConversation = (item: ConversationSummary, conversation: ConversationMessages) => {
     leaveConversation();
     stickToBottom.current = true;
-    useAIDockStore.getState().openConversation(item.session_id, item.client_session_id,
+    useAIDockStore.getState().openConversation(
+      item.session_id,
+      item.client_session_id,
       conversation.messages.map((message) =>
-      message.role === 'user'
-        ? { role: 'user' as const, text: message.text }
-        : projectHistoryReply(message.text, message.envelope)));
+        message.role === 'user'
+          ? { role: 'user' as const, text: message.text }
+          : projectHistoryReply(message.text, message.envelope)),
+      conversation.report_job_ids,
+    );
     setHistoryOpen(false);
   };
 
@@ -1626,7 +1663,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   // 只要有任何要给用户看的东西（消息、进行中的任务、待恢复的作业），就有一张对话纸。
   const inConversation = transcript.length > 0 || turnBusy
     || visibleBrowserTarget !== null || pendingSubmission !== null || retrySubmission !== null
-    || recoveredReportJobIds.length > 0 || recoveredSheetFills.length > 0
+    || savedReportJobIds.length > 0 || recoveredReportJobIds.length > 0 || recoveredSheetFills.length > 0
     || (!browserIdentityReady && browserTarget !== null);
   const sheetShown = inConversation && chatSheetOpen;
   const composerOpen = draft.trim() !== '' || pendingDeskContext !== null || attachmentsOpen || historyOpen;
@@ -1874,7 +1911,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             : null)
                           : <p className={styles.messageText}>{entry.text}</p>}
                         {entry.role === 'assistant' && entry.reportJobId !== undefined ? (
-                          <ReportJobCard jobId={entry.reportJobId} />
+                          <ReportJobCard jobId={entry.reportJobId} onStatusChange={handleReportJobStatus} />
                         ) : null}
                         {entry.role === 'assistant' && entry.sheetFillPlan !== undefined
                           && entry.reportJobId === undefined && entry.responseId !== null ? (
@@ -1896,6 +1933,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             sessionId={currentSessionId}
                             onAsk={askFromDesk}
                             onExportAccepted={(jobId) => {
+                              reportJobStatusRef.current.set(jobId, 'active');
                               attachReportJob(entry, jobId);
                               rememberReportJob(recoveryScope, jobId);
                               setReportJobIds(recoveryScope === null ? [] : loadReportJobs(recoveryScope));
@@ -2013,11 +2051,21 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                 </ol>
               )}
 
+              {savedReportJobIds.filter((jobId) => !transcriptReportJobs.has(jobId)).map((jobId) => (
+                <ReportJobCard key={`saved-${jobId}`} jobId={jobId} readOnly />
+              ))}
               {recoveredReportJobIds.filter((jobId) => !transcriptReportJobs.has(jobId)).map((jobId) => (
-                <ReportJobCard key={jobId} jobId={jobId} onDismiss={() => {
-                  forgetReportJob(recoveryScope, jobId);
-                  setReportJobIds(recoveryScope === null ? [] : loadReportJobs(recoveryScope));
-                }} />
+                <ReportJobCard
+                  key={jobId}
+                  jobId={jobId}
+                  onStatusChange={handleReportJobStatus}
+                  onDismiss={() => {
+                    reportJobStatusRef.current.delete(jobId);
+                    retireIfInitiallyTerminalRef.current.delete(jobId);
+                    forgetReportJob(recoveryScope, jobId);
+                    setReportJobIds(recoveryScope === null ? [] : loadReportJobs(recoveryScope));
+                  }}
+                />
               ))}
               {recoveredSheetFills.filter((item) => !transcriptSheetFills.has(item.responseId))
                 .map((item) => (

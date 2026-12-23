@@ -10,7 +10,7 @@ from hashlib import sha256
 from typing import Any, cast
 from uuid import uuid4
 
-from sqlalchemy import RowMapping, text
+from sqlalchemy import RowMapping, bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -38,6 +38,12 @@ _LOG = logging.getLogger("uvicorn.error.chat_history")
 _OWNER = "c.tenant_id = :tenant_id AND c.ai_user_id = :ai_user_id"
 _SESSION = _OWNER + " AND c.session_id = :session_id"
 _LIVE = "c.deleted_at IS NULL"
+_REPORT_JOB_KINDS = (
+    "sheet.fill_xlsx",
+    "report.oa_pending_workflows_xlsx",
+    "report.chat_dataset_xlsx",
+    "report.user_skill_xlsx",
+)
 _LOCK_CONVERSATION = text(
     "SELECT id, deleted_at FROM chat_conversations c WHERE " + _SESSION + " FOR UPDATE"
 )
@@ -273,6 +279,7 @@ class PostgreSQLConversationHistory:
         return items
 
     async def messages(self, owner: UserSkillOwner, session_id: str) -> ConversationMessages | None:
+        params = _session_params(owner, session_id)
         async with self._transaction() as session:
             result = await session.execute(
                 text(
@@ -284,13 +291,25 @@ class PostgreSQLConversationHistory:
                     + _LIVE
                     + " ORDER BY m.seq"
                 ),
-                _session_params(owner, session_id),
+                params,
             )
             rows = result.mappings().all()
             if not rows:
                 return None
+            jobs = await session.execute(
+                text(
+                    "SELECT job_id FROM public.background_jobs "
+                    "WHERE tenant_id = :tenant_id AND requested_by_ai_user_id = :ai_user_id "
+                    "AND session_id = :session_id AND job_kind IN :report_job_kinds "
+                    "ORDER BY created_at, job_id"
+                ).bindparams(bindparam("report_job_kinds", _REPORT_JOB_KINDS, expanding=True)),
+                params,
+            )
             return ConversationMessages(
-                session_id, rows[0]["title"], [_message(row) for row in rows]
+                session_id,
+                rows[0]["title"],
+                [_message(row) for row in rows],
+                report_job_ids=list(jobs.scalars()),
             )
 
     async def rename(

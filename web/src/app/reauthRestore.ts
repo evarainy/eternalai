@@ -765,9 +765,14 @@ function storedCollection(value: unknown): StoredCollection | null {
 function storedSavedConversation(value: unknown): SavedConversation | null {
   if (!isRecord(value) || typeof value.sessionId !== 'string'
       || typeof value.continuable !== 'boolean') return null;
+  const reportJobIds = Array.isArray(value.reportJobIds)
+    ? Array.from(new Set(value.reportJobIds.filter((item): item is string => typeof item === 'string')))
+    : [];
   return {
-    sessionId: value.sessionId, continuable: value.continuable,
+    sessionId: value.sessionId,
+    continuable: value.continuable,
     historyId: typeof value.historyId === 'string' ? value.historyId : null,
+    reportJobIds,
   };
 }
 
