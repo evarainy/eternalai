@@ -10,6 +10,7 @@ import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import {
   useDeskWorkSummary,
+  useDeskZhzxSituation,
   useDeskZhywSummary,
 } from './deskData';
 import type { OldNotificationsSnapshot } from './deskData';
@@ -492,33 +493,33 @@ function useStats(): Stat[] {
   const assigned = useDeskWorkSummary('list_assigned');
   const completed = useDeskWorkSummary('list_completed');
   const zhyw = useDeskZhywSummary();
+  const zhzx = useDeskZhzxSituation();
   return useMemo(() => {
     const due = unconfirmed || assigned.data === undefined ? null : assigned.data.due;
     const assignedTruncated = assigned.data !== undefined && isDeskCoverageIncomplete(assigned.data.coverage);
     const completedTruncated = completed.data !== undefined && isDeskCoverageIncomplete(completed.data.coverage);
+    const zhzxSituation = !unconfirmed && zhzx.data?.status === 'ok' ? zhzx.data : null;
     const zhywCounts = !unconfirmed && zhyw.data?.status === 'ok' ? zhyw.data.counts : null;
     const custodyStats: Stat[] = [];
-    if (zhywCounts !== null) {
-      if (zhywCounts.zy !== null) {
-        custodyStats.push({
-          label: '在押',
-          value: zhywCounts.zy,
-          hot: false,
-          ask: '今天在押、寄押和不在押人员情况怎么样？',
-          deskContext: { card_id: 'zhyw_custody' },
-          group: 'custody',
-        });
-      }
-      if (zhywCounts.sf_0 !== null) {
-        custodyStats.push({
-          label: '今日释放',
-          value: zhywCounts.sf_0,
-          hot: zhywCounts.sf_0 > 0,
-          ask: '今天和未来 7 天预计释放多少人？',
-          deskContext: { card_id: 'zhyw_release' },
-          group: 'custody',
-        });
-      }
+    if (zhzxSituation !== null && zhzxSituation.in_custody_total !== null) {
+      custodyStats.push({
+        label: '在押',
+        value: zhzxSituation.in_custody_total,
+        hot: false,
+        ask: '今天在册和实际在押人数各是多少？各单位押犯情况怎么样？',
+        deskContext: { card_id: 'zhzx_custody', date: zhzxSituation.date },
+        group: 'custody',
+      });
+    }
+    if (zhywCounts !== null && zhywCounts.sf_0 !== null) {
+      custodyStats.push({
+        label: '今日释放',
+        value: zhywCounts.sf_0,
+        hot: zhywCounts.sf_0 > 0,
+        ask: '今天和未来 7 天预计释放多少人？',
+        deskContext: { card_id: 'zhyw_release' },
+        group: 'custody',
+      });
     }
 
     const personalStats: Stat[] = [];
@@ -565,7 +566,7 @@ function useStats(): Stat[] {
       });
     }
     return [...personalStats, ...custodyStats].slice(0, 5);
-  }, [unconfirmed, assigned.data, completed.data, zhyw.data]);
+  }, [unconfirmed, assigned.data, completed.data, zhyw.data, zhzx.data]);
 }
 
 /** 数字从旧值滚到新值。精简动效或系统要求减少动效时直接显示。 */

@@ -51,6 +51,7 @@ const deskMock = vi.hoisted(() => ({
   getDeskOaSystemMessages: vi.fn(),
   getDeskZhywSummary: vi.fn(),
   getDeskZhywTodos: vi.fn(),
+  getDeskZhzxSituation: vi.fn(),
   searchDeskZhywInmates: vi.fn(),
   drilldownDeskZhyw: vi.fn(),
   getDeskU8Budget: vi.fn(),
@@ -64,6 +65,7 @@ vi.mock('../../api/desk', async (importOriginal) => ({
   getDeskOaSystemMessages: deskMock.getDeskOaSystemMessages,
   getDeskZhywSummary: deskMock.getDeskZhywSummary,
   getDeskZhywTodos: deskMock.getDeskZhywTodos,
+  getDeskZhzxSituation: deskMock.getDeskZhzxSituation,
   searchDeskZhywInmates: deskMock.searchDeskZhywInmates,
   drilldownDeskZhyw: deskMock.drilldownDeskZhyw,
   getDeskU8Budget: deskMock.getDeskU8Budget,
@@ -347,6 +349,14 @@ beforeEach(() => {
   });
   deskMock.getDeskZhywTodos.mockResolvedValue({
     status: 'unbound', items: [], total: 0, page: 1, page_size: 20, page_count: 0, synced_at: null, message: null,
+  });
+  deskMock.getDeskZhzxSituation.mockResolvedValue({
+    status: 'unbound', date: '2026-12-08', is_today: true,
+    registered_total: null, in_custody_total: null,
+    prev_registered_total: null, prev_in_custody_total: null,
+    commander: null, duty_leader: null, duty_police: null, reserve_police: null,
+    roster_leaders: [], roster_officers: [], units: [], data_level: 'none',
+    portal_url: null, synced_at: null, message: null,
   });
   deskMock.searchDeskZhywInmates.mockResolvedValue({
     status: 'unbound', items: [], total: null, page: 1, page_size: 20, has_more: false, scope_label: null, synced_at: null, message: null,

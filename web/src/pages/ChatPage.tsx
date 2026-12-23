@@ -823,6 +823,14 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   // 对话是摊在首页上的一张纸：可以缩小回到首页，对话还在，随时再摊开。
   const chatSheetOpen = useAIDockStore((state) => state.chatSheetOpen);
   const setChatSheetOpen = useAIDockStore((state) => state.setChatSheetOpen);
+  // 对话纸打开时点击「新对话」，保持空对话纸展开并聚焦输入框，不退回首页。
+  const [blankSheetOpen, setBlankSheetOpen] = useState(false);
+  const pendingInputFocus = useRef(false);
+  const closeSheet = useCallback(() => {
+    pendingInputFocus.current = false;
+    setBlankSheetOpen(false);
+    setChatSheetOpen(false);
+  }, [setChatSheetOpen]);
   // 「历史对话」是输入框底栏打开的小面板。
   const [historyOpen, setHistoryOpen] = useState(false);
   const pageRef = useRef<HTMLDivElement>(null);
@@ -830,8 +838,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   // 自定义首页时输入框让位给操作条，对话纸先缩小。
   const customizing = useHomeLayoutStore((state) => state.customizing);
   useEffect(() => {
-    if (customizing) setChatSheetOpen(false);
-  }, [customizing, setChatSheetOpen]);
+    if (customizing) closeSheet();
+  }, [customizing, closeSheet]);
   const deskRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // 首页上的数字、卡片和快捷指令把问题与（可选）卡片非凭据语境填进输入框，由用户自己发出去。
@@ -1578,9 +1586,13 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     mention.reset();
     setMentionNotice('');
     setShowScrollBottom(false);
+    pendingInputFocus.current = false;
+    if (transcriptRef.current !== null) {
+      transcriptRef.current.scrollTop = 0;
+    }
   };
 
-  const startFreshSession = () => {
+  const startFreshSession = (options?: { keepSheetOpen?: boolean; focusInput?: boolean }) => {
     const scope = recoveryScopeRef.current;
     if (scope !== null) {
       for (const jobId of loadReportJobs(scope)) {
@@ -1596,6 +1608,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     }
     leaveConversation();
     startNewSession();
+    setBlankSheetOpen(options?.keepSheetOpen === true);
+    pendingInputFocus.current = options?.focusInput === true;
   };
 
   /**
@@ -1604,6 +1618,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
    */
   const openSavedConversation = (item: ConversationSummary, conversation: ConversationMessages) => {
     leaveConversation();
+    setBlankSheetOpen(false);
     pendingScrollToUser.current = false;
     useAIDockStore.getState().openConversation(
       item.session_id,
@@ -1659,10 +1674,28 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     || visibleBrowserTarget !== null || pendingSubmission !== null || retrySubmission !== null
     || savedReportJobIds.length > 0 || recoveredReportJobIds.length > 0 || recoveredSheetFills.length > 0
     || (!browserIdentityReady && browserTarget !== null);
-  const sheetShown = inConversation && chatSheetOpen;
+  const sheetMounted = inConversation || blankSheetOpen;
+  const sheetShown = sheetMounted && chatSheetOpen;
   const composerOpen = draft.trim() !== '' || pendingDeskContext !== null || attachmentsOpen || historyOpen;
   const topic = transcript.find((entry) => entry.role === 'user')?.text ?? null;
   const askedCount = transcript.filter((entry) => entry.role === 'user').length;
+
+  useEffect(() => {
+    if (blankSheetOpen && (inConversation || !chatSheetOpen)) {
+      setBlankSheetOpen(false);
+    }
+  }, [blankSheetOpen, inConversation, chatSheetOpen]);
+
+  useEffect(() => {
+    pendingInputFocus.current = false;
+    setBlankSheetOpen(false);
+  }, [authGeneration, authStatus]);
+
+  useEffect(() => {
+    if (!pendingInputFocus.current || turnBusy || customizing) return;
+    pendingInputFocus.current = false;
+    inputRef.current?.focus();
+  }, [conversationGeneration, blankSheetOpen, turnBusy, customizing]);
 
   const syncScrollBottom = useCallback(() => {
     const element = transcriptRef.current;
@@ -1718,11 +1751,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       if (target instanceof Node && target !== document.body
           && pageRef.current?.contains(target) !== true) return;
       setHistoryOpen(false);
-      setChatSheetOpen(false);
+      closeSheet();
     };
     document.addEventListener('keydown', closeOnEscape);
     return () => document.removeEventListener('keydown', closeOnEscape);
-  }, [sheetShown, setChatSheetOpen]);
+  }, [sheetShown, closeSheet]);
 
   useEffect(() => {
     const pageEl = pageRef.current;
@@ -1834,12 +1867,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         对话纸：摊在首页上的一层。消息只在纸里滚，不带动页面；点纸外、按 Esc 或右上角缩小，
         回到首页。缩小只是藏起来，进行中的任务照常跑，所以这一层不卸载。
       */}
-      {inConversation ? (
+      {sheetMounted ? (
         <div className={styles.layer} hidden={!chatSheetOpen}>
           <button
             aria-label="缩小对话，回到首页"
             className={styles.veil}
-            onClick={() => setChatSheetOpen(false)}
+            onClick={closeSheet}
             tabIndex={-1}
             type="button"
           />
@@ -1853,7 +1886,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               <span className="wb-grow" />
               <button
                 className="wb-btn wb-btn-quiet wb-btn-sm"
-                onClick={startFreshSession}
+                onClick={() => {
+                  setHistoryOpen(false);
+                  startFreshSession({ keepSheetOpen: true, focusInput: true });
+                }}
+                onMouseDown={(event) => event.preventDefault()}
                 type="button"
               >
                 <Icon name="plus" size={17} />
@@ -1862,7 +1899,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               <button
                 aria-label="缩小对话"
                 className="wb-btn wb-btn-quiet wb-btn-icon"
-                onClick={() => setChatSheetOpen(false)}
+                onClick={closeSheet}
                 title="缩小，回到首页（Esc）"
                 type="button"
               >
@@ -1880,6 +1917,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                 setShowScrollBottom(distanceFromBottom > 140);
               }}
             >
+            {inConversation ? (
             <section
               aria-busy={turnBusy}
               aria-label="办理会话"
@@ -2155,6 +2193,17 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                 </p>
               ) : null}
             </section>
+            ) : (
+              <section aria-label="新对话" className={styles.emptySheet}>
+                <span aria-hidden="true" className={styles.emptySheetMark}>
+                  <Icon name="sparkle" size={22} strokeWidth={1.9} />
+                </span>
+                <h3 className={styles.emptySheetTitle}>有什么可以帮你的？</h3>
+                <p className={styles.emptySheetHint}>
+                  直接输入问题，或点选下方快捷指令开始新对话
+                </p>
+              </section>
+            )}
             </div>
           </div>
         </div>
@@ -2231,7 +2280,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                 && state.savedConversation.sessionId === state.sessionId
                 && state.savedConversation.historyId === item.session_id;
               if (openedRow || (item.client_session_id !== null
-                  && state.sessionId === item.client_session_id)) startFreshSession();
+                  && state.sessionId === item.client_session_id)) {
+                startFreshSession({ keepSheetOpen: sheetShown, focusInput: sheetShown });
+              }
             }}
           />
         ) : null}
@@ -2339,7 +2390,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             {inConversation && !chatSheetOpen ? (
               <button
                 className={`wb-btn wb-btn-quiet wb-btn-sm ${styles.barExtra}`}
-                onClick={startFreshSession}
+                onClick={() => startFreshSession({ focusInput: true })}
+                onMouseDown={(event) => event.preventDefault()}
                 type="button"
               >
                 <Icon name="plus" size={17} />
