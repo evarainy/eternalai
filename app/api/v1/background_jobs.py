@@ -22,9 +22,12 @@ from app.api.v1.runtime import _bind_session
 from app.background_jobs import BackgroundJobService
 from app.ports.auth import Principal
 from app.ports.background_jobs import BackgroundJobError, BackgroundJobStatus, BackgroundJobView
+from app.ports.sheet_workbench import SHEET_ERRORS
+from app.sheet_workbench.service import KIND as SHEET_FILL_TABLE_KIND
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _ERRORS: dict[str, tuple[int, str]] = {
+    **{code: (409, message) for code, message in SHEET_ERRORS.items()},
     "idempotency_key_invalid": (422, "需要提供一个有效的幂等键。"),
     "background_job_request_invalid": (422, "后台任务请求格式不正确。"),
     "background_job_kind_invalid": (422, "不支持的后台任务类型。"),
@@ -191,6 +194,8 @@ def make_router(
         response: Response,
         principal: Principal = Depends(require_principal),
     ) -> BackgroundJobAcceptResponse:
+        if body.kind == SHEET_FILL_TABLE_KIND:
+            _fail("background_job_kind_invalid")
         key = _idempotency_key(request)
         bound_session_id = (
             None

@@ -83,6 +83,7 @@ from app.ports.capability_registry import CapabilityRegistryPort, CapabilitySpec
 from app.ports.conversation_history import ConversationHistoryPort
 from app.ports.error_codes import ErrorCode
 from app.ports.evaluation import BusinessVerification, EvaluationScope
+from app.ports.file_artifacts import FileArtifactOwner
 from app.ports.human_gate import (
     HumanGateConflictError,
     HumanGatePort,
@@ -99,6 +100,7 @@ from app.ports.response_projection_contract import (
     ProjectionContractSnapshot,
 )
 from app.ports.runtime import ConfirmationCoordinatorPort, chat_attachment_context
+from app.ports.sheet_workbench import WorkbenchUnavailable
 from app.ports.task_store import (
     DFormCollectionStorePort,
     SessionStorePort,
@@ -110,6 +112,7 @@ from app.ports.task_store import (
 from app.ports.trace import TracePort
 from app.ports.user_skills import RecordCall, RecordExclusion
 from app.runtime.document_qa import DocumentQAService
+from app.sheet_workbench.snapshots import extract, hint
 from app.user_skills.proposal import private_strings, temporary_argument_redactions
 
 if TYPE_CHECKING:
@@ -119,6 +122,7 @@ if TYPE_CHECKING:
     from app.dataset_export import DatasetExportAdmission
     from app.infra.orchestration.agentscope_runtime.personal_memory import PersonalMemory
     from app.sheet_fill import SheetFillAdmission
+    from app.sheet_workbench.service import SheetWorkbench
     from app.user_skills.service import UserSkillService
 
 MAX_TOOL_RESULT_BYTES = 32768
@@ -129,6 +133,11 @@ _CLOSE_TIMEOUT_SECONDS = 5.0
 _PENDING_CLOSES: set[asyncio.Future[None]] = set()
 _HALTED_TEXT = "本轮已停止工具调用，请先向用户澄清。"
 # Code-owned completion hint added to every completed result the model sees.
+_WORKBOOK_NOTE = (
+    "查询成功。要求填表时必须接着单独调用 fill_table、lookup_fill 或 pivot_fill，"
+    "使用下方数据集和精确字段名，不能只用文字结束。口径有差异时用 notes 说明。"
+    "如仅查询则直接回答，另导出新文件用 export_dataset_xlsx。"
+)
 _COMPLETED_NOTE = (
     "查询已成功。如果用户要求把结果导出为新的 Excel 文件，请按本轮实际开放的导出工具单独调用"
     "（仅导出本人 OA 待办用 export_oa_pending_report，其余业务数据用 export_dataset_xlsx）；"
@@ -180,6 +189,7 @@ class AgentScopeRuntimeDependencies:
     report_jobs: BackgroundJobService | None = None
     # Checks sheet fill proposals over this turn's attachment; None hides the fill tool.
     sheet_fill: SheetFillAdmission | None = None
+    sheet_workbench: SheetWorkbench | None = None
     # Prepares verified query-result Excel export jobs; None hides export_dataset_xlsx.
     dataset_export: DatasetExportAdmission | None = None
     # Personal saved flows; None hides recording, the save tool and saved-flow tools.
@@ -1135,8 +1145,33 @@ class ToolExecutor:
                 key: value for key, value in source_display_data(model_data).items()
                 if key != "actions"
             }
+        workbook = self._ledger.workbook
+        bench = deps.sheet_workbench
+        hints: list[str] = []
+        if (
+            bench is not None and execution.status == "completed" and model_data
+            and scope.channel == "web" and scope.im_source is None
+            and capability_id in self._ledger.read_labels
+            and source_retention(capability_id) == "normal"
+            and (current_request is None or not current_request.temporary)
+            and not (current_request and current_request.selected_memo is not None
+                     and capability_id == "desk.list_memos")
+        ):
+            owner = FileArtifactOwner(scope.tenant_id, scope.ai_user_id)
+            try:
+                for dataset in extract(
+                    capability_id, self._ledger.read_labels[capability_id], model_data
+                ):
+                    saved = await bench.store.save(owner, scope.session_id, dataset)
+                    if workbook is not None:
+                        workbook.datasets[saved.dataset_id] = saved.model_copy(update={"rows": []})
+                    hints.append(hint(saved))
+            except WorkbenchUnavailable:
+                _TOOL_LOGGER.warning("sheet_snapshot result=unavailable")
+                hints.append("本次数据快照不可用，无法据此填表。")
         text = _model_text(
-            execution, model_message, model_data, capability_id, allowed=self._allowed
+            execution, model_message, model_data, capability_id, allowed=self._allowed,
+            workbook=workbook is not None, hints=hints,
         )
         if (
             current_request is not None and current_request.continuations is not None
@@ -1276,6 +1311,8 @@ def _model_text(
     capability_id: str = "other",
     *,
     allowed: Collection[str],
+    workbook: bool = False,
+    hints: list[str] | None = None,
 ) -> str:
     # Only the approved projection reaches the model, never raw provider data.
     # The completion note precedes data so truncation never cuts it.
@@ -1284,8 +1321,12 @@ def _model_text(
         payload["error_code"] = execution.error_code
     has_attachments = bool(chat_attachment_context.get())
     if execution.status == "completed":
-        payload["note"] = _ATTACHMENT_COMPLETED_NOTE if has_attachments else _COMPLETED_NOTE
+        payload["note"] = _WORKBOOK_NOTE if workbook else (
+            _ATTACHMENT_COMPLETED_NOTE if has_attachments else _COMPLETED_NOTE
+        )
     payload["data"] = data
+    if hints:
+        payload["datasets"] = hints
     text = json.dumps(payload, ensure_ascii=False, default=str)
     raw = text.encode("utf-8")
     truncated = len(raw) > MAX_TOOL_RESULT_BYTES

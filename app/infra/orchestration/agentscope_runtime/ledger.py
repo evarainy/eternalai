@@ -18,12 +18,14 @@ from app.ports.evaluation import BusinessVerification
 from app.ports.human_gate import VersionBinding
 from app.ports.response_envelope import ResponseEnvelope
 from app.ports.runtime import StagedWaiting
+from app.ports.sheet_workbench import SheetFillResultPayload
 
 if TYPE_CHECKING:
     from app.chat_sources import BudgetOverrunScope, SourceBranch
     from app.infra.llm.agentscope_chat import ReadGeneration
     from app.infra.orchestration.agentscope_read_tools import TaskClose
     from app.infra.orchestration.agentscope_runtime.read_goals import ReadGoals
+    from app.sheet_workbench.service import WorkbookTurn
 
 ExecutionMode = Literal["attach", "own"]
 FailureKind = Literal["execution", "pre_exec"]
@@ -255,10 +257,15 @@ class TurnLedger:
     terminal: (
         BindingCard | Proposal | Unsupported | Clarify | BrowserSettled
         | AuthorizationRequired | ReportJobSettled | SheetFillProposed | UserSkillSettled
+        | SheetFillResultPayload
         | None
     ) = None
     model_error: str | None = None
     sheet_fill_rejected_reason: str | None = None
+    workbook: WorkbookTurn | None = field(default=None, repr=False)
+    sheet_outcome: SheetFillResultPayload | None = field(default=None, repr=False)
+    sheet_attempts: int = 0
+    read_labels: dict[str, str] = field(default_factory=dict)
     calls: dict[int, CallSnapshot] = field(default_factory=dict)
     call_of: dict[str, int] = field(default_factory=dict)
     response_tools: dict[int, tuple[str, ...]] = field(default_factory=dict)

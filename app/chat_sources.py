@@ -66,6 +66,7 @@ from app.ports.desk_tijian import (
 from app.ports.desk_zhzx import ZHZX_DATE_PATTERN, ZhzxCustodyDayItem, ZhzxSituationResult
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
 from app.ports.response_projection_contract import canonical_schema_digest
+from app.ports.sheet_workbench import SheetFillResultPayload
 from app.ports.user_skills import RecordCall
 from app.ports.work_object import DeskOARecentWork, OASyncStatusView
 
@@ -589,6 +590,9 @@ class MultiSourceResult(BaseModel):
     completion: Literal["complete", "partial", "none"]
     branches: list[SourceBranch]
     retention: SourceRetention
+    sheet_fill_result: SheetFillResultPayload | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
     clarification: SourceClarification | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
@@ -736,6 +740,7 @@ def history_projection(
             updates.update({
                 "completion": "partial" if branches else "none",
                 "confirmation_data": None,
+                "sheet_fill_result": None,
                 "clarification": None,
             })
         data = projected.model_copy(update=updates).model_dump(mode="json")

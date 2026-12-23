@@ -491,7 +491,8 @@ class PostgreSQLFileArtifactStore:
     # ---- Publication ----------------------------------------------------------
 
     async def publish_output(
-        self, owner: JobOutputOwner, writer: OutputWriter, filename: str, media_type: str
+        self, owner: JobOutputOwner, writer: OutputWriter, filename: str, media_type: str,
+        inspection: Mapping[str, object] | None = None,
     ) -> UUID:
         reservation = await self._reserve_output(owner, filename, media_type)
         try:
@@ -500,7 +501,7 @@ class PostgreSQLFileArtifactStore:
             if not isinstance(error, FileArtifactError) or error.code != _RESERVATION_LOST:
                 await self._fail_reservation(reservation, _PRODUCTION_FAILED)
             raise
-        await self._seal(reservation, size_bytes, digest, inspection=None)
+        await self._seal(reservation, size_bytes, digest, inspection=inspection)
         return reservation.artifact_id
 
     async def _reserve_output(
@@ -912,6 +913,19 @@ class PostgreSQLFileArtifactStore:
     async def resolve_chat_attachments(
         self, owner: FileArtifactOwner, bound_session_id: str, artifact_ids: tuple[UUID, ...]
     ) -> tuple[ChatAttachmentDescriptor, ...]:
+        return await self._resolve(owner, bound_session_id, artifact_ids, ("chat_input",))
+
+    async def resolve_session_workbooks(
+        self, owner: FileArtifactOwner, bound_session_id: str, artifact_ids: tuple[UUID, ...]
+    ) -> tuple[ChatAttachmentDescriptor, ...]:
+        return await self._resolve(
+            owner, bound_session_id, artifact_ids, ("chat_input", "job_output")
+        )
+
+    async def _resolve(
+        self, owner: FileArtifactOwner, bound_session_id: str, artifact_ids: tuple[UUID, ...],
+        purposes: tuple[str, ...],
+    ) -> tuple[ChatAttachmentDescriptor, ...]:
         """Recheck every referenced id; client ids are never proof of ownership."""
 
         if not artifact_ids:
@@ -938,7 +952,7 @@ class PostgreSQLFileArtifactStore:
                 or row["tenant_id"] != owner.tenant_id
                 or row["owner_ai_user_id"] != owner.ai_user_id
                 or row["session_id"] != bound_session_id
-                or row["purpose"] != "chat_input"
+                or row["purpose"] not in purposes
                 or row["state"] != "available"
                 or row["db_now"] >= row["expires_at"]
                 or row["storage_scope"] != self._storage.scope
@@ -950,6 +964,7 @@ class PostgreSQLFileArtifactStore:
                     artifact_id=artifact_id,
                     filename=row["display_filename"],
                     sheets=_sheet_summaries(row["inspection"]),
+                    expires_at=row["expires_at"],
                 )
             )
         return tuple(descriptors)

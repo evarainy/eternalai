@@ -40,6 +40,8 @@ _SESSION = _OWNER + " AND c.session_id = :session_id"
 _LIVE = "c.deleted_at IS NULL"
 _REPORT_JOB_KINDS = (
     "sheet.fill_xlsx",
+    "sheet.fill_table",
+    "sheet.run_python",
     "report.oa_pending_workflows_xlsx",
     "report.chat_dataset_xlsx",
     "report.user_skill_xlsx",

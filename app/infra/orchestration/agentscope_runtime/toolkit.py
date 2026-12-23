@@ -109,6 +109,13 @@ from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
     UserSkillTurn,
     handle_user_skill_response,
 )
+from app.infra.orchestration.agentscope_runtime.workbench_tools import (
+    RETRY_CODES,
+    WORKBOOK_TOOLS,
+    failure,
+    fill,
+    inspect_book,
+)
 from app.knowledge.bounded import KNOWLEDGE_SYSTEM_PROMPT
 from app.knowledge.capability_selection import canonical_json
 from app.ports.auth import authenticated_session
@@ -121,6 +128,7 @@ from app.sheet_fill import (
     SheetFillRejected,
     extract_turn_datasets,
 )
+from app.sheet_workbench.schemas import FILL_TOOLS
 from app.version_binding import prompt_version_binding
 
 if TYPE_CHECKING:
@@ -140,6 +148,7 @@ CONTROL_TOOLS = frozenset(
         EXPORT_OA_PENDING_REPORT,
         EXPORT_DATASET_XLSX,
         PROPOSE_SHEET_FILL,
+        *WORKBOOK_TOOLS,
         PROPOSE_USER_SKILL,
     }
 )
@@ -168,6 +177,7 @@ DISCOVERY_CODES = frozenset(
         "write_proposal_conflict",
         # A rejected sheet fill or dataset export proposal: the model may correct and call again.
         "sheet_fill_proposal_rejected",
+        *RETRY_CODES,
         "dataset_export_rejected",
         "user_skill_proposal_rejected",
     }
@@ -277,19 +287,11 @@ async def build_turn_toolkit(
     controls: list[ToolBase] = [ReportUnsupported(ledger), AskUser(ledger)]
     client_request_id = chat_client_request_id.get()
     attachments = chat_attachment_context.get()
-    read_capability_names: dict[str, str] | None = None
-    if (
-        scope.im_source is None
-        and client_request_id is not None
-        and (
-            (deps.report_jobs is not None and deps.dataset_export is not None)
-            or (deps.sheet_fill is not None and attachments)
-        )
-    ):
-        read_capability_names = {
-            tool.capability_id: tool.description.split("：", 1)[0]
-            for tool in catalog.tools if tool.kind == "read"
-        }
+    ledger.read_labels = {
+        tool.capability_id: tool.description.split("：", 1)[0]
+        for tool in catalog.tools if tool.kind == "read"
+    }
+    read_capability_names = ledger.read_labels
     if (
         deps.report_jobs is not None
         and scope.im_source is None
@@ -299,7 +301,6 @@ async def build_turn_toolkit(
             ExportOAPendingReport(ledger, scope, deps.report_jobs, client_request_id)
         )
         if deps.dataset_export is not None:
-            assert read_capability_names is not None
             controls.append(
                 ExportDatasetReport(
                     ledger,
@@ -317,13 +318,14 @@ async def build_turn_toolkit(
             deps.sheet_fill is not None, scope.im_source is not None,
             client_request_id is not None, len(attachments),
         )
-    if (
+    if ledger.workbook is not None and deps.report_jobs is not None:
+        controls.extend(WorkbookTool(ledger, scope, deps, spec) for spec in WORKBOOK_TOOLS.values())
+    elif (
         deps.sheet_fill is not None
         and scope.im_source is None
         and client_request_id is not None
         and attachments
     ):
-        assert read_capability_names is not None
         controls.append(
             ProposeSheetFill(
                 ledger, scope, deps.sheet_fill,
@@ -528,6 +530,44 @@ class _ControlTool(ToolBase):
         return PermissionDecision(
             behavior=PermissionBehavior.ALLOW, message="control tool without side effects"
         )
+
+
+class WorkbookTool(_ControlTool):
+    def __init__(self, ledger: TurnLedger, scope: ReadToolScope,
+                 deps: AgentScopeRuntimeDependencies, spec: dict[str, Any]):
+        super().__init__(ledger)
+        self._scope = scope
+        self._deps = deps
+        self.name = spec["name"]
+        self.description = spec["description"]
+        self.input_schema = spec["parameters"]
+
+    async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
+        ledger = self._ledger
+        session = authenticated_session.get()
+        book = ledger.workbook
+        jobs = self._deps.report_jobs
+        bench = self._deps.sheet_workbench
+        assert book is not None and jobs is not None and bench is not None
+        if session is None or not session_matches(self._scope):
+            return _error(_SESSION_TEXT, "session_invalid")
+        if _control_conflict(ledger, self.name):
+            if self.name in FILL_TOOLS and ledger.terminal is None:
+                ledger.sheet_outcome = failure(book.pointer.filename, "sheet_fill_params_invalid")
+            return _error("工作簿工具必须单独调用。", "control_call_conflict")
+        if self.name not in FILL_TOOLS:
+            return await inspect_book(bench, book, self.name, kwargs)
+        request = chat_read_request.get()
+        if request and (request.temporary or not await request.active()):
+            ledger.terminal = ledger.sheet_outcome = failure(
+                book.pointer.filename, "sheet_snapshot_expired"
+            )
+            halt_tool_use(_agent_state, "turn_terminal")
+            return _error("本轮数据不能用于填表。", "sheet_snapshot_expired")
+        result = await fill(ledger, jobs, session.principal, self.name, kwargs)
+        if ledger.terminal is not None:
+            halt_tool_use(_agent_state, "turn_terminal")
+        return result
 
 
 class AuthorizationPlaceholder(_ControlTool):
@@ -810,8 +850,7 @@ class ExportDatasetReport(_ControlTool):
         "默认自动加序号列（include_seq=true）；"
         "汇总统计表可将 include_total_row 设为 true 自动在表尾汇总各数值列。"
         "只导出本人 OA 待办时用 export_oa_pending_report；"
-        "若用户要求填回本轮上传的附件表格，请用 propose_sheet_fill"
-        "（校验未通过时请修正 propose_sheet_fill 参数重试，不要改用本工具）；"
+        "若要求填回工作簿，请用当前开放的填表工具，校验失败请修正参数，不要改用本工具；"
         "只是查看回答不需要文件时不要调用。"
         "不要和其他工具同时调用；参数校验未通过会返回可用字段，可修正后重试。"
     )
@@ -1125,6 +1164,8 @@ class M1Middleware(MiddlewareBase):
         names = [call.name for call in calls]
         if not names or any(name not in exposed for name in names):
             return False
+        if len(names) == 1 and names[0] in WORKBOOK_TOOLS and ledger.workbook is not None:
+            return True
         if names == [RESET_TOOLS] and ledger.compound_read:
             try:
                 requested = json.loads(calls[0].input)
@@ -1266,6 +1307,7 @@ class M1Middleware(MiddlewareBase):
                         EXPORT_OA_PENDING_REPORT,
                         EXPORT_DATASET_XLSX,
                         PROPOSE_SHEET_FILL,
+                        *FILL_TOOLS,
                         PROPOSE_USER_SKILL,
                     }
                     or name in ledger.browser_tools
@@ -1354,6 +1396,17 @@ class M1Middleware(MiddlewareBase):
         if code is not None:
             # Executor or Gateway outcome; the executor already recorded it.
             return "business"
+        # SDK input rejection happens before WorkbookTool.call; retain the failed card.
+        if name in FILL_TOOLS and ledger.workbook is not None and ledger.terminal is None:
+            ledger.sheet_attempts += 1
+            ledger.sheet_outcome = failure(
+                ledger.workbook.pointer.filename, "sheet_fill_params_invalid",
+                ledger.sheet_attempts,
+            )
+            if ledger.sheet_attempts >= 3:
+                ledger.terminal = ledger.sheet_outcome
+                return "business"
+            return "discovery"
         # No metadata: the framework refused the call before the tool ran.
         if name not in ledger.business_tools and name not in CONTROL_TOOLS:
             return "discovery"

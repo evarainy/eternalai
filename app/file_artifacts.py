@@ -11,7 +11,7 @@ import asyncio
 import dataclasses
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -56,8 +56,13 @@ class _BoundJobOutputs:
     service: FileArtifactService
     owner: JobOutputOwner
 
-    async def publish(self, writer: OutputWriter, filename: str, media_type: str) -> UUID:
-        return await self.service.publish_output(self.owner, writer, filename, media_type)
+    async def publish(
+        self, writer: OutputWriter, filename: str, media_type: str,
+        inspection: Mapping[str, object] | None = None,
+    ) -> UUID:
+        return await self.service.publish_output(
+            self.owner, writer, filename, media_type, inspection
+        )
 
 
 def _read_all(fd: int, size: int) -> bytes:
@@ -206,6 +211,20 @@ class FileArtifactService:
         """The verified bytes of the owner's chat input in that session (worker side)."""
 
         await self._resolve_one(owner, bound_session_id, artifact_id)
+        return await self._read_verified(owner, artifact_id)
+
+    async def resolve_session_workbooks(
+        self, owner: FileArtifactOwner, bound_session_id: str, artifact_ids: tuple[UUID, ...]
+    ) -> tuple[ChatAttachmentDescriptor, ...]:
+        return await self._store.resolve_session_workbooks(owner, bound_session_id, artifact_ids)
+
+    async def read_session_workbook(
+        self, owner: FileArtifactOwner, bound_session_id: str, artifact_id: UUID
+    ) -> bytes:
+        await self.resolve_session_workbooks(owner, bound_session_id, (artifact_id,))
+        return await self._read_verified(owner, artifact_id)
+
+    async def _read_verified(self, owner: FileArtifactOwner, artifact_id: UUID) -> bytes:
         download = await self._store.open_download(owner, artifact_id)
         try:
             return await asyncio.to_thread(
@@ -215,9 +234,14 @@ class FileArtifactService:
             os.close(download.pin_fd)
 
     async def publish_output(
-        self, owner: JobOutputOwner, writer: OutputWriter, filename: str, media_type: str
+        self, owner: JobOutputOwner, writer: OutputWriter, filename: str, media_type: str,
+        inspection: Mapping[str, object] | None = None,
     ) -> UUID:
-        return await self._store.publish_output(owner, writer, filename, media_type)
+        if inspection is None:
+            return await self._store.publish_output(owner, writer, filename, media_type)
+        return await self._store.publish_output(
+            owner, writer, filename, media_type, inspection=inspection
+        )
 
     def job_outputs(self, owner: JobOutputOwner) -> JobOutputPublisher:
         return _BoundJobOutputs(self, owner)
