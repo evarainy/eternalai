@@ -419,12 +419,12 @@ html[data-fx='lite'] .wb-stamp {
 }
 
 /*
- * ── AI 入口的统一记号：静态极光彩边 + 纯合成器流光束（零 Paint / 零 blur / 静置 0% CPU） ──
+ * ── AI 入口的统一记号：静态极光彩边 + 紧凑边缘流光束 ──
  * 只用在「对 AI 说话」的输入框上。参考 Border Beam 光学层次（静态多色边 + 亮白核炫彩游走光束 +
- * 柔和内漫反射微辉光），但完全避免 @property 渐变重绘与全尺寸旋转正方形：
- * - 外层 `.wb-ringfx` 绘制静态多色光斑边（一次光栅化永久缓存），`::after` 盖住内部白纸面；
- * - 顶/底两条紧凑流光束（`> i` 与 `> b`）仅动 `transform: translate3d` + `opacity` 走合成器；
- * - 进场轻扫一圈后停稳（静置 CPU = 0%），悬停 / 聚焦平滑亮起对角巡航，AI 处理中（data-busy）提速。
+ * 柔和内漫反射微辉光），但用纯 CSS 局部合成实现：
+ * - 外层 `.wb-ringfx` 绘制静态多色光斑边，`::after` 盖住内部白纸面；
+ * - 顶/底两条紧凑流光束（`> i` 与 `> b`）仅动画 `transform` 与 `opacity`，不使用 `@property` 渐变重绘或实时 `filter: blur()`；
+ * - 静息态仅运行一次进场轻扫后停稳（不挂无限循环动画），悬停 / 聚焦进入巡航，AI 处理中（data-busy）提速。
  */
 .wb-ring {
   position: relative;
@@ -467,7 +467,7 @@ html[data-fx='lite'] .wb-stamp {
 
 /*
  * 顶/底双流光束精灵：最外 2px 呈现高亮白核+炫彩边框光束，内延 20px 呈现极淡漫反射内辉光。
- * 宽仅 42%、高 22px，纯 translate3d + opacity 合成，零 filter: blur() 与主线程重绘。
+ * 单条宽 42%、高 22px，仅动画 translate3d 与 opacity；进场/退出与巡航使用独立关键帧名，失焦时自然滑出淡出。
  */
 .wb-ringfx > :is(i, b) {
   position: absolute;
@@ -487,9 +487,7 @@ html[data-fx='lite'] .wb-stamp {
     radial-gradient(72% 4px at 50% 1px, rgb(63 116 255 / 95%) 0%, rgb(139 92 246 / 86%) 34%, rgb(236 95 155 / 72%) 62%, transparent 94%),
     radial-gradient(64% 18px at 52% 0%, rgb(139 92 246 / 26%) 0%, rgb(63 116 255 / 14%) 46%, transparent 78%);
   transform: translate3d(-105%, 0, 0);
-  animation:
-    wb-beam-top 2.6s var(--ease) 1,
-    wb-beam-glance 2.6s ease-out 1 both;
+  animation: wb-beam-intro-top 2.4s var(--ease) 1 both;
 }
 
 .wb-ringfx > b {
@@ -499,9 +497,7 @@ html[data-fx='lite'] .wb-stamp {
     radial-gradient(72% 4px at 50% calc(100% - 1px), rgb(18 181 165 / 92%) 0%, rgb(63 116 255 / 84%) 38%, rgb(245 165 36 / 70%) 66%, transparent 94%),
     radial-gradient(64% 18px at 48% 100%, rgb(18 181 165 / 24%) 0%, rgb(245 165 36 / 13%) 48%, transparent 78%);
   transform: translate3d(245%, 0, 0);
-  animation:
-    wb-beam-bottom 2.6s var(--ease) 0.45s 1,
-    wb-beam-glance 2.6s ease-out 0.45s 1 both;
+  animation: wb-beam-intro-bottom 2.4s var(--ease) 0.4s 1 both;
 }
 
 .wb-ring:is(:hover, :focus-within) .wb-ringfx > i {
@@ -524,6 +520,40 @@ html[data-fx='lite'] .wb-stamp {
   animation: wb-beam-bottom 1.9s linear -0.95s infinite;
 }
 
+@keyframes wb-beam-intro-top {
+  0% {
+    opacity: 0;
+    transform: translate3d(-105%, 0, 0);
+  }
+
+  18%,
+  72% {
+    opacity: 0.9;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translate3d(245%, 0, 0);
+  }
+}
+
+@keyframes wb-beam-intro-bottom {
+  0% {
+    opacity: 0;
+    transform: translate3d(245%, 0, 0);
+  }
+
+  18%,
+  72% {
+    opacity: 0.85;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translate3d(-105%, 0, 0);
+  }
+}
+
 @keyframes wb-beam-top {
   from {
     transform: translate3d(-105%, 0, 0);
@@ -541,21 +571,6 @@ html[data-fx='lite'] .wb-stamp {
 
   to {
     transform: translate3d(-105%, 0, 0);
-  }
-}
-
-@keyframes wb-beam-glance {
-  0% {
-    opacity: 0;
-  }
-
-  18%,
-  72% {
-    opacity: 0.9;
-  }
-
-  100% {
-    opacity: 0;
   }
 }
 

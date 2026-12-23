@@ -79,23 +79,25 @@ export function useChatProgress(
   const pendingDeltaRef = useRef('');
   const flushTimerRef = useRef<number | null>(null);
 
-  const clearPendingDelta = useCallback(() => {
-    pendingDeltaRef.current = '';
+  const drainBufferedDelta = useCallback(() => {
     if (flushTimerRef.current !== null) {
       window.clearTimeout(flushTimerRef.current);
       flushTimerRef.current = null;
     }
+    const chunk = pendingDeltaRef.current;
+    pendingDeltaRef.current = '';
+    return chunk;
   }, []);
 
   const stop = useCallback((expectedRequestId?: string) => {
     const current = runRef.current;
     if (current === null) return;
     if (expectedRequestId !== undefined && current.requestId !== expectedRequestId) return;
-    clearPendingDelta();
+    drainBufferedDelta();
     runRef.current = null;
     current.close();
     setState(IDLE_STATE);
-  }, [clearPendingDelta]);
+  }, [drainBufferedDelta]);
 
   // Tear down only when the active stream no longer belongs to the current login/session/conversation.
   // Keeping streams whose bound sessionId matches allows `ensureSession()` (null -> uuid) on turn 1.
@@ -122,7 +124,7 @@ export function useChatProgress(
       generation: number,
       convGeneration: number,
     ) => {
-      clearPendingDelta();
+      drainBufferedDelta();
       const previous = runRef.current;
       if (previous !== null) {
         runRef.current = null;
@@ -131,13 +133,8 @@ export function useChatProgress(
       const token = ++tokenCounter.current;
       let hasStreamedChunk = false;
       const flushBufferedDelta = () => {
-        if (flushTimerRef.current !== null) {
-          window.clearTimeout(flushTimerRef.current);
-          flushTimerRef.current = null;
-        }
-        const chunk = pendingDeltaRef.current;
+        const chunk = drainBufferedDelta();
         if (chunk.length === 0) return;
-        pendingDeltaRef.current = '';
         const active = runRef.current;
         const auth = useAuthStore.getState();
         if (
@@ -211,22 +208,14 @@ export function useChatProgress(
             }
             hasStreamedChunk = true;
           }
-          let buffered = '';
-          if (pendingDeltaRef.current.length > 0 || flushTimerRef.current !== null) {
-            if (flushTimerRef.current !== null) {
-              window.clearTimeout(flushTimerRef.current);
-              flushTimerRef.current = null;
-            }
-            buffered = pendingDeltaRef.current;
-            pendingDeltaRef.current = '';
-          }
-          if (
+          const resetsStream =
             (event.stage === 'streaming' && event.reset === true)
             || event.stage === 'discovering'
             || event.stage === 'reading'
             || event.stage === 'cancelled'
-            || (event.stage === 'finished' && event.status !== 'completed')
-          ) {
+            || (event.stage === 'finished' && event.status !== 'completed');
+          let buffered = drainBufferedDelta();
+          if (resetsStream) {
             hasStreamedChunk = false;
             buffered = '';
           }
@@ -248,20 +237,13 @@ export function useChatProgress(
                   ? [...branches, nextEntry]
                   : branches.map((item, idx) => (idx === existingIndex ? nextEntry : item));
             }
-            let streamText = buffered.length > 0 ? `${prev.streamText}${buffered}` : prev.streamText;
-            if (event.stage === 'streaming') {
-              if (event.reset === true) {
-                streamText = '';
-              } else if (event.text !== undefined) {
-                streamText = `${streamText}${event.text}`;
-              }
-            } else if (
-              event.stage === 'discovering'
-              || event.stage === 'reading'
-              || event.stage === 'cancelled'
-              || (event.stage === 'finished' && event.status !== 'completed')
-            ) {
-              streamText = '';
+            let streamText = resetsStream
+              ? ''
+              : buffered.length > 0
+                ? `${prev.streamText}${buffered}`
+                : prev.streamText;
+            if (!resetsStream && event.stage === 'streaming' && event.text !== undefined) {
+              streamText = `${streamText}${event.text}`;
             }
             return {
               ...prev,
@@ -287,7 +269,7 @@ export function useChatProgress(
         close: subscription.close,
       };
     },
-    [clearPendingDelta],
+    [drainBufferedDelta],
   );
 
   const cancel = useCallback(async () => {

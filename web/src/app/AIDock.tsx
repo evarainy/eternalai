@@ -344,8 +344,34 @@ export function AIDock({ suppressed = false }: AIDockProps) {
       }
       setDragging(false);
     };
+    const onResize = () => {
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId);
+        frameId = null;
+      }
+      if (dockNode !== null) {
+        dockNode.style.transform = '';
+      }
+      const pending = pendingDragPosition.current;
+      const origin = dragOrigin.current;
+      pendingDragPosition.current = null;
+      dragOrigin.current = null;
+      if (pending !== null) {
+        const rect = dockNode?.getBoundingClientRect();
+        setPosition(
+          clampToViewport(
+            pending.left,
+            pending.top,
+            rect?.width ?? origin?.width ?? 0,
+            rect?.height ?? origin?.height ?? 0,
+          ),
+        );
+      }
+      setDragging(false);
+    };
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', stop);
+    window.addEventListener('resize', onResize);
     return () => {
       if (frameId !== null) {
         window.cancelAnimationFrame(frameId);
@@ -356,6 +382,7 @@ export function AIDock({ suppressed = false }: AIDockProps) {
       pendingDragPosition.current = null;
       window.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', stop);
+      window.removeEventListener('resize', onResize);
     };
   }, [dragging]);
 

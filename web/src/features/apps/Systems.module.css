@@ -203,19 +203,24 @@
   box-shadow: 0 0 0 3px rgb(31 165 88 / 18%), 0 0 10px rgb(31 165 88 / 70%);
 }
 
-/* 亮着的灯在连通/入场时柔和散开 2 圈后平稳常亮，悬停卡片再轻泛涟漪。 */
-.light[data-state='on']::after {
+/* 亮着的灯在连通/入场时柔和散开 2 圈后平稳常亮，悬停卡片通过独立伪元素轻泛涟漪。 */
+.light[data-state='on']::after,
+.light[data-state='on']::before {
   position: absolute;
   content: '';
   border: 1.5px solid #1fa558;
   border-radius: 50%;
   opacity: 0;
-  animation: halo 2.2s ease-out 2;
+  pointer-events: none;
   inset: -1px;
 }
 
-.card:hover .light[data-state='on']::after,
-.row:hover .light[data-state='on']::after {
+.light[data-state='on']::after {
+  animation: halo 2.2s ease-out 2;
+}
+
+.card:hover .light[data-state='on']::before,
+.row:hover .light[data-state='on']::before {
   animation: halo-hover 1.4s ease-out 1;
 }
 
@@ -618,9 +623,10 @@
 }
 
 :global(html[data-fx='lite']) .light,
+:global(html[data-fx='lite']) .light::before,
 :global(html[data-fx='lite']) .light::after,
 :global(html[data-fx='lite']) .spin {
-  animation: none;
+  animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -630,8 +636,9 @@
   .wide,
   .settings,
   .light,
+  .light::before,
   .light::after {
-    animation: none;
+    animation: none !important;
   }
 }
 

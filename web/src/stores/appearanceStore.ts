@@ -142,8 +142,7 @@ export function isSoftwareRendering(): boolean {
   } catch {
     softwareRendering = false;
   } finally {
-    releaseWebGLContext(strict);
-    if (lenient !== strict) releaseWebGLContext(lenient);
+    releaseWebGLContext(lenient ?? strict);
   }
   return softwareRendering;
 }

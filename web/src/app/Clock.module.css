@@ -151,3 +151,9 @@
 :global(html[data-fx='lite']) .colon[data-dim='true'] {
   opacity: 1;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .colon[data-dim='true'] {
+    opacity: 1;
+  }
+}
