@@ -104,6 +104,7 @@ export function chatReplyDispatchText(entry: ProjectedResponse): string | null {
     || entry.readOnly !== undefined
     || entry.reportJobId !== undefined
     || entry.sheetFillPlan !== undefined
+    || entry.sheetFillResult !== undefined
     || entry.userSkill !== undefined
     || entry.multiSource?.completion === 'none'
   ) return null;

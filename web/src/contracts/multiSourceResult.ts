@@ -1,3 +1,5 @@
+import { parseSheetFillResult, type SheetFillResultView } from './sheetFillResult';
+
 export type SourceRetention = 'normal' | 'temporary';
 
 export type SourceCompletion = 'complete' | 'partial' | 'none';
@@ -74,6 +76,7 @@ export interface MultiSourceResultView {
   readonly branches: readonly SourceBranchView[];
   readonly clarification?: SourceClarificationView;
   readonly hasConfirmationData: boolean;
+  readonly sheetFillResult?: SheetFillResultView;
 }
 
 export const SOURCE_ACTION_REF_PATTERN = /^[A-Za-z0-9_-]{32}$/;
@@ -264,6 +267,19 @@ export function parseMultiSourceResult(
     branches.push(parsed);
   }
   const clarification = readOnly ? undefined : parseClarification(value.clarification, seenIds);
+  let sheetFillResult: SheetFillResultView | undefined;
+  if (
+    Object.prototype.hasOwnProperty.call(value, 'sheet_fill_result')
+    && value.sheet_fill_result !== null
+    && value.sheet_fill_result !== undefined
+  ) {
+    const parsedSheet = parseSheetFillResult(value.sheet_fill_result);
+    if (parsedSheet === null) {
+      if (!readOnly) return null;
+    } else {
+      sheetFillResult = parsedSheet;
+    }
+  }
   return {
     kind: 'multi_source_result',
     version: 1,
@@ -275,6 +291,7 @@ export function parseMultiSourceResult(
       value.confirmation_data !== undefined &&
       value.confirmation_data !== null &&
       isPlainRecord(value.confirmation_data),
+    ...(sheetFillResult === undefined ? {} : { sheetFillResult }),
   };
 }
 
@@ -367,6 +384,10 @@ export function sanitizeMultiSourceForPersistence(
   );
   const hadTemporary = isTemporaryMultiSource(result);
   const complete = !hadTemporary && normalBranches.every((branch) => branch.status === 'completed');
+  const safeSheetFillResult =
+    !hadTemporary && result.sheetFillResult?.status === 'published'
+      ? result.sheetFillResult
+      : undefined;
   return {
     kind: 'multi_source_result',
     version: 1,
@@ -374,6 +395,7 @@ export function sanitizeMultiSourceForPersistence(
     retention: 'normal',
     branches: normalBranches,
     hasConfirmationData: false,
+    ...(safeSheetFillResult === undefined ? {} : { sheetFillResult: safeSheetFillResult }),
   };
 }
 

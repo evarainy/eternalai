@@ -140,6 +140,9 @@ import {
   isChatAttachmentRejection,
 } from '../features/chat-upload/chatUploadApi';
 import { useChatAttachments } from '../features/chat-upload/useChatAttachments';
+import { ChatWorkbookBar } from '../features/sheet-workbench/ChatWorkbookBar';
+import { SheetFillResultCard } from '../features/sheet-workbench/SheetFillResultCard';
+import { useSessionWorkbook } from '../features/sheet-workbench/useSessionWorkbook';
 import type { ChatAttachment } from '../stores/aiDockStore';
 import { AnswerText } from '../shared/ui/AnswerText';
 import styles from './ChatPage.module.css';
@@ -820,6 +823,13 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const [browserOptIn, setBrowserOptIn] = useState(false);
   const chatAttachments = useChatAttachments();
   const [attachmentsToggled, setAttachmentsToggled] = useState(false);
+  const sessionWorkbook = useSessionWorkbook({
+    sessionId: currentSessionId,
+    authGeneration,
+    authStatus,
+    conversationGeneration,
+    viewOnly,
+  });
   // 对话是摊在首页上的一张纸：可以缩小回到首页，对话还在，随时再摊开。
   const chatSheetOpen = useAIDockStore((state) => state.chatSheetOpen);
   const setChatSheetOpen = useAIDockStore((state) => state.setChatSheetOpen);
@@ -938,9 +948,15 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     entry.role === 'assistant' && entry.sheetFillPlan !== undefined && entry.responseId !== null
       ? [entry.responseId] : [])),
   [transcript]);
-  // Accepted sheet fill plans keep their job on the transcript entry (reportJobId).
-  const transcriptReportJobs = useMemo(() => new Set(transcript.flatMap((entry) =>
-    entry.role === 'assistant' && entry.reportJobId !== undefined ? [entry.reportJobId] : [])),
+  // Accepted sheet fill plans keep their job on the transcript entry (reportJobId), and
+  // sheet workbench results embed their jobId to prevent duplicate ReportJobCards in history.
+  const transcriptReportJobs = useMemo(() => new Set(transcript.flatMap((entry) => {
+    if (entry.role !== 'assistant') return [];
+    const ids: string[] = [];
+    if (entry.reportJobId !== undefined) ids.push(entry.reportJobId);
+    if (entry.sheetFillResult?.jobId != null) ids.push(entry.sheetFillResult.jobId);
+    return ids;
+  })),
   [transcript]);
   const settleSheetFill = useAIDockStore((state) => state.settleSheetFill);
   const attachReportJob = useAIDockStore((state) => state.attachReportJob);
@@ -1108,7 +1124,10 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         controller.abort();
       }
     });
-    const deadlineTimer = setTimeout(() => { controller.abort(); }, 135_000);
+    const deadlineTimer = setTimeout(
+      () => { controller.abort(); },
+      browser === null ? 320_000 : 135_000,
+    );
     try {
       return browser === null
         ? await submitOrdinaryBrowserCapableMessage(
@@ -1249,12 +1268,23 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           setRetrySubmission(submission);
         }
         useAIDockStore.getState().applyConfirmationResult(sessionId, reference, result);
+        if (result.sheetFillResult?.status === 'published') {
+          sessionWorkbook.applyPublished(result.sheetFillResult);
+        } else if (
+          (submission.attachments.length > 0 || result.sheetFillResult !== undefined)
+          && !unconfirmedSuccess
+          && result.presentationKind !== 'unconfirmed'
+          && result.presentationKind !== 'cancelled'
+        ) {
+          sessionWorkbook.refresh();
+        }
         const shouldRestoreAttachments = (
           !unconfirmedSuccess
           && result.presentationKind !== 'unconfirmed'
           && result.presentationKind !== 'cancelled'
           && submission.attachments.length > 0
           && result.sheetFillPlan === undefined
+          && result.sheetFillResult === undefined
           && result.reportJobId === undefined
           && (
             result.status === 'failed'
@@ -1573,6 +1603,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   /** Page-local state of the conversation being left (the dock store resets its own part). */
   const leaveConversation = () => {
     stopProgress();
+    sessionWorkbook.resetLocal();
     clearBrowserAccepted();
     setBrowserTarget(null);
     setBrowserTerminal(false);
@@ -1971,6 +2002,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             ? <AnswerText className={styles.messageText} text={assistantText} />
                             : null)
                           : <p className={styles.messageText}>{entry.text}</p>}
+                        {entry.role === 'assistant' && entry.sheetFillResult !== undefined ? (
+                          <SheetFillResultCard
+                            readOnly={entry.readOnly === true}
+                            result={entry.sheetFillResult}
+                          />
+                        ) : null}
                         {entry.role === 'assistant' && entry.reportJobId !== undefined ? (
                           <ReportJobCard jobId={entry.reportJobId} onStatusChange={handleReportJobStatus} />
                         ) : null}
@@ -2053,6 +2090,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             && entry.userSkill === undefined
                             && entry.reportJobId === undefined
                             && entry.sheetFillPlan === undefined
+                            && entry.sheetFillResult === undefined
                             && index === transcript.length - 1
                             && hasText;
                           const canDeliver = entry.presentationKind === 'completed'
@@ -2061,6 +2099,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             && entry.multiSource?.completion !== 'none'
                             && entry.reportJobId === undefined
                             && entry.sheetFillPlan === undefined
+                            && entry.sheetFillResult === undefined
                             && entry.userSkill === undefined
                             && hasText;
                           const dispatchText = chatReplyDispatchText(entry);
@@ -2284,6 +2323,15 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                 startFreshSession({ keepSheetOpen: sheetShown, focusInput: sheetShown });
               }
             }}
+          />
+        ) : null}
+        {!customizing && !viewOnly && sessionWorkbook.workbook !== null ? (
+          <ChatWorkbookBar
+            busy={turnBusy}
+            onRemove={() => { void sessionWorkbook.clear(); }}
+            removeError={sessionWorkbook.removeError}
+            removing={sessionWorkbook.removing}
+            workbook={sessionWorkbook.workbook}
           />
         ) : null}
         <form
