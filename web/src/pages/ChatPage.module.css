@@ -239,6 +239,42 @@
   margin: 0 auto;
 }
 
+.emptySheet {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px 16px;
+  text-align: center;
+}
+
+.emptySheetMark {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  color: #fff;
+  background: var(--text);
+  border-radius: 14px;
+  box-shadow: 0 10px 24px -14px rgba(10, 16, 29, 0.45);
+  place-items: center;
+}
+
+.emptySheetTitle {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-size: 1.333rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.emptySheetHint {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 0.933rem;
+}
+
 .messageList {
   display: flex;
   flex-direction: column;
