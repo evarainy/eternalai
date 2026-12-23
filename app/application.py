@@ -109,6 +109,7 @@ from app.ports.runtime import RuntimePort
 from app.ports.user_memories import UserMemoryStore
 from app.ports.user_preferences import UserPreferencesPort
 from app.ports.user_profile import UserProfilePort
+from app.sheet_workbench.service import SheetWorkbench
 from app.system_entry.service import SystemEntryService
 from app.user_skills.service import UserSkillService
 from app.work_dispatch.desk_summary import query_desk_work
@@ -187,6 +188,7 @@ def create_app(
     d_form_execution_without_sync: bool = False,
     background_job_service: BackgroundJobService | None = None,
     file_artifact_service: FileArtifactService | None = None,
+    sheet_workbench: SheetWorkbench | None = None,
     im_delivery_service: IMDeliveryService | None = None,
     personal_agent_service: PersonalAgentService | None = None,
     close_im_deliveries: Callable[[], Awaitable[None]] | None = None,
@@ -486,7 +488,9 @@ def create_app(
         prefix="/api/v1",
     )
     application.include_router(
-        make_conversations_router(chat_history, csrf_protected_principal, session_binder),
+        make_conversations_router(
+            chat_history, csrf_protected_principal, session_binder, sheet_workbench
+        ),
         prefix="/api/v1/conversations",
     )
     application.include_router(
@@ -757,6 +761,7 @@ def create_production_app(
         ),
         background_job_service=components.background_jobs,
         file_artifact_service=components.file_artifacts,
+        sheet_workbench=getattr(components, "sheet_workbench", None),
         im_delivery_service=components.im_deliveries,
         close_im_deliveries=components.close_im_deliveries,
         im_context=components.im_context,

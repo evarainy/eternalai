@@ -8,6 +8,7 @@ import {
   type UserActionOutcome,
 } from './userActionOutcome';
 import { parseSheetFillPlan, type SheetFillPlan } from './sheetFillPlan';
+import { parseSheetFillResult, type SheetFillResultView } from './sheetFillResult';
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
 import {
   isDeterministicMultiSourceText,
@@ -15,6 +16,7 @@ import {
   isValidSourceActionRef,
   multiSourceSafeSummaryText,
   parseMultiSourceResult,
+  stripDeterministicMultiSourceSuffix,
   type MultiSourceResultView,
 } from './multiSourceResult';
 
@@ -142,6 +144,8 @@ export interface ProjectedResponse {
   reportJobId?: string;
   /** Server-validated sheet fill plan awaiting the user's confirmation (no job yet). */
   sheetFillPlan?: SheetFillPlan;
+  /** Published or failed sheet workbench v2 result (`sheet_fill_result`). */
+  sheetFillResult?: SheetFillResultView;
   /** True when a clarification reply asks a follow-up for the current turn's attachments. */
   retainAttachments?: true;
   /** A personal saved flow card or result (`data.user_skill`). */
@@ -691,6 +695,13 @@ export function shouldShowMultiSourceAnswer(entry: ProjectedResponse): boolean {
  * 确定性来源汇总仅保留业务结论或受限提示，不把原始来源名与读取时间明细铺在折叠区外。
  */
 export function visibleAssistantText(entry: ProjectedResponse): string | null {
+  if (entry.multiSource !== undefined && entry.sheetFillResult !== undefined) {
+    if (entry.confirm !== null || entry.multiSource.clarification !== undefined) {
+      return null;
+    }
+    const stripped = stripDeterministicMultiSourceSuffix(entry.text, entry.multiSource);
+    return stripped.length > 0 ? stripped : null;
+  }
   if (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)) {
     return entry.text.trim() ? entry.text : null;
   }
@@ -850,6 +861,32 @@ export function projectResponse(
     return { ...base, records: null, presentationKind: 'completed', sheetFillPlan: plan };
   }
 
+  if (
+    isRecord(value.data)
+    && value.data.kind !== 'multi_source_result'
+    && Object.prototype.hasOwnProperty.call(value.data, 'sheet_fill_result')
+  ) {
+    const sheetFillResult = parseSheetFillResult(value.data.sheet_fill_result);
+    if (
+      sheetFillResult === null
+      || Object.keys(value.data).length !== 1
+      || (action !== 'none' && action !== null)
+      || value.ui.component_type !== 'none'
+    ) {
+      return incompatibleResponse();
+    }
+    const expectedStatus = sheetFillResult.status === 'published' ? 'completed' : 'failed';
+    if (status !== expectedStatus) {
+      return incompatibleResponse();
+    }
+    return {
+      ...base,
+      records: null,
+      presentationKind: expectedStatus,
+      sheetFillResult,
+    };
+  }
+
   if (isRecord(value.data) && value.data.kind === 'multi_source_result') {
     const multiSource = parseMultiSourceResult(value.data);
     if (multiSource === null) return incompatibleResponse();
@@ -858,6 +895,9 @@ export function projectResponse(
       text: multiSource.clarification === undefined ? text : multiSourceSafeSummaryText(multiSource),
       records: null,
       multiSource,
+      ...(multiSource.sheetFillResult === undefined
+        ? {}
+        : { sheetFillResult: multiSource.sheetFillResult }),
     };
     if (status === 'waiting_user' && action === 'confirm') {
       const confirm = projectConfirmCard(value.ui);
@@ -870,7 +910,8 @@ export function projectResponse(
       };
     }
     if (
-      (status === 'completed' || status === 'blocked') &&
+      (status === 'completed' || status === 'blocked'
+        || (status === 'failed' && multiSource.sheetFillResult !== undefined)) &&
       (action === 'none' || action === null) &&
       value.ui.component_type === 'none'
     ) {
@@ -886,7 +927,7 @@ export function projectResponse(
       return {
         ...sourceBase,
         ...(hasMultiSourceAnswer ? { hasMultiSourceAnswer: true as const } : {}),
-        presentationKind: status === 'completed' ? 'completed' : 'denied',
+        presentationKind: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'denied',
       };
     }
     return incompatibleResponse();
@@ -1009,6 +1050,12 @@ export function projectHistoryReply(
     isRecord(reply.data) && reply.data.kind === 'multi_source_result'
       ? parseMultiSourceResult(reply.data, { readOnly: true }) ?? undefined
       : undefined;
+  const sheetFillResult =
+    multiSource !== undefined
+      ? multiSource.sheetFillResult
+      : isRecord(reply.data) && Object.prototype.hasOwnProperty.call(reply.data, 'sheet_fill_result')
+        ? parseSheetFillResult(reply.data.sheet_fill_result) ?? undefined
+        : undefined;
   const data = structuredData(reply.data, navigationConfig);
   const card = reply.ui.component_type;
   const waiting = reply.status === 'waiting_user' || reply.status === 'blocked';
@@ -1035,10 +1082,11 @@ export function projectHistoryReply(
     presentationKind,
     responseId: null,
     confirm: null,
-    records: multiSource !== undefined ? null : data.records,
+    records: multiSource !== undefined || sheetFillResult !== undefined ? null : data.records,
     actionOutcome: data.actionOutcome,
     readOnly: true,
     ...(multiSource === undefined ? {} : { multiSource }),
+    ...(sheetFillResult === undefined ? {} : { sheetFillResult }),
     ...(hasMultiSourceAnswer ? { hasMultiSourceAnswer: true as const } : {}),
     ...(cardSummary === undefined ? {} : { cardSummary }),
   };

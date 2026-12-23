@@ -52,6 +52,7 @@ from app.infra.jobs.procrastinate_app import (
     psycopg_conninfo,
 )
 from app.infra.jobs.queue_sql import GENERAL_QUEUE, MAINTENANCE_QUEUE
+from app.infra.jobs.sheet_fill_table import FillTableHandler, HostExecutor
 from app.infra.organization_directory.postgresql import PostgreSQLOrganizationDirectory
 from app.infra.organization_directory.sync_state import PostgreSQLOrganizationDirectorySync
 from app.infra.persistence.capability_registry.repository import PostgreSQLCapabilityRegistry
@@ -61,6 +62,7 @@ from app.infra.persistence.personal_agents import (
     PersonalAgentQueryProofCipher,
     PostgreSQLPersonalAgentStore,
 )
+from app.infra.sheet_workbench.redis_store import RedisSheetWorkbenchStore
 from app.infra.system_entry.tickets import make_entry_redis
 from app.infra.system_entry.u8_session import U8CardSessionStore
 from app.infra.system_entry.zhyw import ZhywEntry
@@ -69,6 +71,7 @@ from app.ports.organization_directory import (
     OrganizationDirectorySnapshot,
     OrganizationDirectorySourcePort,
 )
+from app.sheet_workbench.service import SheetWorkbench, fill_kind
 
 _LOGGER = logging.getLogger("uvicorn.error.background_jobs")
 SHUTDOWN_GRACEFUL_TIMEOUT_SECONDS = 30.0
@@ -264,6 +267,15 @@ async def run_worker(settings: WorkerSettings) -> None:
                 dataset_store=sheet_fill_dataset_store,
             )
             kinds[sheet_fill.name] = sheet_fill
+            workbench_redis = make_entry_redis(settings.redis_url)
+            resources.push_async_callback(workbench_redis.aclose)
+            workbench = SheetWorkbench(
+                file_artifacts,
+                RedisSheetWorkbenchStore(workbench_redis, settings.file_artifacts.mac_key),
+                HostExecutor(),
+            )
+            table_kind = fill_kind(settings.source_tenant_id, FillTableHandler(workbench))
+            kinds[table_kind.name] = table_kind
             dataset_export = build_worker_dataset_export_kind(
                 settings.source_tenant_id, dataset_store=sheet_fill_dataset_store,
             )

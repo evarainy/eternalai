@@ -22,7 +22,7 @@ from app.chat_sources import (
 from app.ports.auth import AuthenticatedSessionContext
 
 _LOG = logging.getLogger("uvicorn.error.chat_sources")
-_TTL = 185
+_TTL = 360
 _POLL = 0.25
 _STREAM_POLL = 0.05
 _TRANSITION = """

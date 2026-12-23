@@ -88,6 +88,16 @@ vi.mock('../../generated/credential-bindings/credential-bindings', async (import
   getBindingApiV1CredentialBindingsTargetSystemGet: deskMock.getBinding,
 }));
 
+const sheetWorkbenchMock = vi.hoisted(() => ({
+  getSessionWorkbook: vi.fn(),
+  deleteSessionWorkbook: vi.fn(),
+}));
+vi.mock('../../api/sheetWorkbench', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/sheetWorkbench')>(),
+  getSessionWorkbook: sheetWorkbenchMock.getSessionWorkbook,
+  deleteSessionWorkbook: sheetWorkbenchMock.deleteSessionWorkbook,
+}));
+
 const DISPLAY_NAME = '甲用户';
 
 vi.mock('../../generated/runtime/runtime', async (importOriginal) => {
@@ -410,6 +420,10 @@ beforeEach(() => {
       },
     };
   });
+  sheetWorkbenchMock.getSessionWorkbook.mockReset();
+  sheetWorkbenchMock.getSessionWorkbook.mockResolvedValue({ workbook: null });
+  sheetWorkbenchMock.deleteSessionWorkbook.mockReset();
+  sheetWorkbenchMock.deleteSessionWorkbook.mockResolvedValue(undefined);
   identityMock.readMe.mockReset();
   identityMock.readMe.mockResolvedValue({
     authenticated: true,

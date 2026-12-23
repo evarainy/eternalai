@@ -269,8 +269,13 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
       !hadTemporary &&
       shouldShowMultiSourceAnswer(entry) &&
       !isDeterministicMultiSourceText(entry.text, safeMulti);
+    const { sheetFillResult: existingSheetFillResult, ...entryWithoutSheet } = entry;
+    const safeSheetFillResult =
+      !hadTemporary && existingSheetFillResult?.status === 'published'
+        ? existingSheetFillResult
+        : undefined;
     return {
-      ...entry,
+      ...entryWithoutSheet,
       ...(entry.temporaryTurn === true ? { temporaryTurn: undefined } : {}),
       text: hadTemporary ? multiSourceSafeSummaryText(safeMulti) : entry.text,
       hasMultiSourceAnswer: keepAnswer ? true : undefined,
@@ -279,9 +284,13 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
         ? {}
         : { responseId: null, mcpRecoveryPath: undefined }),
       multiSource: safeMulti,
+      ...(safeSheetFillResult === undefined ? {} : { sheetFillResult: safeSheetFillResult }),
     };
   }
   if (entry.temporaryTurn === true) return null;
+  if (entry.sheetFillResult !== undefined && entry.sheetFillResult.status !== 'published') {
+    return null;
+  }
   if (entry.dFormCollection !== undefined) return entry;
   if (!SETTLED_LEGACY_NORMAL_KINDS.has(entry.presentationKind)) return null;
   return entry;

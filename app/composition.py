@@ -137,6 +137,7 @@ from app.infra.identity.postgresql import PostgreSQLOAIdentityMapping
 from app.infra.job_queue.in_memory import InMemoryJobQueue
 from app.infra.jobs.ai_schedules import AIScheduleSkillOptions
 from app.infra.jobs.ledger import PostgreSQLBackgroundJobLedger
+from app.infra.jobs.sheet_fill_table import HostExecutor
 from app.infra.jobs.user_skill_report import user_skill_report_kind
 from app.infra.llm.json_structured_output import JSONStructuredOutputProvider
 from app.infra.llm.openai_compatible import OpenAICompatibleLLMProvider
@@ -185,6 +186,7 @@ from app.infra.persistence.work_object.postgresql import PostgreSQLWorkObjectSto
 from app.infra.persistence.work_object.recurrence import PostgreSQLWorkObjectSeriesStore
 from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
+from app.infra.sheet_workbench.redis_store import RedisSheetWorkbenchStore
 from app.infra.system_entry.oa_login import OAEntryVerifier
 from app.infra.system_entry.tickets import RedisOAEntryTickets, make_entry_redis
 from app.infra.system_entry.u8_session import U8CardSessionStore
@@ -271,6 +273,7 @@ from app.ports.workflow_store import McpRecoveryPolicyPort
 from app.runtime.document_qa import DocumentQAService
 from app.runtime.runtime import RuntimeImpl
 from app.sheet_fill import RedisSheetFillDatasetStore, SheetFillAdmission, sheet_fill_kind
+from app.sheet_workbench.service import SheetWorkbench, fill_kind
 from app.system_entry.service import SystemEntryService
 from app.user_skills.runner import UserSkillRunner
 from app.user_skills.service import UserSkillService
@@ -333,6 +336,7 @@ class ProductionComponents:
     agentscope_runtime: RuntimePort | None = None
     background_jobs: BackgroundJobService | None = None
     file_artifacts: FileArtifactService | None = None
+    sheet_workbench: SheetWorkbench | None = None
     im_deliveries: IMDeliveryService | None = None
     close_im_deliveries: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
     im_context: IMContextService | None = None
@@ -828,6 +832,7 @@ def _build_agentscope_runtime(
     mcp_authorization_hint: Callable[[str, str, RequestOrgContext], bool] | None = None,
     report_jobs: BackgroundJobService | None = None,
     sheet_fill: SheetFillAdmission | None = None,
+    sheet_workbench: SheetWorkbench | None = None,
     dataset_export: DatasetExportAdmission | None = None,
     user_skills: UserSkillService | None = None,
     chat_history: ConversationHistoryPort | None = None,
@@ -896,6 +901,7 @@ def _build_agentscope_runtime(
             mcp_authorization_hint=mcp_authorization_hint,
             report_jobs=report_jobs,
             sheet_fill=sheet_fill,
+            sheet_workbench=sheet_workbench,
             dataset_export=dataset_export,
             user_skills=user_skills,
             chat_history=chat_history,
@@ -1355,6 +1361,15 @@ def build_production_components(
         settings.source_tenant_id, identity_mapping=resolved_identity_mapping
     )
     file_artifacts = build_file_artifact_service(settings.file_artifacts, session_factory)
+    workbench_redis = None
+    sheet_workbench = None
+    if file_artifacts is not None and settings.file_artifacts is not None:
+        workbench_redis = make_entry_redis(settings.redis_url)
+        sheet_workbench = SheetWorkbench(
+            file_artifacts,
+            RedisSheetWorkbenchStore(workbench_redis, settings.file_artifacts.mac_key),
+            HostExecutor(),
+        )
     # Sheet filling needs the uploaded chat input; the proposal tool and a direct POST
     # share one admission.
     sheet_fill_dataset_store = (
@@ -1444,6 +1459,9 @@ def build_production_components(
     if sheet_fill is not None:
         sheet_kind = sheet_fill_kind(settings.source_tenant_id, admission=sheet_fill)
         job_kinds[sheet_kind.name] = sheet_kind
+    if sheet_workbench is not None:
+        table_kind = fill_kind(settings.source_tenant_id)
+        job_kinds[table_kind.name] = table_kind
     if dataset_export is not None:
         dataset_export_kind = chat_dataset_export_kind(
             settings.source_tenant_id, admission=dataset_export
@@ -1495,6 +1513,7 @@ def build_production_components(
             session_idle_ttl_seconds=settings.session_cookie_ttl_seconds,
             report_jobs=background_jobs,
             sheet_fill=sheet_fill,
+            sheet_workbench=sheet_workbench,
             dataset_export=dataset_export,
             user_skills=user_skills,
             chat_history=chat_history,
@@ -1739,8 +1758,12 @@ def build_production_components(
                     if chat_progress is not None:
                         await chat_progress.aclose()
                 finally:
-                    if sheet_fill_dataset_store is not None:
-                        await sheet_fill_dataset_store.aclose()
+                    try:
+                        if sheet_fill_dataset_store is not None:
+                            await sheet_fill_dataset_store.aclose()
+                    finally:
+                        if workbench_redis is not None:
+                            await workbench_redis.aclose()
         finally:
             try:
                 if zhyw_redis is not None:
@@ -2243,6 +2266,7 @@ def build_production_components(
         user_memories=user_memories,
         background_jobs=background_jobs,
         file_artifacts=file_artifacts,
+        sheet_workbench=sheet_workbench,
         im_context=im_context,
         im_client=im_client,
         emobile=emobile,

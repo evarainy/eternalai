@@ -91,6 +91,7 @@ class JobKindSpec:
     handler: JobHandler
     authorize: Callable[[Principal], bool]
     admit: JobAdmission | None = None
+    allow_public_submit: bool = True
 
     def __post_init__(self) -> None:
         if self.external_effect not in ("none", "read_only"):
@@ -315,11 +316,15 @@ class BackgroundJobService:
         params: Mapping[str, Any],
         idempotency_key: UUID,
         session_id: str | None = None,
+        internal: bool = False,
     ) -> BackgroundJobAcceptance:
         """``session_id`` is the caller's verified bound chat session, never client input."""
 
         spec = self._kinds.get(kind)
-        if spec is None or not spec.authorize(principal):
+        if (
+            spec is None or not (internal or spec.allow_public_submit)
+            or not spec.authorize(principal)
+        ):
             raise BackgroundJobError("background_job_kind_invalid")
         parsed = parse_job_params(spec, params)
         canonical = parsed.model_dump(mode="json")

@@ -9,7 +9,7 @@ library is imported here: the worker reaches this module through the persistence
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -154,6 +154,7 @@ class ChatAttachmentDescriptor:
     artifact_id: UUID
     filename: str
     sheets: tuple[SheetSummary, ...]
+    expires_at: datetime | None = None
 
 
 ChunkWriter = Callable[[bytes], Awaitable[None]]
@@ -171,7 +172,8 @@ class FileArtifactStorePort(Protocol):
     ) -> FileArtifactDownload: ...
 
     async def publish_output(
-        self, owner: JobOutputOwner, writer: OutputWriter, filename: str, media_type: str
+        self, owner: JobOutputOwner, writer: OutputWriter, filename: str, media_type: str,
+        inspection: Mapping[str, object] | None = None,
     ) -> UUID: ...
 
     async def upload_chat_input(
@@ -182,13 +184,20 @@ class FileArtifactStorePort(Protocol):
         self, owner: FileArtifactOwner, bound_session_id: str, artifact_ids: tuple[UUID, ...]
     ) -> tuple[ChatAttachmentDescriptor, ...]: ...
 
+    async def resolve_session_workbooks(
+        self, owner: FileArtifactOwner, bound_session_id: str, artifact_ids: tuple[UUID, ...]
+    ) -> tuple[ChatAttachmentDescriptor, ...]: ...
+
     async def cleanup_once(self) -> FileArtifactCleanupResult: ...
 
 
 class JobOutputPublisher(Protocol):
     """Publishes files for exactly one claimed execution of a background job."""
 
-    async def publish(self, writer: OutputWriter, filename: str, media_type: str) -> UUID: ...
+    async def publish(
+        self, writer: OutputWriter, filename: str, media_type: str,
+        inspection: Mapping[str, object] | None = None,
+    ) -> UUID: ...
 
 
 __all__ = (
