@@ -112,11 +112,16 @@ def asks_private_messages(message: str) -> bool:
 SourceBranchStatus = Literal[
     "completed", "stale", "blocked", "failed", "timeout", "cancelled", "not_run"
 ]
-ProgressStage = Literal["accepted", "discovering", "reading", "settled", "finished", "cancelled"]
+ProgressStage = Literal[
+    "accepted", "discovering", "reading", "settled", "streaming", "finished", "cancelled"
+]
 ProgressControlState = Literal["running", "finished", "cancelled", "missing", "unavailable"]
 
 
 class ChatTurnProgressPort(Protocol):
+    @property
+    def started(self) -> bool: ...
+
     async def start(self) -> None: ...
 
     async def seal(self) -> bool: ...
@@ -128,6 +133,8 @@ class ChatTurnProgressPort(Protocol):
         branch_id: str | None = None,
         source: str | None = None,
         status: str | None = None,
+        text: str | None = None,
+        reset: bool = False,
     ) -> None: ...
 
 
@@ -140,9 +147,6 @@ class ChatReadRequestConflict(RuntimeError):
 
 
 class ChatRequestProgressPort(ChatTurnProgressPort, Protocol):
-    @property
-    def started(self) -> bool: ...
-
     async def finish(self) -> ProgressControlState: ...
 
     async def cancel(self) -> ProgressControlState: ...
@@ -418,9 +422,18 @@ class ChatReadRequest:
         branch_id: str | None = None,
         source: str | None = None,
         status: str | None = None,
+        text: str | None = None,
+        reset: bool = False,
     ) -> None:
         if self.progress is not None:
-            await self.progress.emit(stage, branch_id=branch_id, source=source, status=status)
+            await self.progress.emit(
+                stage,
+                branch_id=branch_id,
+                source=source,
+                status=status,
+                text=text,
+                reset=reset,
+            )
 
 
 chat_read_request: ContextVar[ChatReadRequest | None] = ContextVar(

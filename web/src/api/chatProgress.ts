@@ -5,6 +5,7 @@ export type ChatProgressStage =
   | 'discovering'
   | 'reading'
   | 'settled'
+  | 'streaming'
   | 'finished'
   | 'cancelled';
 
@@ -16,6 +17,8 @@ export interface ChatProgressEvent {
   readonly branch_id?: string;
   readonly source?: string;
   readonly status?: string;
+  readonly text?: string;
+  readonly reset?: boolean;
 }
 
 export type CancelChatProgressOutcome =
@@ -29,6 +32,7 @@ const PROGRESS_STAGES = new Set<ChatProgressStage>([
   'discovering',
   'reading',
   'settled',
+  'streaming',
   'finished',
   'cancelled',
 ]);
@@ -68,6 +72,10 @@ export function parseChatProgressEvent(raw: string): ChatProgressEvent | null {
     ...(typeof record.status === 'string' && record.status.length > 0
       ? { status: record.status }
       : {}),
+    ...(typeof record.text === 'string' && record.text.length > 0
+      ? { text: record.text }
+      : {}),
+    ...(record.reset === true ? { reset: true } : {}),
   };
 }
 

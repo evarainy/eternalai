@@ -53,17 +53,23 @@ from app.chat_sources import (
     SourceContinuationStale,
     SourceContinuationUnavailable,
     chat_read_request,
+    has_personal_number,
     mcp_paging_service,
     source_branch_text,
     source_retention,
 )
 from app.contracts.sdui.models import UserAction
+from app.credential_markers import (
+    has_credential_assignment,
+    has_display_text_credential_marker,
+)
 from app.infra.llm.agentscope_chat import (
     COMPOUND_READ_EXTRA_EXECUTIONS,
     M1_TURN_LIMITS,
     AgentScopeModelError,
     ReadGeneration,
     TurnLimits,
+    bind_stream_text_emitter,
     bind_turn_id,
     bounded_turn_scope,
     create_bounded_agent,
@@ -72,6 +78,7 @@ from app.infra.llm.agentscope_chat import (
     model_call_count,
     new_turn_deadline,
     reset_expected_model,
+    reset_stream_text_emitter,
     reset_turn_id,
     start_interrupt,
     tool_execution_count,
@@ -1286,7 +1293,10 @@ class AgentScopeRuntime:
                     )
             data["user_instruction"] = message
             model_message = json.dumps(data, ensure_ascii=False)
-        final = await self._drive(turn, agent, proposals, model_message, ledger, progress)
+        final = await self._drive(
+            turn, agent, proposals, model_message, ledger, progress,
+            catalog_incomplete=catalog.incomplete,
+        )
         if ledger.goals and ledger.staged is None and ledger.terminal is None:
             assert ledger.generation is not None
             ledger.generation.repeated = repeated_length(_model_text(final) or "")
@@ -1511,8 +1521,77 @@ class AgentScopeRuntime:
         message: str,
         ledger: TurnLedger,
         progress: _Progress,
+        *,
+        catalog_incomplete: bool,
     ) -> Msg | None:
         progress.agent_ran = True
+        request = chat_read_request.get()
+        can_stream = (
+            request is not None
+            and request.progress is not None
+            and request.progress.started
+            and turn.scope.channel == "web"
+            and turn.scope.im_source is None
+            and not catalog_incomplete
+            and not request.temporary
+            and ledger.goals is None
+            and not has_personal_number(message)
+            and not has_display_text_credential_marker(message)
+            and not has_credential_assignment(message)
+        )
+        stream_token = None
+        if can_stream:
+            assert request is not None
+            holdback_chars = 32
+            raw_text = ""
+            released_len = 0
+            stream_muted = False
+
+            async def emit_stream_text(delta: str, reset: bool) -> None:
+                nonlocal raw_text, released_len, stream_muted
+                if reset:
+                    had_released = released_len > 0
+                    raw_text = ""
+                    released_len = 0
+                    if had_released:
+                        await request.emit("streaming", reset=True)
+                    return
+                if stream_muted:
+                    return
+                if (
+                    request.temporary
+                    or ledger.terminal is not None
+                    or ledger.staged is not None
+                ):
+                    stream_muted = True
+                    had_released = released_len > 0
+                    raw_text = ""
+                    released_len = 0
+                    if had_released:
+                        await request.emit("streaming", reset=True)
+                    return
+                flushing = not delta
+                if delta:
+                    raw_text += delta
+                if (
+                    has_personal_number(raw_text)
+                    or has_display_text_credential_marker(raw_text)
+                    or has_credential_assignment(raw_text)
+                ):
+                    stream_muted = True
+                    had_released = released_len > 0
+                    raw_text = ""
+                    released_len = 0
+                    if had_released:
+                        await request.emit("streaming", reset=True)
+                    return
+                safe_end = len(raw_text) if flushing else len(raw_text) - holdback_chars
+                if safe_end > released_len:
+                    chunk = raw_text[released_len:safe_end]
+                    released_len = safe_end
+                    await request.emit("streaming", text=chunk)
+
+            stream_token = bind_stream_text_emitter(agent.model, emit_stream_text)
         try:
             # One absolute deadline covers the reply, every parked-call check,
             # every ERROR continuation and the proposal core with its marks.
@@ -1542,6 +1621,9 @@ class AgentScopeRuntime:
                     raise TimeoutError from None
                 raise RuntimeError("browser_operation_unsettled") from None
             return None
+        finally:
+            if stream_token is not None:
+                reset_stream_text_emitter(stream_token)
 
     async def _continuation_body(
         self,

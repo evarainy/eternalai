@@ -18,7 +18,7 @@ import type { PageContextDeclaration } from '../contracts/pageContext';
 import {
   projectResponse,
   projectTextResponse,
-  shouldShowMultiSourceAnswer,
+  visibleAssistantText,
   type ProjectedResponse,
 } from '../contracts/runtimeProjection';
 import { userActionOutcomeMessages } from '../contracts/userActionOutcome';
@@ -556,20 +556,22 @@ export function AIDock({ suppressed = false }: AIDockProps) {
             <p className={styles.emptyState}>还没有对话。</p>
           ) : (
             <ol className={styles.messageList}>
-              {transcript.map((entry, index) => (
+              {transcript.map((entry, index) => {
+                const assistantText = entry.role === 'assistant' ? visibleAssistantText(entry) : null;
+                return (
                 <li
                   className={`${styles.message} ${
                     entry.role === 'user' ? styles.userMessage : styles.assistantMessage
                   }`}
-                  key={`${entry.role}-${index}`}
+                  key={`${conversationGeneration}-${entry.role}-${index}`}
                 >
                   {/* 说话人靠气泡的左右对齐区分（画板做法）；读屏软件另有这一段文字。 */}
                   <span className={styles.speaker}>
                     {entry.role === 'user' ? '你' : 'AI 回复'}
                   </span>
                   {entry.role === 'assistant'
-                    ? (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)
-                      ? <AnswerText className={styles.messageText} text={entry.text} />
+                    ? (assistantText !== null
+                      ? <AnswerText className={styles.messageText} text={assistantText} />
                       : null)
                     : <p className={styles.messageText}>{entry.text}</p>}
                   {entry.role === 'assistant' && entry.multiSource !== undefined ? (
@@ -619,7 +621,8 @@ export function AIDock({ suppressed = false }: AIDockProps) {
                     />
                   ) : null}
                 </li>
-              ))}
+                );
+              })}
             </ol>
           )}
           {busy || progress.active ? (

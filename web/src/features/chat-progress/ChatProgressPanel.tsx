@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ChatProgressStage } from '../../api/chatProgress';
+import { AnswerText } from '../../shared/ui/AnswerText';
 import { Icon } from '../../shared/ui/Icon';
 import {
   chatProgressHeadline,
@@ -131,6 +132,12 @@ export function ChatProgressPanel({
               );
             })}
           </ul>
+        ) : null}
+        {progress.streamText ? (
+          <div className={styles.streamBody} data-streaming="true">
+            <AnswerText className={styles.streamText} text={progress.streamText} />
+            {!terminal ? <span aria-hidden="true" className={styles.streamCursor} /> : null}
+          </div>
         ) : null}
         {progress.cancelNotice !== null ? (
           <p className={styles.notice}>{progress.cancelNotice}</p>

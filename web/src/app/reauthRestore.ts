@@ -86,6 +86,8 @@ interface DockSnapshot {
   draftAttachments?: ChatAttachment[];
   /** History origin of the conversation and whether it can continue; absent in older copies. */
   savedConversation?: SavedConversation | null;
+  /** Whether the assistant page chat sheet was open when captured; absent in older copies. */
+  chatSheetOpen?: boolean;
 }
 
 /** A pending collection without its generation: generations restart on a full reload. */
@@ -521,6 +523,7 @@ function captureForReauth(
         },
       draftAttachments: safeAttachments,
       savedConversation: dock.savedConversation,
+      chatSheetOpen: dock.chatSheetOpen,
     },
     forms,
     returned: [],
@@ -886,6 +889,7 @@ function consumeSnapshot(scope: string | null, generation: number): void {
     collectionLost: collection === null && endsOnCollectionCard(safeRestoredTranscript),
     draftAttachments: restoredDraftAttachments,
     savedConversation: storedSavedConversation(snapshot.dock.savedConversation),
+    chatSheetOpen: snapshot.dock.chatSheetOpen === true,
   });
   const restored = useAIDockStore.getState();
   const sessionRestored = restored.conversationGeneration !== previousGeneration

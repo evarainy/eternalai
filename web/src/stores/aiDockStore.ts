@@ -133,6 +133,8 @@ export interface RestoredDockSession {
   draftAttachments?: ChatAttachment[];
   /** Kept with the conversation it was opened as; absent in older copies. */
   savedConversation?: SavedConversation | null;
+  /** Whether the assistant page chat sheet was open before reload/reauth; defaults to closed when absent. */
+  chatSheetOpen?: boolean;
 }
 
 export type TranscriptEntry =
@@ -579,7 +581,14 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
     set((state) => {
       const applyDraft = state.draft.length === 0 && restored.draft.length > 0;
       const draftUpdate = applyDraft ? { draft: restored.draft } : {};
-      if (state.sessionId !== null) return draftUpdate;
+      const occupiedEmptySameSession =
+        state.sessionId !== null
+        && state.sessionId === restored.sessionId
+        && state.transcript.length === 0
+        && state.savedConversation === null
+        && state.collection === null
+        && Object.keys(state.confirmationResults).length === 0;
+      if (state.sessionId !== null && !occupiedEmptySameSession) return draftUpdate;
       const current = state.pageContextDeclaration;
       if (current !== null && (restored.pageContext === null
           || authorityScopeChanged(restored.pageContext, current)
@@ -625,6 +634,7 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         draftAttachments: applyAttachments ? (restored.draftAttachments ?? []) : state.draftAttachments,
         draftAttachmentsDirty: state.draftAttachmentsDirty,
         savedConversation: restored.savedConversation ?? null,
+        chatSheetOpen: restored.chatSheetOpen ?? false,
       };
     }),
   setCollection: (collection) =>

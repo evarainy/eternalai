@@ -29,7 +29,7 @@ import {
   projectTextResponse,
   isRecord,
   isTemporaryChatReply,
-  shouldShowMultiSourceAnswer,
+  visibleAssistantText,
   type PresentationKind,
   type ProjectedResponse,
   type DFormCollectionReference,
@@ -947,7 +947,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const collection = useAIDockStore((state) => state.collection);
   const setCollection = useAIDockStore((state) => state.setCollection);
   const transcriptRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
+  const pendingScrollToUser = useRef(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const browserGeneration = useRef(0);
   const restoredScope = useRef<string | null>(null);
@@ -1414,14 +1414,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     && pendingFlight.conversationGeneration === conversationGeneration
     && pendingFlight.authGeneration === authGeneration;
 
-  // 新内容到达、或对话层重新摊开时滚到对话底部；用户已向上翻看（离底部超过阈值）则不拉回。
-  useEffect(() => {
-    const element = transcriptRef.current;
-    const hasThread = transcript.length > 0 || requestPending || browserTarget !== null
-      || pendingSubmission !== null || retrySubmission !== null;
-    if (element !== null && hasThread && stickToBottom.current) element.scrollTop = element.scrollHeight;
-  }, [transcript, requestPending, browserTarget, pendingSubmission, retrySubmission, chatSheetOpen]);
-
   /** A new message goes on only after its `$` choice was checked on a list read now, and only if
    * nothing voided the check meanwhile (see resolveForSend) and the conversation stayed. */
   const checkMention = async (message: string) => {
@@ -1502,7 +1494,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         ? collection.serverSessionId : null,
     };
     inFlight.current = submission;
-    stickToBottom.current = true;
+    if (retry === undefined) {
+      pendingScrollToUser.current = true;
+    }
     markChatRequestInFlight(submission.requestId);
     if (retry === undefined && submission.enableChatProgress) {
       beginProgress(
@@ -1610,7 +1604,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
    */
   const openSavedConversation = (item: ConversationSummary, conversation: ConversationMessages) => {
     leaveConversation();
-    stickToBottom.current = true;
+    pendingScrollToUser.current = false;
     useAIDockStore.getState().openConversation(
       item.session_id,
       item.client_session_id,
@@ -1670,14 +1664,37 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const topic = transcript.find((entry) => entry.role === 'user')?.text ?? null;
   const askedCount = transcript.filter((entry) => entry.role === 'user').length;
 
+  const syncScrollBottom = useCallback(() => {
+    const element = transcriptRef.current;
+    if (element === null) {
+      setShowScrollBottom(false);
+      return;
+    }
+    const distanceFromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
+    setShowScrollBottom(distanceFromBottom > 140);
+  }, []);
+
+  // 仅在用户主动发送新消息后滚动一次以展示刚发出的问题；流式输出、助手回复与重新摊开均不自动向下滚动。
   useEffect(() => {
-    if (!sheetShown || transcript.length === 0) setShowScrollBottom(false);
-  }, [sheetShown, transcript.length]);
+    const element = transcriptRef.current;
+    if (element === null || !sheetShown) {
+      setShowScrollBottom(false);
+      return;
+    }
+    if (pendingScrollToUser.current) {
+      element.scrollTop = element.scrollHeight;
+      pendingScrollToUser.current = false;
+    }
+    if (transcript.length === 0 && progress.streamText.length === 0) {
+      setShowScrollBottom(false);
+      return;
+    }
+    syncScrollBottom();
+  }, [sheetShown, transcript, progress.streamText, turnBusy, syncScrollBottom]);
 
   const scrollToBottom = () => {
     const container = transcriptRef.current;
     if (container === null) return;
-    stickToBottom.current = true;
     setShowScrollBottom(false);
     const reduced = document.documentElement.dataset.fx === 'lite'
       || (typeof window.matchMedia === 'function'
@@ -1716,6 +1733,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       const dockHeight = Math.ceil(dockEl.getBoundingClientRect().height);
       const clearance = Math.max(260, dockHeight + 72);
       pageEl.style.setProperty('--sheet-bottom-clearance', `${clearance}px`);
+      syncScrollBottom();
     };
     updateClearance();
     const dockObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(updateClearance) : null;
@@ -1726,7 +1744,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       window.removeEventListener('resize', updateClearance);
       pageEl.style.removeProperty('--sheet-bottom-clearance');
     };
-  }, [sheetShown]);
+  }, [sheetShown, syncScrollBottom]);
 
   // 对话纸摊开时，后面的首页既不进读屏的树，也不能被 Tab 到；组件照常挂着。
   useEffect(() => {
@@ -1855,7 +1873,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               onScroll={(event) => {
                 const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
                 const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
-                stickToBottom.current = distanceFromBottom < 80;
                 setShowScrollBottom(distanceFromBottom > 140);
               }}
             >
@@ -1867,12 +1884,14 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             >
               {transcript.length === 0 ? null : (
                 <ol className={styles.messageList}>
-                  {transcript.map((entry, index) => (
+                  {transcript.map((entry, index) => {
+                    const assistantText = entry.role === 'assistant' ? visibleAssistantText(entry) : null;
+                    return (
                     <li
                       className={`${styles.messageRow} ${
                         entry.role === 'user' ? styles.userRow : styles.assistantRow
                       }`}
-                      key={`${entry.role}-${index}`}
+                      key={`${conversationGeneration}-${entry.role}-${index}`}
                     >
                       <article
                         className={`${styles.message} ${
@@ -1906,8 +1925,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           </ul>
                         ) : null}
                         {entry.role === 'assistant'
-                          ? (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)
-                            ? <AnswerText className={styles.messageText} text={entry.text} />
+                          ? (assistantText !== null
+                            ? <AnswerText className={styles.messageText} text={assistantText} />
                             : null)
                           : <p className={styles.messageText}>{entry.text}</p>}
                         {entry.role === 'assistant' && entry.reportJobId !== undefined ? (
@@ -2047,7 +2066,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                         })()}
                       </article>
                     </li>
-                  ))}
+                    );
+                  })}
                 </ol>
               )}
 
@@ -2155,6 +2175,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             aria-label="回到底部"
             className={styles.scrollBottomBtn}
             onClick={scrollToBottom}
+            onMouseDown={(event) => event.preventDefault()}
             type="button"
           >
             <Icon name="chevron" size={15} strokeWidth={2.2} />
@@ -2162,7 +2183,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           </button>
         ) : null}
         {inConversation && !chatSheetOpen && !customizing ? (
-          <button className={styles.resume} onClick={() => setChatSheetOpen(true)} type="button">
+          <button
+            className={styles.resume}
+            onClick={() => setChatSheetOpen(true)}
+            onMouseDown={(event) => event.preventDefault()}
+            type="button"
+          >
             <span aria-hidden="true" className={styles.resumeDot} data-busy={requestPending ? 'true' : 'false'} />
             <b>回到对话</b>
             <span className={styles.resumeTopic}>
@@ -2178,7 +2204,13 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         {inConversation || customizing ? null : (
           <div aria-label="可以这样问我" className={styles.chips} role="group">
             {STARTER_PROMPTS.map((prompt) => (
-              <button key={prompt.key} onClick={() => askFromDesk(prompt.label)} title={prompt.description} type="button">
+              <button
+                key={prompt.key}
+                onClick={() => askFromDesk(prompt.label)}
+                onMouseDown={(event) => event.preventDefault()}
+                title={prompt.description}
+                type="button"
+              >
                 {prompt.label}
               </button>
             ))}

@@ -16,6 +16,63 @@
   gap: 0.45rem;
 }
 
+.sourceToggle {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.42rem 0.68rem;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.82rem;
+  text-align: left;
+  cursor: pointer;
+  background: var(--paper-2, #f8f9fc);
+  border: 0;
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px rgba(16, 26, 46, 0.09);
+  transition: background-color 0.14s, box-shadow 0.14s, color 0.14s;
+}
+
+.sourceToggle:hover {
+  color: var(--text);
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px rgba(36, 80, 200, 0.28);
+}
+
+.sourceToggleIcon {
+  flex: none;
+  color: var(--text-3);
+  transition: transform 0.16s;
+}
+
+.sourceToggle[data-open='true'] .sourceToggleIcon {
+  transform: rotate(90deg);
+}
+
+:global(html[data-fx='lite']) .sourceToggleIcon {
+  transition: none;
+}
+
+.sourceToggleTitle {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sourceToggleMeta {
+  min-width: 0;
+  color: var(--text-2);
+  font-size: 0.78rem;
+}
+
+.sourceToggleHint {
+  margin-left: auto;
+  color: var(--primary);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
 .completionBadge {
   display: inline-flex;
   align-items: center;
