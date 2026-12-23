@@ -229,6 +229,7 @@ from app.runtime.browser_request import BrowserRequestHelpers
 from app.runtime.d_form_collection import CAPABILITY_ID as D_FORM_ID
 from app.runtime.d_form_collection import CategoryEvidence
 from app.sheet_workbench.schemas import SYSTEM_PROMPT as WORKBOOK_PROMPT
+from app.sheet_workbench.service import uploaded_workbook
 from app.version_binding import prompt_version_binding
 
 if TYPE_CHECKING:
@@ -1811,16 +1812,23 @@ class AgentScopeRuntime:
                     FileArtifactOwner(scope.tenant_id, scope.ai_user_id),
                     scope.session_id, turn.attachments,
                 )
-            except (BackgroundJobError, FileArtifactError, WorkbenchUnavailable, OSError) as exc:
+            except (
+                BackgroundJobError, FileArtifactError, WorkbenchUnavailable,
+                OSError, SQLAlchemyError, ValueError,
+            ) as exc:
                 code = (
                     exc.code if isinstance(exc, BackgroundJobError)
                     else "sheet_workbook_expired" if isinstance(exc, FileArtifactError)
+                    else "sheet_run_verify_failed" if isinstance(exc, ValueError)
                     else "sheet_run_sandbox_unavailable"
                 )
-                _RUNTIME_LOGGER.warning("sheet_workbench prepare_failed code=%s", code)
-                if turn.attachments or isinstance(exc, (BackgroundJobError, FileArtifactError)):
-                    filename = turn.attachments[-1].filename if turn.attachments else "工作簿.xlsx"
-                    ledger.sheet_outcome = workbook_failure(filename, code)
+                _RUNTIME_LOGGER.warning(
+                    "sheet_workbench prepare_failed code=%s error=%s", code, type(exc).__name__
+                )
+                ledger.workbook = None
+                uploaded = uploaded_workbook(turn.attachments)
+                if uploaded is not None:
+                    ledger.sheet_outcome = workbook_failure(uploaded.filename, code)
                     return await self._finish_intent(
                         turn, ledger, None, self._summarize(turn, ledger, None, None, None)
                     )
@@ -2178,10 +2186,7 @@ class AgentScopeRuntime:
                 turn.response_id, turn.task_id, turn.scope.session_id, message, message,
                 turn.trace_id, status="failed" if unavailable else "completed", data=sheet_data,
             )
-            close = (
-                self._close(turn, None, "failed", "internal_error") if unavailable
-                else self._close(turn, None, "completed", None)
-            )
+            close = self._close_with_read(turn, ledger, failed=unavailable)
             return _Outcome("sheet_result", envelope, close, rollback=fill_failed)
         if isinstance(terminal, BrowserSettled):
             # The coordinator's card or admission, never model text (§3.5 C').
@@ -2233,16 +2238,7 @@ class AgentScopeRuntime:
                 reply_text, reply_text, turn.trace_id,
                 status="completed", data={"sheet_fill_plan": terminal.plan},
             )
-            attach = next((item for item in ledger.executions if item.mode == "attach"), None)
-            close = (
-                TaskClose(
-                    turn.task_id, turn.trace_id, attach.capability_id, attach.execution,
-                    raw_execution=attach.raw_execution, verification=attach.verification,
-                    envelope_created=True,
-                )
-                if attach is not None else self._close(turn, None, "completed", None)
-            )
-            return _Outcome("sheet_fill_proposed", envelope, close)
+            return _Outcome("sheet_fill_proposed", envelope, self._close_with_read(turn, ledger))
         if ledger.staged is not None:
             # Staged but never published (CAS lost, timeout, failed post-check):
             # abandoned; the waiting marks may already exist.
@@ -2469,6 +2465,20 @@ class AgentScopeRuntime:
             self._close(turn, None, "binding_required", "identity_unbound"),
         )
 
+    def _close_with_read(
+        self, turn: _Turn, ledger: TurnLedger, *, failed: bool = False
+    ) -> TaskClose:
+        attach = next((item for item in ledger.executions if item.mode == "attach"), None)
+        if attach is None:
+            if failed:
+                return self._close(turn, None, "failed", "internal_error")
+            return self._close(turn, None, "completed", None)
+        return TaskClose(
+            turn.task_id, turn.trace_id, attach.capability_id, attach.execution,
+            raw_execution=attach.raw_execution, verification=attach.verification,
+            envelope_created=True,
+        )
+
     def _report_outcome(
         self, turn: _Turn, ledger: TurnLedger, terminal: ReportJobSettled
     ) -> _Outcome:
@@ -2476,22 +2486,13 @@ class AgentScopeRuntime:
 
         builder = self._deps.response_builder
         ids = (turn.response_id, turn.task_id, turn.scope.session_id)
-        attach = next((item for item in ledger.executions if item.mode == "attach"), None)
         if terminal.outcome == "accepted":
             accepted_text = terminal.accepted_message or REPORT_ACCEPTED_MESSAGE
             envelope = builder.build_message(
                 *ids, accepted_text, accepted_text, turn.trace_id,
                 status="completed", data={"report_job": {"job_id": terminal.job_id}},
             )
-            close = (
-                TaskClose(
-                    turn.task_id, turn.trace_id, attach.capability_id, attach.execution,
-                    raw_execution=attach.raw_execution, verification=attach.verification,
-                    envelope_created=True,
-                )
-                if attach is not None else self._close(turn, None, "completed", None)
-            )
-            return _Outcome("report_job_accepted", envelope, close)
+            return _Outcome("report_job_accepted", envelope, self._close_with_read(turn, ledger))
         if terminal.outcome == "unconfirmed":
             envelope = builder.build_message(
                 *ids, REPORT_UNCONFIRMED_MESSAGE, REPORT_UNCONFIRMED_MESSAGE, turn.trace_id,

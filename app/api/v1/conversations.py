@@ -180,7 +180,10 @@ def make_router(
         if not await guarded(configured().delete(_owner(principal), bound), op="delete"):
             raise _session_not_found()
         if workbench is not None:
-            await clear(principal, bound)
+            try:
+                await workbench.store.clear(file_owner(principal), bound)
+            except WorkbenchUnavailable:
+                _LOG.warning("chat_history.delete workbook_cleanup=unavailable")
         return Response(status_code=204, headers=_NO_STORE)
 
     return router

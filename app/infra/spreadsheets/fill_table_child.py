@@ -8,16 +8,27 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from openpyxl import load_workbook  # type: ignore[import-untyped]
-from openpyxl.comments import Comment  # type: ignore[import-untyped]
+from openpyxl.cell.cell import MergedCell  # type: ignore[import-untyped]
 from openpyxl.utils.cell import column_index_from_string  # type: ignore[import-untyped]
+from openpyxl.utils.exceptions import IllegalCharacterError  # type: ignore[import-untyped]
 
 SPREADSHEETS = Path(__file__).resolve().parent
+_INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+class ReadbackError(Exception):
+    """Only fixed internal reason codes may cross the process boundary."""
+
+
+def _newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 class StructuredError(Exception):
@@ -89,9 +100,12 @@ def _write_row_totals(
                 else "=SUM(" + ",".join(f"{c}{r}" for c in ordered) + ")"
             )
             t.formula(f"{total_col}{r}", expr)
-        if footer_sum and t.footers and t.ws[f"{total_col}{t.footers[0]}"].value is None:
+        if footer_sum and t.footers:
+            footer = t.ws[f"{total_col}{t.footers[0]}"]
+            if isinstance(footer, MergedCell) or footer.value is not None:
+                continue
             t.formula(
-                f"{total_col}{t.footers[0]}",
+                footer.coordinate,
                 f"=SUM({total_col}{t.first}:{total_col}{t.footers[0] - 1})",
             )
 
@@ -120,6 +134,10 @@ def execute() -> tuple[dict[str, Any], bytes]:
     )
 
     rows = kit.records(dataset_id)
+    for record in rows:
+        for field, text in record.items():
+            if isinstance(text, str):
+                record[field] = _INVALID_XML.sub("", text)
 
     if action == "fill_table":
         values: dict[str, str] = dict(params["values"])
@@ -294,25 +312,17 @@ def execute() -> tuple[dict[str, Any], bytes]:
     else:
         raise StructuredError("unknown_action", "action", f"不支持的操作 '{action}'。")
 
-    notes = params.get("notes", [])
-    for note in notes:
+    for note in params.get("notes", []):
         kit.note(note["title"], note["text"])
-    if notes:
-        # kit.note records the ledger. Mirror it on the first header anchor in the file.
-        anchor = t.ws[f"{table_spec['all_cols'][0]}{table_spec['header_rows'][0]}"]
-        prior = anchor.comment.text + "\n" if anchor.comment else ""
-        anchor.comment = Comment(
-            prior + "\n".join(f"{n['title']}：{n['text']}" for n in notes), "EternalAI"
-        )
     kit.save()
     if io.output is None:
-        raise ValueError("kit_save_missing")
+        raise ReadbackError("kit_save_missing")
     report, book = io.output
     event = next(e for e in report["kit_log"] if e["op"] in {"fill", "lookup"})
     source = pivoted_rows if action == "pivot_fill" else rows
     expected = len(source)
     if event["op"] == "fill" and event["count"] != expected:
-        raise ValueError("row_count_mismatch")
+        raise ReadbackError("row_count_mismatch")
     targets = event.get("rows", range(t.first, t.first + expected))
     saved = load_workbook(BytesIO(book), data_only=False)
     check = saved[t.ws.title]
@@ -330,13 +340,15 @@ def execute() -> tuple[dict[str, Any], bytes]:
             else:
                 value = t.ws[address].value
             actual = check[address].value
+            if isinstance(value, str) and isinstance(actual, str):
+                value, actual = _newlines(value), _newlines(actual)
             if value == "" and actual is None:
                 continue
             if isinstance(value, float) and type(actual) in (float, int):
                 if math.isclose(value, actual, rel_tol=1e-14):
                     continue
             if value != actual or isinstance(value, bool) != isinstance(actual, bool):
-                raise ValueError("cell_readback_mismatch")
+                raise ReadbackError("cell_readback_mismatch")
     sheets = [
         dict(name=ws.title, max_row=ws.max_row, max_column=ws.max_column) for ws in saved.worksheets
     ]
@@ -359,6 +371,10 @@ def main() -> None:
         Path("output.xlsx").write_bytes(content)
     except StructuredError as exc:
         result = exc.payload
+    except ReadbackError as exc:
+        result = {"result": "sheet_fill_error", "error_code": exc.args[0]}
+    except IllegalCharacterError:
+        result = {"result": "sheet_fill_error", "error_code": "illegal_character"}
     sys.stdout.buffer.write(json.dumps(result, allow_nan=False, default=str).encode())
 
 

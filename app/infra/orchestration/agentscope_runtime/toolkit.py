@@ -564,7 +564,7 @@ class WorkbookTool(_ControlTool):
             )
             halt_tool_use(_agent_state, "turn_terminal")
             return _error("本轮数据不能用于填表。", "sheet_snapshot_expired")
-        result = await fill(ledger, jobs, session.principal, self.name, kwargs)
+        result = await fill(ledger, bench, jobs, session.principal, self.name, kwargs)
         if ledger.terminal is not None:
             halt_tool_use(_agent_state, "turn_terminal")
         return result
@@ -1396,6 +1396,8 @@ class M1Middleware(MiddlewareBase):
         if code is not None:
             # Executor or Gateway outcome; the executor already recorded it.
             return "business"
+        if name in WORKBOOK_TOOLS and name not in FILL_TOOLS and ledger.workbook is not None:
+            return "discovery"
         # SDK input rejection happens before WorkbookTool.call; retain the failed card.
         if name in FILL_TOOLS and ledger.workbook is not None and ledger.terminal is None:
             ledger.sheet_attempts += 1

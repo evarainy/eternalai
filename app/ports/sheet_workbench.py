@@ -194,12 +194,20 @@ class SheetWorkbenchStorePort(Protocol):
         session: str,
         pointer: WorkbookPointer,
         *,
-        expected: WorkbookPointer | None = None,
+        expected_latest: UUID | None = None,
     ) -> bool: ...
 
     async def clear(
-        self, owner: FileArtifactOwner, session: str, *, expected: WorkbookPointer | None = None
+        self, owner: FileArtifactOwner, session: str, *, expected_latest: UUID | None = None
     ) -> None: ...
+
+    async def save_result(
+        self, owner: FileArtifactOwner, session: str, result: SheetFillResultPayload
+    ) -> None: ...
+
+    async def load_result(
+        self, owner: FileArtifactOwner, session: str, job_id: UUID
+    ) -> SheetFillResultPayload: ...
 
     async def save(
         self, owner: FileArtifactOwner, session: str, snapshot: Snapshot

@@ -7,6 +7,7 @@ from uuid import UUID
 
 from agentscope.message import TextBlock, ToolResultState
 from agentscope.tool import ToolChunk
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.background_jobs import BackgroundJobService
 from app.infra.jobs.sheet_fill_table import CORRECTIONS
@@ -20,6 +21,7 @@ from app.ports.sheet_workbench import (
     SheetFillDetails,
     SheetFillError,
     SheetFillResultPayload,
+    WorkbenchUnavailable,
 )
 from app.sheet_workbench.schemas import FILL_TOOLS, validate_tool_call
 from app.sheet_workbench.service import KIND, SheetWorkbench, WorkbookTurn, job_key
@@ -123,6 +125,7 @@ async def inspect_book(
 
 async def fill(
     ledger: TurnLedger,
+    bench: SheetWorkbench,
     jobs: BackgroundJobService,
     principal: Principal,
     name: str,
@@ -136,7 +139,14 @@ async def fill(
     attempt = ledger.sheet_attempts
     filename = book.pointer.filename
     fields = {k: d.fields for k, d in book.datasets.items()}
-    error = validate_tool_call(name, args, book.tables, fields)
+    params = {
+        "action": name,
+        "arguments": args,
+        "dataset_id": args.get("dataset_id"),
+        "artifact_id": str(book.pointer.latest),
+        "attempt": attempt,
+    }
+    error = validate_tool_call(params, book.tables, fields)
     job_id = None
     code = "sheet_fill_params_invalid"
     if not error and any(unsafe_text(v) for v in args.values() if isinstance(v, str)):
@@ -153,14 +163,7 @@ async def fill(
                 internal=True,
                 session_id=book.session,
                 idempotency_key=job_key(book.owner, book.session, ledger.turn_id, attempt),
-                params={
-                    "action": name,
-                    "arguments": args,
-                    "dataset_id": args["dataset_id"],
-                    "artifact_id": str(book.pointer.latest),
-                    "workbook_updated_at": book.pointer.updated_at.isoformat(),
-                    "attempt": attempt,
-                },
+                params=params,
             )
             job = accepted.job
             job_id = job.job_id
@@ -170,13 +173,18 @@ async def fill(
                     await asyncio.sleep(0.4)
                     job = await jobs.get(principal, job_id)
             if job.status == "succeeded":
-                result = SheetFillResultPayload.model_validate(
-                    (job.result_summary or {}).get("sheet_fill_result")
-                )
-                if result.status == "published" and result.job_id == job_id:
+                result = await bench.store.load_result(book.owner, book.session, job_id)
+                if (
+                    result.status != "published" or result.job_id != job_id
+                    or str(result.artifact_id) != (job.result_summary or {}).get("artifact_id")
+                    or result.workbook_version != book.pointer.version + 1
+                ):
+                    code = "sheet_run_verify_failed"
+                elif await bench.advance(book, result):
                     ledger.sheet_outcome = ledger.terminal = result
                     return _chunk("已核验并生成填表副本。")
-                code = "sheet_run_verify_failed"
+                else:
+                    code = "sheet_workbook_expired"
             else:
                 code = (
                     "sheet_run_cancelled"
@@ -193,13 +201,19 @@ async def fill(
             code = {
                 "background_job_limit_reached": "sheet_run_limit_reached",
                 "background_job_accept_failed": "sheet_run_sandbox_unavailable",
+                "background_job_params_invalid": "sheet_fill_params_invalid",
             }.get(exc.code, exc.code)
-        except ValueError:
-            code = "sheet_run_verify_failed"
+        except FileArtifactError:
+            code = "sheet_workbook_expired"
+        except (WorkbenchUnavailable, SQLAlchemyError):
+            code = "sheet_run_sandbox_unavailable"
         bad, message = CORRECTIONS.get(
             code, ("arguments", SHEET_ERRORS.get(code, SHEET_ERRORS["sheet_run_script_error"]))
         )
-        choices = fields[args["dataset_id"]]
+        choices = (
+            sanitize_response_data(book.tables[args["table_id"]]["headers"])
+            if code == "pivot_category_unmatched" else fields[args["dataset_id"]]
+        )
         error = dict(error_code=code, bad_field=bad, message=message, valid_candidates=choices)
     result = failure(filename, code, attempt, job_id)
     ledger.sheet_outcome = result

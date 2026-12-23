@@ -1165,10 +1165,11 @@ class ToolExecutor:
                     saved = await bench.store.save(owner, scope.session_id, dataset)
                     if workbook is not None:
                         workbook.datasets[saved.dataset_id] = saved.model_copy(update={"rows": []})
-                    hints.append(hint(saved))
+                        hints.append(hint(saved))
             except WorkbenchUnavailable:
                 _TOOL_LOGGER.warning("sheet_snapshot result=unavailable")
-                hints.append("本次数据快照不可用，无法据此填表。")
+                if workbook is not None:
+                    hints.append("本次数据快照不可用，无法据此填表。")
         text = _model_text(
             execution, model_message, model_data, capability_id, allowed=self._allowed,
             workbook=workbook is not None, hints=hints,

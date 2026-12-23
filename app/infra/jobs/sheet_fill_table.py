@@ -4,14 +4,14 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.background_jobs import JobExecution, JobOutcome
 from app.ports.background_jobs import BackgroundJobError
@@ -34,7 +34,6 @@ from app.ports.sheet_workbench import (
     Snapshot,
     UnmatchedItem,
     WorkbenchUnavailable,
-    WorkbookPointer,
 )
 from app.sheet_workbench.schemas import validate_tool_call
 from app.sheet_workbench.service import FillRequest, SheetWorkbench
@@ -45,6 +44,10 @@ _LOG = logging.getLogger("uvicorn.error.background_jobs")
 _SCRIPTS = Path(__file__).resolve().parents[1] / "spreadsheets"
 _VERIFY = "sheet_run_verify_failed"
 _SCRIPT = "sheet_run_script_error"
+_ENVIRONMENT = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH")
+_CHILD_ERRORS = {
+    "kit_save_missing", "row_count_mismatch", "cell_readback_mismatch", "illegal_character",
+}
 CORRECTIONS = {
     "lookup_zero_matches": ("key_field", "未匹配任何行，请重新选择键字段。"),
     "pivot_category_unmatched": ("category_field", "无法唯一匹配表头，请核对分类字段。"),
@@ -56,42 +59,47 @@ CORRECTIONS = {
 async def _child(
     folder: str, script: str, *args: str, data: dict[str, Any] | None = None, failure: str = _VERIFY
 ) -> dict[str, Any]:
-    payload = json.dumps(data, allow_nan=False).encode()
     try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-I",
-            str(_SCRIPTS / script),
-            *args,
+        payload = json.dumps(data, allow_nan=False).encode()
+    except ValueError as exc:
+        _LOG.warning("sheet.fill_table stage=encode error=%s", type(exc).__name__)
+        raise BackgroundJobError(failure) from None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(_SCRIPTS / script), *args],
             cwd=folder,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            env={k: os.environ[k] for k in ("SystemRoot", "WINDIR", "PATH") if k in os.environ},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={k: os.environ[k] for k in _ENVIRONMENT if k in os.environ},
         )
     except OSError as exc:
         raise BackgroundJobError("sheet_run_sandbox_unavailable") from exc
+    # Windows workers use SelectorEventLoop. Keep a single reader until the child is reaped.
+    work = asyncio.create_task(asyncio.to_thread(proc.communicate, payload))
     try:
         async with asyncio.timeout(30):
-            output, _ = await proc.communicate(payload)
+            output, _ = await asyncio.shield(work)
     except (TimeoutError, asyncio.CancelledError) as exc:
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass  # The process exited between the check and kill.
-        await proc.communicate()
+        proc.kill()
+        await asyncio.wait({work})
+        if error := work.exception():
+            _LOG.warning("sheet.fill_table stage=reap error=%s", type(error).__name__)
         if isinstance(exc, asyncio.CancelledError):
             raise
         raise BackgroundJobError("sheet_run_timeout") from None
     if proc.returncode:
+        _LOG.warning("sheet.fill_table child=%s reason=child_exit", script)
         raise BackgroundJobError(failure)
     try:
         result: dict[str, Any] = json.loads(output)
-    except ValueError:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        _LOG.warning("sheet.fill_table child=%s error=%s", script, type(exc).__name__)
         raise BackgroundJobError(failure) from None
     if result["result"] != "ok":
         code = result.get("error_code")
+        if code in _CHILD_ERRORS:
+            _LOG.warning("sheet.fill_table child=%s reason=%s", script, code)
         raise BackgroundJobError(code if code in CORRECTIONS else failure)
     return result
 
@@ -208,11 +216,11 @@ class FillTableHandler:
         except BackgroundJobError as exc:
             _LOG.warning("sheet.fill_table result=failed code=%s", exc.code)
             raise
-        except WorkbenchUnavailable:
-            raise BackgroundJobError("sheet_run_sandbox_unavailable") from None
-        except ValueError:
+        except ValidationError as exc:
+            _LOG.warning("sheet.fill_table stage=validation error=%s", type(exc).__name__)
             raise BackgroundJobError(_VERIFY) from None
-        except OSError:
+        except (WorkbenchUnavailable, OSError) as exc:
+            _LOG.warning("sheet.fill_table stage=execution error=%s", type(exc).__name__)
             raise BackgroundJobError("sheet_run_sandbox_unavailable") from None
 
     async def _run(self, params: FillRequest, execution: JobExecution) -> JobOutcome:
@@ -226,7 +234,7 @@ class FillTableHandler:
         pointer = await store.current(owner, session)
         if pointer is None:
             raise BackgroundJobError("sheet_workbook_missing")
-        if pointer.latest != params.artifact_id or pointer.updated_at != params.workbook_updated_at:
+        if pointer.latest != params.artifact_id:
             raise BackgroundJobError("sheet_workbook_expired")
         try:
             book = await self.service.files.read_session_workbook(owner, session, pointer.latest)
@@ -239,7 +247,9 @@ class FillTableHandler:
         executor = self.service.executor
         tables = {t["table_id"]: t for t in extract_tables(await executor.grid(book))}
         args = params.arguments
-        if validate_tool_call(params.action, args, tables, {params.dataset_id: snapshot.fields}):
+        if validate_tool_call(
+            params.model_dump(mode="json"), tables, {params.dataset_id: snapshot.fields}
+        ):
             raise BackgroundJobError(_SCRIPT)
         table = tables[args["table_id"]]
         output, proof, sheets = await executor.execute(
@@ -294,22 +304,14 @@ class FillTableHandler:
             )
         except (FileArtifactError, OSError):
             raise BackgroundJobError("sheet_run_publish_failed") from None
-        updated = WorkbookPointer(
-            original=pointer.original,
-            latest=artifact,
-            prev=pointer.latest,
-            version=pointer.version + 1,
-            updated_at=datetime.now(UTC),
-            filename=filename,
-            sheets=sheets,
-        )
+        version = pointer.version + 1
         elapsed = int((monotonic() - started) * 1000)
         result = SheetFillResultPayload(
             engine="fill_table",
             status="published",
             job_id=execution.job_id,
             artifact_id=artifact,
-            workbook_version=updated.version,
+            workbook_version=version,
             filename=filename,
             summary=summary,
             sources_used=[source],
@@ -318,8 +320,7 @@ class FillTableHandler:
             sample_calibration=calibration,
             details=details.model_copy(update={"elapsed_ms": elapsed}),
         )
-        if not await store.replace(owner, session, updated, expected=pointer):
-            raise BackgroundJobError("sheet_workbook_expired")
+        await store.save_result(owner, session, result)
         _LOG.info(
             "sheet.fill_table result=published changed=%d elapsed_ms=%d",
             summary.cells_changed,
@@ -330,6 +331,7 @@ class FillTableHandler:
             {
                 "artifact_id": str(artifact),
                 "filename": filename,
-                "sheet_fill_result": result.model_dump(mode="json"),
+                "workbook_version": version,
+                "cells_changed": summary.cells_changed,
             },
         )

@@ -23,7 +23,6 @@ from app.background_jobs import BackgroundJobService
 from app.ports.auth import Principal
 from app.ports.background_jobs import BackgroundJobError, BackgroundJobStatus, BackgroundJobView
 from app.ports.sheet_workbench import SHEET_ERRORS
-from app.sheet_workbench.service import KIND as SHEET_FILL_TABLE_KIND
 
 _NO_STORE = {"Cache-Control": "no-store"}
 _ERRORS: dict[str, tuple[int, str]] = {
@@ -194,8 +193,6 @@ def make_router(
         response: Response,
         principal: Principal = Depends(require_principal),
     ) -> BackgroundJobAcceptResponse:
-        if body.kind == SHEET_FILL_TABLE_KIND:
-            _fail("background_job_kind_invalid")
         key = _idempotency_key(request)
         bound_session_id = (
             None

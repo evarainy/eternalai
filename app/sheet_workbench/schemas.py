@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from app.ports.sheet_workbench import SheetNote
@@ -198,9 +199,12 @@ for spec in FILL_TOOLS.values():
     spec["parameters"]["properties"]["notes"] = _NOTES
 
 
+def params_too_large(params: dict[str, Any]) -> bool:
+    return len(json.dumps(params, ensure_ascii=False, separators=(",", ":")).encode()) > 5632
+
+
 def validate_tool_call(
-    name: str,
-    args: dict[str, Any],
+    params: dict[str, Any],
     tables: dict[str, dict[str, Any]],
     datasets: dict[str, list[str]],
 ) -> dict[str, Any] | None:
@@ -209,6 +213,7 @@ def validate_tool_call(
     def error(code: str, field: str, message: str, choices: Any) -> dict[str, Any]:
         return dict(error_code=code, bad_field=field, message=message, valid_candidates=choices)
 
+    name, args = params["action"], params["arguments"]
     schema = FILL_TOOLS[name]["parameters"]
     properties = schema["properties"]
     for key in args.keys() - properties.keys():
@@ -216,6 +221,8 @@ def validate_tool_call(
     for key in schema["required"]:
         if key not in args:
             return error("missing_required_field", key, "请补充必填参数。", schema["required"])
+    if params_too_large(params):
+        return error("sheet_fill_params_invalid", "notes", "请精简备注或列映射后重试。", [])
     for key, value in args.items():
         if key in ("values", "notes"):
             continue

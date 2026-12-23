@@ -1,10 +1,11 @@
-"""One expiring Redis hash per owner and bound conversation."""
+"""Expiring conversation state and independently expiring encrypted job results."""
 
 import hmac
 import json
 import os
 from collections.abc import Awaitable, Callable
 from typing import Any
+from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -12,23 +13,29 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.ports.file_artifacts import FileArtifactOwner
-from app.ports.sheet_workbench import Snapshot, WorkbenchUnavailable, WorkbookPointer
+from app.ports.sheet_workbench import (
+    SheetFillResultPayload,
+    Snapshot,
+    WorkbenchUnavailable,
+    WorkbookPointer,
+)
 
 _TTL = 24 * 3600
 
 # A concurrent upload, clear or faster worker invalidates an outstanding publication.
 _CHANGE = """
-if ARGV[1] ~= '' and redis.call('HGET', KEYS[1], 'book') ~= ARGV[1] then return 0 end
+if ARGV[1] ~= '' and redis.call('HGET', KEYS[1], 'latest') ~= ARGV[1] then return 0 end
 if ARGV[2] == '' then return redis.call('DEL', KEYS[1]) end
-redis.call('HSET', KEYS[1], 'book', ARGV[2])
-redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('HSET', KEYS[1], 'book', ARGV[2], 'latest', ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
 return 1
 """
 _SAVE = """
-local n = redis.call('HINCRBY', KEYS[1], 'count', 1)
-redis.call('HSET', KEYS[1], 'd'..n, ARGV[1], 'meta'..n, ARGV[2])
-redis.call('EXPIRE', KEYS[1], ARGV[3])
-return n
+local n = tonumber(redis.call('HGET', KEYS[1], 'count') or 0) + 1
+if n ~= tonumber(ARGV[1]) then return n end
+redis.call('HSET', KEYS[1], 'count', n, 'd'..n, ARGV[2], 'meta'..n, ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+return 0
 """
 _READ = """
 redis.call('EXPIRE', KEYS[1], ARGV[2])
@@ -46,18 +53,27 @@ return result
 class RedisSheetWorkbenchStore:
     def __init__(self, redis: Redis, mac_key: bytes):
         self._redis = redis
-        self._key = hmac.digest(mac_key, b"sheet-workbench-v1", "sha256")
-        self._cipher = AESGCM(self._key)
+        self._scope_key = hmac.digest(mac_key, b"sheet-workbench-v1:scope", "sha256")
+        self._cipher = AESGCM(hmac.digest(mac_key, b"sheet-workbench-v1:aead", "sha256"))
 
     def _scope(self, owner: FileArtifactOwner, session: str) -> str:
         scope = json.dumps([owner.tenant_id, owner.ai_user_id, session]).encode()
-        return "sheet:workbench:" + hmac.digest(self._key, scope, "sha256").hex()
+        return "sheet:workbench:" + hmac.digest(self._scope_key, scope, "sha256").hex()
+
+    def _latest(self, key: str, artifact: UUID | None) -> bytes:
+        if artifact is None:
+            return b""
+        return hmac.digest(self._scope_key, key.encode() + artifact.bytes, "sha256")
 
     def _seal(self, key: str, data: str) -> bytes:
         nonce = os.urandom(12)
         return nonce + self._cipher.encrypt(nonce, data.encode(), key.encode())
 
-    def _open[T: (Snapshot, WorkbookPointer)](self, model: type[T], key: str, data: bytes) -> T:
+    def _open[T: (Snapshot, WorkbookPointer, SheetFillResultPayload)](
+        self, model: type[T], key: str, data: bytes | None
+    ) -> T:
+        if data is None:
+            raise WorkbenchUnavailable
         try:
             return model.model_validate_json(
                 self._cipher.decrypt(data[:12], data[12:], key.encode())
@@ -77,38 +93,63 @@ class RedisSheetWorkbenchStore:
         value = await self._eval(_READ, key, "book")
         return self._open(WorkbookPointer, key, value) if value else None
 
-    async def _change(
-        self, key: str, pointer: WorkbookPointer | None, expected: WorkbookPointer | None
-    ) -> bool:
-        old = b""
-        if expected is not None:
-            old = await self._eval(_READ, key, "book")
-            if not old or self._open(WorkbookPointer, key, old) != expected:
-                return False
-        new = self._seal(key, pointer.model_dump_json()) if pointer else b""
-        return bool(await self._eval(_CHANGE, key, old, new))
-
     async def replace(
         self,
         owner: FileArtifactOwner,
         session: str,
         pointer: WorkbookPointer,
         *,
-        expected: WorkbookPointer | None = None,
+        expected_latest: UUID | None = None,
     ) -> bool:
-        return await self._change(self._scope(owner, session), pointer, expected)
+        key = self._scope(owner, session)
+        return bool(await self._eval(
+            _CHANGE, key, self._latest(key, expected_latest),
+            self._seal(key, pointer.model_dump_json()), self._latest(key, pointer.latest),
+        ))
 
     async def clear(
-        self, owner: FileArtifactOwner, session: str, *, expected: WorkbookPointer | None = None
+        self, owner: FileArtifactOwner, session: str, *, expected_latest: UUID | None = None
     ) -> None:
-        await self._change(self._scope(owner, session), None, expected)
+        key = self._scope(owner, session)
+        await self._eval(_CHANGE, key, self._latest(key, expected_latest), b"", b"")
+
+    async def save_result(
+        self, owner: FileArtifactOwner, session: str, result: SheetFillResultPayload
+    ) -> None:
+        assert result.job_id is not None
+        key = f"{self._scope(owner, session)}:result:{result.job_id}"
+        try:
+            if not await self._redis.set(key, self._seal(key, result.model_dump_json()), ex=_TTL):
+                raise WorkbenchUnavailable
+        except RedisError as exc:
+            raise WorkbenchUnavailable from exc
+
+    async def load_result(
+        self, owner: FileArtifactOwner, session: str, job_id: UUID
+    ) -> SheetFillResultPayload:
+        key = f"{self._scope(owner, session)}:result:{job_id}"
+        try:
+            raw = await self._redis.get(key)
+        except RedisError as exc:
+            raise WorkbenchUnavailable from exc
+        return self._open(SheetFillResultPayload, key, raw)
 
     async def save(self, owner: FileArtifactOwner, session: str, snapshot: Snapshot) -> Snapshot:
         key = self._scope(owner, session)
-        data = self._seal(key + ":rows", snapshot.model_dump_json())
-        meta = self._seal(key + ":meta", snapshot.model_copy(update={"rows": []}).model_dump_json())
-        index = await self._eval(_SAVE, key, data, meta)
-        return snapshot.model_copy(update={"dataset_id": f"d{index}"})
+        index = int(await self._eval(_READ, key, "count") or 0) + 1
+        # Parallel reads can claim the same index. Seal for the actual dN before publishing.
+        while True:
+            dataset = f"d{index}"
+            item = snapshot.model_copy(update={"dataset_id": dataset})
+            meta = item.model_copy(update={"rows": []})
+            conflict = await self._eval(
+                _SAVE, key, str(index),
+                self._seal(f"{key}:{dataset}:rows", item.model_dump_json()),
+                self._seal(f"{key}:{dataset}:meta", meta.model_dump_json()),
+            )
+            if not conflict:
+                return item
+            index = conflict
 
     async def snapshots(
         self, owner: FileArtifactOwner, session: str, dataset: str | None = None
@@ -118,10 +159,9 @@ class RedisSheetWorkbenchStore:
             raw = await self._eval(_READ, key, dataset)
             if not raw:
                 return []
-            item = self._open(Snapshot, key + ":rows", raw)
-            return [item.model_copy(update={"dataset_id": dataset})]
+            return [self._open(Snapshot, f"{key}:{dataset}:rows", raw)]
         pairs = iter(await self._eval(_READ, key, ""))
         return [
-            self._open(Snapshot, key + ":meta", raw).model_copy(update={"dataset_id": f"d{index}"})
+            self._open(Snapshot, f"{key}:d{index}:meta", raw)
             for index, raw in zip(pairs, pairs, strict=True)
         ]
