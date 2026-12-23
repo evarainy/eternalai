@@ -639,7 +639,188 @@ def inspect(path: str) -> dict[str, object]:
         return {"result": "chat_upload_unreadable"}
 
 
+_GRID_LIMIT = 256 * 1024
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _grid_merges(sheet: Any) -> list[str]:
+    merges: list[str] = []
+    stack: list[Element] = []
+    with sheet._get_source() as source:
+        for event, element in SafeET.iterparse(source, events=("start", "end"), forbid_dtd=True):
+            if event == "start":
+                stack.append(element)
+                continue
+            stack.pop()
+            if element.tag == _SHEET_NS + "mergeCell":
+                if len(merges) >= 500:
+                    raise Rejected("sheet_grid_merge_limit")
+                merges.append(element.attrib["ref"])
+            if stack:
+                stack[-1].remove(element)
+            element.clear()
+    return merges
+
+
+def render_grid(sheet: dict[str, Any], limit: int | None = None) -> str:
+    """Compact prompt for a sheet, with absolute coordinates for follow-up reads."""
+    from openpyxl.utils.cell import range_boundaries
+
+    full = _compact(sheet)
+    if sheet["nonempty"] <= 800 and len(full) <= 9000 and (
+        limit is None or len(full.encode()) <= limit
+    ):
+        return full
+    tail = set(sorted(sheet["rows"], key=int)[-5:])
+    return _compact(
+        {
+            **sheet,
+            "truncated": True,
+            "merges": [m for m in sheet["merges"] if range_boundaries(m)[1] <= 15],
+            "rows": {
+                r: cells for r, cells in sheet["rows"].items() if int(r) <= 15 or r in tail
+            },
+        }
+    )
+
+
+def _grid_sheet(sheet: Any, bounds: tuple[int, int, int, int] | None) -> dict[str, Any]:
+    from openpyxl.utils.cell import range_boundaries
+
+    merges = _grid_merges(sheet)
+    height, width = sheet.max_row or 0, sheet.max_column or 0
+    for ref in merges:
+        _, _, right, bottom = range_boundaries(ref)
+        height, width = max(height, bottom), max(width, right)
+    sheet.reset_dimensions()
+    left, top, right, bottom = bounds or (1, 1, 16384, 1048576)
+    rows: dict[int, dict[str, list[Any]]] = {}
+    count = 0
+    truncated = False
+    # Read sparse rows without padding to the (sometimes stale) stored dimension.
+    for index, row in enumerate(sheet.iter_rows(), 1):
+        height, width = max(height, index), max(width, len(row))
+        if not top <= index <= bottom:
+            continue
+        cells: dict[str, list[Any]] = {}
+        for cell in row[left - 1 : right]:
+            if cell.value is None:
+                continue
+            count += 1
+            if not bounds and len(cells) >= 800:
+                truncated = True
+                continue
+            kind, value = cell.data_type, cell.value
+            if kind == "d":
+                value = str(value)
+            elif kind == "f":
+                value = str(getattr(value, "text", value))
+            elif kind not in ("b", "n"):
+                kind, value = "s", str(value)
+            if isinstance(value, str) and len(value) > 64:
+                value = value[:64]
+                truncated = True
+            item = [kind, value]
+            fmt = cell.number_format
+            if fmt and fmt != "General":
+                item.append(fmt[:64])
+            cells[_column_letter(cell.column)] = item
+        if cells:
+            rows[index] = cells
+            if not bounds and count > 800:
+                truncated = True
+                # Rows arrive in order. Only nonempty rows advance the tail window.
+                for old in list(rows)[:-5]:
+                    if old > 15:
+                        del rows[old]
+    return dict(
+        name=sheet.title,
+        dims=[height, width],
+        merges=merges,
+        nonempty=count,
+        rows=rows,
+        truncated=truncated,
+    )
+
+
+def read_grid(path: str, sheet: str | None, area: str | None) -> dict[str, Any]:
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import range_boundaries
+
+    bounds = None
+    if area:
+        try:
+            left, top, right, bottom = range_boundaries(area)
+            if not (
+                1 <= left <= right <= 16384
+                and 1 <= top <= bottom <= 1048576
+                and (right - left + 1) * (bottom - top + 1) <= 400
+            ):
+                raise Rejected("sheet_grid_range")
+            bounds = left, top, right, bottom
+        except (ValueError, TypeError) as exc:
+            raise Rejected("sheet_grid_range") from exc
+    checked = inspect(path)
+    if checked["result"] != "ok":
+        return checked
+    with open(path, "rb") as handle:
+        book = load_workbook(handle, read_only=True, data_only=False)
+        try:
+            sheets = [ws for ws in book.worksheets if sheet is None or sheet == ws.title]
+            if not sheets:
+                raise Rejected("sheet_grid_sheet")
+            grids: list[dict[str, Any]] = []
+            remaining = _GRID_LIMIT - 64
+            for ws in sheets:
+                grid = _grid_sheet(ws, bounds)
+                budget = remaining // (len(sheets) - len(grids))
+                if not bounds and len(_compact(grid).encode()) > budget:
+                    grid = json.loads(render_grid(grid, limit=budget))
+                    # Thin very wide summaries evenly, keeping narrow rows such as titles.
+                    while len(_compact(grid).encode()) > budget:
+                        widest = max((len(row) for row in grid["rows"].values()), default=0)
+                        if widest <= 1:
+                            break
+                        for cells in grid["rows"].values():
+                            for col in list(cells)[widest // 2 :]:
+                                del cells[col]
+                        grid["truncated"] = True
+                remaining -= len(_compact(grid).encode()) + 1
+                if remaining < 0:
+                    raise Rejected("sheet_grid_output_limit")
+                grids.append(grid)
+            return {"result": "ok", "sheets": grids}
+        finally:
+            book.close()
+
+
+def _grid_main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--grid", required=True)
+    parser.add_argument("--sheet")
+    parser.add_argument("--range")
+    args = parser.parse_args()
+    try:
+        result = read_grid(args.grid, args.sheet, args.range)
+        payload = _compact(result).encode()
+        if len(payload) > _GRID_LIMIT:
+            raise Rejected("sheet_grid_output_limit")
+    except Rejected as exc:
+        payload = _compact({"result": exc.code}).encode()
+    except Exception:
+        payload = b'{"result":"chat_upload_unreadable"}'
+    sys.stdout.buffer.write(payload)
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--grid"]:
+        return _grid_main()
     if len(sys.argv) == 3 and sys.argv[1] == "--headers":
         result = read_headers(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "--multi-headers":
