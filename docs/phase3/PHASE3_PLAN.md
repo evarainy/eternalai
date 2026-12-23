@@ -51,6 +51,10 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 | `P3-CHAT-TO-DISPATCH-001` | 机会 | B（高风险严谨度验收） | 已完成：2026-12-11 合并（PR #330），实现 Chat 统一操作栏（含活会话门禁 50 人汇总）与 `ReportJobCard` 一键带 Excel 转交办/督办令草稿并经 `5173` 联调实测通过 |
 | `P3-AI-SCHEDULED-CHECK-001` | 机会 | A（高风险） | 已完成：2026-12-11 合并（PR #332），实现 AI 定时巡检与主动提醒并完成 `5173` 迁移、新 Worker 上线与手工/定时巡检真机实测（正式库迁移与 Zulip 单聊/外部源实景补验登记为欠债） |
 | `P3-CHAT-COMPOSER-FIX-001` | 机会 | C（普通） | 已完成：2026-12-11 合并（PR #334），发送与切会话自动收起附件栏并加大对话底部留白防遮挡，经 `5173` 真实浏览器零遮挡复验通过 |
+| `P3-CHAT-QA-SUCCESS-001` | 机会 | B（普通） | 已完成：2026-12-24 合并（PR #380），明确目标工具首轮曝光、统一 `zhyw.get_summary` 有效投影与 `work.list_assigned` 最值核对，经 `5173` 3 轮真机对照 8/24→23/24、核心靶心 0/15→15/15、回归 5/5（白天非空业务时段复测登记为欠债） |
+| `P3-SHEET-REFACTOR-A-CORE-001` | 机会 | A（高风险） | 已完成：2026-12-24 合并（PR #381），按 [12-24 裁决](DECISIONS.md#2026-12-24--裁决通用智能填表采用扁平-json-工具--宿主隔离子进程fallback与旧路径无删解耦) 合入 `sheet_kit` 纯内核、`inspect_child --grid` 网格读表与宿主 `python -I` `verify_child` 核验器，5 表 15 问真内网 `glm-4.7` JSON Spike 首轮 15/15（100%，中位 2.30s）通过 |
+| `P3-SHEET-REFACTOR-B-001` | 机会 | A（高风险） | 已完成：2026-12-24 合并（PR #382），接入会话工作簿指针、3 扁平 JSON 填表工具（`fill_table` 含 `group_by+$count`、`lookup_fill`、`pivot_fill`）、宿主 `python -I` 子进程、`ChatWorkbookBar` 与精简结果卡，并修复 `qwen3.8-27b` 畸形 `"{"` 参数规范化与 `model_error` 上下文回滚；经 `5173` 5 形态样表 + 安全护栏 + `export_dataset_xlsx` 零回归全通（前端 R2 2 项非阻塞体验优化登记为欠债） |
+| `P3-SHEET-REFACTOR-C-001` | 机会 | B（普通） | 已完成：2026-12-24 合并（PR #383），抽离 `app/turn_datasets.py` 保护无样表 `export_dataset_xlsx` 零回归并断开旧 `propose_sheet_fill` 生产入口，严守删除红线 0 文件物理删除，经 `5173` 零回归验收通过（3 项退役旧文件物理删除清单登记为欠债） |
 | `P3-KNOWLEDGE-SPACE-001` | 机会 | A（预判） | 待开棒：先出方案（个人/部门两级、权限、文档入库），开棒前与雨爷确认范围 |
 | `P2-WORK-DISPATCH-LEADER-ROSTER-001` | 机会 | B（高风险） | 名单管理功能已完成：2026-10-26 合并（只在专用测试库建表）；现场名单与唯一负责人资料、真实目录联动验收（P2 PLAN X01 行）、负责人岗位代码集合迁表（P2 PLAN 同名行）、真实库升级（另行确认）仍未完成 |
 | `P2-ORGDIR-OA-SOURCE-001` | 机会 | B（高风险） | 限定单位的真实 OA 只读取数与隔离库首次入库已验证；全单位覆盖复核、生产定时同步与实际派发验收仍待完成 |
@@ -198,3 +202,22 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 |---|---|---|---|---|---|
 | `5173` 试点库与正式库 `20261212_010000` 迁移及双账号真机验收 | 开发阶段 `5173` 正式测试环境正在执行其他任务，本棒暂未切流或对试点/正式库执行 `org_shared_skills` 建表迁移 | `5173` 正式测试环境空闲并获准更新部署 | `P3-USER-SKILL-PLAZA-001` 上线切流与后续正式部署批次 | 目标库完成 `20261212_010000_org_shared_skills` 迁移与 DML 授权，并经双账号实机验通分享、本人权限运行、导出 Excel、越权拦截与管理员审计下架 | 迁移脚本 [20261212_010000_org_shared_skills.py](../../alembic/versions/20261212_010000_org_shared_skills.py)；[共享路由](../../app/api/v1/shared_skills.py) |
 | 组织功能广场二期：「复制到我的功能」与 `/chat` `$` 提及联动 | 一期按裁决聚焦 `/apps` 软件中心功能广场即点即用与导出闭环，暂不将跨作者定义引入他人自动路由工具目录或改动 Runtime OpenAPI | 无 | `P3-USER-SKILL-PLAZA-002`（待立项） | 实现经复制者确认的独立副本创建及 `/chat` 零 Prompt 注入 `$` 显式点名（含冷历史中性摘要、401 重登恢复与 OpenAPI 同步）并通过双账号实测 | 仓库外 `P3-USER-SKILL-PLAZA-001/plan_v2.md` 第七节 |
+
+### 普通对话问答成功率优化 `P3-CHAT-QA-SUCCESS-001`（2026-12-24，PR #380）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 白天非空业务时段复测 `zhzx/situation` 各单位非空对比与 `work/list_assigned` 未来 7 日非零峰值 | 凌晨基线验收时段真实源数据为空（`zhzx/situation` 返回 `units=[]` 且 `duty_police=None`，`work.week[]` 未来 7 日全 0），非空对比与非零峰值核对尚未在真实非空业务数据下完成真机复测 | 无 | 后续白天非空业务时段 `5173` 复测窗口 | 在白天真实源数据非空时段，于 `5173` 实测确认 `zhzx/situation` 各单位非空对比与 `work/list_assigned` 未来 7 日非零峰值核对准确无误 | PR #380 验证结果；[read_goals.py](../../app/infra/orchestration/agentscope_runtime/read_goals.py)、[source_results.py](../../app/infra/orchestration/agentscope_runtime/source_results.py) |
+
+### 智能填表重构全链路接入（Phase B） `P3-SHEET-REFACTOR-B-001`（2026-12-24，PR #382）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 临时来源填表被拒时折叠区外摘要按临时来源规则匹配剥离 | 前端 R2 静态审阅记录的非阻塞 P2 体验优化项：临时来源查询后发起填表被拒时，折叠区外摘要尚未按临时来源规则匹配剥离 | 无 | 智能填表后续体验优化批次 | 临时来源查询后填表被拒时，前端折叠区外摘要按临时来源规则准确匹配剥离，并通过前端单测与真机验证 | PR #382 验证结果；[sheetFillResult.ts](../../web/src/contracts/sheetFillResult.ts)、[multiSourceResult.ts](../../web/src/contracts/multiSourceResult.ts) |
+| 多次纠错历史 `report_job_ids` 排除同回合已替代中间失败 job ID | 前端 R2 静态审阅记录的非阻塞 P2 体验优化项：自动纠错多次尝试后，历史 `report_job_ids` 仍可能包含已被同回合最终结果替代的中间失败 job ID | 无 | 智能填表后续体验优化批次 | 同回合多次自动纠错后，历史 `report_job_ids` 仅保留最终有效结果对应 ID 并排除已替代中间失败 job ID，通过历史回放回归验证 | PR #382 验证结果；[chat_history.py](../../app/infra/persistence/chat_history.py)、[SheetFillResultCard.tsx](../../web/src/features/sheet-workbench/SheetFillResultCard.tsx) |
+
+### 智能填表旧路径无删解耦（Phase C） `P3-SHEET-REFACTOR-C-001`（2026-12-24，PR #383）
+
+| 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
+|---|---|---|---|---|---|
+| 3 项退役旧文件物理删除清单（`app/infra/jobs/sheet_fill.py`、`app/infra/spreadsheets/fill_child.py`、`app/sheet_fill.py`） | Phase C 已抽离共享数据集至 `app/turn_datasets.py` 并断开旧 `propose_sheet_fill` 生产入口，严守删除红线未物理删除旧文件；`app/worker.py` 仍保留历史 `sheet.fill_xlsx` 消费及类型声明/`.dockerignore` 残留引用 | 雨爷文件物理删除专项审批 | 获雨爷批准并确认存量 `sheet.fill_xlsx` 作业清零后的退役清理批次 | 确认存量 `sheet.fill_xlsx` 作业清零并同步解除 `app/worker.py`、类型声明与 `.dockerignore` 残留引用后，经雨爷审批物理删除上述 3 个旧文件并通过 CI 与 `export_dataset_xlsx` 零回归验收 | PR #383 验证结果；[turn_datasets.py](../../app/turn_datasets.py)、[jobs/sheet_fill.py](../../app/infra/jobs/sheet_fill.py)、[fill_child.py](../../app/infra/spreadsheets/fill_child.py)、[app/sheet_fill.py](../../app/sheet_fill.py) |
