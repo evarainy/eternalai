@@ -10,6 +10,7 @@ symbolic error instead of silently switching protocol.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import secrets
@@ -808,8 +809,43 @@ class BoundedModelGuard(MiddlewareBase):
         cap = COMPOUND_READ_MAX_BATCH if read_response else limits.max_tool_calls_per_response
         if len(calls) > cap:
             _reject("tool_call_budget_exceeded", call_index, started)
+        # Both completion paths return full blocks here. The formatter replays
+        # input verbatim, even when the SDK repaired it locally for execution.
+        for call in calls:
+            repaired = _repair_tool_input(call.input)
+            if repaired is None:
+                continue
+            # External proposals must pass strict validation of the original input.
+            tool = await agent.toolkit.get_tool(call.name)
+            if tool is not None and tool.is_external_tool:
+                continue
+            call.input = repaired
+            _MODEL_LOGGER.info(
+                "agentscope_tool_input repaired=1 call_index=%s turn=%s",
+                call_index, current_turn_id(),
+            )
         _log_model_call(call_index, started, response)
         return response
+
+
+def _repair_tool_input(raw: str) -> str | None:
+    """Only supply an empty object or close one missing outer brace."""
+    if not raw.strip():
+        return "{}"
+    try:
+        json.loads(raw)
+        return None
+    except json.JSONDecodeError as error:
+        if error.pos != len(raw):
+            return None
+    try:
+        parsed = json.loads(raw + "}")
+        if isinstance(parsed, dict):
+            return json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        # Leave unrepairable arguments to the existing tool validation path.
+        return None
+    return None
 
 
 def _next_call_index(agent: Agent) -> int:

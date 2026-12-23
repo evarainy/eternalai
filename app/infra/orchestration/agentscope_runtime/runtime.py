@@ -1119,7 +1119,9 @@ class AgentScopeRuntime:
                 ledger.interrupt = start_interrupt(agent, state.reply_id)
             futures: list[asyncio.Future[Any]] = [item.future for item in ledger.closes.values()]
             futures += [item for item in (ledger.interrupt, ledger.abandon) if item is not None]
-            # Rollback waits for every interrupt and abandon, then busy clears.
+            # A completed source can still supply the reply after a model failure.
+            # Discard that turn's context after interrupts and before releasing busy.
+            rollback = rollback or ledger.model_error is not None
             before_release: Callable[[], None] | None = (
                 partial(rollback_turn_state, state, progress.snapshot)
                 if rollback and progress.snapshot is not None
