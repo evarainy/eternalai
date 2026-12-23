@@ -523,7 +523,7 @@
 .composerDock {
   position: absolute;
   z-index: 5;
-  bottom: 24px;
+  bottom: 12px;
   left: 50%;
   display: flex;
   width: min(760px, calc(100% - 80px));
@@ -536,6 +536,14 @@
 
 .composerDock > * {
   pointer-events: auto;
+}
+
+.aiDisclaimer {
+  margin: -4px 0 0;
+  color: var(--text-3);
+  font-size: 0.8rem;
+  line-height: 1.35;
+  text-align: center;
 }
 
 /* 对话纸上的输入框：白纸上不需要那么重的投影。 */

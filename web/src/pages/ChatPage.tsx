@@ -1709,7 +1709,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
 
   useEffect(() => {
     const pageEl = pageRef.current;
-    if (!sheetShown || !visibleBrowserTarget || pageEl === null) return undefined;
+    if (!sheetShown || pageEl === null) return undefined;
     const dockEl = composerDockRef.current;
     if (dockEl === null) return undefined;
     const updateClearance = () => {
@@ -1726,7 +1726,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       window.removeEventListener('resize', updateClearance);
       pageEl.style.removeProperty('--sheet-bottom-clearance');
     };
-  }, [sheetShown, visibleBrowserTarget]);
+  }, [sheetShown]);
 
   // 对话纸摊开时，后面的首页既不进读屏的树，也不能被 Tab 到；组件照常挂着。
   useEffect(() => {
@@ -2341,6 +2341,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             </button>
           </div>
         </form>
+        {customizing ? null : (
+          <p className={styles.aiDisclaimer}>AI辅助生成，仅供参考</p>
+        )}
         <MySkillsPanel open={skillsPanelOpen} onClose={() => setSkillsPanelOpen(false)}
           onUse={(item) => mention.insert(item)} />
       </div>
