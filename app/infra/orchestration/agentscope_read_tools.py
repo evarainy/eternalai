@@ -521,7 +521,7 @@ class ToolExecutor:
             # The gateway accepts only a single metric or the owner's snapshot.
             if len(effective_keys) == 1:
                 arguments["metric_key"] = effective_keys[0]
-            elif goals.summary:
+            elif effective_keys:
                 arguments.pop("metric_key", None)
         identity = (arguments, effective_keys) if effective_keys else arguments
         call = _CallKey(

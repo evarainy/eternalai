@@ -28,7 +28,9 @@ from app.chat_sources import (
 )
 from app.infra.orchestration.agentscope_runtime.fact_analysis import (
     CAUSE_LIMIT,
+    PARTIAL_NOTICE,
     extract_and_compute,
+    is_partial_coverage,
     verify_analytical_reply,
 )
 from app.infra.orchestration.agentscope_runtime.ledger import (
@@ -474,17 +476,19 @@ def _situation(
     goals: ReadGoals, branch: SourceBranch, data: dict[str, Any],
 ) -> tuple[list[str], set[str]]:
     day = data.get("date")
-    days = goals.days if goals.all_units else goals.days[-1:]
-    if day not in days or day != branch.scope.get("date"):
+    if day not in goals.situation_days or day != branch.scope.get("date"):
         return [], set()
     lines: list[str] = []
     missing: set[str] = set()
     if goals.custody and (len(goals.days) == 1 or goals.all_units):
         if goals.unit:
-            units = [
-                row for row in data.get("units", ())
-                if goals.all_units or row.get("unit") == goals.unit
-            ]
+            units = data.get("units", [])
+            if goals.named_units or not goals.all_units:
+                requested = goals.named_units or (goals.unit,)
+                units = [row for row in units if row.get("unit") in requested]
+                if units and set(requested) - {u["unit"] for u in units}:
+                    missing.update(goals.custody)
+                    lines.append(f"{day} 部分指定单位未匹配，人数未知。")
             if not units or len(units) > 1 and not goals.all_units:
                 if not goals.police:
                     return [], set()
@@ -543,7 +547,7 @@ def _work_peak(branch: SourceBranch, field: Literal["handling", "week"]) -> tupl
     if not isinstance(rows, list):
         return "未取得待办统计，无法核实最多项。", False
     coverage = branch.coverage
-    complete = coverage is not None and not coverage.truncated
+    complete = coverage is not None and not is_partial_coverage(branch)
     key = "date" if field == "week" else "label"
     counts: dict[str, int | None] = {}
     for row in rows:
@@ -599,7 +603,13 @@ def _analytical_answer(
     goals: ReadGoals, sources: MultiSourceResult, text: str | None, gaps: list[str],
 ) -> str:
     allowed, digest = extract_and_compute(goals, sources)
-    verified = verify_analytical_reply(text, allowed, goals)
+    partial = any(is_partial_coverage(b) for b in sources.branches)
+    verified = verify_analytical_reply(text, allowed, goals) and not (
+        partial and re.search(
+            r"(?:全局|全量|全部|所有|全监|全院|全公司)[^，。；\n]{0,12}(?:最[高低多少大小]|第[一1]|排名)",
+            text or "",
+        )
+    )
     logging.getLogger("uvicorn.error.agentscope_runtime").info(
         "agentscope_analysis verified=%s branches=%d gaps=%d",
         verified, len(sources.branches), len(gaps),
@@ -611,8 +621,8 @@ def _analytical_answer(
                 b.summary for b in sources.branches
                 if b.capability_id == "work.list_assigned" and b.status == "completed"
             ]
-        if any(b.coverage and b.coverage.truncated for b in sources.branches):
-            parts.insert(0, "返回结果已截断，未覆盖全量，以下比较仅限已返回数据。")
+        if partial:
+            parts.insert(0, PARTIAL_NOTICE)
         if goals.ask_cause and not re.search(
             r"无法确认|不能确定|无法确定|未记录|未提供.{0,8}原因", text
         ):
@@ -646,7 +656,8 @@ def evidence_answer(
             day = data.get("date", "")
             if (
                 branch.capability_id == SITUATION and branch.status == "completed"
-                and not branch.error_code and day in goals.days and day == branch.scope.get("date")
+                and not branch.error_code and day in goals.situation_days
+                and day == branch.scope.get("date")
                 and data.get("units")
             ):
                 if day in situations:
@@ -699,7 +710,7 @@ def evidence_answer(
         matched.add(cap)
         if branch.retention == "normal":
             lines.append(source_branch_text(branch))
-    if TREND in matched:
+    if TREND in matched or (SITUATION in matched and TREND not in goals.capabilities):
         ignored.update(
             b.id for b in sources.branches
             if b.capability_id == TREND and b.status == "not_run" and not b.error_code
@@ -758,7 +769,7 @@ def evidence_answer(
         lines.append(source_branch_text(branch))
     unmet = [cap for cap in goals.capabilities if cap not in matched]
     missing_days = (
-        [day for day in goals.days if day not in situations]
+        [day for day in goals.situation_days if day not in situations]
         if goals.analytical and goals.all_units and len(goals.days) > 1 and goals.custody else []
     )
     incomplete = bool(

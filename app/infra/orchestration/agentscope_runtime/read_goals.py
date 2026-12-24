@@ -171,14 +171,12 @@ _GROUP = re.compile(
 _CAUSE = re.compile(r"原因|为什么|为何|怎么回事")
 _ANALYSIS = re.compile(
     rf"{_CAUSE.pattern}|分析|判断|排名|排行|排序|倒数|"
-    r"(?<!目)(?<!当)[前后](?:几|\d+|[一二三四五六七八九十]+)(?![\d天])|"
+    r"(?<!目)(?<!当)[前后](?:几|\d+|[一二三四五六七八九十]+)(?![\d一二三四五六七八九十天日条页份行项])|"
     r"最[少高低大小]|对比|比较|差距|变化|波动|趋势|走势|下降|上升|主要(?:是|集中)?在哪|"
     r"哪(?:些|几?个).{0,16}(?:(?<!多)少|(?<!最)多(?!少)|高|低|增|降|差)|"
     rf"人数(?:偏|较)?(?:少|多(?!少)|减少).{{0,16}}{_UNIT_KIND}"
 )
-_EXCLUDE_SUMMARY = re.compile(
-    r"(?:不(?:要|用|必|需要)?查?|排除)综合业务|(?:只|仅)(?:用|查|看)指挥中心"
-)
+_EXCLUDE_ZHYW = re.compile(r"(?:不(?:要|用|必|需要)?查?|排除)综合业务")
 _BACKGROUND_KEYS = ("zc", "zy", "jyrs", "bzy", "sf_0", "sf_7", "sf_bywsf")
 
 
@@ -202,6 +200,12 @@ class ReadGoals:
     analytical: bool = False
     ask_cause: bool = False
     exclude_summary: bool = False
+    named_units: tuple[str, ...] = ()
+    units_today: bool = False
+
+    @property
+    def situation_days(self) -> tuple[str, ...]:
+        return self.days if self.all_units and not self.units_today else self.days[-1:]
 
     @property
     def all_units(self) -> bool:
@@ -343,15 +347,18 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
                     continue
         other_parts.append(part)
     facts = "".join(other_parts)
-    exclude_summary = bool(_EXCLUDE_SUMMARY.search(text))
-    if exclude_summary:
-        facts = _EXCLUDE_SUMMARY.sub("", facts)
+    exclude_summary = bool(
+        _EXCLUDE_ZHYW.search(text) or re.search(r"(?:只|仅)(?:用|查|看)指挥中心", text)
+    )
+    facts = _EXCLUDE_ZHYW.sub("", facts)
     today = zhzx_today()
     days = _days(facts, card, today)
-    unit_hit = _UNIT.search(facts)
-    unit = unit_hit[0] if unit_hit else None
+    named_units = tuple(dict.fromkeys(_UNIT.findall(facts)))
+    unit = named_units[0] if named_units else None
     unit_mode: Literal["global", "group", "specific", "ambiguous"] = "global"
-    if unit:
+    if len(named_units) > 1:
+        unit_mode, unit = "group", "、".join(named_units)
+    elif unit:
         unit_mode = "specific"
     elif re.search(rf"(?:那|这|某|该|本|我们)个?的?{_UNIT_KIND}", facts):
         unit_mode, unit = "ambiguous", "指定单位"
@@ -359,6 +366,10 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         unit_mode, unit = "group", "各监区"
     elif re.search(_UNIT_KIND, facts):
         unit_mode, unit = "ambiguous", "指定单位"
+    units_today = len(days) > 1 and days[-1] == today.isoformat() and bool(re.search(
+        rf"今[天日](?:的|对比|比较)?(?:各|每个?|所有|哪些|哪几个?)?{_UNIT_KIND}|"
+        rf"{_UNIT_KIND}今[天日]", facts,
+    ))
     custody: list[str] = []
     summary: list[str] = []
     police: list[str] = []
@@ -376,7 +387,11 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
             custody.append("zc")
         if re.search(r"(?<!不)在押|监内(?:罪犯|犯人)", inmate_scope):
             custody.append("zy")
-        if "押犯情况" in facts or difference and custody:
+        if "押犯情况" in facts or difference and custody or (
+            not custody and units_today and unit_mode == "group"
+            and re.search(r"全监狱?(?:趋势|走势)", facts) and "监区" in facts
+            and not re.search(r"主班|值班|警力|民警", facts)
+        ):
             custody = ["zc", "zy"]
         for key, label in ZHYW_METRIC_LABELS.items():
             if key not in CUSTODY and label in facts:
@@ -457,7 +472,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         ("work.list_sent", "我交办"), ("work.list_completed", "我办结|办结.{0,4}事项"),
         ("desk.list_memos", "备忘录"), ("desk.list_applications", "常用应用"),
         ("u8.get_budget", "预算|账套"), ("erp.get_staff_counts", "员工在册|在册员工|员工分布"),
-        ("erp.get_task_progress", "预估人均|月、周任务|生产任务进度"),
+        ("erp.get_task_progress", "预估人均|月、周任务|(?:生产|本月)任务进度"),
         ("erp.list_line_progress", "产线.{0,6}(?:离目标|进度|排行|达标)"),
         ("erp.search_stage_targets", "挂牌(?:整改|对策|目标)"),
     ):
@@ -495,7 +510,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         prioritize_todo=card_id == "todo" and "work.list_assigned" in caps,
         work_peak=work_peak, unit_mode=unit_mode, exclude_summary=exclude_summary,
         analytical=analytical or bool("最多" in facts and not work_peak and not creative),
-        ask_cause=bool(_CAUSE.search(facts)),
+        ask_cause=bool(_CAUSE.search(facts)), named_units=named_units, units_today=units_today,
     )
 
 
