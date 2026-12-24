@@ -160,7 +160,26 @@ _NO_IDENTIFIER = re.compile(
     r"监内|在押|在册|今天|今日|现在|目前|当前|(?:预计)?释放|吗|呢|了|有|无|是|为|：|:)++"
 )
 _DATE = re.compile(r"(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})[日号]?")
-_UNIT = re.compile(r"第?[一二三四五六七八九十百零〇\d]+监区|[各每](?:个)?(?:单位|监区)")
+_UNIT = re.compile(r"第?[一二三四五六七八九十百零〇\d]+(?:分)?监区")
+_UNIT_KIND = r"(?:单位|分?监区|监舍)"
+_GROUP = re.compile(
+    rf"(?:[各每]个?|哪(?:些|[几一]?个)|按|所有){_UNIT_KIND}|"
+    rf"{_UNIT_KIND}.{{0,12}}(?:分布|对比|比较|排名|排行|最[少多高低]|之间)|"
+    rf"(?:对比|比较).{{0,8}}{_UNIT_KIND}|"
+    rf"(?:人数|在押|在册)(?:最|较|偏)?(?:少|多(?!少)|高|低|下降|变化|减少|增加).{{0,16}}{_UNIT_KIND}"
+)
+_CAUSE = re.compile(r"原因|为什么|为何|怎么回事")
+_ANALYSIS = re.compile(
+    rf"{_CAUSE.pattern}|分析|判断|排名|排行|排序|倒数|"
+    r"(?<!目)(?<!当)[前后](?:几|\d+|[一二三四五六七八九十]+)(?![\d天])|"
+    r"最[少高低大小]|对比|比较|差距|变化|波动|趋势|走势|下降|上升|主要(?:是|集中)?在哪|"
+    r"哪(?:些|几?个).{0,16}(?:(?<!多)少|(?<!最)多(?!少)|高|低|增|降|差)|"
+    rf"人数(?:偏|较)?(?:少|多(?!少)|减少).{{0,16}}{_UNIT_KIND}"
+)
+_EXCLUDE_SUMMARY = re.compile(
+    r"(?:不(?:要|用|必|需要)?查?|排除)综合业务|(?:只|仅)(?:用|查|看)指挥中心"
+)
+_BACKGROUND_KEYS = ("zc", "zy", "jyrs", "bzy", "sf_0", "sf_7", "sf_bywsf")
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,10 +198,32 @@ class ReadGoals:
     periods: tuple[str, ...] = ()
     prioritize_todo: bool = False
     work_peak: Literal["handling", "week"] | None = None
+    unit_mode: Literal["global", "group", "specific", "ambiguous"] = "global"
+    analytical: bool = False
+    ask_cause: bool = False
+    exclude_summary: bool = False
 
     @property
     def all_units(self) -> bool:
-        return self.unit is not None and self.unit.startswith(("各", "每"))
+        return self.unit_mode == "group" or (
+            self.unit is not None and self.unit.startswith(("各", "每"))
+        )
+
+    @property
+    def background_keys(self) -> tuple[str, ...]:
+        if self.analytical and self.custody and not self.summary and not self.exclude_summary:
+            return _BACKGROUND_KEYS
+        return ()
+
+    def outside_summary(self, text: str) -> bool:
+        """A projected metric name cannot be replaced by another with the same value."""
+        if not self.summary and not self.background_keys:
+            return False
+        requested = set(self.summary or self.background_keys)
+        return any(
+            key not in requested and key not in CUSTODY and label in text
+            for key, label in ZHYW_METRIC_LABELS.items()
+        )
 
     @property
     def initial_reads(self) -> tuple[str, ...]:
@@ -264,7 +305,10 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         ):
             parts.append(part)
     facts = "".join(parts)
-    if not _QUERY.search(facts) or not (_RECORD_ANCHOR.search(facts) or _DATE.search(facts)):
+    requested = _QUERY.search(facts) or _ANALYSIS.search(facts) or "最多" in facts
+    if not (requested or _GROUP.search(facts)) or not (
+        _RECORD_ANCHOR.search(facts) or _DATE.search(facts) or re.search("体检|预算", facts)
+    ):
         return None
     if creative and not re.search(
         rf"{_LOOKUP}|{_QUESTION}|根据|基于|结合|用(?:今天|今日|当前)", facts
@@ -299,13 +343,22 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
                     continue
         other_parts.append(part)
     facts = "".join(other_parts)
+    exclude_summary = bool(_EXCLUDE_SUMMARY.search(text))
+    if exclude_summary:
+        facts = _EXCLUDE_SUMMARY.sub("", facts)
     today = zhzx_today()
     days = _days(facts, card, today)
     unit_hit = _UNIT.search(facts)
     unit = unit_hit[0] if unit_hit else None
-    if unit is None and re.search(r"监区|分监区|单位|监舍", facts):
-        # Do not guess a unit from a fuzzy description, or use a prison total for it.
-        unit = "指定单位"
+    unit_mode: Literal["global", "group", "specific", "ambiguous"] = "global"
+    if unit:
+        unit_mode = "specific"
+    elif re.search(rf"(?:那|这|某|该|本|我们)个?的?{_UNIT_KIND}", facts):
+        unit_mode, unit = "ambiguous", "指定单位"
+    elif _GROUP.search(facts):
+        unit_mode, unit = "group", "各监区"
+    elif re.search(_UNIT_KIND, facts):
+        unit_mode, unit = "ambiguous", "指定单位"
     custody: list[str] = []
     summary: list[str] = []
     police: list[str] = []
@@ -361,12 +414,12 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
             caps.append(SUMMARY)
         if custody:
             caps.append(SITUATION if len(days) == 1 else TREND)
-            if len(days) > 1 and unit and unit.startswith(("各", "每")):
+            if len(days) > 1 and unit_mode == "group":
                 caps.append(SITUATION)
-            if not days:
-                clarify = "请指定 1 至 31 天的查询日期范围。"
-            elif unit == "指定单位":
+            if unit_mode == "ambiguous":
                 clarify = "请提供需要查询的准确单位名称。"
+            elif not days:
+                clarify = "请指定 1 至 31 天的查询日期范围。"
     for label, field in (
         ("指挥长", "commander"), ("值班长", "duty_leader"), ("主班领导", "unit_leader_names"),
         ("值班警力", "duty_police"), ("备勤警力", "reserve_police"),
@@ -411,7 +464,10 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         if re.search(pattern, facts, re.I):
             caps.append(capability)
     work_peak: Literal["handling", "week"] | None = None
-    if not creative and not clarify and re.search(r"最多(?:$|的|是|有|呢|吗)", facts):
+    analytical = not creative and bool(_ANALYSIS.search(facts))
+    if analytical and "我的待办" in facts and "work.list_assigned" not in caps:
+        caps.append("work.list_assigned")
+    if not creative and not clarify and "最多" in facts:
         assigned = "work.list_assigned" in caps or "我的待办" in facts
         if (
             re.search(r"(?:未来|接下来|今后)(?:一周|[7七]天)", facts)
@@ -431,12 +487,15 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
     return ReadGoals(
         capabilities=tuple(dict.fromkeys(caps)), custody=tuple(custody),
         summary=tuple(dict.fromkeys(summary)), days=days, unit=unit, difference=difference,
-        reference=bool(custody and days == (today.isoformat(),) and unit is None
+        reference=bool(custody and not exclude_summary
+                       and days == (today.isoformat(),) and unit is None
                        and not re.search(r"综合业务|指挥中心|只查|仅查", facts)),
         creative=creative, clarify=clarify, police=tuple(police),
         periods=tuple(periods), share=share,
         prioritize_todo=card_id == "todo" and "work.list_assigned" in caps,
-        work_peak=work_peak,
+        work_peak=work_peak, unit_mode=unit_mode, exclude_summary=exclude_summary,
+        analytical=analytical or bool("最多" in facts and not work_peak and not creative),
+        ask_cause=bool(_CAUSE.search(facts)),
     )
 
 
