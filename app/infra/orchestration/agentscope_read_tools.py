@@ -513,15 +513,15 @@ class ToolExecutor:
         effective_keys: tuple[str, ...] = ()
         if (
             self._binding.capability_id == "zhyw.get_summary" and ledger.supplement is None
-            and goals is not None and goals.clarify is None and goals.summary
+            and goals is not None and goals.clarify is None
         ):
-            effective_keys = goals.summary
+            effective_keys = goals.summary or goals.background_keys
             if goals.share and "zc" not in effective_keys:
                 effective_keys += ("zc",)
             # The gateway accepts only a single metric or the owner's snapshot.
             if len(effective_keys) == 1:
                 arguments["metric_key"] = effective_keys[0]
-            else:
+            elif effective_keys:
                 arguments.pop("metric_key", None)
         identity = (arguments, effective_keys) if effective_keys else arguments
         call = _CallKey(

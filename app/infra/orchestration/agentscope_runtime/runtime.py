@@ -237,14 +237,15 @@ if TYPE_CHECKING:
 
 # m2-3: per-response tool-call limit rule (user decision 2026-12-03).
 M1_PROMPT_VERSION = "m2-4"
-ORDINARY_READ_PROMPT_VERSION = "m3-10"
+ORDINARY_READ_PROMPT_VERSION = "m3-11"
 _READ_SETTLEMENT_SECONDS = 2.0
 _ORDINARY_READ_PROMPT = (
     "只为本轮明确要求核实的业务事实查数，操作说明、概念、闲聊、创作和基于给定材料的改写无需查。"
     "复述旧结果注明原时间范围，不恢复临时明细；要求刷新或改对象、日期时重新查。"
     "单个罪犯按姓名或业务编号用综合业务罪犯快查，勿用名单、门禁、通讯录或 person_find 替代。"
     "除非明确指定来源，在册、实际在押罪犯总量先查指挥中心，单日用 zhzx__get_situation，"
-    "逐日用 zhzx__list_daily_reports。一周趋势与当日各单位对比须分别查日报和监管态势。"
+    "逐日用 zhzx__list_daily_reports。分析多日各监区或单位分布时，用该日报查全监趋势，"
+    "再用 zhzx__get_situation(date=...) 逐日查同口径单位明细。"
     "民警值班、指挥长、值班长、值班和备勤警力也查指挥中心。"
     "只有今日全监成功缺值才补查综合业务当前快照，缺在册用 zc，缺在押用 zy，两项缺查一次汇总。"
     "0 有效，拒绝、未绑定、展板异常不补；按来源分列，不跨来源计算差额。"
@@ -265,7 +266,9 @@ _ORDINARY_READ_PROMPT = (
     "人员明细仅当前页面展示，同名不跨系统关联。"
     "工具结果已由结构化卡片展示明细；最终文字回复只需先直接回答用户原问，"
     "用最多 3 条简洁要点给出结论、对比或缺失/快照说明，严禁复写长列表、Markdown 大表格或人员明细。"
-    "另有独立创作或分析要求时，不受三点限制。事实后另起一行以【创作】或【分析】开头，"
+    "数据分析可直接引用已返回的数字，依据同口径差额和结构说明，未记录的管理或业务成因须说明无法确认，严禁猜测。"
+    "归因时可用未被用户排除的综合业务当前快照作本人权限范围背景，不代替单位数据。"
+    "另有独立创作要求时，不受三点限制。事实后另起一行以【创作】或【分析】开头，"
     "写完整的附加内容，不复述数字、人员或虚构业务事实。"
     "用户要求把查到的业务数据生成或导出为新的 Excel 表格时，"
     "先调只读工具查数，再单独调用 export_dataset_xlsx 生成可下载文件。"
@@ -2004,6 +2007,7 @@ class AgentScopeRuntime:
             name=AGENT_NAME,
             system_prompt=M1_SYSTEM_PROMPT + (
                 _ORDINARY_READ_PROMPT + f"当前北京时间日期为 {zhzx_today().isoformat()}。"
+                "相对时段“最近N天/近N天/过去N天”默认含今日（例如最近3天为今日往前推2天至今日）。"
                 if ordinary else ""
             ) + (
                 memory_prompt.system_note if memory_prompt is not None else ""
@@ -2106,6 +2110,8 @@ class AgentScopeRuntime:
         priority = goals.initial_reads if goals else ()
         if goals is not None and goals.clarify is None:
             targets = goals.capabilities
+            if goals.ask_cause and goals.all_units and goals.background_keys:
+                targets = (*targets, SUMMARY)
             if request is not None and request.card_context is not None:
                 targets = tuple(cap for cap in targets if cap in request.card_capabilities)
             priority = tuple(dict.fromkeys((*priority, *targets)))
