@@ -2007,6 +2007,7 @@ class AgentScopeRuntime:
             name=AGENT_NAME,
             system_prompt=M1_SYSTEM_PROMPT + (
                 _ORDINARY_READ_PROMPT + f"当前北京时间日期为 {zhzx_today().isoformat()}。"
+                "相对时段“最近N天/近N天/过去N天”默认含今日（例如最近3天为今日往前推2天至今日）。"
                 if ordinary else ""
             ) + (
                 memory_prompt.system_note if memory_prompt is not None else ""

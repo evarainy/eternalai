@@ -160,6 +160,8 @@ _NO_IDENTIFIER = re.compile(
     r"监内|在押|在册|今天|今日|现在|目前|当前|(?:预计)?释放|吗|呢|了|有|无|是|为|：|:)++"
 )
 _DATE = re.compile(r"(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})[日号]?")
+_RELATIVE_SPAN = re.compile(r"(?:最近|近|过去)(\d+|七|三)天")
+_GATES = re.compile(r"门岗|门禁.*(?:应用|设备|点位)")
 _UNIT = re.compile(r"第?[一二三四五六七八九十百零〇\d]+(?:分)?监区")
 _UNIT_KIND = r"(?:单位|分?监区|监舍)"
 _GROUP = re.compile(
@@ -202,6 +204,7 @@ class ReadGoals:
     exclude_summary: bool = False
     named_units: tuple[str, ...] = ()
     units_today: bool = False
+    relative_span: bool = False
 
     @property
     def situation_days(self) -> tuple[str, ...]:
@@ -245,6 +248,10 @@ def _days(text: str, card: DeskChatContext | None, today: date) -> tuple[str, ..
             date(int(year) if year else today.year, int(month), int(day))
             for year, month, day in _DATE.findall(text)
         ]
+        if len(dates) == 1 and (
+            end := re.search(r"月\d{1,2}[日号]?[至到~～](\d{1,2})[日号]", text)
+        ):
+            dates.append(dates[0].replace(day=int(end[1])))
         if not dates:
             dates = [
                 today - timedelta(days=offset) for offset, pattern in enumerate(
@@ -254,7 +261,7 @@ def _days(text: str, card: DeskChatContext | None, today: date) -> tuple[str, ..
         anchor = dates[-1] if dates else (
             date.fromisoformat(card.date) if card and card.date else today
         )
-        span = re.search(r"(?:近|最近|过去)(\d+|七|三)天", text)
+        span = _RELATIVE_SPAN.search(text)
         if span:
             count = int(span[1].replace("七", "7").replace("三", "3"))
         elif re.search(r"近一周|这一周|过去一周|最近一周", text):
@@ -309,8 +316,9 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         ):
             parts.append(part)
     facts = "".join(parts)
+    gate_distribution = "分布" in facts and _GATES.search(facts)
     requested = _QUERY.search(facts) or _ANALYSIS.search(facts) or "最多" in facts
-    if not (requested or _GROUP.search(facts)) or not (
+    if not (requested or gate_distribution or _GROUP.search(facts)) or not (
         _RECORD_ANCHOR.search(facts) or _DATE.search(facts) or re.search("体检|预算", facts)
     ):
         return None
@@ -353,6 +361,10 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
     facts = _EXCLUDE_ZHYW.sub("", facts)
     today = zhzx_today()
     days = _days(facts, card, today)
+    relative_span = bool(
+        days and days[-1] == today.isoformat() and _RELATIVE_SPAN.search(facts)
+        and not _DATE.search(text) and not re.search(r"[今昨前][天日]|\d+[日号]", text)
+    )
     named_units = tuple(dict.fromkeys(_UNIT.findall(facts)))
     unit = named_units[0] if named_units else None
     unit_mode: Literal["global", "group", "specific", "ambiguous"] = "global"
@@ -448,7 +460,10 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
     ):
         caps.append("erp.get_duty")
     if re.search(r"门禁|门岗|[Aa][Bb]门|外来人员|外来车辆", facts):
-        if re.search(r"当前|在内|在监|监内|未出|滞留|现在", facts):
+        gates = _GATES.search(facts)
+        if re.search(r"在内|在监|监内|未出|滞留", facts) or (
+            not gates and re.search(r"当前|现在", facts)
+        ):
             caps.append("menjin.get_in_prison")
         if re.search(r"(?:进出门?|通行|出入).{0,4}记录", facts):
             caps.append("menjin.search_access")
@@ -458,6 +473,8 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
                 periods.append("today")
             if "本月" in facts:
                 periods.append("month")
+        elif gates and "menjin.get_in_prison" not in caps:
+            caps.append("menjin.list_gates")
     if re.search(r"待办|流程", facts):
         if "综合业务" in facts:
             caps.append("zhyw.list_todos")
@@ -479,7 +496,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         if re.search(pattern, facts, re.I):
             caps.append(capability)
     work_peak: Literal["handling", "week"] | None = None
-    analytical = not creative and bool(_ANALYSIS.search(facts))
+    analytical = not creative and bool(_ANALYSIS.search(facts) or gate_distribution)
     if analytical and "我的待办" in facts and "work.list_assigned" not in caps:
         caps.append("work.list_assigned")
     if not creative and not clarify and "最多" in facts:
@@ -511,6 +528,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         work_peak=work_peak, unit_mode=unit_mode, exclude_summary=exclude_summary,
         analytical=analytical or bool("最多" in facts and not work_peak and not creative),
         ask_cause=bool(_CAUSE.search(facts)), named_units=named_units, units_today=units_today,
+        relative_span=relative_span,
     )
 
 

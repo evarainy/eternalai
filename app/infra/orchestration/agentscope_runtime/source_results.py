@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import date, timedelta
 from math import isfinite
 from typing import Any, Literal, TypedDict
@@ -487,7 +488,7 @@ def _situation(
                 requested = goals.named_units or (goals.unit,)
                 units = [row for row in units if row.get("unit") in requested]
                 if units and set(requested) - {u["unit"] for u in units}:
-                    missing.update(goals.custody)
+                    missing.add("units")
                     lines.append(f"{day} 部分指定单位未匹配，人数未知。")
             if not units or len(units) > 1 and not goals.all_units:
                 if not goals.police:
@@ -500,10 +501,12 @@ def _situation(
                 "date": day, "units": units,
                 **{field: data.get(field) for field in goals.police},
             }
+            absent_from_all = set(goals.custody)
             for row in units:
                 line, absent = _custody_line(goals, f"{day} {row['unit']}", row)
                 lines.append(line)
-                missing.update(absent)
+                absent_from_all.intersection_update(absent)
+            missing.update(absent_from_all)
         else:
             line, missing = _custody_line(goals, f"{day} 全监", data, total=True)
             lines.append(line)
@@ -540,6 +543,37 @@ def _trend(goals: ReadGoals, branch: SourceBranch, data: dict[str, Any]) -> tupl
         if missing:
             complete = False
     return lines, complete
+
+
+def _relative_windows(
+    goals: ReadGoals, sources: MultiSourceResult,
+) -> tuple[ReadGoals, ReadGoals]:
+    """Prefer today's window independently for daily totals and unit snapshots."""
+    if not goals.relative_span or not goals.custody:
+        return goals, goals
+    shifted = replace(goals, days=tuple(
+        (date.fromisoformat(day) - timedelta(days=1)).isoformat() for day in goals.days
+    ))
+    snapshots: set[str] = set()
+    exact_trend = shifted_trend = False
+    for branch in sources.branches:
+        if branch.status != "completed" or branch.retention != "normal" or branch.error_code:
+            continue
+        data = branch.data or {}
+        if branch.capability_id == TREND:
+            if branch.scope.get("date_to") == goals.days[-1]:
+                exact_trend |= bool(_trend(goals, branch, data)[0])
+            elif len(data.get("daily_totals", ())) == len(shifted.days):
+                shifted_trend |= _trend(shifted, branch, data)[1]
+        elif branch.capability_id == SITUATION and not data.get("message"):
+            day = data.get("date")
+            if day and day == branch.scope.get("date") and (not goals.unit or data.get("units")):
+                snapshots.add(day)
+    shifted_units = goals.days[-1] not in snapshots and snapshots.issuperset(shifted.days)
+    return (
+        shifted if shifted_trend and not exact_trend else goals,
+        shifted if shifted_units else goals,
+    )
 
 
 def _work_peak(branch: SourceBranch, field: Literal["handling", "week"]) -> tuple[str, bool]:
@@ -603,13 +637,11 @@ def _analytical_answer(
     goals: ReadGoals, sources: MultiSourceResult, text: str | None, gaps: list[str],
 ) -> str:
     allowed, digest = extract_and_compute(goals, sources)
-    partial = any(is_partial_coverage(b) for b in sources.branches)
-    verified = verify_analytical_reply(text, allowed, goals) and not (
-        partial and re.search(
-            r"(?:全局|全量|全部|所有|全监|全院|全公司)[^，。；\n]{0,12}(?:最[高低多少大小]|第[一1]|排名)",
-            text or "",
-        )
+    partial = any(
+        is_partial_coverage(b) for b in sources.branches
+        if b.status == "completed" and b.retention == "normal" and not b.error_code
     )
+    verified = verify_analytical_reply(text, allowed, goals)
     logging.getLogger("uvicorn.error.agentscope_runtime").info(
         "agentscope_analysis verified=%s branches=%d gaps=%d",
         verified, len(sources.branches), len(gaps),
@@ -641,6 +673,7 @@ def evidence_answer(
     goals = ledger.goals
     if goals is None:
         return text
+    goals, situation_goals = _relative_windows(goals, sources)
     matched: set[str] = set()
     periods: set[str] = set()
     metrics: set[str] = set()
@@ -656,7 +689,7 @@ def evidence_answer(
             day = data.get("date", "")
             if (
                 branch.capability_id == SITUATION and branch.status == "completed"
-                and not branch.error_code and day in goals.situation_days
+                and not branch.error_code and day in situation_goals.situation_days
                 and day == branch.scope.get("date")
                 and data.get("units")
             ):
@@ -680,7 +713,7 @@ def evidence_answer(
                 _outside_scope(branch, "该来源未查询本轮所问的人员或统计范围。")
             continue
         if cap == SITUATION:
-            facts, absent = _situation(goals, branch, data)
+            facts, absent = _situation(situation_goals, branch, data)
             if not facts:
                 _outside_scope(branch, goals.clarify or "本次未取得指定日期或单位的监管态势。")
                 continue
@@ -769,7 +802,7 @@ def evidence_answer(
         lines.append(source_branch_text(branch))
     unmet = [cap for cap in goals.capabilities if cap not in matched]
     missing_days = (
-        [day for day in goals.situation_days if day not in situations]
+        [day for day in situation_goals.situation_days if day not in situations]
         if goals.analytical and goals.all_units and len(goals.days) > 1 and goals.custody else []
     )
     incomplete = bool(
@@ -803,7 +836,8 @@ def evidence_answer(
             "今日门禁" if p == "today" else "本月门禁" for p in goals.periods if p not in periods
         )
         gaps.extend(_CUSTODY_LABEL.get(k) or _POLICE_LABEL.get(k) or {
-            TREND: "逐日汇总", "share": "同口径占比", "work.list_assigned": "待办最多项",
+            TREND: "逐日汇总", "units": "部分指定单位", "share": "同口径占比",
+            "work.list_assigned": "待办最多项",
         }[k] for k in sorted(missing))
         return _analytical_answer(goals, sources, text, gaps)
     if sources.completion != "complete":

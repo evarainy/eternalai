@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +21,7 @@ _LABELS = {
     "institutions": "机构", "age_groups": "年龄段", "daily": "逐日", "months": "月度",
     "summary": "汇总", "total_row": "合计", "gender": "性别", "male": "男", "female": "女",
     "overdue": "超期", "today": "今日", "tomorrow": "明日", "without_due": "未定期限",
+    "oa_total": "OA 待办总数", "gate_types": "门岗应用类型",
     "mtd_output": "月累计产值", "est_month_output": "预估月产值",
     "est_month_per_capita": "预估月人均", "avg_headcount": "平均人数",
     "actual_output": "实际产值", "output_amount": "产值", "total_amount": "总金额",
@@ -35,6 +36,8 @@ _LABELS = {
 _GROUPS = {"person": "人员", "vehicle": "车辆", "item": "物品"}
 _META = re.compile(
     r"(?:^|_)(?:ids?|zbid|code|no|index|seq|sequence|serial|sort|rank|order|page|page_size|"
+    r"oa_sync|revision|returned_count|authoritative_count|raw_count|distinct_count|total_pages|"
+    r"has_more|truncated|cursor|offset|limit|status_code|elapsed_ms|"
     r"year|month|day|date|time|timestamp|at|row_num|row_number|date_from|date_to|serial_number|"
     r"seq_no|position|序号|编号|编码|日期|时间)$|(?:Id|ID|Code|Time|Date|Index)$"
 )
@@ -114,7 +117,12 @@ def _record(allowed: set[str], value: Decimal, unit: str) -> None:
     elif unit in _SCALE:
         # Changing the display scale must not change the amount.
         for target, scale in _SCALE.items():
-            allowed.add(_fmt(value * _SCALE[unit] / scale) + target)
+            converted = value * _SCALE[unit] / scale
+            allowed.add(_fmt(converted) + target)
+            if unit == "元" and target == "万元":
+                for places in (1, 2):
+                    rounded = converted.quantize(Decimal(1).scaleb(-places), ROUND_HALF_UP)
+                    allowed.add(_fmt(rounded) + target)
 
 
 def _change(allowed: set[str], before: Decimal, after: Decimal, unit: str) -> None:
@@ -244,10 +252,9 @@ def _collect(
             _compare_rows(key, value, allowed, lines, money, erp)
         elif (n := _number(value)) is not None:
             unit = _metric_unit(key, money)
-            _record(allowed, n, unit)
             if erp and unit == "%":
                 n *= 100
-                _rounded(allowed, n, "%")
+            _record(allowed, n, unit)
             scalars.append(f"{label} {_fmt(n)}{unit}")
     if scalars:
         lines.append((f"{title}：" if title else "") + "，".join(scalars) + "。")
@@ -289,11 +296,9 @@ def _compare_rows(
             lines.append(f"{group}{title}{_LABELS[metric]}未知。")
     for (group, metric), values in groups.items():
         unit = _metric_unit(metric, money)
-        _add_series(allowed, values, shares=unit != "%", unit=unit)
         if erp and unit == "%":
             values = {k: v * 100 for k, v in values.items()}
-            for rate in values.values():
-                _rounded(allowed, rate, "%")
+        _add_series(allowed, values, shares=unit != "%", unit=unit)
         caption = _LABELS.get(metric, metric) if metric != key else ""
         spread = max(values.values()) - min(values.values())
         total = sum(values.values(), Decimal(0))
@@ -319,6 +324,23 @@ def extract_and_compute(goals: ReadGoals, sources: MultiSourceResult) -> tuple[s
         data = branch.data or {}
         truncated |= is_partial_coverage(branch)
         cap = branch.capability_id or ""
+        if cap in {"work.list_assigned", "oa.list_pending_workflows"} and branch.coverage:
+            for count in (branch.coverage.returned_count, branch.coverage.total):
+                if count is not None:
+                    allowed.add(str(count))
+        if cap == "oa.list_pending_workflows" and isinstance(data.get("workflows"), list):
+            # The source summary may already contain the titles appended by _oa_view.
+            workflows = data["workflows"]
+            allowed.add(str(len(workflows)))
+            details = [f"OA 待办本次返回 {len(workflows)} 件。"]
+            details.extend(f"· {row['title']}" for row in workflows[:8] if row.get("title"))
+            if len(workflows) > 8:
+                details.append(f"其余 {len(workflows) - 8} 条见本来源列表。")
+            lines.append("\n".join(details))
+            continue
+        if cap == "menjin.list_gates" and data.get("items"):
+            types = Counter(row.get("app_type_name") or "未标注" for row in data["items"])
+            data = {"gate_types": [{"label": k, "count": v} for k, v in types.items()]}
         # The daily query is verified against the requested dates and aggregate level only.
         if cap == "zhzx.list_daily_reports":
             rows = [r for r in data.get("daily_totals", []) if r["date"] in goals.days]
@@ -369,17 +391,17 @@ def extract_and_compute(goals: ReadGoals, sources: MultiSourceResult) -> tuple[s
         lines.insert(0, PARTIAL_NOTICE)
     if goals.ask_cause:
         lines.append(CAUSE_LIMIT)
-    return allowed, "\n".join(lines)
+    return allowed, "\n".join(dict.fromkeys(lines))
 
 
 _CONTEXT = re.compile(
-    r"(?m)^[ \t]*\d+(?:[.)、](?!\d))|[（(]\d+[）)]|"
+    r"(?m)^[ \t]*\d+(?:[.)、](?!\d))|(?:^[ \t]*|[；;。\s])[（(][1-9][）)]|"
     r"(?<!\d)\d{4}[-/.]\d{1,2}[-/.]\d{1,2}[日号]?|"
     r"(?<!\d)\d{4}\s*年|(?<!\d)\d{1,2}\s*[月日号]|"
     r"(?<![\d.])(?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?![\d.人名件辆次%％元])|"
     r"(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?|"
     r"\d+\s*[-~～]\s*\d+\s*岁|\d+\s*(?:天|分?监区|监舍)|"
-    r"(?:倒数第?|第|(?<!目)(?<!当)前|后)\s*[零〇一二三四五六七八九十百\d]+\s*名|"
+    r"(?:倒数第?|第|(?<!目)(?<!当)前|后)\s*[零〇一二三四五六七八九十百\d]+\s*[名个位家项类条]|"
     r"(?:第|倒数|(?i:top))\s*\d+(?![\d.])|[Uu]8"
 )
 _NUMBER = re.compile(
