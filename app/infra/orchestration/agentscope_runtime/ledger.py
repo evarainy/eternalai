@@ -407,7 +407,9 @@ class TurnLedger:
             for qid, _ in self.semantic_facts.unlocked_nodes
         )
 
-    def summary_questions(self, branch_id: str, capability: str) -> tuple[str, ...]:
+    def summary_questions(
+        self, branch_id: str, capability: str, *, include_partial: bool = False,
+    ) -> tuple[str, ...]:
         """Use admitted references first. Frozen/unpacked reads have no question_ref."""
         policy = exposure_for(capability)
         if (not policy.allow_model or not policy.allow_history or not policy.allow_facts
@@ -425,6 +427,7 @@ class TurnLedger:
             proofs = [p for p in self.semantic_facts.coverage
                       if p.question_id == node.id and branch_id in p.branch_ids]
             if any(p.status in {"missing_entity", "ambiguous_entity", "partial_scope"}
+                   or not include_partial and p.status == "partial_paginated"
                    for p in proofs):
                 continue
             if needs_source_summary(node, capability) or (
@@ -652,9 +655,18 @@ class TurnLedger:
             self.compound_read = True
 
     def read_evidence(self) -> dict[str, Any]:
-        assert self.goals is not None and self.generation is not None
-        targets = [*self.goals.capabilities]
-        if self.goals.reference and "zhyw.get_summary" not in targets:
+        assert self.generation is not None
+        if self.semantic_turn:
+            targets = list(dict.fromkeys(
+                cap for node in self.active_plan().executable
+                for cap in DEFAULT_REGISTRY.lookup_terms(node.intent)
+            ))
+            targets.extend(item.capability_id for item in self.physical_reads.values()
+                           if item.capability_id not in targets)
+        else:
+            assert self.goals is not None
+            targets = list(self.goals.capabilities)
+        if self.goals and self.goals.reference and "zhyw.get_summary" not in targets:
             targets.append("zhyw.get_summary")
         admitted = {cap: name for name, cap in self.business_tools.items()
                     if name in self.read_sources and name not in self.authorization_tools}

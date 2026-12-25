@@ -8,36 +8,12 @@ from decimal import Decimal
 
 from app.semantics.kernel import AtomicFact, DerivedFact, SemanticFacts
 from app.semantics.planner import RANK_LIMIT, QuestionNode, QuestionPlan
-from app.semantics.registry import DEFAULT_REGISTRY, is_capability_semantic_eligible
+from app.semantics.registry import (
+    DEFAULT_REGISTRY,
+    SemanticRegistry,
+    is_capability_semantic_eligible,
+)
 
-_LABELS = {
-    "registered_total": "在册", "in_custody_total": "实际在押",
-    "prev_registered_total": "前日在册", "prev_in_custody_total": "前日实际在押",
-    "registered": "在册", "in_custody": "实际在押", "registrations": "体检报名",
-    "registration_count": "报名人数", "quota": "名额", "quota_total": "总名额",
-    "remaining": "剩余名额", "remaining_total": "剩余名额", "today": "今日报名",
-    "rate_pct": "报名率", "male": "男性报名", "female": "女性报名",
-    "count": "报名人数", "handling[].count": "待办", "week[].count": "到期待办",
-    "total": "待办总数", "due.overdue": "超期", "items[].id": "门岗",
-    "vehicle_in_total": "车辆进入", "vehicle_out_total": "车辆离开",
-    "item_in_total": "物品进入", "item_out_total": "物品离开",
-    "without_due": "无期限待办", "oa_total": "同步的OA待办", "active": "办理中",
-    "due_today": "今日到期", "overdue": "已逾期", "completed": "已办结",
-    "with_due": "有期限事项", "on_time": "按时办结", "person_in_total": "进入",
-    "person_out_total": "离开", "person_total": "在内人员", "vehicle_total": "在内车辆",
-    "month_planned_workdays": "计划工作日", "month_worked_days": "已工作天数",
-    "realtime_month_output": "本月实时产值", "weekly_actual": "本周产值",
-    "month_progress_rate": "月任务进度", "weekly_progress_rate": "周任务进度",
-    "output_amount": "产值", "compare.output_amount": "对照期产值", "diff_amount": "产值差额",
-    "change_rate": "变化率", "actual_output": "实际产值", "strive_rate": "力争档完成率",
-    "status": "达标天数", "undetermined_days": "待定天数", "mtd_output": "月累计产值",
-    "avg_headcount": "平均人数", "est_month_per_capita": "预估月人均产值",
-    "line_total_amount": "产线总额", "share_ratio": "产值占比", "working": "开工",
-    "hospitalized": "住院", "outside": "外出", "on_duty": "在岗", "auxiliary": "辅助",
-    "new_staff": "新增员工",
-}
-_DUTY = re.compile("指挥长|值班|主班|备勤|警力|民警")
-_OUTPUT_COMPARE = re.compile("对比|比较|相比|环比|同比|变化率|对照|差额|比上")
 _LINE_DETAILS = re.compile(
     "分项|各条?产线|每条|分别|排名|排行|排序|最[高低多少]|人均|档|达标|力争|超争|进度"
 )
@@ -46,15 +22,6 @@ _DAILY_STATUS = {
     "zero_output": "零入库（未达力争档）", "below_ensure": "未达保底档，未达力争档",
     "met_ensure": "达保底档，未达力争档", "met_strive": "达力争档",
     "met_stretch": "达超争档（已达力争档）",
-}
-_LIST_FIELDS = {
-    "oa.list_pending_documents": ("title", "drafter"),
-    "zhyw.list_todos": ("proc_inst_name",),
-    "zhzx.list_supervision": ("unit", "problem"),
-    "zhzx.list_hazards": ("responsible_unit", "problem", "deadline"),
-    "zhzx.list_reports": ("report_type", "status"),
-    "work.list_sent": ("title", "due_at"),
-    "erp.list_line_products": ("line_name", "product_short", "customer_short"),
 }
 _OPS = {"distribution": "", "count": "合计", "sum": "合计", "unique_parent_sum": "合计",
         "share": "占比", "peak": "峰值", "trough": "最低值", "change": "净变化",
@@ -65,7 +32,7 @@ _GAPS = {"partial_paginated": "仅取得部分页面，不能据此判断全量�
          "partial_scope": "仅核实部分范围", "stale": "仅有历史缓存，当前数据未核实",
          "unknown_value": "该指标未报", "unsupported_window": "该来源不支持所问时段"}
 _META = re.compile(
-    r"[a-z][a-z0-9]*_[a-z0-9_]+|(?:zhzx|zhyw|menjin|tijian|erp|work|oa|u8)\."
+    r"[a-z][a-z0-9]*_[a-z0-9_]+|\b[a-z][a-z0-9_]*\.[a-z]"
     r"|(?:capability|task|branch|trace|session)Id|argsDigest|questionRef|metricKey"
     r"|\bQ\d+\b|身份证|联系方式|(?:罪犯|犯人)(?:编号|姓名)", re.I,
 )
@@ -113,11 +80,13 @@ class _Claim:
         return f"{self.period}，{self.subject}{self.label}{self.amount}"
 
 
-def _atomic(a: AtomicFact, labels: Mapping[str, str]) -> _Claim:
-    spec = DEFAULT_REGISTRY.capabilities[a.capability_id]
+def _atomic(a: AtomicFact, labels: Mapping[str, str], registry: SemanticRegistry) -> _Claim:
+    spec = registry.capabilities[a.capability_id]
     field = a.measure.rsplit(".", 1)[-1]
     label = labels.get(field) if a.measure.startswith("counts.") else None
-    label = label or _LABELS.get(a.measure) or _LABELS.get(field) or (
+    captions = dict(registry.by_domain[a.capability_id.partition(".")[0]].labels)
+    measure = next(m for m in spec.measures if m.field == a.measure)
+    label = measure.label or label or captions.get(a.measure) or captions.get(field) or (
         a.unit if a.text else spec.terms[0].term
     )
     period = _period(a.time_scope.observed, a.time_axis)
@@ -132,8 +101,7 @@ def _atomic(a: AtomicFact, labels: Mapping[str, str]) -> _Claim:
         period = "活动累计" + (f"（{period}）" if a.time_scope.observed else "")
     domain = a.capability_id.partition(".")[0]
     subject = "·".join(a.dimensions) or a.entity or (
-        "全监" if a.capability_id in {"zhzx.get_situation", "zhzx.list_daily_reports"}
-        else DEFAULT_REGISTRY.domain_names.get(domain, domain)
+        spec.subject or registry.domain_names.get(domain, domain)
     )
     if label.startswith(subject) and label != subject:
         label = label[len(subject):]
@@ -190,19 +158,19 @@ def _derived(d: DerivedFact, sources: list[_Claim]) -> _Claim:
                   amount, d.operation, d.rank)
 
 
-def needs_source_summary(node: QuestionNode, capability: str) -> bool:
+def needs_source_summary(
+    node: QuestionNode, capability: str, registry: SemanticRegistry = DEFAULT_REGISTRY,
+) -> bool:
     """A measure cannot stand in for a requested name, title or description."""
-    spec = DEFAULT_REGISTRY.get(capability)
+    spec = registry.get(capability)
     if not spec or not spec.measures or not is_capability_semantic_eligible(
-        capability, has_chat_read_request=True,
+        capability, has_chat_read_request=True, registry=registry,
     ):
         return True
     text = node.intent
-    if capability == "zhzx.get_situation":
-        return bool(_DUTY.search(text)) and (
-            "指挥长" in text or not node.target_entities and not re.search("各单位|各监区", text)
-        )
-    if capability not in _LIST_FIELDS:
+    if spec.summary_when:
+        return spec.summary_when(node)
+    if not spec.list_fields:
         return False
     if re.search("标题|拟稿|详情|描述|内容|具体|名称|简称|哪些|列出|清单|谁|客户|构成"
                  "|流程名|事项名|产品名|截止|整改措施", text):
@@ -211,7 +179,8 @@ def needs_source_summary(node: QuestionNode, capability: str) -> bool:
 
 
 def descriptive_rows(capability: str, data: Mapping[str, object]) -> list[str]:
-    fields = _LIST_FIELDS.get(capability)
+    spec = DEFAULT_REGISTRY.get(capability)
+    fields = spec.list_fields if spec else ()
     items = data.get("items")
     if not fields or not isinstance(items, list):
         return []
@@ -219,116 +188,18 @@ def descriptive_rows(capability: str, data: Mapping[str, object]) -> list[str]:
             for row in items if isinstance(row, dict)]
 
 
-def _focus(n: QuestionNode, a: AtomicFact) -> int:
+def _focus(n: QuestionNode, a: AtomicFact, registry: SemanticRegistry) -> int:
     """Prefer the requested dimension over unrelated columns from the same read."""
     m, text = a.measure, n.intent
-    if a.capability_id == "zhzx.get_situation" and _DUTY.search(text):
-        if m.startswith("units[].") and (n.target_entities or re.search("各单位|各监区", text)):
-            if m.endswith("duty_leader"):
-                return 3 if re.search("领导|班长|主班", text) else 0
-            if m.endswith("duty_police"):
-                return 3 if re.search("值班警力|值班民警", text) else 0
-            if m.endswith("reserve_police"):
-                return 3 if "备勤" in text else 0
-        if not re.search("在押|在册", text) or a.text:
-            return 0
-    elif needs_source_summary(n, a.capability_id):
+    spec = registry.capabilities[a.capability_id]
+    if spec.list_fields and needs_source_summary(n, a.capability_id, registry):
         return 0
-    if a.capability_id == "erp.get_task_progress" and "周" in text:
-        if m == "data.weekly_actual":
-            return 3 if re.search("产值|产量|实际", text) else 0
-        if m == "data.weekly_progress_rate":
-            return 3 if re.search("进度|完成率", text) else 0
-        if "月" not in text:
-            return 0
-    if a.capability_id == "erp.get_output_total" and (
-        n.comparison or _OUTPUT_COMPARE.search(text)
-    ):
-        return 3
-    if a.capability_id == "erp.list_line_progress":
-        if ".products[]" in m and not re.search("产品|构成|占比", text):
-            return 0
-        if m == "items[].avg_headcount" and not re.search("人数|人头", text):
-            return 0
-        if m == "items[].est_month_per_capita" and not re.search("人均|进度", text):
-            return 0
-    if a.capability_id in {"erp.list_line_products", "erp.list_line_progress"} and "占比" in text:
-        if m.endswith(".share_ratio"):
-            return 3
-        # A missing sibling column is not a gap in the reported ratio.
-        if not re.search("金额|总额|人数|人均|产量|产值(?!占比)", text):
-            return 0
+    if spec.focus and (priority := spec.focus(n, a)) is not None:
+        return priority
+    if needs_source_summary(n, a.capability_id, registry):
+        return 0
     if m == "items[]" and re.search("多少|几|数量|总数|统计", text):
         return 3
-    if a.capability_id == "menjin.get_stats":
-        if m.startswith("vehicle_"):
-            return 3 if "车" in text else 0
-        if m.startswith("item_"):
-            return 3 if "物" in text else 0
-        return 3 if "人" in text else 1
-    if a.capability_id == "work.list_assigned" and (
-        re.search(r"未来|接下来|今后|峰值日|到期.{0,8}峰值|哪天|逐日|每天", text)
-        or n.time_scope.requested.startswith(("未来", "接下来", "今后"))
-    ):
-        if m == "week[].count":
-            return 5
-        if not re.search("办理|分类|超期|逾期", text):
-            return 0
-    if m == "handling[].count" and re.search("待办|办理|分类", text):
-        return 3
-    if a.capability_id == "erp.list_daily_progress":
-        if m == "items[].strive_rate":
-            return 3 if not a.state and re.search("率|百分比", text) else 0
-        if m == "items[].status":
-            return 3 if re.search("达|档|力争|超争|入库|逐日|每天|每日|状态|判定", text) else 0
-        if m == "undetermined_days":
-            return 3 if re.search("待定|未定", text) else 0
-        return 3
-    if m == "week[].count" and not re.search("到期|本周|七天|7天|未来", text):
-        return 0
-    if a.capability_id.startswith("tijian."):
-        if re.search("名额|剩余|还剩|余量", text):
-            by_institution = bool(n.target_entities or re.search("机构|医院", text))
-            if m.startswith("institutions") != by_institution and not m.startswith("items"):
-                return 0
-            if m.endswith((".remaining", ".remaining_total")):
-                return 3 if re.search("剩|余量", text) else 0
-            if m.endswith((".quota", ".quota_total")):
-                return 3 if "总名额" in text or "名额" in text.partition("剩")[0] else 0
-            if not re.search("报名", text):
-                return 0
-        if m == "totals.today" and re.search("今日|今天", text):
-            return 3
-        if m == "breakdown[].count":
-            return 3 if re.search("交叉|分项|按性别|男女分别", text) else 0
-        if m.startswith("departments"):
-            return 3 if n.target_entities or re.search(
-                r"科|部门|排名|(?:前|后|倒数)\s*[\d一二三四五六七八九十]+\s*名", text,
-            ) else 0
-        if m.startswith("institutions"):
-            return 3 if n.target_entities or re.search("机构|医院", text) else 0
-        if m.startswith("age_groups"):
-            return 3 if "年龄" in text else 0
-        if m.startswith("gender"):
-            return 3 if re.search("性别|男|女", text) else 0
-        if m == "daily[].count":
-            return 3 if n.time_scope.compiled or re.search("逐日|每日|趋势", text) else 0
-        if m == "totals.registrations":
-            return 2
-        if m == "totals.rate_pct" and "率" in text:
-            return 3
-    if m.startswith("prev_"):
-        return 0
-    if "in_custody" in m or "registered" in m:
-        if m.startswith("units[].") and re.search(
-            r"在押(?:人数|数)?(?:的)?(?:前|后|排|最|倒数)|(?:前|后|最低|最高).{0,10}实际在押", text,
-        ):
-            return 4 if m.endswith("in_custody") else 0
-        if ("在册" if "registered" in m else "在押") in text:
-            return 3 if m.endswith("_total") and not re.search("各|每|最|排名|较少", text) else 2
-        if re.search("在册|在押", text):
-            return 0
-    spec = DEFAULT_REGISTRY.capabilities[a.capability_id]
     cues = next((s.cues for s in spec.measures if s.field == m), ())
     return 3 if any(c in text for c in cues) else 1
 
@@ -336,7 +207,9 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
 class FactRegistry:
     """Rebuild the active set after settlement. Never recycle a retired reference."""
 
-    def __init__(self, start_fact_id: int = 1, start_derived_id: int = 1) -> None:
+    def __init__(self, start_fact_id: int = 1, start_derived_id: int = 1, *,
+                 registry: SemanticRegistry = DEFAULT_REGISTRY) -> None:
+        self.registry = registry
         self.high_water = {"F": start_fact_id - 1, "D": start_derived_id - 1}
         self.claims: dict[str, _Claim] = {}
         self.priority: dict[str, int] = {}
@@ -366,22 +239,24 @@ class FactRegistry:
             self.priority[key] = score
 
         for i, a in sorted(enumerate(facts.atomic), key=lambda pair: int(pair[1].branch_id[1:])):
-            if not is_capability_semantic_eligible(a.capability_id, has_chat_read_request=True):
+            if not is_capability_semantic_eligible(
+                a.capability_id, has_chat_read_request=True, registry=self.registry,
+            ):
                 continue
-            policy = DEFAULT_REGISTRY.capabilities[a.capability_id].exposure
+            policy = self.registry.capabilities[a.capability_id].exposure
             if not policy.allow_facts or not policy.allow_model:
                 continue
             node = nodes[a.question_id]
             proof = proofs.get((a.question_id, a.branch_id, a.measure))
-            score = _focus(node, a)
+            score = _focus(node, a, self.registry)
             if not proof and node.target_entities and a.measure == "totals.registrations":
                 # The activity denominator has no single-department coverage claim.
                 if a.value is not None:
-                    allowed[i] = _atomic(a, labels)
+                    allowed[i] = _atomic(a, labels, self.registry)
                 continue
             if not proof:
                 continue
-            item = _atomic(a, labels)
+            item = _atomic(a, labels, self.registry)
             if not score:
                 if (proof.complete and a.entity and a.value is not None
                         and a.measure in {"units[].registered", "units[].in_custody"}
@@ -446,7 +321,7 @@ class FactRegistry:
                 continue
             sources = [allowed[i] for i in d.source_fact_indices]
             first = facts.atomic[d.source_fact_indices[0]]
-            score = _focus(node, first)
+            score = _focus(node, first, self.registry)
             if d.measure == "departments[].count" and d.operation == "sum" and node.target_entities:
                 continue
             if d.measure == "departments[].count" and d.operation == "share":
@@ -629,8 +504,9 @@ def _bind_number(
             raw = _NUM.fullmatch(rest)
             if not raw or Decimal(raw[1]) != Decimal(amount[1]):
                 continue
-            unit = {"％": "%", "名": "人", "件": "项"}.get(raw[2], raw[2])
-            if unit and unit != amount[2]:
+            aliases = {"％": "%", "名": "人", "件": "项"}
+            unit = aliases.get(raw[2], raw[2])
+            if unit and unit != aliases.get(amount[2], amount[2]):
                 continue
             matches.setdefault((f.branch, f.measure, f.phrase), key)
         if len(matches) != 1:
@@ -747,13 +623,13 @@ def _details(items: list[_Claim]) -> str:
         groups[f.period, f.label].append(f)
     return "；".join(
         "；".join(f.phrase for f in rows) if len(rows) == 1 or rows[0].operation else
-        f"{period}，{label}分别为" + "、".join(f.subject + f.amount for f in rows)
+        f"{period}，{label}分别为" + "、".join(f.subject + " " + f.amount for f in rows)
         for (period, label), rows in groups.items()
     ) + "。"
 
 
-def _scope(node: QuestionNode) -> str:
-    domain = "、".join(DEFAULT_REGISTRY.domain_names.get(d, d.upper()) for d in node.domains)
+def _scope(node: QuestionNode, registry: SemanticRegistry) -> str:
+    domain = "、".join(registry.domain_names.get(d, d.upper()) for d in node.domains)
     return "".join((domain, node.time_scope.requested, "、".join(node.target_entities))) or "该项"
 
 
@@ -911,7 +787,8 @@ def verify_and_render_fra(
         if not required and not direct and not gap and not notices:
             gap = ("前项未能确定唯一对象，未执行后续查询。" if node.depends_on
                    else "本轮未取得可核实的结果。")
-        boundaries = [f"{_scope(node)}：{notice}" for notice in ([gap] if gap else []) + notices]
+        boundaries = [f"{_scope(node, registry.registry)}：{notice}"
+                      for notice in ([gap] if gap else []) + notices]
         if index == 0 and not required and boundaries:
             lines.insert(0, boundaries.pop(0))
         notes.extend(boundaries)

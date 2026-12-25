@@ -1,10 +1,11 @@
 """Read-only first-turn hints. Eligibility does not authorize execution."""
 
+import re
 from collections.abc import Collection
 from types import MappingProxyType
 
-from app.semantics.contracts import CapabilitySemantics, DomainPack, ExposurePolicy
-from app.semantics.packs import DEFAULT_PACKS
+from app.semantics.contracts import CapabilitySemantics, DomainPack, ExposurePolicy, TermAlias
+from app.semantics.packs import DEFAULT_PACKS, SUMMARY_TERMS
 
 # Derived offline from capability_id values in the 34 Golden fixtures.
 # Production images never open test fixtures.
@@ -41,11 +42,32 @@ FROZEN_GOLDEN_CAPABILITIES = frozenset({
 
 
 class SemanticRegistry:
-    def __init__(self, packs: tuple[DomainPack, ...] = DEFAULT_PACKS) -> None:
+    def __init__(
+        self, packs: tuple[DomainPack, ...] = DEFAULT_PACKS,
+        summary_terms: tuple[tuple[str, TermAlias], ...] = (),
+    ) -> None:
         self.packs = packs
-        self.domain_names = MappingProxyType({p.domain: p.display_name or p.domain for p in packs})
+        self.non_time_phrases = tuple(t for p in packs for t in p.non_time_phrases)
+        self.objects = "|".join(dict.fromkeys(
+            re.escape(term) for p in packs for term in p.entity_terms
+        )) or "对象"
+        self.entity = re.compile("|".join(p.entity_pattern for p in packs if p.entity_pattern)
+                                 or r"(?!)")
+        self.collective = re.compile("|".join((
+            rf"所有|全部|(?:各|每个|每一)(?:{self.objects})",
+            *(p.collective_pattern for p in packs if p.collective_pattern),
+        )))
+        self.by_domain = MappingProxyType({p.domain: p for p in packs})
+        names = {p.domain: p.display_name or p.domain for p in packs}
+        for key, _ in summary_terms:
+            domain = key.partition(".")[0]
+            names.setdefault(domain, domain)
+        self.domain_names = MappingProxyType(names)
         capabilities: dict[str, CapabilitySemantics] = {}
         terms: dict[str, list[str]] = {}
+        for key, alias in summary_terms:
+            for name in (alias.term, *alias.aliases):
+                terms.setdefault(name.casefold(), []).append(key)
         for pack in packs:
             for key, alias in pack.discovery_terms:
                 for name in (alias.term, *alias.aliases):
@@ -60,6 +82,26 @@ class SemanticRegistry:
                         terms.setdefault(name.casefold(), []).append(key)
         self.capabilities = MappingProxyType(capabilities)
         self._terms = {term: tuple(ids) for term, ids in terms.items()}
+
+    def domains(self, text: str) -> tuple[str, ...]:
+        text = "".join(text.split())
+        explicit = [p.domain for p in self.packs if p.domain_pattern
+                    and re.search(p.domain_pattern, text, re.I)]
+        hints = [key.partition(".")[0] for key in self.lookup_terms(text)]
+        domains = dict.fromkeys((*explicit, *hints))
+        for pack in self.packs:
+            override = self.by_domain.get(pack.snapshot_override)
+            if not override or pack.domain not in domains or override.domain not in domains:
+                continue
+            if pack.display_name in text or override.display_name not in text:
+                continue
+            parts = re.split(r"[，,。？！；;!?]|另外|顺便|同时", text)
+            if not any(override.display_name not in part and (
+                any(term in part for term in pack.snapshot_terms)
+                or (pack.domain_pattern and re.search(pack.domain_pattern, part, re.I))
+            ) for part in parts):
+                domains.pop(pack.domain)
+        return tuple(domains)
 
     def get(self, capability_id: str) -> CapabilitySemantics | None:
         return self.capabilities.get(capability_id)
@@ -76,7 +118,7 @@ class SemanticRegistry:
             raise ValueError(f"unknown_semantic_capabilities: {sorted(missing)}")
 
 
-DEFAULT_REGISTRY = SemanticRegistry()
+DEFAULT_REGISTRY = SemanticRegistry(summary_terms=SUMMARY_TERMS)
 _DEFAULT_EXPOSURE = ExposurePolicy()
 
 

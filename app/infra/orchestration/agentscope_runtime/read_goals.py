@@ -81,7 +81,7 @@ def requests_fixed_material(phrase: str) -> bool:
 
 
 def budget_overrun_scope(message: str) -> BudgetOverrunScope | None:
-    if "超支" in message and ("预算" in message or "账套" in message or "u8" in message.casefold()):
+    if "超支" in message:
         return "page" if _BUDGET_PAGE.search(message) else "visible_account_set"
     return None
 
@@ -149,6 +149,7 @@ _EXPLANATION = re.compile(
 _CREATION = re.compile(r"笑话|故事|虚构|创作|写|拟[一份稿]|分析材料|讲话稿|提纲|编[一段个]")
 _PERSON = re.compile(r"罪犯|犯人|服刑人员|在押人员|押犯|囚犯")
 _AGGREGATE = re.compile(
+    rf"(?:{_PERSON.pattern})(?:数量|数|的)?(?:最[多少高低]|排名|排行|排序|汇总|对比|比较)|"
     r"人数|多少|几[人名]|总[量数]|统计|分布|占比|比例|差额|相差|趋势|走势|变化|"
     r"名单|明细表|列表|有哪些|各单位|各监区|重点罪[类犯]|押犯情况|收押|释放预警|"
     r"(?:\d+天内?|[本下]月)(?:预计)?释放|寄押|不在押|在押人员情况|在册人员情况|"
@@ -254,10 +255,17 @@ def _days(text: str, card: DeskChatContext | None, today: date) -> tuple[str, ..
     return parse_days(text, card.date if card else None, today)
 
 
-def read_goals(
-    message: str, card: DeskChatContext | None = None, *, clock: TurnClock | None = None,
-) -> ReadGoals | None:
-    """Recognize this instruction's explicit objects, not topics in the conversation."""
+@dataclass(frozen=True, slots=True)
+class _ReadInput:
+    parts: list[str]
+    capabilities: list[str]
+    clarify: str | None
+    creative: bool
+    gate_distribution: bool
+
+
+def _read_input(message: str, card: DeskChatContext | None) -> _ReadInput | ReadGoals | None:
+    """Resolve private lookups and explicit card actions before any planning."""
     text = "".join(message.split())
     if not text or re.search(r"导出|生成.{0,5}表格|填表|填写|提交|发起|代办申请|保存为", text):
         return None
@@ -333,6 +341,30 @@ def read_goals(
                     clarify = "请提供要查询的罪犯姓名或业务编号。"
                     continue
         other_parts.append(part)
+    return _ReadInput(other_parts, caps, clarify, creative, bool(gate_distribution))
+
+
+def read_guards(message: str, card: DeskChatContext | None) -> ReadGoals | None:
+    request = _read_input(message, card)
+    if not isinstance(request, _ReadInput):
+        return request
+    if request.capabilities:
+        return ReadGoals(tuple(request.capabilities), clarify=request.clarify)
+    return None
+
+
+def read_goals(
+    message: str, card: DeskChatContext | None = None, *, clock: TurnClock | None = None,
+) -> ReadGoals | None:
+    """Legacy intent and analysis are only selected by the off path."""
+    request = _read_input(message, card)
+    if not isinstance(request, _ReadInput):
+        return request
+    text = "".join(message.split())
+    card_id = card.card_id if card else None
+    other_parts, caps = request.parts, request.capabilities
+    clarify, creative = request.clarify, request.creative
+    gate_distribution = request.gate_distribution
     facts = "".join(other_parts)
     exclude_summary = bool(
         _EXCLUDE_ZHYW.search(text) or re.search(r"(?:只|仅)(?:用|查|看)指挥中心", text)
@@ -531,8 +563,10 @@ def repeated_length(text: str) -> int:
     return longest
 
 
-def abnormal_history_pair(question: str, answer: str) -> bool:
-    return (
-        repeated_length(answer) >= 256 and read_goals(question) is not None
-        and not re.search(r"重复|连续输出|复读", question)
-    )
+def abnormal_history_pair(question: str, answer: str, *, semantic: bool = False) -> bool:
+    if repeated_length(answer) < 256 or re.search(r"重复|连续输出|复读", question):
+        return False
+    # A corrupt historical answer needs no fresh intent analysis or date resolution.
+    if semantic:
+        return _read_input(question, None) is not None
+    return read_goals(question) is not None

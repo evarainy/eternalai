@@ -147,11 +147,13 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
     budget_overrun_scope,
     is_restricted_original,
     read_goals,
+    read_guards,
     repeated_length,
     requests_fixed_material,
 )
 from app.infra.orchestration.agentscope_runtime.semantic_plan import (
     build_plan,
+    erp_directory_question,
     erp_scope_prompt,
     identity_substitution,
     plan_context,
@@ -167,8 +169,11 @@ from app.infra.orchestration.agentscope_runtime.session import (
     start_parked_interrupt,
 )
 from app.infra.orchestration.agentscope_runtime.source_results import (
+    _with_coverage_notice,
+    coverage_only_partial,
     evidence_answer,
     missing_custody,
+    requires_fact_check,
     semantic_answer,
     source_projection,
 )
@@ -235,6 +240,7 @@ from app.ports.user_skills import UserSkillOwner
 from app.runtime.browser_request import BrowserRequestHelpers
 from app.runtime.d_form_collection import CAPABILITY_ID as D_FORM_ID
 from app.runtime.d_form_collection import CategoryEvidence
+from app.semantics.packs.erp import ERP_DIRECTORY
 from app.semantics.render import FactRegistry
 from app.sheet_workbench.schemas import SYSTEM_PROMPT as WORKBOOK_PROMPT
 from app.sheet_workbench.service import uploaded_workbook
@@ -1264,7 +1270,10 @@ class AgentScopeRuntime:
             and (turn.browser is None or not turn.browser.handoff_active)
             and not requests_fixed_material(message)
         ):
-            goals = read_goals(message, request.card_context, clock=ledger.clock)
+            goals = (
+                read_guards(message, request.card_context) if self._deps.semantic_qa == "on"
+                else read_goals(message, request.card_context, clock=ledger.clock)
+            )
             if goals is not None:
                 ledger.goals = goals
                 ledger.generation = ReadGeneration()
@@ -1352,6 +1361,67 @@ class AgentScopeRuntime:
             elif not outcome.rollback and final is not None and ledger.terminal is None:
                 _sync_warm_answer(state, ledger, outcome.envelope.message)
         return await self._finish_intent(turn, ledger, catalog, outcome)
+
+    async def _erp_directory(
+        self, turn: _Turn, state: AgentState, ledger: TurnLedger, catalog: ToolCatalog,
+        request: ChatReadRequest,
+    ) -> _Outcome:
+        reads = {t.capability_id: t for t in catalog.tools
+                 if t.kind == "read" and t.name in ledger.read_sources
+                 and t.capability_id.startswith("erp.")}
+        tool = reads.get(ERP_DIRECTORY)
+        names = None
+        # An existing but hidden/inactive directory is never a discovery grant.
+        if (tool is None and reads
+                and await self._deps.capability_registry.get(ERP_DIRECTORY) is None):
+            names = request.erp_departments or None
+            if not names:
+                # DeskErpReader._for_dept populates the request only on success.
+                request.erp_departments = ()
+                tool = reads.get("erp.get_task_progress")
+        if not await request.active():
+            raise ChatReadCancelled("chat_session_invalid")
+        if tool is not None:
+            snapshot = CallSnapshot(
+                call_index=0, tool_digests={tool.name: tool.schema_digest},
+                capability_fingerprints={tool.name: tool.binding.fingerprint},
+                binding=prompt_version_binding(
+                    resource_id="runtime.erp_directory", version="v1", model=self._deps.model_name,
+                    prompts=("只读取当前可见分公司目录",), response_schema=tool.input_schema,
+                ),
+            )
+            executor = ToolExecutor(
+                turn.scope, self._deps, ledger, tool.binding, tool.name, self._limits,
+            )
+            async with bounded_turn_scope(turn.deadline):
+                await executor.rule_read(state, snapshot, "erp", {})
+            sources = source_projection(
+                ledger, temporary=request.temporary,
+                source_by_capability={tool.capability_id: "erp"},
+            )
+            if sources and sources.completion != "complete":
+                return self._source_outcome(turn, sources, text=None, coverage_only=False)
+            if sources:
+                names = (
+                    (sources.branches[0].data or {}).get("items")
+                    if tool.capability_id == ERP_DIRECTORY else request.erp_departments or None
+                )
+        valid = isinstance(names, (list, tuple)) and all(isinstance(n, str) and n for n in names)
+        summary = (f"共 {len(names)} 个分公司或车间。" + "、".join(names)
+                   if valid and names is not None else "未取得当前可见分公司目录，无法核实数量。")
+        branch = SourceBranch(
+            id="b1", source="erp", target="ERP 分公司目录", summary=summary,
+            capability_id=tool.capability_id if tool else None,
+            capability_version=tool.binding.version if tool else None,
+            status="completed" if valid else "blocked",
+            data={"items": list(names)} if valid and names is not None and (
+                tool is None or tool.capability_id == ERP_DIRECTORY
+            ) else None,
+        )
+        return self._source_outcome(turn, MultiSourceResult(
+            branches=[branch], completion="complete" if valid else "none",
+            retention="temporary" if request.temporary else "normal",
+        ), text=None, coverage_only=False)
 
     async def _supplement_custody(
         self, turn: _Turn, state: AgentState, catalog: ToolCatalog, ledger: TurnLedger,
@@ -1814,6 +1884,7 @@ class AgentScopeRuntime:
             )
         if (
             deps.sheet_workbench is not None and deps.report_jobs is not None
+            and not ledger.person_lookup
             and scope.channel == "web" and scope.im_source is None
             and not (browser and browser.handoff_active)
         ):
@@ -2000,7 +2071,9 @@ class AgentScopeRuntime:
             ledger.semantic_turn = plan
             if _compact_turn(message):
                 ledger.fact_registry = _turn_registry(state)
-            ledger.goals = project_goals(plan, ledger.goals)
+            ledger.goals = project_goals(plan, ledger.goals, message, ledger)
+            if ledger.goals and ledger.generation is None:
+                ledger.generation = ReadGeneration()
             if ledger.goals and ledger.goals.clarify and not plan.clarification:
                 plan = replace(plan, clarification=ledger.goals.clarify)
                 ledger.semantic_turn = plan
@@ -2010,6 +2083,10 @@ class AgentScopeRuntime:
                     turn, ledger, catalog,
                     self._summarize(turn, ledger, catalog, visible.capabilities, None),
                 )
+            if (request.card_context is None and not request.temporary
+                    and erp_directory_question(plan)):
+                outcome = await self._erp_directory(turn, state, ledger, catalog, request)
+                return await self._finish_intent(turn, ledger, catalog, outcome)
             erp_prompt = await erp_scope_prompt(plan, request, visible, deps.capability_registry)
             if plan.mode == "graph" or ledger.goals or any(n.domains for n in plan.nodes):
                 ledger.stream_muted = ledger.replace_warm_history = True
@@ -2135,7 +2212,7 @@ class AgentScopeRuntime:
             else:
                 for (role, question), (reply_role, answer) in zip(messages[::2], messages[1::2]):
                     if role == "user" and reply_role == "assistant" and not abnormal_history_pair(
-                        question, answer,
+                        question, answer, semantic=ledger.semantic_turn is not None,
                     ):
                         state.context.extend((
                             UserMsg(name="user", content=question),
@@ -2165,8 +2242,8 @@ class AgentScopeRuntime:
             )
         defaults = ledger.first_turn_read_trace is not None and deps.first_turn_reads
         goals = ledger.goals
-        priority = goals.initial_reads if goals else ()
-        if goals is not None and goals.clarify is None:
+        priority = goals.initial_reads if goals and not ledger.semantic_turn else ()
+        if not ledger.semantic_turn and goals is not None and goals.clarify is None:
             targets = goals.capabilities
             if goals.ask_cause and goals.all_units and goals.background_keys:
                 targets = (*targets, SUMMARY)
@@ -2174,12 +2251,9 @@ class AgentScopeRuntime:
                 targets = tuple(cap for cap in targets if cap in request.card_capabilities)
             priority = tuple(dict.fromkeys((*priority, *targets)))
         if ledger.semantic_turn:
-            ranked = read_priority(message, ledger)
+            priority = read_priority(message, ledger)
             if request is not None and request.card_context is not None:
-                ranked = tuple(cap for cap in ranked if cap in request.card_capabilities)
-                priority = tuple(dict.fromkeys((*priority, *ranked)))
-            else:
-                priority = ranked
+                priority = tuple(cap for cap in priority if cap in request.card_capabilities)
         if priority or defaults:
             await kit.middleware.expose_first_turn_reads(
                 agent, model, self._limits.max_tool_tokens,
@@ -2215,8 +2289,6 @@ class AgentScopeRuntime:
         if ledger.semantic_turn:
             ledger.reconcile_facts()
             facts = ledger.semantic_facts
-            if facts.unlocked_nodes:
-                ledger.goals = project_goals(ledger.active_plan(), ledger.goals)
             summary: dict[str, int] = {}
             for proof in facts.coverage:
                 summary[proof.status] = summary.get(proof.status, 0) + 1
@@ -2326,12 +2398,20 @@ class AgentScopeRuntime:
         attach = next((item for item in ledger.executions if item.mode == "attach"), None)
         capability_id = attach.capability_id if attach is not None else None
         if sources is not None:
-            source_text, coverage_only = evidence_answer(
-                ledger, sources, text if terminal is None else None,
-            )
-            verified = semantic_answer(ledger, sources, text) if terminal is None else None
-            if verified:
+            verified = None
+            source_text: str | None
+            if ledger.semantic_turn:
+                if terminal is None:
+                    verified = semantic_answer(ledger, sources, text)
+                coverage_only = coverage_only_partial(sources)
                 source_text = verified
+                if (verified is None and terminal is None and sources.retention == "normal"
+                        and (ledger.fact_registry is None or not requires_fact_check(sources))):
+                    source_text = _with_coverage_notice(text, coverage_only)
+            else:
+                source_text, coverage_only = evidence_answer(
+                    ledger, sources, text if terminal is None else None,
+                )
             if ledger.semantic_turn:
                 gaps = [n.gap or "依赖子问缺少完整结果或唯一目标，本轮未能核实。"
                         for n in ledger.semantic_turn.nodes
@@ -2498,6 +2578,9 @@ class AgentScopeRuntime:
             if branch.retention == "temporary":
                 count = branch.coverage.returned_count if branch.coverage else None
                 summary = (
+                    "未查到匹配记录（0 条），仅供当前查看。"
+                    if branch.capability_id == PERSON and branch.status == "completed"
+                    and count == 0 else
                     f"本次返回 {count} 条，仅供当前查看。" if count is not None
                     else "结果仅供当前查看。" if branch.status in {"completed", "stale"}
                     else "来源查询未完成。"
@@ -3113,8 +3196,8 @@ def _sync_warm_answer(state: AgentState, ledger: TurnLedger, text: str) -> None:
 
 def _compact_turn(message: str) -> bool:
     return not re.search(
-        r"导出|填表|填报|表格|工作簿|电子表|excel|xlsx|sheet_workbench|生成.{0,6}表|下载"
-        r"|报表|统计表|明细表|汇总表|清单表|[做出存].{0,4}表",
+        r"导出|填表|填报|工作簿|电子表|excel|xlsx|sheet_workbench|生成.{0,6}表|下载"
+        r"|[做出存].{0,4}表",
         message, re.I,
     )
 

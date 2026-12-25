@@ -4,9 +4,14 @@
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from app.semantics.clock_time import TimeScope, TurnClock
+    from app.semantics.kernel import AtomicFact
+    from app.semantics.planner import QuestionNode
 
 FactQuality = Literal["ok", "true_zero", "valid_empty", "unknown_value"]
 
@@ -129,6 +134,11 @@ class MeasureSpec:
     exclude_states: tuple[str, ...] = ()
     text: bool = False
     group_by: str | None = None
+    label: str = ""
+    source: str | None = None
+    negative_balance: bool = False
+    state_field: str | None = None
+    observed_interval: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +151,11 @@ class TimeAxisRule:
     # A bounded user window cannot be inferred from an all-time snapshot.
     window_measure: str | None = None
     month_snapshot: bool = False
+    fiscal_year: str | None = None
+    month_field: str | None = None
+    event_year: bool = False
+    week_fields: tuple[str, ...] = ()
+    today_measure: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +168,8 @@ class CoverageRule:
     collective_cues: tuple[str, ...] = ()
     aggregate_entity: str | None = None
     narrowing_filters: tuple[str, ...] = ()
+    paged_root: str = ""
+    row_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +185,18 @@ class CapabilitySemantics:
     exposure: ExposurePolicy = ExposurePolicy()
     notes: str = ""
     directory_cues: tuple[str, ...] = ()
+    shared: bool = False
+    implicit_shared: bool = False
+    reference_domain: str = ""
+    detail_topic: str = ""
+    conflicts: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    argument_locks: Callable[["QuestionNode"], dict[str, object]] | None = None
+    unfiltered_interval: str = ""
+    summary_when: Callable[["QuestionNode"], bool] | None = None
+    list_fields: tuple[str, ...] = ()
+    subject: str = ""
+    paired_measures: tuple[tuple[str, str], ...] = ()
+    focus: Callable[["QuestionNode", "AtomicFact"], int | None] | None = None
 
     @property
     def parameters(self) -> tuple[str, ...]:
@@ -175,9 +204,7 @@ class CapabilitySemantics:
         return self.time.parameters + self.filters + paging
 
     def source_path(self, field: str) -> str:
-        if self.capability_id == "work.list_assigned" and field == "total":
-            return "coverage.total"
-        return field
+        return next((m.source for m in self.measures if m.field == field and m.source), field)
 
     @property
     def output_fields(self) -> tuple[str, ...]:
@@ -188,8 +215,15 @@ class CapabilitySemantics:
             paths.extend(self.time.interval)
         if self.time.window_measure:
             paths.append(self.time.window_measure)
+        for path in (self.time.fiscal_year, self.time.month_field, self.coverage.row_key):
+            if path:
+                paths.append(path)
         for measure in self.measures:
             paths.append(measure.field)
+            if measure.state_field:
+                paths.append(measure.state_field)
+            if measure.observed_interval:
+                paths.extend(measure.observed_interval)
             if measure.group_by:
                 paths.append(measure.group_by)
             if measure.date_field:
@@ -212,6 +246,28 @@ class DomainPack:
     # Non-local reads can be promoted without changing their model contract.
     discovery_terms: tuple[tuple[str, TermAlias], ...] = ()
     display_name: str = ""
+    domain_pattern: str = ""
+    entity_pattern: str = ""
+    entity_terms: tuple[str, ...] = ()
+    entity_prefix: str = ""
+    collective_pattern: str = ""
+    non_time_phrases: tuple[str, ...] = ()
+    entity_filters: tuple[tuple[str, str], ...] = ()
+    generic_pattern: str = ""
+    prompt: str = ""
+    priority: tuple[str, ...] = ()
+    named_priority: tuple[str, ...] = ()
+    scope_gap: Callable[["QuestionNode", "TurnClock"], str | None] | None = None
+    default_scope: Callable[[object, "TurnClock"], "TimeScope"] | None = None
+    qualify: Callable[[str, str], str] | None = None
+    default_filter: tuple[str, str, str] | None = None
+    nested_entity: tuple[str, str] | None = None
+    snapshot_terms: tuple[str, ...] = ()
+    snapshot_override: str = ""
+    followup: tuple[str, str, str] | None = None
+    compare_months: bool = False
+    event_terms: str = ""
+    labels: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

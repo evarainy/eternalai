@@ -169,6 +169,16 @@ def calendar_days(compiled: tuple[str, ...]) -> tuple[str, ...]:
                  for i in range((date(year, 12, 31) - first).days + 1))
 
 
+def fiscal_months(node: QuestionNode) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(d[:7] for d in node.time_scope.compiled if len(d) >= 7))
+
+
+def narrowed_empty(read: SemanticRead, spec: CapabilitySemantics) -> bool:
+    return bool(set(read.filters).intersection(spec.coverage.narrowing_filters)
+                and read.data.get("items") == [] and read.paging.get("total") == 0
+                and not read.view.get("stale"))
+
+
 def prove_coverage(
     node: QuestionNode, spec: CapabilitySemantics, measure: MeasureSpec,
     reads: Sequence[SemanticRead], *, observed: set[str], matched: Mapping[str, str],
@@ -181,10 +191,20 @@ def prove_coverage(
     missing = tuple(e for e in node.target_entities if e not in matched) + missing_scope
     event_year = (spec.time.window_measure and scope.requested == "今年"
                   and not re.search("新增|逐日|每日", node.intent))
-    expected = () if event_year else calendar_days(scope.compiled) if (
+    expected = () if event_year else calendar_days(scope.month_days or scope.compiled) if (
         measure.date_field or spec.time.date_field or spec.time.interval
     ) else scope.compiled if node.gap else ()
+    fiscal = spec.time.fiscal_year
+    monthly = spec.time.month_field and measure.field.startswith(
+        spec.time.month_field.partition(".")[0] + "."
+    )
+    if fiscal and monthly:
+        expected = fiscal_months(node)
+        if not expected and len(scope.compiled) == 1 and len(scope.compiled[0]) == 4:
+            expected = tuple(f"{scope.compiled[0]}-{i:02}" for i in range(1, 13))
     dates = tuple(d for d in expected if d not in observed)
+    paged = rule.paged and (not rule.paged_root or measure.field.startswith(rule.paged_root + "[]"))
+    keys = [v for r in reads for _, v in values(r, rule.row_key)] if paged and rule.row_key else []
     last = max(reads, key=lambda r: r.paging.get("page") or 0)
     status = "complete"
     reason = None
@@ -194,10 +214,25 @@ def prove_coverage(
         rule.max_days and len(scope.compiled) > rule.max_days
     ):
         status, reason = "unsupported_window", node.gap
-    elif not _pages_complete(reads, rule.paged) and not (
+    elif fiscal and any(
+        not (year := related(r, {}, fiscal)) or scope.compiled and year != scope.compiled[0][:4]
+        for r in reads
+    ):
+        status, reason = "partial_scope", "different_fiscal_year"
+    elif paged and rule.row_key and (
+        len(keys) != sum(len(r.data.get(rule.paged_root, ())) for r in reads)
+        or not all(keys) or len(set(keys)) != len(keys)
+        or any(r.paging.get("returned_count") is not None
+               and r.paging["returned_count"] != len(r.data.get(rule.paged_root, ()))
+               for r in reads)
+    ):
+        status, reason = "partial_scope", "unverified_rows"
+    elif (paged or not rule.paged_root) and not _pages_complete(reads, paged) and not (
         len(reads) == 1 and aggregate_exempt(spec, measure, last)
         and expected and not dates and not unknown
     ):
+        status = "partial_paginated"
+    elif not paged and rule.paged_root and any(r.paging.get("truncated") for r in reads):
         status = "partial_paginated"
     elif ambiguous or any(e not in matched for e in node.target_entities):
         status = "ambiguous_entity" if ambiguous else "missing_entity"
@@ -219,7 +254,7 @@ def prove_coverage(
     ):
         status = "partial_scope"
     elif (spec.time.month_snapshot and len(scope.compiled) > 1
-          and not (scope.requested == "本周" and measure.field.startswith("data.weekly_"))
+          and not (scope.requested == "本周" and measure.field.startswith(spec.time.week_fields))
           and scope.requested not in {"本月", "这个月", "这月", "上月", "上个月"}):
         status, reason = "unsupported_window", "monthly_snapshot_only"
     elif event_year and not all(
@@ -227,7 +262,9 @@ def prove_coverage(
         for r in reads
     ):
         status, reason = "unsupported_window", "event_year_unverified"
-    elif scope.compiled and spec.time.window_measure and (
+    elif scope.compiled and spec.time.window_measure and not (
+        scope.is_today and measure.field == spec.time.today_measure
+    ) and (
         (measure.field == spec.time.window_measure) == bool(event_year)
     ):
         status, reason = "partial_scope", "different_time_axis"
