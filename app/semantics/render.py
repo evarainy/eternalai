@@ -162,7 +162,7 @@ def _derived(d: DerivedFact, sources: list[_Claim]) -> _Claim:
         if d.omitted_unknown_entities:
             subject = "已报单位中，" + subject
     elif d.operation == "range":
-        subject, label = "各类型", "门岗数量极差"
+        subject, label = "各类型", f"{first.label}数量极差"
     elif d.operation == "custody_gap":
         label = "在册减实际在押差额"
     elif d.operation == "difference":
@@ -426,7 +426,7 @@ def render_compact_tool_facts(
     series: dict[tuple[str, str, str], list[str]] = defaultdict(list)
     intervals: dict[tuple[str, str, str], list[str]] = defaultdict(list)
     for key, f in entries:
-        if (f.measure.startswith("units[].") or f.operation == "custody_gap") and (
+        if f.measure.startswith("units[].") and (
             f.question, f.period, f.label
         ) in totals:
             continue

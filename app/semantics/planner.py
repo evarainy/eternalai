@@ -366,7 +366,9 @@ def compile_question_plan(
         prior = _entities(previous_question, registry)
         if len(prior) == 1 and _domains(previous_question, registry) == ("zhzx",):
             context = prior
-            if not entities and (domains == ("zhzx",) or not domains and windows):
+            if (not entities and (domains == ("zhzx",) or not domains and windows)
+                    and not _COLLECTIVE.search(message)
+                    and not re.search("各|每|排名|最少|最多|最高|最低|指挥长|值班|警力", message)):
                 entities, domains = prior, ("zhzx",)
     if (not entities and re.search(r"[这那该某]个?监区", message)
             and not _CHAIN.search(message) and not re.search("最多|最少|最高|最低", message)):
@@ -461,7 +463,7 @@ def compile_question_plan(
                 return failed_plan("ambiguous_detail")
         elif not times and len(windows) == 1 and len(domains) <= 1:
             times = windows
-        if (targets == ("tijian",) and "今年" in windows
+        if (targets == ("tijian",) and "今年" in _windows(intent)
                 and not re.search("新增|逐日|每日", message)):
             # The year qualifies the event, not a range of daily registrations.
             times = tuple(t for t in times if t not in _NOW) or ("今年",)
@@ -608,8 +610,8 @@ def compile_read_arguments(
         if len(candidates) != 1 and not (
             candidates and len({n.time_scope for n in candidates}) == 1
             and (all(n.target_entities for n in candidates) or (
-                not any(n.target_entities for n in candidates) and spec
-                and not spec.exposure.explicit_only and capability == "zhzx.get_situation"
+                not any(n.target_entities for n in candidates)
+                and capability == "zhzx.get_situation"
             ))
         ):
             return ()

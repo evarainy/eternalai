@@ -1139,8 +1139,9 @@ def _compact_results(ledger: TurnLedger, messages: Sequence[Msg]) -> list[Msg]:
                         extra.extend(f"{label} {data[field]}" for field, label in (
                             ("commander", "指挥长"), ("duty_leader", "值班长"),
                             ("duty_police", "值班警力"), ("reserve_police", "备勤警力"),
-                            ("unit_leader_names", "主班领导"),
                         ) if data.get(field))
+                        if names := data.get("unit_leader_names"):
+                            extra.append(f"主班领导 {'、'.join(names)}")
                 if extra:
                     compact += "\n" + "；".join(extra)
                 content[position] = block.model_copy(update={"output": [TextBlock(text=compact)]})
