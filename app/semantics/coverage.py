@@ -50,6 +50,7 @@ class CoverageProof:
     reason: str | None = None
     branch_ids: tuple[str, ...] = ()
     capability_id: str = ""
+    omitted_unknown_entities: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:

@@ -46,7 +46,7 @@ class QuestionPlan:
 _STRINGS = {"type": "array", "items": {"type": "string"}}
 _FIELDS = {
     "id": {"type": "string"},
-    "intent": {"type": "string", "description": "原问中连续的查询片段，保留限定词"},
+    "intent": {"type": "string", "description": "保留原文限定词，多对象可按原序拼接对象和共用片段"},
     "domains": _STRINGS,
     "target_entities": _STRINGS,
     "requested": {"type": "string", "description": "原文时间短语，无则空串"},
@@ -254,6 +254,24 @@ def failed_plan(reason: str) -> QuestionPlan:
     return QuestionPlan("graph", (), _CLARIFY, reason)
 
 
+def _grounded_intent(intent: str, message: str, split: bool) -> bool:
+    if intent in message:
+        return True
+    if not split:
+        return False
+    # Only omit peer names and their conjunctions. Do not assemble a new
+    # entity, metric, negation or time expression from individual characters.
+    names = _entities(message)
+    peers = [name for name in names if name not in intent]
+    if not peers or not any(name in intent for name in names):
+        return False
+    for name in peers:
+        connector = r"(?:以及|和|与|及|、)"
+        escaped = re.escape(name)
+        message = re.sub(rf"{connector}{escaped}|{escaped}{connector}?", "", message)
+    return intent in message
+
+
 def compile_question_plan(
     raw_json: object,
     *,
@@ -295,7 +313,7 @@ def compile_question_plan(
     remap: dict[str, str] = {}
     for i, row in enumerate(rows, 1):
         key, intent = row["id"], row["intent"].strip()
-        if (key != f"Q{i}" or not intent or intent not in message
+        if (key != f"Q{i}" or not intent or not _grounded_intent(intent, message, len(rows) > 1)
                 or not set(row["depends_on"]).issubset(remap)):
             return failed_plan("invalid_node")
         if _NEGATIVE.fullmatch(intent):
@@ -328,6 +346,8 @@ def compile_question_plan(
         if mode == "graph" and any(x not in intent for x in names):
             return failed_plan("ambiguous_entity")
         names = tuple(dict.fromkeys((*_entities(intent), *(x for x in names if _specific(x)))))
+        if any(name not in message for name in names):
+            return failed_plan("unknown_entity")
         if not names and not deps and len(entities) == 1 and len(domains) <= 1:
             names = entities
         times = _windows(intent)

@@ -59,6 +59,7 @@ class DerivedFact:
     dates: tuple[str, ...] = ()
     rank: int | None = None
     tied: bool = False
+    omitted_unknown_entities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,6 +401,34 @@ def _directory_only(
     )
 
 
+def _reuse_target(
+    node: QuestionNode, atoms: list[AtomicFact], proofs: list[CoverageProof],
+    registry: SemanticRegistry,
+) -> AtomicFact | None:
+    """A follow-up scalar can already be present in the parent's full breakdown."""
+    if len(node.depends_on) != 1 or re.search(
+        "率|占比|排名|变化|趋势|明细|名单|对比|新增|分布|男|女|机构|未报|剩余|名额|年龄",
+        node.intent,
+    ):
+        return None
+    candidates = []
+    for atom in atoms:
+        if (atom.question_id != node.depends_on[0] or atom.value is None
+                or (atom.entity,) != node.target_entities
+                or atom.capability_id.split(".")[0] not in node.domains
+                or atom.time_scope.compiled != node.time_scope.compiled):
+            continue
+        spec = registry.capabilities[atom.capability_id]
+        measure = next(m for m in spec.measures if m.field == atom.measure)
+        if (spec.exposure.allow_model and measure.target_terms
+                and any(c in node.intent for c in measure.cues)
+                and any(p.complete and p.question_id == atom.question_id
+                        and atom.branch_id in p.branch_ids and p.measure == atom.measure
+                        for p in proofs)):
+            candidates.append(atom)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def compute_facts(
     plan: QuestionPlan, reads: Sequence[SemanticRead], *,
     registry: SemanticRegistry = DEFAULT_REGISTRY,
@@ -417,6 +446,16 @@ def compute_facts(
             if target and (not node.target_entities or node.target_entities == (target,)):
                 unlocked.append((node.id, target))
                 node = replace(node, target_entities=(target,))
+                if not any(r.question_id == node.id for r in reads):
+                    reused = _reuse_target(node, atoms, proofs, registry)
+                    if reused:
+                        atoms.append(replace(reused, question_id=node.id))
+                        proofs.append(CoverageProof(
+                            node.id, reused.measure, (target,), reused.time_axis, "complete",
+                            branch_ids=(reused.branch_id,), capability_id=reused.capability_id,
+                        ))
+                        targets[node.id] = target
+                        continue
             else:
                 continue
         if node.gap:
@@ -508,9 +547,28 @@ def compute_facts(
                         ambiguous=ambiguous, missing_scope=missing_scope, unknown=unknown,
                         incomplete_scope=incomplete_scope,
                     )
-                    proofs.append(proof)
                     indices = list(range(len(atoms), len(atoms)+len(batch)))
                     atoms.extend(batch)
+                    # Only the unreported rows of a single snapshot may be
+                    # omitted. Never infer a total or a time series from a subset.
+                    if (proof.status == "unknown_value" and measure.aggregation == "value"
+                            and measure.target_terms and not node.target_entities
+                            and not collective and len(observed) == 1
+                            and len({a.entity for a in batch if a.entity}) == len(batch)):
+                        omitted = tuple(a.entity for a in batch if a.entity and a.value is None)
+                        known = [i for i in indices if atoms[i].value is not None]
+                        nulls = sum(
+                            raw is None for r in group for _, raw in values(r, measure.field)
+                        )
+                        if omitted and known and len(omitted) == nulls:
+                            proof = replace(proof, omitted_unknown_entities=omitted)
+                            derived.extend(
+                                replace(f, coverage_status=proof.status,
+                                        omitted_unknown_entities=omitted)
+                                for f in _derive(node, measure, atoms, known, None)
+                                if f.rank is not None
+                            )
+                    proofs.append(proof)
                     if proof.complete:
                         if collective and measure.target_terms:
                             gathered[measure.field].extend(indices)

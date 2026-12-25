@@ -474,6 +474,7 @@ services/decision/*
 !app/semantics/kernel.py
 !app/semantics/planner.py
 !app/semantics/registry.py
+!app/semantics/render.py
 !app/semantics/packs/__init__.py
 !app/semantics/packs/erp.py
 !app/semantics/packs/menjin.py

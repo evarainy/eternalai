@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from uuid import uuid4
 
 from agentscope.event import ReplyFinishedReason
-from agentscope.message import AssistantMsg, Msg, TextBlock, UserMsg
+from agentscope.message import AssistantMsg, Msg, TextBlock, ToolResultBlock, UserMsg
 from agentscope.state import AgentState
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -169,6 +169,7 @@ from app.infra.orchestration.agentscope_runtime.session import (
 from app.infra.orchestration.agentscope_runtime.source_results import (
     evidence_answer,
     missing_custody,
+    semantic_answer,
     source_projection,
 )
 from app.infra.orchestration.agentscope_runtime.toolkit import (
@@ -234,6 +235,7 @@ from app.ports.user_skills import UserSkillOwner
 from app.runtime.browser_request import BrowserRequestHelpers
 from app.runtime.d_form_collection import CAPABILITY_ID as D_FORM_ID
 from app.runtime.d_form_collection import CategoryEvidence
+from app.semantics.render import FactRegistry
 from app.sheet_workbench.schemas import SYSTEM_PROMPT as WORKBOOK_PROMPT
 from app.sheet_workbench.service import uploaded_workbook
 from app.version_binding import prompt_version_binding
@@ -1348,14 +1350,7 @@ class AgentScopeRuntime:
             if ledger.model_error or outcome.envelope.status != "completed":
                 outcome.rollback = True
             elif not outcome.rollback and final is not None and ledger.terminal is None:
-                # Keep the verified answer in warm history too, not a discarded model total.
-                if (
-                    state.context and state.context[-1].role == "assistant"
-                    and not state.context[-1].get_content_blocks("tool_call")
-                ):
-                    state.context[-1] = AssistantMsg(
-                        name=AGENT_NAME, content=outcome.envelope.message,
-                    )
+                _sync_warm_answer(state, ledger, outcome.envelope.message)
         return await self._finish_intent(turn, ledger, catalog, outcome)
 
     async def _supplement_custody(
@@ -1587,6 +1582,7 @@ class AgentScopeRuntime:
                     return
                 if (
                     request.temporary
+                    or ledger.stream_muted
                     or ledger.terminal is not None
                     or ledger.staged is not None
                 ):
@@ -2000,6 +1996,8 @@ class AgentScopeRuntime:
                 message, request, ledger, deps.model_factory, turn.deadline, self._limits,
             )
             ledger.semantic_turn = plan
+            if _compact_turn(message, turn.attachments, ledger):
+                ledger.fact_registry = _turn_registry(state)
             ledger.goals = project_goals(plan, ledger.goals)
             if ledger.goals and ledger.goals.clarify and not plan.clarification:
                 plan = replace(plan, clarification=ledger.goals.clarify)
@@ -2327,6 +2325,9 @@ class AgentScopeRuntime:
             source_text, coverage_only = evidence_answer(
                 ledger, sources, text if terminal is None else None,
             )
+            verified = semantic_answer(ledger, sources, text) if terminal is None else None
+            if verified:
+                source_text = verified
             if ledger.semantic_turn:
                 gaps = [n.gap or "依赖子问缺少完整结果或唯一目标，本轮未能核实。"
                         for n in ledger.semantic_turn.nodes
@@ -2339,7 +2340,8 @@ class AgentScopeRuntime:
                     sources.clarification = SourceClarification(question=notice)
                     if sources.completion == "complete":
                         sources.completion = "partial"
-                    source_text = (source_text or self._source_text(sources)) + "\n" + notice
+                    if not verified:
+                        source_text = (source_text or self._source_text(sources)) + "\n" + notice
                     coverage_only = False
             if (
                 turn.attachments
@@ -2354,6 +2356,7 @@ class AgentScopeRuntime:
                 source_text = f"{source_text}\n\n{notice}" if source_text else notice
             return self._source_outcome(
                 turn, sources, text=source_text, coverage_only=coverage_only,
+                verified=bool(verified),
             )
         if isinstance(ledger.terminal, BindingCard):  # R1
             item = ledger.executions[ledger.terminal.execution_index]
@@ -2505,12 +2508,14 @@ class AgentScopeRuntime:
 
     def _source_outcome(
         self, turn: _Turn, sources: MultiSourceResult, *, text: str | None, coverage_only: bool,
+        verified: bool = False,
     ) -> _Outcome:
         fallback = self._source_text(sources)
         complete = sources.completion == "complete" or coverage_only
         empty = sources.completion == "none"
         status: Literal["blocked", "completed"] = "blocked" if empty else "completed"
-        message = text if text and sources.retention == "normal" and not empty else fallback
+        use_text = sources.retention == "normal" and (verified or not empty)
+        message = text if text and use_text else fallback
         envelope = self._deps.response_builder.build_message(
             turn.response_id, turn.task_id, turn.scope.session_id,
             message, fallback, turn.trace_id, status=status, data=sources.model_dump(mode="json"),
@@ -3083,6 +3088,51 @@ def _call_tail_ok(call: str) -> bool:
             if depth == 0:
                 return not call[position + 1:].strip().removeprefix(_CODE_CLOSE).strip()
     return True
+
+
+def _sync_warm_answer(state: AgentState, ledger: TurnLedger, text: str) -> None:
+    if not state.context or state.context[-1].role != "assistant":
+        return
+    registry = ledger.fact_registry
+    # AgentScope 2.0.11 coalesces calls, results and the draft in one reply.
+    # Replace that entire settled reply, retaining only the numbering metadata.
+    if registry and registry.claims:
+        if state.get_unfinished_tool_calls(AGENT_NAME) or state.has_awaiting_tool_calls(AGENT_NAME):
+            return
+        state.context[-1] = AssistantMsg(
+            name=AGENT_NAME, content=text, metadata={"semantic_ids": registry.high_water},
+        )
+    elif not state.context[-1].get_content_blocks("tool_call"):
+        state.context[-1] = AssistantMsg(name=AGENT_NAME, content=text)
+
+
+def _compact_turn(message: str, attachments: object, ledger: TurnLedger) -> bool:
+    return not attachments and ledger.workbook is None and not re.search(
+        r"导出|填表|填报|表格|工作簿|电子表|excel|xlsx|sheet_workbench|生成.{0,6}表|下载",
+        message, re.I,
+    )
+
+
+def _turn_registry(state: AgentState) -> FactRegistry:
+    # The temporary D list and expanded final answer leave no visible ids.
+    # Keep high-water marks in assistant metadata, scoped to this hot session.
+    high = {"F": 0, "D": 0}
+    for message in state.context:
+        parts: list[str] = []
+        if message.role == "assistant":
+            saved = (message.metadata or {}).get("semantic_ids", {})
+            for kind in high:
+                high[kind] = max(high[kind], saved.get(kind, 0))
+            parts.append(message.get_text_content() or "")
+        for block in message.get_content_blocks("tool_result"):
+            if isinstance(block, ToolResultBlock):
+                output = block.output
+                parts.append(output if isinstance(output, str) else "".join(
+                    b.text for b in output if isinstance(b, TextBlock)
+                ))
+        for kind, number in re.findall(r"[\[{]([FD])(\d{1,10})[\]}]", "\n".join(parts)):
+            high[kind] = max(high[kind], int(number))
+    return FactRegistry(high["F"] + 1, high["D"] + 1)
 
 
 def _model_text(final: Msg | None) -> str | None:

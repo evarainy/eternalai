@@ -1185,6 +1185,8 @@ class ToolExecutor:
                 if key != "actions"
             }
         workbook = self._ledger.workbook
+        if workbook is not None or chat_attachment_context.get():
+            self._ledger.fact_registry = None
         bench = deps.sheet_workbench
         hints: list[str] = []
         snapshot_failed = False

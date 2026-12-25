@@ -32,7 +32,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultState, UserMsg
+from agentscope.message import (
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+    ToolResultState,
+    UserMsg,
+)
 from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import (
@@ -128,6 +135,7 @@ from app.ports.auth import authenticated_session
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.runtime import chat_attachment_context, chat_client_request_id
 from app.semantics.registry import exposure_for, is_capability_semantic_eligible
+from app.semantics.render import render_compact_tool_facts, render_trailing_facts_message
 from app.sheet_fill import PROPOSAL_INPUT_SCHEMA, SheetFillAdmission, SheetFillProposal
 from app.sheet_workbench.schemas import FILL_TOOLS
 from app.turn_datasets import SheetFillRejected, extract_turn_datasets
@@ -1091,6 +1099,28 @@ class ProposeSheetFill(_ControlTool):
         return _error(message, "sheet_fill_proposal_rejected")
 
 
+def _compact_results(ledger: TurnLedger, messages: Sequence[Msg]) -> None:
+    """Project only settled tool blocks of this turn. Never touch the execution payload."""
+    registry = ledger.fact_registry
+    if not registry or not registry.claims:
+        return
+    for message in reversed(messages):
+        if message.role == "user":
+            break
+        for block in message.get_content_blocks("tool_result"):
+            if not isinstance(block, ToolResultBlock):
+                continue
+            item = ledger.physical_reads.get(block.id)
+            if not item or not item.branch_id or item.task_id not in ledger.read_summaries:
+                continue
+            original = ledger.read_summaries[item.task_id]
+            compact = render_compact_tool_facts(registry, item.branch_id)
+            if compact:
+                block.output = [TextBlock(text=compact)]
+            ledger.tool_bytes_before += len(original.encode())
+            ledger.tool_bytes_after += len((compact or original).encode())
+
+
 class M1Middleware(MiddlewareBase):
     """Outermost layer: terminal short-circuit, exposure snapshots, call ids."""
 
@@ -1263,12 +1293,18 @@ class M1Middleware(MiddlewareBase):
             if reason:
                 halt_tool_use(agent.state, reason)
             tail = dependency_context(ledger)
+            if ledger.fact_registry and ledger.fact_registry.claims:
+                _compact_results(ledger, input_kwargs["messages"])
+                instructions = render_trailing_facts_message(
+                    ledger.fact_registry, ledger.semantic_turn, ledger.semantic_facts,
+                )
+                tail = f"{tail}\n{instructions}" if tail else instructions
             if tail:
                 input_kwargs = {**input_kwargs, "messages": [
                     *input_kwargs["messages"], UserMsg(name="user", content=tail),
                 ]}
             if tool_halt_reason(agent.state) in {
-                "duplicate_success_limit", "dependency_locked",
+                "duplicate_success_limit", "duplicate_failure_limit", "dependency_locked",
             }:
                 input_kwargs = {**input_kwargs, "tools": [], "tool_choice": None}
         tools: list[dict[str, Any]] = input_kwargs.get("tools") or []
@@ -1309,6 +1345,8 @@ class M1Middleware(MiddlewareBase):
             read_generation.reset(token)
         if isinstance(response, ChatResponse):
             calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
+            if any(c.name in WORKBOOK_TOOLS or c.name == EXPORT_DATASET_XLSX for c in calls):
+                ledger.fact_registry = None
             request = chat_read_request.get()
             if request is not None:
                 ledger.preflight_batch(calls, request, digests)

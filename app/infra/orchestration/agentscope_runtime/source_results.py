@@ -51,6 +51,7 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
 from app.semantics.entities import resolve_entity
 from app.semantics.registry import DEFAULT_REGISTRY
+from app.semantics.render import verify_and_render_fra
 
 _ACTIONS = {
     "identity_unbound": SourceAction(kind="bind_oa", label="去绑定 OA"),
@@ -673,6 +674,61 @@ def _with_coverage_notice(text: str | None, coverage_only: bool) -> str | None:
     if coverage_only and text and PARTIAL_NOTICE not in text:
         return f"{PARTIAL_NOTICE}\n{text}"
     return text
+
+
+def semantic_answer(
+    ledger: TurnLedger, sources: MultiSourceResult, draft: str | None,
+) -> str | None:
+    """Apply the final card scope before accepting references from the model."""
+    registry = ledger.fact_registry
+    if not registry or not ledger.semantic_turn or sources.retention != "normal":
+        return None
+    valid = {b.id for b in sources.branches if b.status == "completed" and not b.error_code}
+    invalid_dept = {b.id for b in sources.branches if b.error_code == "erp_invalid_dept"}
+    if not (registry.claims or invalid_dept or ledger.semantic_facts.coverage
+            or ledger.repeated_failures):
+        return None
+    plan = ledger.active_plan()
+    if any(a.branch_id not in valid for a in ledger.semantic_facts.atomic):
+        # A projected branch may have been ruled out by the scope checks above.
+        # Recompute rather than keeping a delta whose second operand was rejected.
+        ledger.reconcile_facts(valid)
+        plan = ledger.active_plan()
+    gaps: dict[str, str] = {}
+    for cid, item in ledger.physical_reads.items():
+        if (item.branch_id in invalid_dept
+                or (item.capability_id, item.args_digest) in ledger.repeated_failures):
+            for qid in ledger.question_refs[cid]:
+                if not ledger.question_answered(qid):
+                    gaps[qid] = (
+                        "未找到匹配的有效分公司或车间，请核对名称。"
+                        if item.branch_id in invalid_dept else "来源查询失败，未取得可核实结果。"
+                    )
+    for node in plan.nodes:
+        if node.depends_on:
+            gaps[node.id] = "前项未能确定唯一对象，未执行后续查询。"
+    answered = {claim.question for claim in registry.claims.values()}
+    if sources.completion == "complete" and any(
+        n.domains and n.id not in answered and not ledger.question_answered(n.id)
+        for n in plan.nodes
+    ):
+        sources.completion = "partial"
+    answer = verify_and_render_fra(
+        draft, registry, plan, gaps=gaps,
+        ask_cause=bool(ledger.goals and ledger.goals.ask_cause),
+    )
+    ledger.replace_warm_history = True
+    count = sum(k.startswith("F") for k in registry.claims)
+    logging.getLogger("uvicorn.error.agentscope_runtime").info(
+        "semantic_fra_rendered facts_count=%d derived_count=%d model_draft_adopted=%s "
+        "placeholder_hits=%d r2_auto_bound=%d dropped_sentences=%d repaired_subquestions=%d "
+        "tool_bytes_before=%d tool_bytes_after=%d r5_direction_warnings=%d",
+        count, len(registry.claims) - count, answer.model_draft_adopted,
+        answer.placeholder_hits, answer.r2_auto_bound, answer.dropped_sentences,
+        answer.repaired_subquestions, ledger.tool_bytes_before, ledger.tool_bytes_after,
+        answer.r5_direction_warnings,
+    )
+    return answer.text
 
 
 def evidence_answer(
