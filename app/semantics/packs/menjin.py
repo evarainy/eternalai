@@ -31,6 +31,7 @@ MENJIN = DomainPack("menjin", (
         TimeAxisRule("今日、近七天或本月", ("range",)), filters=(*_GATES, "name", "names"),
         coverage=CoverageRule(paged=True), fields=("batch", "partial", "person_summaries[].status"),
         exposure=card_only(
+            lookup_fields=("name", "names"),
             cues=("记录", "明细", "名单", "哪些人", "人员清单", "具体是谁"),
             topics=("门禁", "门岗", "进出", "出入", "通行", "过门", "过岗"),
         ),

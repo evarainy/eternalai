@@ -19,7 +19,7 @@ from app.chat_sources import (
 from app.semantics.clock_time import DATE_PATTERN as _DATE
 from app.semantics.clock_time import RELATIVE_SPAN as _RELATIVE_SPAN
 from app.semantics.clock_time import TurnClock, parse_days
-from app.semantics.contracts import is_explicit_detail_authorized
+from app.semantics.contracts import DETAIL_CLAUSES, is_explicit_detail_authorized
 from app.semantics.registry import exposure_for
 
 _FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "规章制度", "制度", "规范", "手册", "条款")
@@ -303,10 +303,15 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
     ):
         return None
     other_parts: list[str] = []
-    drilldown = is_explicit_detail_authorized(text, exposure_for("zhyw.drilldown"))
+    policy = exposure_for("zhyw.drilldown")
+    drilldown = is_explicit_detail_authorized(text, policy)
     for part in parts:
-        if drilldown and is_explicit_detail_authorized(part, exposure_for("zhyw.drilldown")):
-            caps.append("zhyw.drilldown")
+        if drilldown and is_explicit_detail_authorized(part, policy):
+            for clause in DETAIL_CLAUSES.split(part):
+                if is_explicit_detail_authorized(clause, policy):
+                    caps.append("zhyw.drilldown")
+                elif clause:
+                    other_parts.append(clause)
             continue
         if _PERSON.search(part) or (card_id == "zhyw_search" and re.search(_LOOKUP, part)):
             # An individual field takes precedence over generic wording such as "多少".

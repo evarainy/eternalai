@@ -365,7 +365,7 @@ def is_card_detail_action(
     card: DeskChatContext | None, capability: str, message: str,
 ) -> bool:
     """A card supplies a target only for an explicit request about that card."""
-    if card is None or capability not in DESK_CARD_CAPABILITIES[card.card_id]:
+    if card is None:
         return False
     if capability == "zhyw.drilldown" and card.metric is None:
         return False

@@ -949,10 +949,6 @@ def reconcile_semantic_packs(registry: SemanticRegistry = DEFAULT_REGISTRY) -> d
             mismatch = set(spec.parameters) ^ parameters.keys()
             if mismatch:
                 raise ValueError(f"semantic_parameters_mismatch: {key} {sorted(mismatch)}")
-            if key == "zhyw.get_summary":
-                metrics = {m.field.removeprefix("counts.") for m in spec.measures}
-                if metrics != set(parameters["metric_key"]["enum"]):
-                    raise ValueError("semantic_summary_metrics_mismatch")
             schema = LOCAL_READ_OUTPUT_SCHEMAS[key]
             for output in spec.output_fields:
                 path: list[str | int] = [] if output.startswith("scope.") else ["data"]

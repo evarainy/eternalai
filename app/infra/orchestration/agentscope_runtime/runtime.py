@@ -227,8 +227,6 @@ from app.ports.user_skills import UserSkillOwner
 from app.runtime.browser_request import BrowserRequestHelpers
 from app.runtime.d_form_collection import CAPABILITY_ID as D_FORM_ID
 from app.runtime.d_form_collection import CategoryEvidence
-from app.semantics.contracts import is_explicit_detail_authorized
-from app.semantics.registry import exposure_for
 from app.sheet_workbench.schemas import SYSTEM_PROMPT as WORKBOOK_PROMPT
 from app.sheet_workbench.service import uploaded_workbook
 from app.version_binding import prompt_version_binding
@@ -721,7 +719,7 @@ class AgentScopeRuntime:
         request = chat_read_request.get()
         if request is not None:
             request.original_message = message
-            if is_restricted_original(message) or has_personal_number(message):
+            if is_restricted_original(message):
                 request.temporary = request.record_blocked = True
         source = im_source_context.get()
         if source is not None:
@@ -1459,11 +1457,6 @@ class AgentScopeRuntime:
         continuation = request.continuation
         assert continuation is not None
         capability_id = continuation.capability_id
-        if not is_explicit_detail_authorized(
-            request.original_message, exposure_for(capability_id),
-            has_card_action=continuation.action_kind == "next_page",
-        ):
-            raise SourceContinuationStale
         ledger.protect_read(request, capability_id)
         definition = LOCAL_READS.get(capability_id)
         capability = turn.continuation_capability or await self._source_capability(continuation)
@@ -1584,7 +1577,7 @@ class AgentScopeRuntime:
                 if stream_muted:
                     return
                 if (
-                    request.temporary or ledger.stream_muted
+                    request.temporary
                     or ledger.terminal is not None
                     or ledger.staged is not None
                 ):

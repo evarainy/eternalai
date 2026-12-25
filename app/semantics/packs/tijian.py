@@ -69,6 +69,7 @@ TIJIAN = DomainPack("tijian", (
                   EntityDimension("机构", "items[].institution_name")),
         coverage=CoverageRule(paged=True),
         exposure=card_only(
+            lookup_fields=("keyword",),
             cues=("名单", "明细", "人员清单", "谁报名", "哪些人", "都有谁", "具体是谁"),
             topics=("体检", "报名"),
         ),

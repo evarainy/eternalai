@@ -1127,24 +1127,17 @@ class ToolExecutor:
         model_data = envelope.data
         model_message = envelope.message
         exposure = exposure_for(capability_id)
-        if not exposure.allow_model:
-            # The SDK sees status only. Counts and rows stay on the owner's card.
-            model_data = None
-            model_message = (
-                "查询已完成，明细仅在临时卡片展示，请勿复写。"
-                if execution.status == "completed" else "明细查询未完成，请查看来源卡片。"
-            )
-        elif source_retention(capability_id) == "temporary" or (
+        if not exposure.allow_model or source_retention(capability_id) == "temporary" or (
             capability_id == "desk.list_memos" and current_request is not None
             and current_request.selected_memo is not None
         ):
-            model_data = {
-                key: value for key, value in (model_data or {}).items()
-                if key in {"coverage", "observed_at", "read_at", "stale", "total", "total_count"}
-            }
+            fields = {"coverage", "total", "total_count"}
+            if exposure.allow_model:
+                fields.update(("observed_at", "read_at", "stale"))
+            model_data = {k: v for k, v in (model_data or {}).items() if k in fields}
             model_message = (
-                "来源已返回仅供本人临时浏览的结果，详情见来源分支。"
-                if execution.status == "completed" else "临时来源查询未完成，详情见来源分支。"
+                "来源已返回仅供本人临时浏览的结果，详情请查看卡片。"
+                if execution.status == "completed" else "临时来源查询未完成，请查看卡片。"
             )
         elif model_data is not None:
             model_data = {

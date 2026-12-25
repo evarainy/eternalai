@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from agentscope.message import ToolCallBlock
 
     from app.chat_sources import BudgetOverrunScope, SourceBranch
-    from app.infra.llm.agentscope_chat import ReadGeneration
+    from app.infra.llm.agentscope_chat import ReadGeneration, ToolErrorKind
     from app.infra.orchestration.agentscope_read_tools import TaskClose
     from app.infra.orchestration.agentscope_runtime.read_goals import ReadGoals
     from app.sheet_workbench.service import WorkbookTurn
@@ -316,7 +316,8 @@ class TurnLedger:
     person_lookup: bool = False
     stream_muted: bool = False
     replace_warm_history: bool = False
-    rejected_details: set[str] = field(default_factory=set)
+    rejected_details: dict[str, ToolErrorKind] = field(default_factory=dict)
+    rejected_capabilities: set[str] = field(default_factory=set)
     generation: ReadGeneration | None = None
     supplement: tuple[str, CallSnapshot] | None = None
     blocked_read_branches: list[SourceBranch] = field(default_factory=list)
@@ -347,13 +348,21 @@ class TurnLedger:
             if policy.explicit_only:
                 message = request.original_message
                 card = request.card_context
-                card_action = capability in request.card_capabilities and is_card_detail_action(
-                    card, capability, message,
-                )
-                if not is_explicit_detail_authorized(message, policy, has_card_action=card_action):
-                    self.rejected_details.add(call.id)
+                on_card = capability in request.card_capabilities
+                try:
+                    args = json.loads(call.input)
+                except ValueError:
+                    args = None  # Leave malformed input for the SDK to reject.
+                if not is_explicit_detail_authorized(
+                    message, policy, has_card_action=on_card,
+                    arguments=args if isinstance(args, dict) else None,
+                ):
+                    self.rejected_details[call.id] = (
+                        "business" if capability in self.rejected_capabilities else "discovery"
+                    )
+                    self.rejected_capabilities.add(capability)
                     # Never replay proposed free-text filters in the SDK's warm context.
-                    call.input = _rejected_input(capability, call.input)
+                    call.input = _rejected_input(capability, args)
                     logging.getLogger("uvicorn.error.agentscope_runtime").info(
                         "preflight_batch_rejected capability_id=%s reason=detail_not_requested "
                         "batch_size=%d", capability, len(calls),
@@ -361,15 +370,13 @@ class TurnLedger:
                     continue
                 if call.name not in exposed:
                     continue
-                if card_action and card is not None and card.metric is not None:
+                if (
+                    on_card and card is not None and card.metric is not None
+                    and is_card_detail_action(card, capability, message) and isinstance(args, dict)
+                ):
                     # The SDK checks required arguments before invoking the executor.
-                    try:
-                        args = json.loads(call.input)
-                    except ValueError:
-                        args = None  # Leave malformed input for the SDK to reject.
-                    if isinstance(args, dict):
-                        args["metric_key"] = card.metric
-                        call.input = json.dumps(args)
+                    args["metric_key"] = card.metric
+                    call.input = json.dumps(args)
             self.protect_read(request, capability)
             if call.name in self.read_sources:
                 self.admit_branch(call.id)
@@ -439,14 +446,10 @@ class TurnLedger:
         )
 
 
-def _rejected_input(capability: str, raw: str) -> str:
+def _rejected_input(capability: str, args: object) -> str:
     """Keep only a valid required enum for SDK schema validation before on_acting."""
-    if capability == "zhyw.drilldown":
-        try:
-            args = json.loads(raw)
-        except ValueError:
-            return "{}"
-        key = args.get("metric_key") if isinstance(args, dict) else None
+    if capability == "zhyw.drilldown" and isinstance(args, dict):
+        key = args.get("metric_key")
         if isinstance(key, str) and key in ZHYW_METRIC_LABELS:
             return json.dumps({"metric_key": key})
     return "{}"

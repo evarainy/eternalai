@@ -799,9 +799,6 @@ class BoundedModelGuard(MiddlewareBase):
                 _reject("timeout", call_index, started)
         calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
         exposed = frozenset(name for tool in tools if (name := _tool_name(tool)) is not None)
-        # Count all proposals, including calls that will receive a discovery error.
-        if len({call.id for call in calls}) != len(calls) or any(not c.id for c in calls):
-            _reject("provider_error", call_index, started)
         read_response = self._is_read_response is not None and self._is_read_response(
             calls, exposed
         )

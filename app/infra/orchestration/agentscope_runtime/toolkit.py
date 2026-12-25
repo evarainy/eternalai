@@ -1379,10 +1379,9 @@ class M1Middleware(MiddlewareBase):
         ledger = self._ledger
         code = metadata.get("error_code")
         # SDK argument validation can fail before on_acting.
-        if (
-            tool_call_id in ledger.rejected_details or code in DISCOVERY_CODES
-            or name == RESET_TOOLS
-        ):
+        if tool_call_id in ledger.rejected_details:
+            return ledger.rejected_details[tool_call_id]
+        if code in DISCOVERY_CODES or name == RESET_TOOLS:
             return "discovery"
         request = chat_read_request.get()
         if (
