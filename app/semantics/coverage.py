@@ -1,5 +1,6 @@
 """Proofs over already authorized, settled read projections. No I/O."""
 
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -59,7 +60,7 @@ class CoverageProof:
 
 def values(read: SemanticRead, path: str) -> Iterator[tuple[dict[str, Any], Any]]:
     """Retain each array ancestor so keys and measures always come from the same row."""
-    root = read.view if path.startswith("scope.") else read.data
+    root = read.view if path.startswith(("scope.", "coverage.")) else read.data
     parts = path.split(".")
 
     def walk(obj: Any, index: int, parents: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any]]:
@@ -169,7 +170,9 @@ def prove_coverage(
     rule = spec.coverage
     scope = node.time_scope
     missing = tuple(e for e in node.target_entities if e not in matched) + missing_scope
-    expected = calendar_days(scope.compiled) if (
+    event_year = (spec.time.window_measure and scope.requested == "今年"
+                  and not re.search("新增|逐日|每日", node.intent))
+    expected = () if event_year else calendar_days(scope.compiled) if (
         measure.date_field or spec.time.date_field or spec.time.interval
     ) else scope.compiled if node.gap else ()
     dates = tuple(d for d in expected if d not in observed)
@@ -209,8 +212,13 @@ def prove_coverage(
           and not (scope.requested == "本周" and measure.field.startswith("data.weekly_"))
           and scope.requested not in {"本月", "这个月", "这月", "上月", "上个月"}):
         status, reason = "unsupported_window", "monthly_snapshot_only"
+    elif event_year and not all(
+        str((r.data.get("event") or {}).get("start_at", "")).startswith(scope.compiled[0] + "-")
+        for r in reads
+    ):
+        status, reason = "unsupported_window", "event_year_unverified"
     elif scope.compiled and spec.time.window_measure and (
-        measure.field != spec.time.window_measure
+        (measure.field == spec.time.window_measure) == bool(event_year)
     ):
         status, reason = "partial_scope", "different_time_axis"
     elif rule.full_aggregate and any(

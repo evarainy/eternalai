@@ -104,7 +104,9 @@ def _extract(
     days = set(calendar_days(node.time_scope.compiled)) if date_field else set()
     for read in reads:
         interval = _interval(read, spec)
-        for row, raw in values(read, measure.field):
+        for row, raw in values(read, spec.source_path(measure.field)):
+            if measure.field == "due.overdue" and isinstance(raw, list):
+                raw = len(raw)
             dims = tuple(str(v) for dim in spec.entities
                          if (v := related(read, row, dim.field)) is not None and v != "")
             selector = spec.coverage.aggregate_entity
@@ -215,6 +217,11 @@ def _derive(
     if measure.group_by:
         for name, ids in by_entity.items():
             emit("distribution", total(ids), ids, names=(name,))
+            if total(indices) and re.search("占|比例", node.intent):
+                emit("share", total(ids) * 100 / total(indices), indices, unit="%", names=(name,))
+        if by_entity and "极差" in node.intent:
+            counts = [total(ids) for ids in by_entity.values()]
+            emit("range", max(counts) - min(counts), indices)
         return output
     if not measure.count_if and len(by_day) >= 2 and all(len(ids) == 1 for ids in by_day.values()):
         days = sorted(by_day)
@@ -345,6 +352,33 @@ def _groups(
         groups[key].append(r)
     for group in groups.values():
         yield sorted(group, key=lambda r: r.paging.get("page") or 0)
+
+
+def _custody_differences(
+    atoms: list[AtomicFact], proofs: list[CoverageProof],
+) -> Iterable[DerivedFact]:
+    """Only subtract paired stock measures from the same verified snapshot."""
+    complete = {(p.question_id, bid, p.measure) for p in proofs if p.complete
+                for bid in p.branch_ids}
+    pairs: dict[tuple[object, ...], dict[str, int]] = defaultdict(dict)
+    for i, atom in enumerate(atoms):
+        if (atom.capability_id not in {"zhzx.get_situation", "zhzx.list_daily_reports"}
+                or atom.value is None or not atom.day
+                or (atom.question_id, atom.branch_id, atom.measure) not in complete):
+            continue
+        field = atom.measure.split(".")[-1].removesuffix("_total")
+        if field in {"registered", "in_custody"}:
+            pairs[atom.question_id, atom.branch_id, atom.entity, atom.day][field] = i
+    for pair in pairs.values():
+        if len(pair) == 2:
+            i, j = pair["registered"], pair["in_custody"]
+            a, b = atoms[i], atoms[j]
+            assert a.value is not None and b.value is not None
+            yield DerivedFact(
+                a.question_id, "custody_gap", "custody_gap", a.value - b.value, a.unit,
+                (i, j), "complete", a.time_axis, (a.entity,) if a.entity else (),
+                a.time_scope.observed,
+            )
 
 
 def _pair_differences(
@@ -588,4 +622,5 @@ def compute_facts(
         if resolved:
             targets[node.id] = resolved
     derived.extend(_pair_differences(plan, atoms, proofs))
+    derived.extend(_custody_differences(atoms, proofs))
     return SemanticFacts(tuple(atoms), tuple(derived), tuple(proofs), tuple(unlocked))

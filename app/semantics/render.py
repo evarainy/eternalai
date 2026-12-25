@@ -18,6 +18,9 @@ _LABELS = {
     "remaining": "剩余名额", "remaining_total": "剩余名额", "today": "今日报名",
     "rate_pct": "报名率", "male": "男性报名", "female": "女性报名",
     "count": "报名人数", "handling[].count": "待办", "week[].count": "到期待办",
+    "total": "待办总数", "due.overdue": "超期", "items[].id": "门岗",
+    "vehicle_in_total": "车辆进入", "vehicle_out_total": "车辆离开",
+    "item_in_total": "物品进入", "item_out_total": "物品离开",
     "without_due": "无期限待办", "oa_total": "同步的OA待办", "active": "办理中",
     "due_today": "今日到期", "overdue": "已逾期", "completed": "已办结",
     "with_due": "有期限事项", "on_time": "按时办结", "person_in_total": "进入",
@@ -65,9 +68,9 @@ _CHANGE = re.compile(r"增长|下降|上升|减少|增加|降幅|增幅|变化|�
 _COMPARE = re.compile(r"排名|第[一二三四五六七八九十\d]+名|最[多高低少大小]|领先|落后|并列|"
                       r"高于|低于|超过|相差|差额|比.+[多少高低]|峰值|占比|持平|翻倍")
 _NUM = re.compile(r"([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*"
-                  r"(亿元|万元|元/人|人次|名额|人|元|辆|天|项|条|个|份|%|％|名)?")
+                  r"(亿元|万元|元/人|人次|名额|人|元|辆次|辆|次|天|项|件|条|个|份|%|％|名)?")
 _CHINESE_NUM = re.compile(
-    r"[零〇一二三四五六七八九十百千万两]+[余多]?(?:人|名|辆|次|元|项|条|份|%|成)|百分之"
+    r"[零〇一二三四五六七八九十百千万两]+[余多]?(?:人|名|辆|次|元|件|项|条|份|%|成)|百分之"
 )
 _CAUSE_NOTE = "当前系统数据仅包含统计数值，未记录具体变动原因。"
 
@@ -158,6 +161,10 @@ def _derived(d: DerivedFact, sources: list[_Claim]) -> _Claim:
         label += "（并列），各" if d.tied else "，为"
         if d.omitted_unknown_entities:
             subject = "已报单位中，" + subject
+    elif d.operation == "range":
+        subject, label = "各类型", "门岗数量极差"
+    elif d.operation == "custody_gap":
+        label = "在册减实际在押差额"
     elif d.operation == "difference":
         subject = f"{d.entities[0]}比{d.entities[1]}"
         label += "多" if value > 0 else "少" if value < 0 else "相差"
@@ -231,8 +238,17 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
             return 0
     if m == "items[]" and re.search("多少|几|数量|总数|统计", text):
         return 3
+    if a.capability_id == "menjin.get_stats":
+        if m.startswith("vehicle_"):
+            return 3 if "车" in text else 0
+        if m.startswith("item_"):
+            return 3 if "物" in text else 0
+        return 3 if "人" in text else 1
     if m == "handling[].count" and re.search("待办|办理|分类", text):
         return 3
+    if a.capability_id == "erp.list_daily_progress" and re.search("产值|产量", text):
+        if m != "items[].actual_output" and not re.search("达标|档|率|未定|判定", text):
+            return 0
     if m == "items[].status" and "达标" in text:
         return 5
     if m == "week[].count" and not re.search("到期|本周|七天|7天|未来", text):
@@ -246,7 +262,7 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
                 return 3 if re.search("剩|余量", text) else 0
             if m.endswith((".quota", ".quota_total")):
                 return 3 if "总名额" in text or "名额" in text.partition("剩")[0] else 0
-            if not re.search("报名人数|报名数|报名率", text):
+            if not re.search("报名", text):
                 return 0
         if m == "totals.today" and re.search("今日|今天", text):
             return 3
@@ -319,6 +335,11 @@ class FactRegistry:
             node = nodes[a.question_id]
             proof = proofs.get((a.question_id, a.branch_id, a.measure))
             score = _focus(node, a)
+            if not proof and node.target_entities and a.measure == "totals.registrations":
+                # The activity denominator has no single-department coverage claim.
+                if a.value is not None:
+                    allowed[i] = _atomic(a, labels)
+                continue
             if not proof or not score:
                 continue
             item = _atomic(a, labels)
@@ -353,15 +374,21 @@ class FactRegistry:
             node = nodes[d.question_id]
             if d.measure == "breakdown[].count":
                 continue  # Never collapse a multi-dimensional cross-tab to its last key.
-            if d.operation == "share" and "占比" not in node.intent:
+            if d.operation == "custody_gap" and not re.search(
+                "差|在册.*在押|在押.*在册", node.intent,
+            ):
+                continue
+            if (d.operation == "share" and d.measure != "handling[].count"
+                    and not re.search("占|比例|份额", node.intent)):
                 continue
             if d.operation == "distribution" and d.measure != "items[].id":
                 continue
             if d.operation == "difference" and not re.search("比|差|相较", node.intent):
                 if len({facts.atomic[i].question_id for i in d.source_fact_indices}) == 1:
                     continue
-            if d.operation == "share" and any(x.rank and x.question_id == node.id
-                                               for x in facts.derived) and not any(
+            if d.operation == "share" and d.measure != "handling[].count" and any(
+                x.rank and x.question_id == node.id for x in facts.derived
+            ) and not any(
                 x.rank and x.question_id == node.id and x.measure == d.measure
                 and set(d.entities).intersection(x.entities) for x in facts.derived
             ):
@@ -369,7 +396,11 @@ class FactRegistry:
             sources = [allowed[i] for i in d.source_fact_indices]
             first = facts.atomic[d.source_fact_indices[0]]
             score = _focus(node, first)
-            if d.rank:
+            if d.operation == "custody_gap":
+                score = 3 if "差" in node.intent and (
+                    first.entity is None or node.target_entities
+                ) else 1
+            elif d.rank:
                 score += 6
             elif d.operation in {"change", "difference", "distribution"}:
                 score += 4
@@ -383,23 +414,54 @@ class FactRegistry:
 def render_compact_tool_facts(
     registry: FactRegistry, branch_id: str, paging: Mapping[str, object] | None = None,
 ) -> str:
-    groups: dict[tuple[str, str, str], list[str]] = defaultdict(list)
-    focused = False
-    for key, f in registry.claims.items():
-        if key.startswith("F") and f.branch == branch_id:
-            focused |= registry.priority[key] > 1
-            groups[f.question, f.period, f.label].append(f"[{key}]{f.subject}{f.amount}")
-    if not focused:
+    entries = [(k, f) for k, f in registry.claims.items() if f.branch == branch_id]
+    if not entries:
         return ""
+    totals = {(f.question, f.period, f.label) for ref, f in entries
+              if f.subject == "全监" and f.measure.endswith("_total")
+              and registry.priority[ref] == 3}
+    global_gaps = {f.question for _, f in entries if f.operation == "custody_gap"
+                   and f.subject == "全监"}
+    groups: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    series: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    intervals: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    for key, f in entries:
+        if (f.measure.startswith("units[].") or f.operation == "custody_gap") and (
+            f.question, f.period, f.label
+        ) in totals:
+            continue
+        if (f.operation == "custody_gap" and f.subject != "全监"
+                and f.question in global_gaps):
+            continue
+        if f.measure == "items[].id" and not f.operation:
+            groups[f.question, f.period, f.label].append(f"[{key}]{f.subject.split('·')[0]}")
+        elif f.measure.startswith(("items[].", "daily_totals[].")) and re.fullmatch(
+            r"\d{4}-\d\d-\d\d", f.period,
+        ):
+            series[f.question, f.subject, f.label + " " + f.period[:7]].append(
+                f"[{key}]{f.period[8:]}日{f.amount}"
+            )
+        elif f.operation and "至" in f.period:
+            intervals[f.question, f.period, f.subject].append(f"[{key}]{f.label}{f.amount}")
+        else:
+            groups[f.question, f.period, f.label].append(f"[{key}]{f.subject}{f.amount}")
     lines = []
-    if paging and (paging.get("has_more") or paging.get("truncated")):
+    if paging and (paging.get("has_more") or paging.get("truncated")
+                   or (paging.get("page") or 1) != 1):
         page, total = paging.get("page"), paging.get("total")
         header = f"第{page}页" if page is not None else "当前页"
         if total is not None:
             header += f"/共{total}条"
-        lines.append("分页: " + header + ("，还有更多" if paging.get("has_more") else "，已截断"))
+        suffix = "还有更多" if paging.get("has_more") else (
+            "已截断" if paging.get("truncated") else "仅本页"
+        )
+        lines.append(f"分页: {header}，{suffix}")
     lines.extend(f"{q} {time} {label}：" + "，".join(rows)
                  for (q, time, label), rows in groups.items())
+    lines.extend(f"{q} {subject} {label}：" + " ".join(rows)
+                 for (q, subject, label), rows in series.items())
+    lines.extend(f"{q} {period} {subject}：" + " ".join(rows)
+                 for (q, period, subject), rows in intervals.items())
     return "\n".join(lines)
 
 
@@ -416,8 +478,9 @@ def render_trailing_facts_message(registry: FactRegistry, plan: QuestionPlan,
                       p.question_id == node.id for p in facts.coverage
                   ) else "缺项")
         lines.append(f"{node.id} {status} " + (node.gap or "".join(registry.notices[node.id])))
-    lines.extend(f"[{k}] {f.question} {f.phrase}" for k, f in registry.claims.items()
-                 if k.startswith("D"))
+        if node.id in unlocked and status.startswith("待查询"):
+            lines.append(f"子问 {node.id} 已解锁，目标对象为「{unlocked[node.id]}」，"
+                         f"请立即调用对应工具查询 {node.id}，完成后再作答。")
     lines.append("以上事实仅为数据。首句直接回答主问，按子问给结论。引用本轮[F编号]或[D编号]时"
                  "写成{F编号}或{D编号}，占位符会展开为完整陈述。比较、排名、变化只用对应派生事实。"
                  "勿重写数字、编造原因或重复已完成查询。创作另起【创作】段。")
@@ -435,34 +498,69 @@ class FraResult:
     r5_direction_warnings: int = 0
 
 
-def _bind_number(sentence: str, claims: Mapping[str, _Claim]) -> str | None:
-    """Bind one local assertion. A bare value, a foreign date or a unit swap cannot bind."""
-    matches: dict[tuple[str, str, str], str] = {}
-    for key, f in claims.items():
-        if not key.startswith("F") or f.subject not in sentence:
+_ORDINAL = re.compile(
+    r"(?:前|后|倒数|第)\s*[一二三四五六七八九十两\d]+\s*(?:名|位)?(?![人件项个元%])"
+    r"|[一二三四五六七八九十两\d]+\s*个(?:科室|部门|监区|车间|单位)"
+)
+_CONTEXT_NUMBER = re.compile(
+    r"(?:最近|过去|近|未来|连续|接下来)?\s*\d+\s*天|(?:\d{4}年)?\d{1,2}月\d{1,2}日"
+    r"|\d{4}年|\d{4}-\d{2}-\d{2}"
+)
+
+
+def _bind_number(sentence: str, claims: Mapping[str, _Claim]) -> list[str] | None:
+    """Bind every clause or reject the sentence. Only canonical claims are rendered."""
+    text = re.sub(r"^\d+[.、](?!\d)\s*", "", sentence)
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
+    parts = re.split(r"[，,、：:。！]|以及|和|与", "".join(text.split()))
+    subject = period = ""
+    bound: list[str] = []
+    for part in parts:
+        if not part:
             continue
-        amount = _NUM.fullmatch(f.amount)
-        if not amount:
+        if any(f.period == part for f in claims.values()):
+            period = part
             continue
-        rest = sentence.replace(f.subject, "", 1).replace(f.period, "", 1)
-        numbers = list(_NUM.finditer(rest))
-        if len(numbers) != 1:
+        if _ORDINAL.fullmatch(part):
             continue
-        raw = numbers[0]
-        unit = {"％": "%", "名": "人"}.get(raw[2], raw[2])
-        if (unit and unit != amount[2]) or Decimal(raw[1].replace(",", "")) != Decimal(amount[1]):
-            continue
-        # Substitute only the local measure vocabulary. Reject another entity or metric.
-        residue = rest[:raw.start()] + rest[raw.end():]
-        residue = residue.replace(f.label, "")
-        if "实际在押" == f.label:
-            residue = residue.replace("在押", "")
-        if "报名" in f.label:
-            residue = residue.replace("报名", "")
-        if not re.sub(r"目前|当前|共有|共计|人数|总数|数量|实际|合计|统计|"
-                      r"为|有|是|共|的|计|达|[：:，,\s。！*]", "", residue):
+        matches: dict[tuple[str, str, str], str] = {}
+        for key, f in claims.items():
+            if f.operation not in {"", "custody_gap"} or not (amount := _NUM.fullmatch(f.amount)):
+                continue
+            rest = part
+            if rest.startswith(f.period):
+                rest = rest[len(f.period):]
+            elif period and period != f.period:
+                continue
+            if rest.startswith(f.subject):
+                rest = rest[len(f.subject):]
+            elif subject != f.subject:
+                continue
+            labels = [f.label]
+            if f.label == "待办总数":
+                labels.append("待办")
+            if f.label == "实际在押":
+                labels.append("在押")
+            if f.operation == "custody_gap":
+                labels.append("差额")
+            label = next((s for s in labels if rest.startswith(s)), None)
+            if not label:
+                continue
+            rest = re.sub(r"^(?:人数|总数|数量)?(?:为|共计|共有|有|是|共|计|达)?",
+                          "", rest[len(label):])
+            raw = _NUM.fullmatch(rest)
+            if not raw or Decimal(raw[1]) != Decimal(amount[1]):
+                continue
+            unit = {"％": "%", "名": "人", "件": "项"}.get(raw[2], raw[2])
+            if unit and unit != amount[2]:
+                continue
             matches.setdefault((f.branch, f.measure, f.phrase), key)
-    return next(iter(matches.values())) if len(matches) == 1 else None
+        if len(matches) != 1:
+            return None
+        ref = next(iter(matches.values()))
+        bound.append(ref)
+        subject, period = claims[ref].subject, claims[ref].period
+    return bound or None
 
 
 def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
@@ -473,8 +571,17 @@ def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
     top = registry.claims[keys[0]]
     leading = [k for k in keys if registry.priority[k] == registry.priority[keys[0]]]
     measures = {registry.claims[k].measure for k in leading}
+    if any(registry.claims[k].measure == "handling[].count" for k in keys) and re.search(
+        "待办|办理|超期|逾期|分类|分布", node.intent,
+    ) and not re.search("未来|逐日|每天", node.intent):
+        return [k for k in keys if registry.claims[k].measure in {"total", "due.overdue"}
+                or registry.claims[k].measure == "handling[].count"
+                and registry.claims[k].operation not in {"sum", "difference"}
+                and not (top.rank and not registry.claims[k].operation)]
     if top.rank:
-        single = not re.search(r"前|后|倒数|排名|排行|排序|[高低]\d", node.intent)
+        single = not re.search(
+            r"(?:前|后|倒数)\s*[一二三四五六七八九十\d]|排名|排行|排序|[高低]\d", node.intent,
+        )
         return [key for key in keys if (f := registry.claims[key]).measure == top.measure
                 and (not single or f.rank == 1)
                 and (f.rank is not None or f.operation == "share")]
@@ -482,9 +589,14 @@ def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
         return [*leading, *(k for k in keys if k.startswith("F")
                             and registry.claims[k].measure in measures)]
     if top.operation == "distribution":
-        return [k for k in keys if registry.claims[k].operation in {"count", "distribution"}]
+        return [k for k in keys if registry.claims[k].operation in {
+            "count", "distribution", "share", "range",
+        }]
     if top.operation in {"change", "peak", "trough"}:
         return [k for k in keys if registry.claims[k].measure in measures]
+    if top.measure in {"totals.remaining", "totals.registrations"} and "报名" in node.intent:
+        return [k for k in keys if registry.claims[k].measure == "totals.registrations"
+                or registry.priority[k] >= 3]
     if top.measure == "handling[].count" or re.search(
         "各监区|各单位|各科室|逐日|每日|分类|分布|分别|所有|哪些", node.intent,
     ):
@@ -534,7 +646,8 @@ def verify_and_render_fra(
             checked = plain.replace("因此", "") if writing else plain
             causal = bool(_CAUSE.search(checked))
             cause |= causal
-            invalid = (causal or _META.search(plain) or _CHINESE_NUM.search(plain)
+            checked_numbers = plain if writing else _ORDINAL.sub("", plain)
+            invalid = (causal or _META.search(plain) or _CHINESE_NUM.search(checked_numbers)
                        or any(key not in claims for key in refs)
                        or re.search(r"[{}]|\b[FD]\d+|\[[FD]", plain))
             if invalid:
@@ -553,30 +666,25 @@ def verify_and_render_fra(
                     comparison = comparison.replace("占比", "")
                 if claims[key].rank:
                     comparison = comparison.replace(f"第{claims[key].rank}名", "")
-            if _COMPARE.search(comparison) and not any(
-                k.startswith("D") for k in refs
-            ):
-                result.dropped_sentences += 1
-                continue
-            # Numbered bullets and time qualifiers are not measured amounts.
             numeric = re.sub(r"^\d+[.、](?!\d)\s*", "", comparison)
-            numeric = re.sub(r"(?:最近|过去|近|未来|连续|接下来)\s*\d+天|(?<![\d.])\d+天(?=内)", "",
-                             numeric)
             if refs and not writing:
-                numeric = re.sub(r"(?<![\d.])\d+天", "", numeric)
+                # Qualifiers never survive as prose: the cited claims carry the true scope.
+                numeric = _CONTEXT_NUMBER.sub("", _ORDINAL.sub("", numeric))
             if _NUM.search(numeric):
-                bound = None if refs else _bind_number(sentence, claims)
+                bound = None if refs or writing else _bind_number(sentence, claims)
                 if not bound:
                     result.dropped_sentences += 1
                     continue
-                refs = [bound]
-                result.r2_auto_bound += 1
+                refs = bound
+                result.r2_auto_bound += len(bound)
+            elif (_COMPARE.search(comparison if writing else _ORDINAL.sub("", comparison))
+                  and not any(k.startswith("D") for k in refs)):
+                result.dropped_sentences += 1
+                continue
             else:
                 result.placeholder_hits += len(refs)
             if writing:
-                if refs and not _REF.search(sentence):
-                    creative.append(sentence)
-                elif refs and (_COMPARE.search(comparison) or _CHANGE.search(plain)
+                if refs and (_COMPARE.search(comparison) or _CHANGE.search(plain)
                                or any(f.subject in plain for f in claims.values())):
                     creative.append("；".join(claims[k].phrase for k in refs) + "。")
                 else:
@@ -596,10 +704,6 @@ def verify_and_render_fra(
                 r"(?:其中|此外|另外|同时|分别|以及|和|与|[，,。；、：:\s])+", plain,
             ) and len(fresh) == len(refs):
                 lines.append(_REF.sub(lambda m: claims[m[1]].phrase, sentence))
-            elif (not _REF.search(sentence) and claims[fresh[0]].amount in sentence
-                  and claims[fresh[0]].label in sentence):
-                fact = claims[fresh[0]]
-                lines.append(("" if fact.period in sentence else fact.period + "，") + sentence)
             else:
                 lines.append("；".join(claims[k].phrase for k in fresh) + "。")
 
@@ -637,9 +741,11 @@ def verify_and_render_fra(
         if index == 0 and not required and boundaries:
             lines.insert(0, boundaries.pop(0))
         notes.extend(boundaries)
-        if "报名率" in node.intent and any(claims[k].measure == "departments[].count"
-                                         for k in required):
-            notes.append("未提供各科室应报名人数，无法计算科室报名率，以上为报名人数。")
+        if re.search("报名率|参检率", node.intent) and any(
+            claims[k].measure == "departments[].count" for k in required
+        ):
+            notes.append("未提供实际参检人数，无法计算参检率。" if "参检率" in node.intent else
+                         "未提供各科室应报名人数，无法计算科室报名率，以上为报名人数。")
     if cause:
         notes.append(_CAUSE_NOTE)
     if marker and creative:

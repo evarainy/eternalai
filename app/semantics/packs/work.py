@@ -20,7 +20,10 @@ WORK = DomainPack("work", (
         measures=(
             MeasureSpec("week[].count", "项", date_field="week[].date", cues=("到期",)),
             MeasureSpec("without_due", "项", axis="当前待办"),
-            MeasureSpec("handling[].count", "项", "sum", axis="当前待办", cues=("分类",)),
+            MeasureSpec("total", "项", axis="当前待办", cues=("待办", "未办结")),
+            MeasureSpec("due.overdue", "项", axis="当前待办", cues=("超期", "逾期")),
+            MeasureSpec("handling[].count", "项", "sum", axis="当前待办", cues=("分类",),
+                        share_total="total"),
             MeasureSpec("oa_total", "项", axis="OA 同步快照"),
         ), fields=("handling[].label", "due.today[].id", "due.overdue[].id", "oa_sync"),
         notes="OA 同步数不能替代 OA 实源，两个来源不直接相加。",

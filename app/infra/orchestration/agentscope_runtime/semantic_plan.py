@@ -62,6 +62,8 @@ _PROMPT = (
     "跨系统、不同时间、不同范围分项，保留否定和限定。不得补造实体、日期、身份或权限。"
     "多对象对比按对象分项。集合词和指标不填实体。不要名单等仅置 exclude_detail=true，"
     "不单独拆项。只有必须使用前项结果选择目标时才填 depends_on。"
+    "在押、在册、日报归 zhzx，明确指定综合业务或待释归 zhyw。明确要求名单保留名单词，"
+    "未否定时 exclude_detail=false。"
     "系统标识 zhzx 指挥中心，zhyw 综合业务，menjin 门禁，tijian 体检，erp 生产，"
     "work 工作台，oa 办公，u8 预算，不确定用空数组。"
 )
@@ -119,6 +121,7 @@ async def build_plan(
     model_factory: Callable[[], ChatModelBase],
     deadline: float,
     limits: TurnLimits,
+    previous_question: str = "",
 ) -> QuestionPlan:
     started = monotonic()
     mode = classify_turn_complexity(
@@ -151,7 +154,7 @@ async def build_plan(
             message=message,
             clock=ledger.clock,
             registry=DEFAULT_REGISTRY,
-            card_context=request.card_context,
+            card_context=request.card_context, previous_question=previous_question,
         )
     )
     if plan.fallback_reason and request.card_context is None:
@@ -262,6 +265,7 @@ def plan_context(plan: QuestionPlan) -> list[dict[str, Any]]:
             domains=n.domains,
             entities=n.target_entities,
             days=n.time_scope.compiled,
+            **({"compare_days": n.comparison.compiled} if n.comparison else {}),
             exclude_detail=n.exclude_detail,
         )
         for n in plan.executable

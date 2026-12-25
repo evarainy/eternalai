@@ -1994,6 +1994,8 @@ class AgentScopeRuntime:
                 return await self._finish_intent(turn, ledger, catalog, outcome)
             plan = await build_plan(
                 message, request, ledger, deps.model_factory, turn.deadline, self._limits,
+                previous_question=next((m.get_text_content() or "" for m in reversed(state.context)
+                                        if m.role == "user"), ""),
             )
             ledger.semantic_turn = plan
             if _compact_turn(message):
