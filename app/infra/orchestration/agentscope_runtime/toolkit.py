@@ -114,7 +114,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Unsupported,
     current_tool_call_id,
 )
-from app.infra.orchestration.agentscope_runtime.semantic_plan import dependency_context
+from app.infra.orchestration.agentscope_runtime.semantic_plan import ERP_READS, dependency_context
 from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
     PROPOSE_USER_SKILL,
     ProposeUserSkill,
@@ -1211,6 +1211,12 @@ class M1Middleware(MiddlewareBase):
             name for name in dict.fromkeys((*preferred, *defaults))
             if name in eligible and name in tools and self._group_of[name] not in active
         ]
+        plan = self._ledger.semantic_turn
+        if (not self._call_index and plan and any(
+            "menjin" in n.domains and n.target_entities for n in plan.executable
+        ) and any(self._ledger.business_tools.get(n) == "menjin.list_gates" for n in ordered)):
+            ordered = [name for name in ordered if self._ledger.business_tools.get(name)
+                       not in {"menjin.get_stats", "menjin.get_in_prison"}]
         while ordered:
             names = frozenset(ordered)
             initial = Toolkit(
@@ -1284,15 +1290,25 @@ class M1Middleware(MiddlewareBase):
                     "\n首轮已提供的只读工具可直接调用，其他工具仍从目录选组。"
                 )
         ledger = self._ledger
-        if self._call_index and ledger.semantic_turn and any(
-            n.depends_on for n in ledger.semantic_turn.nodes
-        ):
+        gate_directory = any(
+            item.capability_id == "menjin.list_gates" and item.execution.status == "completed"
+            for item in ledger.executions
+        )
+        if self._call_index and ledger.semantic_turn and (gate_directory or any(
+            n.depends_on or "erp" in n.domains for n in ledger.semantic_turn.nodes
+        )):
             ledger.reconcile_facts()
             unlocked = dict(ledger.semantic_facts.unlocked_nodes)
             request = chat_read_request.get()
-            priority = []
+            priority: list[str] = []
             for node in ledger.active_plan().executable:
-                if node.id not in unlocked or ledger.question_answered(node.id):
+                if gate_directory and "menjin" in node.domains and node.target_entities:
+                    priority.extend(("menjin.get_stats", "menjin.get_in_prison"))
+                if ledger.question_answered(node.id):
+                    continue
+                if "erp" in node.domains:
+                    priority.extend(ERP_READS)
+                if node.id not in unlocked:
                     continue
                 if "zhzx" in node.domains and len(node.time_scope.compiled) > 1:
                     priority.append("zhzx.list_daily_reports")

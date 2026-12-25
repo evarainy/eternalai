@@ -80,9 +80,19 @@ _WINDOW = re.compile(
     rf"(?:{DATE_PATTERN.pattern})(?:[至到~～-](?:{DATE_PATTERN.pattern}|\d{{1,2}}[日号]))?"
     rf"|(?:最近|近|过去|未来|接下来|今后){SPAN_COUNT}个?(?:天|日|周|月|年)"
     r"|当日|[今昨前明][日天]|[本上这]个?[月周]|(?:[今去本上]|\d{4})年度?|明年"
-    r"|(?<!事项)(?<!备注)历史|当前(?!分公司|车间|单位|产线)|目前(?:为止)?|实时(?!产值)|现在"
+    r"|(?<!事项)(?<!备注)历史|当前(?!分公司|车间|单位|产线|账套)|目前(?:为止)?|实时(?!产值)|现在"
 )
 _CHAIN = re.compile(r"先.{1,80}(?:再|然后|接着)|根据.{1,40}结果|再查(?:它|该|其|这些)")
+_REFERENCE = re.compile(
+    r"(?<!应)该|其(?!中|他|余)|它|[那这](?:个|条|家)(?!数)|上述|前者|后者|所选"
+)
+_SELECTION = re.compile(r"最[高低多少大小]|第一名|排名第一|居首|垫底|选出|找出")
+_OBJECT = re.compile(r"监区|单位|产线|车间|分公司|科室|部门|门岗|机构")
+_DEPARTMENTS = re.compile(
+    r"全厂|跨分公司|(?:各|所有|全部|每个|哪[个家]?)(?:车间|分公司)"
+    r"|(?:车间|分公司)(?:间|排名|排行)"
+)
+_CREATIVE = re.compile(r"【创作】|提纲|汇报口径|工作建议|发言稿|撰写|写一(?:份|段|篇)")
 _COMPLEX = re.compile(
     r"对比|比较|相比|分别|排名|排行|排序|趋势|走势|变化|分析|同比|环比|差[额距]|相差|波动"
     r"|最多|最少|最高|最低|峰值|前[一二三四五六七八九十\d]+名|逐日|各监区|各单位|每个|按.{1,6}分组"
@@ -108,6 +118,11 @@ _GENERIC = re.compile(
     r"|它|该|其中|本单位|全体|全院|当前|默认|目前|待办(?:事项)?|公文|事项|清单|名单|人员名单"
     r"|(?:待释|在押|在册|寄押|已释)?(?:人员|罪犯|犯人)|(?:实际)?(?:在押|在册|待释|寄押)(?:人数|数|总数)?"
     r"|指挥长|值班长|在内人数|总报名人数|职工体检|体检活动|门岗类型|应用类型|办理类型|超期"
+    r"|(?:当前账号)?可见(?:的)?门岗|(?:ERP)?(?:当前|默认)分公司"
+    r"|(?:本|当前|全|整个|默认)?账套(?:全部)?(?:预算)?(?:指标|明细|项目)?"
+    r"|(?:本页|全部|所有|今年)?(?:预算|超支)?(?:指标|明细|项目|指标明细|执行率|预算额|超支)"
+    r"|(?:第|每页)?[\d一二三四五六七八九十]+(?:页|条)|(?:本|下一?|上一?|末|首|当前)页"
+    r"|(?:该|这个|那个|上述)(?:对象|单位|部门|监区|产线)|其|上述"
     r"|(?:在押|在册|体检|报名|体检报名|员工|开工)?"
     r"(?:人数|人次|数|总数|数量|情况|态势|趋势|走势|统计|汇总|分布|进度)?"
     r"|(?:人均|实时|月)?产值|达标天数|达标|完成率|任务进度|产线进度|产品构成|报名率|占比"
@@ -160,12 +175,20 @@ def _specific(name: str, registry: SemanticRegistry = DEFAULT_REGISTRY) -> bool:
     system = re.sub(r"^(?:智能|当前|本|我的)|(?:系统|平台)$", "", name).casefold()
     return bool(name and system not in _DOMAINS
                 and all(system != title.casefold() for title in registry.domain_names.values())
-                and not _COLLECTIVE.search(name) and not _GENERIC.fullmatch(name)
+                and not _COLLECTIVE.search(name) and not _GENERIC.fullmatch("".join(name.split()))
                 and not name.endswith(_NON_DEPARTMENTS))
 
 
 def _line(name: str) -> bool:
     return name.endswith("产线") or bool(re.search(r"[一二三四五六七八九十\d]线$", name))
+
+
+def default_department(node: QuestionNode) -> bool:
+    return bool(
+        "erp" in node.domains and re.search("当前分公司|默认分公司", node.intent)
+        and not _DEPARTMENTS.search(re.sub("当前分公司|默认分公司", "", node.intent))
+        and not any(e.endswith(("分公司", "车间")) for e in node.target_entities)
+    )
 
 
 def _dept_line(names: tuple[str, ...]) -> bool:
@@ -395,19 +418,26 @@ def compile_question_plan(
     # Validate references against the original graph before dropping constraint-only rows.
     retained: list[dict[str, Any]] = []
     remap: dict[str, str] = {}
+    exclude = excludes_detail(message)
     for i, row in enumerate(rows, 1):
         key, intent = row["id"], row["intent"].strip()
         if (key != f"Q{i}" or not intent
                 or not set(row["depends_on"]).issubset(remap)):
             return failed_plan("invalid_node")
         if _NEGATIVE.fullmatch(intent):
+            exclude = True
+            remap[key] = ""
+            continue
+        if (len(rows) > 1 and _CREATIVE.search(message) and _CREATIVE.search(intent)
+                and not re.search(
+                    "查询|统计|多少|人数|数量|在册|在押|产值|报名|占比|排名|名单|明细", intent,
+                )):
             remap[key] = ""
             continue
         remap[key] = f"Q{len(retained) + 1}"
         retained.append(dict(row, id=remap[key], depends_on=[
             remap[d] for d in row["depends_on"] if remap[d]
         ]))
-    exclude = len(retained) != len(rows) or excludes_detail(message)
     rows = retained
     if not rows or len(rows) == 1 and len(domains) > 1:
         return failed_plan("incomplete_split")
@@ -442,9 +472,35 @@ def compile_question_plan(
         )
         if names is None:
             return failed_plan("unknown_entity")
+        times = _distinct_windows(intent, clock) or _distinct_windows(row["requested"], clock)
+        if deps:
+            # A second calculation over the same rows does not select an entity.
+            parents = [n for n in nodes if n.id in deps]
+            selection = any(n.target_entities or (
+                _SELECTION.search(n.intent) and _OBJECT.search(n.intent)
+            ) for n in parents)
+            new_query = any(
+                targets != n.domains or any(
+                    _time(term, clock).compiled != n.time_scope.compiled for term in times
+                ) for n in parents
+            )
+            reference = _REFERENCE.search(intent)
+            explicit = re.search(
+                r"(?:该|这[个条]|那[个条]|上述|所选)(?:监区|单位|对象|产线|车间|分公司)", intent,
+            )
+            if not explicit and not (selection and not names and (
+                reference or new_query or _CHAIN.search(message) and _REFERENCE.search(message)
+                or re.search(r"(?:再查|然后查|接着查).{0,8}(?:监区|产线|车间|分公司)", intent)
+                or re.search(r"最[高低多少].{0,8}的(?:监区|产线|车间|分公司)", intent)
+            )):
+                deps = ()
         if not names and not deps and len(entities) == 1 and len(domains) <= 1:
             names = entities
-        times = _distinct_windows(intent, clock) or _distinct_windows(row["requested"], clock)
+        if (targets == ("erp",) and not names and domains == ("erp",)
+                and (default := re.search(r"(当前|默认)分公司", message))
+                and not _DEPARTMENTS.search(message)
+                and not re.search(r"(当前|默认)分公司", intent)):
+            intent = default[0] + intent
         if (mode == "graph" and detail and "zhyw" in targets and authorized_details
                 and is_explicit_detail_authorized(intent, detail.exposure)):
             # The user's detail clause owns the lock. A summary elsewhere in this turn
@@ -461,7 +517,11 @@ def compile_question_plan(
             times = original
             if not times and windows:
                 return failed_plan("ambiguous_detail")
-        elif not times and len(windows) == 1 and len(domains) <= 1:
+        elif (not times and len(windows) == 1 and len(domains) <= 1
+              and not (targets == ("zhzx",) and _SELECTION.search(intent) and any(
+                  key in child["depends_on"] and _distinct_windows(child["intent"], clock)
+                  and _REFERENCE.search(child["intent"]) for child in rows
+              ))):
             times = windows
         if (targets == ("tijian",) and "今年" in _windows(intent)
                 and not re.search("新增|逐日|每日", message)):
@@ -529,11 +589,9 @@ def compile_question_plan(
         nodes = [replace(nodes[0], id=f"Q{i}", target_entities=(entity,))
                  for i, entity in enumerate(entities, 1)]
     if (
-        _CHAIN.search(message)
+        _CHAIN.search(message) and _SELECTION.search(message) and _OBJECT.search(message)
+        and (_REFERENCE.search(message) or len(windows) > 1 and not entities)
         and not any(n.depends_on for n in nodes)
-        or _CHAIN.search(message) and any(
-            n.independent and re.search("再查|然后|接着", n.intent) for n in nodes
-        )
         or (len(entities) > 1 or len(windows) > 1)
         and not _preserves_custody_scopes(message, nodes, clock)
         or not set(windows).issubset(covered)
@@ -593,6 +651,9 @@ def compile_read_arguments(
             return ()
     if custody_reference and not candidates and capability == "zhyw.get_summary":
         candidates = [n for n in plan.executable if "zhzx" in n.domains and not n.target_entities]
+    shared = capability in {
+        "work.list_assigned", "tijian.get_stats", "zhzx.list_daily_reports", "menjin.list_gates",
+    }
     if refs is None:
         if any(n.depends_on and domain in n.domains for n in plan.nodes):
             return ()
@@ -609,10 +670,9 @@ def compile_read_arguments(
                 candidates = [n for n in candidates if day in n.time_scope.compiled]
         if len(candidates) != 1 and not (
             candidates and len({n.time_scope for n in candidates}) == 1
-            and (all(n.target_entities for n in candidates) or (
-                not any(n.target_entities for n in candidates)
-                and capability == "zhzx.get_situation"
-            ))
+            and (all(n.target_entities for n in candidates)
+                 or (shared or capability == "zhzx.get_situation")
+                 and not any(n.target_entities for n in candidates))
         ):
             return ()
         selected = candidates
@@ -623,6 +683,12 @@ def compile_read_arguments(
         selected = [n for n in candidates if n.id in ids]
         if len(selected) != len(set(ids)):
             return ()
+        if shared and selected:
+            selected = [n for n in candidates if n in selected or any(
+                n.domains == s.domains and n.time_scope.compiled == s.time_scope.compiled
+                and n.target_entities == s.target_entities and n.exclude_detail == s.exclude_detail
+                for s in selected
+            )]
     if spec and not _supports_year(spec) and any(
         n.time_scope.compiled and len(n.time_scope.compiled[0]) == 4
         and not (capability in {"tijian.get_stats", "tijian.list_events", "tijian.get_event"}
@@ -640,11 +706,21 @@ def compile_read_arguments(
     if any(u != updates[0] for u in updates):
         return ()
     locks = updates[0]
+    if domain == "erp" and any(default_department(n) for n in selected):
+        if not all(default_department(n) for n in selected):
+            return ()
+        arguments.pop("dept", None)
     if "compare_date_from" in locks:
         arguments.pop("compare_effective_month", None)
     if "date_from" in locks:
         arguments.pop("date", None)
         arguments.pop("effective_month", None)
+        if capability == "zhzx.list_daily_reports" and not any(
+            re.search("时段|早班|晚班|层级|班次", n.intent) for n in selected
+        ):
+            # A board series requires the unfiltered daily interval.
+            arguments.pop("period", None)
+            arguments.pop("row_level", None)
     if "month" in locks:
         arguments.pop("date", None)
     if "date" in locks:

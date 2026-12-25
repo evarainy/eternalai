@@ -22,7 +22,7 @@ from app.semantics.coverage import (
     values,
 )
 from app.semantics.entities import normalize_entity
-from app.semantics.planner import QuestionNode, QuestionPlan
+from app.semantics.planner import QuestionNode, QuestionPlan, default_department
 from app.semantics.registry import DEFAULT_REGISTRY, SemanticRegistry
 
 
@@ -110,7 +110,7 @@ def _extract(
             dims = tuple(str(v) for dim in spec.entities
                          if (v := related(read, row, dim.field)) is not None and v != "")
             selector = spec.coverage.aggregate_entity
-            if selector and aggregate_exempt(spec, measure, read):
+            if selector and measure.field.startswith(f"{spec.coverage.full_aggregate}[]."):
                 if read.scope.get(selector) in matched.values():
                     dims = (read.scope[selector],)
             if node.target_entities and not set(dims).intersection(matched.values()):
@@ -161,13 +161,14 @@ def _extract(
 def _ranking(intent: str) -> tuple[str, int] | None:
     number = r"[一二三四五六七八九十\d]"
     match = re.search(
-        rf"(前|后|倒数|最高|最低)\s*({number}+)(?!{number}|\s*个?[天日周月年])", intent,
+        rf"(前|后|倒数|最高|最低|最少|最多)\s*(?:的\s*)?({number}+)"
+        rf"(?!{number}|\s*个?[天日周月年])", intent,
     )
     low = re.search(r"最少|最低|最小|倒数|最差|垫底|升序|从低到高|从少到多", intent)
     high = re.search(r"最多|最高|最大|领先|最好|第一(?!监区|分公司|车间|产线)|降序", intent)
     if not (match or low or high or re.search("排名|排行|排序|名次", intent)):
         return None
-    ascending = low or (not high and match and match[1] == "后")
+    ascending = match[1] in {"后", "倒数", "最低", "最少"} if match else bool(low)
     count = normalize_entity(match[2]) if match else ""
     k = int(count) if count.isdecimal() and len(count) < 5 else 5
     return ("rank_bottom_k" if ascending else "rank_top_k", k)
@@ -238,6 +239,9 @@ def _derive(
             emit("change_rate", change * 100 / before, pair, dates=(start, end), unit="%")
     if not by_entity or (len(by_day) > 1 and measure.aggregation not in {"sum", "count"}):
         return output
+    if (len(by_entity) == 1 and default_department(node)
+            and measure.date_field and not measure.share_total):
+        return output  # Daily extrema are not a ranking of the one department's total.
     if len(by_entity) == 1 and not measure.share_total and not (
         measure.target_terms and not node.target_entities and measure.date_field
     ):
@@ -385,33 +389,38 @@ def _pair_differences(
     plan: QuestionPlan, atoms: list[AtomicFact], proofs: list[CoverageProof],
 ) -> Iterable[DerivedFact]:
     """A peer comparison may have been split into two independently bound reads."""
-    peers = [n for n in plan.executable if len(n.target_entities) == 1]
-    if len(peers) != 2 or peers[0].time_scope.compiled != peers[1].time_scope.compiled:
-        return
-    left, right = peers
-    if left.domains != right.domains or left.target_entities == right.target_entities:
-        return
+    peers = {n.id: n for n in plan.executable if len(n.target_entities) == 1}
     complete = {(p.question_id, bid, p.measure) for p in proofs if p.complete
                 for bid in p.branch_ids}
     buckets: dict[tuple[Any, ...], dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
     for i, a in enumerate(atoms):
-        if (a.question_id in {left.id, right.id} and a.value is not None and a.entity
+        if (a.question_id in peers and a.value is not None and a.entity
                 and (a.question_id, a.branch_id, a.measure) in complete):
-            buckets[a.capability_id, a.measure, a.time_scope.observed][a.question_id].append(i)
+            node = peers[a.question_id]
+            key = (node.domains, a.capability_id, a.measure, a.time_scope.compiled,
+                   a.time_scope.observed, a.time_axis, a.unit, a.dimensions[:-1])
+            buckets[key][a.entity].append(i)
     for pair in buckets.values():
-        if len(pair[left.id]) == len(pair[right.id]) == 1:
-            i, j = pair[left.id][0], pair[right.id][0]
-            a, b = atoms[i], atoms[j]
-            if a.entity and b.entity and a.entity != b.entity:
-                assert a.value is not None and b.value is not None
-                yield DerivedFact(
-                    left.id, "difference", a.measure, a.value-b.value, a.unit, (i, j),
-                    "complete", a.time_axis, (a.entity, b.entity), a.time_scope.observed,
-                )
+        if len(pair) != 2 or any(
+            len({atoms[i].value for i in ids}) != 1
+            or len({atoms[i].question_id for i in ids}) != len(ids)
+            for ids in pair.values()
+        ):
+            continue
+        i, j = (ids[0] for ids in pair.values())
+        a, b = atoms[i], atoms[j]
+        if a.question_id != b.question_id:
+            assert a.value is not None and b.value is not None
+            yield DerivedFact(
+                a.question_id, "difference", a.measure, a.value-b.value, a.unit, (i, j),
+                "complete", a.time_axis, tuple(pair), a.time_scope.observed,
+            )
 
 
 def collective_request(node: QuestionNode, spec: CapabilitySemantics) -> bool:
     cues = spec.coverage.collective_cues
+    if default_department(node):
+        return False
     return not node.target_entities and bool(cues) and (
         any(c in node.intent for c in cues) or _ranking(node.intent) is not None
     )

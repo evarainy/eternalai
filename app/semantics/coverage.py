@@ -146,6 +146,7 @@ def aggregate_exempt(spec: CapabilitySemantics, measure: MeasureSpec, read: Sema
     key = rule.full_aggregate
     return bool(
         key and measure.field.startswith(key + "[].") and read.data.get(key)
+        and (read.paging.get("page") or 1) == 1
         and not read.paging.get("truncated") and not read.data.get("message")
         and not any(k in read.filters or read.scope.get(k) for k in rule.excluded_filters)
     )
@@ -185,19 +186,20 @@ def prove_coverage(
         rule.max_days and len(scope.compiled) > rule.max_days
     ):
         status, reason = "unsupported_window", node.gap
-    elif not _pages_complete(reads, rule.paged) and not all(
-        aggregate_exempt(spec, measure, r) for r in reads
+    elif not _pages_complete(reads, rule.paged) and not (
+        len(reads) == 1 and aggregate_exempt(spec, measure, last)
+        and expected and not dates and not unknown
     ):
         status = "partial_paginated"
     elif ambiguous or any(e not in matched for e in node.target_entities):
         status = "ambiguous_entity" if ambiguous else "missing_entity"
-    elif incomplete_scope:
+    elif incomplete_scope or missing_scope:
         status, reason = "partial_scope", "collective_scope_unverified"
-    elif missing_scope:
-        status, reason = "missing_entity", "collective_scope_unverified"
     elif rule.aggregate_entity and any(
-        r.scope.get(rule.aggregate_entity)
-        and r.scope[rule.aggregate_entity] not in matched.values()
+        r.data.get("message") or (
+            (r.scope.get(rule.aggregate_entity) or node.target_entities)
+            and r.scope.get(rule.aggregate_entity) not in matched.values()
+        )
         for r in reads
     ):
         status = "partial_scope"

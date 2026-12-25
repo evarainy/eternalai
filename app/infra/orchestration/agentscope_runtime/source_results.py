@@ -23,6 +23,7 @@ from app.chat_sources import (
     SourceCoverage,
     SourceReadView,
     SourceRetention,
+    gate_name_key,
     mcp_page_coverage,
     source_branch_text,
     source_retention,
@@ -389,6 +390,27 @@ def source_projection(
         SourceClarification(question=sanitize_response_data(clarify.question))
         if clarify is not None else None
     )
+    if ledger.semantic_turn and not temporary:
+        for branch in branches:
+            if (branch.capability_id != "menjin.list_gates" or branch.status != "completed"
+                    or branch.error_code or is_partial_coverage(branch)):
+                continue
+            names = [row["name"] for row in (branch.data or {}).get("items", [])
+                     if isinstance(row.get("name"), str)]
+            for node in ledger.active_plan().executable:
+                if "menjin" not in node.domains or len(node.target_entities) != 1:
+                    continue
+                needle = gate_name_key(node.target_entities[0])
+                matches = [name for name in names if gate_name_key(name) == needle] or [
+                    name for name in names if needle and needle in gate_name_key(name)
+                ]
+                if len(matches) > 1:
+                    prompt = "匹配到多个门岗：" + "、".join(matches) + "。请确认要查询的门岗。"
+                    if len(prompt) > 200:
+                        prompt = "匹配到多个门岗，请从门岗列表中确认完整名称。"
+                    branch.summary = sanitize_response_data(prompt)
+                    question = SourceClarification(question=branch.summary, branch_id=branch.id)
+                    break
     complete = question is None and all(
         _branch_completed(branch) and not is_partial_coverage(branch) for branch in branches
     )
@@ -817,7 +839,7 @@ def evidence_answer(
             if nodes:
                 days = nodes[0].time_scope.compiled
                 units = tuple(dict.fromkeys(e for n in nodes for e in n.target_entities))
-                scoped = replace(scoped, days=days or scoped.days)
+                scoped = replace(scoped, days=days or scoped.days, group_days=())
                 if units:
                     scoped = replace(
                         scoped, named_units=units, unit="、".join(units),

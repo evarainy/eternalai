@@ -244,6 +244,14 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
         if m.startswith("item_"):
             return 3 if "物" in text else 0
         return 3 if "人" in text else 1
+    if a.capability_id == "work.list_assigned" and (
+        re.search(r"未来|接下来|今后|峰值日|到期.{0,8}峰值|哪天|逐日|每天", text)
+        or n.time_scope.requested.startswith(("未来", "接下来", "今后"))
+    ):
+        if m == "week[].count":
+            return 5
+        if not re.search("办理|分类|超期|逾期", text):
+            return 0
     if m == "handling[].count" and re.search("待办|办理|分类", text):
         return 3
     if a.capability_id == "erp.list_daily_progress" and re.search("产值|产量", text):
@@ -269,7 +277,9 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
         if m == "breakdown[].count":
             return 3 if re.search("交叉|分项|按性别|男女分别", text) else 0
         if m.startswith("departments"):
-            return 3 if n.target_entities or re.search("科|部门|排名", text) else 0
+            return 3 if n.target_entities or re.search(
+                r"科|部门|排名|(?:前|后|倒数)\s*[\d一二三四五六七八九十]+\s*名", text,
+            ) else 0
         if m.startswith("institutions"):
             return 3 if n.target_entities or re.search("机构|医院", text) else 0
         if m.startswith("age_groups"):
@@ -285,6 +295,10 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
     if m.startswith("prev_"):
         return 0
     if "in_custody" in m or "registered" in m:
+        if m.startswith("units[].") and re.search(
+            r"在押(?:人数|数)?(?:的)?(?:前|后|排|最|倒数)|(?:前|后|最低|最高).{0,10}实际在押", text,
+        ):
+            return 4 if m.endswith("in_custody") else 0
         if ("在册" if "registered" in m else "在押") in text:
             return 3 if m.endswith("_total") and not re.search("各|每|最|排名", text) else 2
         if re.search("在册|在押", text):
@@ -340,9 +354,15 @@ class FactRegistry:
                 if a.value is not None:
                     allowed[i] = _atomic(a, labels)
                 continue
-            if not proof or not score:
+            if not proof:
                 continue
             item = _atomic(a, labels)
+            if not score:
+                if (proof.complete and a.entity and a.value is not None
+                        and a.measure in {"units[].registered", "units[].in_custody"}
+                        and node.target_entities and re.search("在押|在册|差额", node.intent)):
+                    allowed[i] = item
+                continue
             if proof.omitted_unknown_entities:
                 omitted = "、".join(proof.omitted_unknown_entities)
                 ranked = any(d.rank and d.question_id == node.id and d.measure == a.measure
@@ -361,6 +381,8 @@ class FactRegistry:
                         self.notices[node.id].append(note + "。")
                 if proof.status not in {"partial_paginated", "missing_dates", "unknown_value"}:
                     continue
+                if proof.status == "partial_paginated" and a.measure.startswith("daily_totals[]"):
+                    continue
                 if a.quality == "valid_empty" or a.measure in {"items[]", "items[].id"}:
                     continue  # A page-local empty list or row count proves no global total.
             if a.value is None and not (a.text or a.state):
@@ -374,11 +396,11 @@ class FactRegistry:
             node = nodes[d.question_id]
             if d.measure == "breakdown[].count":
                 continue  # Never collapse a multi-dimensional cross-tab to its last key.
-            if d.operation == "custody_gap" and not re.search(
-                "差|在册.*在押|在押.*在册", node.intent,
-            ):
-                continue
-            if (d.operation == "share" and d.measure != "handling[].count"
+            if d.operation == "custody_gap" and not node.target_entities:
+                if not re.search("差|在册.*在押|在押.*在册", node.intent):
+                    continue
+            if (d.operation == "share"
+                    and d.measure not in {"handling[].count", "departments[].count"}
                     and not re.search("占|比例|份额", node.intent)):
                 continue
             if d.operation == "distribution" and d.measure != "items[].id":
@@ -396,16 +418,29 @@ class FactRegistry:
             sources = [allowed[i] for i in d.source_fact_indices]
             first = facts.atomic[d.source_fact_indices[0]]
             score = _focus(node, first)
+            if d.measure == "departments[].count" and d.operation == "sum" and node.target_entities:
+                continue
+            if d.measure == "departments[].count" and d.operation == "share":
+                for source in sources:
+                    if source.measure == "totals.registrations":
+                        add("F", source, 2)
             if d.operation == "custody_gap":
-                score = 3 if "差" in node.intent and (
-                    first.entity is None or node.target_entities
-                ) else 1
+                if node.target_entities:
+                    for source in sources:
+                        add("F", source, 3)
+                score = 3 if node.target_entities or "差" in node.intent else 1
             elif d.rank:
                 score += 6
             elif d.operation in {"change", "difference", "distribution"}:
                 score += 4
-            elif d.operation in {"peak", "trough"} and re.search("峰|最", node.intent):
-                score += 5
+            elif d.operation in {"peak", "trough"} and (
+                re.search("峰|最|谷|哪天", node.intent) or d.measure == "week[].count"
+            ):
+                score += 8 if d.operation == "peak" or "最低" in node.intent else 5
+                if d.measure.endswith("in_custody") and re.search(
+                    r"在押[^在]{0,12}(?:峰|最|谷)|(?:峰|最|谷).{0,6}实际在押", node.intent,
+                ):
+                    score += 1
             elif d.operation in {"count", "sum", "share"}:
                 score += 2
             add("D", _derived(d, sources), score)
@@ -508,15 +543,22 @@ _CONTEXT_NUMBER = re.compile(
 )
 
 
-def _bind_number(sentence: str, claims: Mapping[str, _Claim]) -> list[str] | None:
+def _bind_number(
+    sentence: str, claims: Mapping[str, _Claim], subject: str, period: str,
+) -> list[str] | None:
     """Bind every clause or reject the sentence. Only canonical claims are rendered."""
     text = re.sub(r"^\d+[.、](?!\d)\s*", "", sentence)
     text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
-    parts = re.split(r"[，,、：:。！]|以及|和|与", "".join(text.split()))
-    subject = period = ""
+    parts = re.split(r"[，,、：:。！；]|以及|和|与", "".join(text.split()))
     bound: list[str] = []
     for part in parts:
+        part = re.sub(r"^(?:其中|此外|另外|同时)", "", part)
         if not part:
+            continue
+        if ref_match := _REF.fullmatch(part):
+            ref = ref_match[1]
+            bound.append(ref)
+            subject, period = claims[ref].subject, claims[ref].period
             continue
         if any(f.period == part for f in claims.values()):
             period = part
@@ -525,7 +567,9 @@ def _bind_number(sentence: str, claims: Mapping[str, _Claim]) -> list[str] | Non
             continue
         matches: dict[tuple[str, str, str], str] = {}
         for key, f in claims.items():
-            if f.operation not in {"", "custody_gap"} or not (amount := _NUM.fullmatch(f.amount)):
+            if f.operation not in {"", "custody_gap", "share"} or not (
+                amount := _NUM.fullmatch(f.amount)
+            ):
                 continue
             rest = part
             if rest.startswith(f.period):
@@ -543,11 +587,16 @@ def _bind_number(sentence: str, claims: Mapping[str, _Claim]) -> list[str] | Non
                 labels.append("在押")
             if f.operation == "custody_gap":
                 labels.append("差额")
+            if f.operation == "share":
+                labels.append("占比")
             label = next((s for s in labels if rest.startswith(s)), None)
             if not label:
                 continue
             rest = re.sub(r"^(?:人数|总数|数量)?(?:为|共计|共有|有|是|共|计|达)?",
                           "", rest[len(label):])
+            if rest == "{" + key + "}":
+                matches[(f.branch, f.measure, f.phrase)] = key
+                continue
             raw = _NUM.fullmatch(rest)
             if not raw or Decimal(raw[1]) != Decimal(amount[1]):
                 continue
@@ -571,6 +620,18 @@ def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
     top = registry.claims[keys[0]]
     leading = [k for k in keys if registry.priority[k] == registry.priority[keys[0]]]
     measures = {registry.claims[k].measure for k in leading}
+    if top.measure == "week[].count":
+        return [k for k in keys if registry.claims[k].measure == top.measure
+                and registry.claims[k].operation in {"peak", ""}]
+    if top.measure == "departments[].count" and not top.rank:
+        return [k for k in keys if registry.claims[k].measure in {
+            "departments[].count", "totals.registrations",
+        } and registry.claims[k].operation in {"", "share"}]
+    if node.target_entities and any(registry.claims[k].operation == "custody_gap" for k in keys):
+        return [k for k in keys if registry.claims[k].measure in {
+            "units[].registered", "units[].in_custody", "custody_gap",
+            "daily_totals[].registered", "daily_totals[].in_custody",
+        }]
     if any(registry.claims[k].measure == "handling[].count" for k in keys) and re.search(
         "待办|办理|超期|逾期|分类|分布", node.intent,
     ) and not re.search("未来|逐日|每天", node.intent):
@@ -580,11 +641,17 @@ def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
                 and not (top.rank and not registry.claims[k].operation)]
     if top.rank:
         single = not re.search(
-            r"(?:前|后|倒数)\s*[一二三四五六七八九十\d]|排名|排行|排序|[高低]\d", node.intent,
+            r"(?:前|后|倒数|最高|最低|最少|最多)\s*的?\s*[一二三四五六七八九十\d]|排名|排行|排序",
+            node.intent,
         )
-        return [key for key in keys if (f := registry.claims[key]).measure == top.measure
-                and (not single or f.rank == 1)
-                and (f.rank is not None or f.operation == "share")]
+        ranks = [registry.claims[k] for k in keys if registry.claims[k].measure == top.measure
+                 and registry.claims[k].rank and (not single or registry.claims[k].rank == 1)]
+        return [k for k in keys if (f := registry.claims[k]) in ranks
+                or f.measure == top.measure and f.operation == "share"
+                and any(f.subject in r.subject.split("、") for r in ranks)
+                or f.measure == "totals.registrations" and top.measure == "departments[].count"
+                or f.measure in {"registered_total", "in_custody_total"} and "全监" in node.intent
+                or f.measure.startswith("daily_totals[].") and f.operation in {"change", ""}]
     if top.operation == "difference":
         return [*leading, *(k for k in keys if k.startswith("F")
                             and registry.claims[k].measure in measures)]
@@ -593,7 +660,8 @@ def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
             "count", "distribution", "share", "range",
         }]
     if top.operation in {"change", "peak", "trough"}:
-        return [k for k in keys if registry.claims[k].measure in measures]
+        return [k for k in keys if registry.claims[k].measure in measures
+                or registry.claims[k].measure.startswith("daily_totals[].")]
     if top.measure in {"totals.remaining", "totals.registrations"} and "报名" in node.intent:
         return [k for k in keys if registry.claims[k].measure == "totals.registrations"
                 or registry.priority[k] >= 3]
@@ -633,16 +701,40 @@ def verify_and_render_fra(
     body, marker, passage = (draft or "").partition("【创作】")
     cause = ask_cause or any(re.search("原因|为何|为什么|成因", n.intent) for n in plan.nodes)
     used: set[str] = set()
+    emitted: set[str] = set()
+
+    def unique(keys: list[str]) -> list[str]:
+        fresh = []
+        for key in keys:
+            if claims[key].phrase not in emitted:
+                fresh.append(key)
+                emitted.add(claims[key].phrase)
+        return fresh
+
     lines: list[str] = []
     creative: list[str] = []
     first: str | None = None
     for content, writing in ((body, False), (passage, True)):
-        for raw in re.split(r"(?<=[。！？；])|\n+", content):
+        subject = period = ""
+        for raw in re.findall(r"[^\n。！？；]+[。！？；]?|\n+", content):
+            if raw.startswith("\n"):
+                subject = period = ""
+                continue
             sentence = raw.strip()
             if not sentence:
                 continue
+            previous = subject, period
+            subject = period = ""
             refs = _REF.findall(sentence)
             plain = _REF.sub("", sentence)
+            if not refs and not writing:
+                heading = "".join(sentence.rstrip("。:：").split())
+                contexts = {(f.subject, f.period) for f in claims.values()
+                            if heading in {f.period + f.subject, f.period + "，" + f.subject,
+                                           f.subject + f.period, f.subject}}
+                if len(contexts) == 1:
+                    subject, period = contexts.pop()
+                    continue
             checked = plain.replace("因此", "") if writing else plain
             causal = bool(_CAUSE.search(checked))
             cause |= causal
@@ -671,12 +763,13 @@ def verify_and_render_fra(
                 # Qualifiers never survive as prose: the cited claims carry the true scope.
                 numeric = _CONTEXT_NUMBER.sub("", _ORDINAL.sub("", numeric))
             if _NUM.search(numeric):
-                bound = None if refs or writing else _bind_number(sentence, claims)
+                bound = None if writing else _bind_number(sentence, claims, *previous)
                 if not bound:
                     result.dropped_sentences += 1
                     continue
+                result.placeholder_hits += len(refs)
+                result.r2_auto_bound += len(bound) - len(refs)
                 refs = bound
-                result.r2_auto_bound += len(bound)
             elif (_COMPARE.search(comparison if writing else _ORDINAL.sub("", comparison))
                   and not any(k.startswith("D") for k in refs)):
                 result.dropped_sentences += 1
@@ -695,7 +788,8 @@ def verify_and_render_fra(
                 continue
             # Preserve model order and safe connective prose. For assertions
             # around a reference, the cited full phrase alone is authoritative.
-            fresh = list(dict.fromkeys(k for k in refs if k not in used))
+            subject, period = claims[refs[-1]].subject, claims[refs[-1]].period
+            fresh = unique(refs)
             if not fresh:
                 continue
             first = first or fresh[0]
@@ -712,18 +806,22 @@ def verify_and_render_fra(
     for index, node in enumerate(plan.nodes):
         required = _required(node, registry)
         direct = (summaries or {}).get(node.id, [])
-        missing = [key for key in required if key not in used]
+        missing = unique(required)
         if missing or not (required or direct):
             result.repaired_subquestions += 1
-        if index == 0 and required and first != required[0]:
-            if required[0] in used:
-                # Reorder by evidence without duplicating an answer buried in a paragraph.
-                lines = [claims[k].phrase + "。" for k in sorted(
-                    used, key=lambda k: (k != required[0], -registry.priority[k], k),
-                )]
-            else:
-                lines.insert(0, claims[required[0]].phrase + "。")
-                missing.remove(required[0])
+        if index == 0 and required:
+            lead = [required[0]]
+            if claims[lead[0]].operation == "peak" and re.search("最低|谷", node.intent):
+                lead.extend(k for k in required if claims[k].operation == "trough"
+                            and claims[k].measure == claims[lead[0]].measure)
+            if first != lead[0] or len(lead) > 1:
+                phrases = {claims[k].phrase for k in lead}
+                if any(claims[k].phrase in phrases for k in used):
+                    lines = [claims[k].phrase + "。" for k in sorted(
+                        used, key=lambda k: (-registry.priority[k], k),
+                    ) if claims[k].phrase not in phrases]
+                lines.insert(0, _details([claims[k] for k in lead]))
+                missing = [k for k in missing if claims[k].phrase not in phrases]
         if missing:
             lines.append(_details([claims[k] for k in missing]))
         if direct:
