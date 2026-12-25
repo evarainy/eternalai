@@ -1,0 +1,486 @@
+"""Compile only user-grounded scopes. A plan neither binds an identity nor grants a read."""
+
+import json
+import re
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from typing import Any, Literal
+
+from jsonschema import Draft202012Validator
+
+from app.semantics.clock_time import DATE_PATTERN, TimeScope, TurnClock, parse_days
+from app.semantics.contracts import excludes_detail
+from app.semantics.registry import SemanticRegistry
+
+Mode = Literal["fast", "graph"]
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionNode:
+    id: str
+    intent: str
+    domains: tuple[str, ...]
+    target_entities: tuple[str, ...]
+    time_scope: TimeScope
+    depends_on: tuple[str, ...] = ()
+    exclude_detail: bool = False
+    gap: str | None = None
+
+    @property
+    def independent(self) -> bool:
+        return not self.depends_on
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionPlan:
+    mode: Mode
+    nodes: tuple[QuestionNode, ...]
+    clarification: str | None = None
+    fallback_reason: str | None = None
+
+    @property
+    def executable(self) -> tuple[QuestionNode, ...]:
+        return tuple(n for n in self.nodes if n.independent and not n.gap)
+
+
+_STRINGS = {"type": "array", "items": {"type": "string"}}
+_FIELDS = {
+    "id": {"type": "string"},
+    "intent": {"type": "string", "description": "原问中连续的查询片段，保留限定词"},
+    "domains": _STRINGS,
+    "target_entities": _STRINGS,
+    "requested": {"type": "string", "description": "原文时间短语，无则空串"},
+    "depends_on": _STRINGS,
+    "exclude_detail": {"type": "boolean"},
+}
+QUESTION_PLAN_JSON_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["nodes"],
+    "properties": {
+        "nodes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": list(_FIELDS),
+                "properties": _FIELDS,
+            },
+        }
+    },
+}
+_VALIDATOR = Draft202012Validator(QUESTION_PLAN_JSON_SCHEMA)
+_WINDOW = re.compile(
+    rf"(?:{DATE_PATTERN.pattern})(?:[至到~～](?:{DATE_PATTERN.pattern}|\d{{1,2}}[日号]))?"
+    r"|(?:最近|近|过去|未来|接下来|今后)(?:\d+|[一二三四五六七八九十两]+)个?(?:天|日|周|月|年)"
+    r"|当日|[今昨前明][日天]|[本上这]个?[月周]|今年|去年|明年|\d{4}年|(?<!事项)(?<!备注)历史|当前|目前|实时|现在"
+)
+_CHAIN = re.compile(r"先.{1,80}(?:再|然后|接着)|根据.{1,40}结果|再查(?:它|该|其|这些)")
+_COMPLEX = re.compile(
+    r"对比|比较|相比|分别|排名|排行|排序|趋势|走势|变化|分析|同比|环比|差[额距]|相差|波动"
+    r"|最多|最少|最高|最低|峰值|前[一二三四五六七八九十\d]+名|逐日|各监区|各单位|每个|按.{1,6}分组"
+    r"|各自|逐个|多[个项]|[且＋+]|同时|以及|并[查看]|另外|顺便|跨系统|[；;]|(?:如果|超过|低于|大于|小于).{1,24}(?:再|的|就)"
+)
+_ENTITY = re.compile(
+    r"收教中心|严管(?:监区)?|第?[一二三四五六七八九十百零〇两\d]+(?:监区|分公司|车间|产线)"
+    r"|[a-zA-Z]+门(?:岗)?|[\u4e00-\u9fffA-Za-z0-9]{1,20}?(?:分公司|车间|监区|产线|科室|科|处|部)(?=的|有|多少|在押|在册|体检|报名|产值|进度|最近|今天|[，。、与和及\s]|$)"
+)
+_DOMAINS = {
+    "zhzx": "指挥中心|监管态势|监区|收教中心|严管|日报",
+    "zhyw": "综合业务|待释|释放预警|罪犯快查",
+    "work": "工作台|交办|到期|周期事项",
+    "oa": "oa|公文|系统消息",
+    "erp": "erp|分公司|车间|产线|产值",
+    "menjin": "门禁|门岗|ab门|通行",
+    "tijian": "体检",
+    "u8": "u8|预算|账套",
+}
+_CLARIFY = "未能可靠区分各子问的时间、对象或限制条件，请分项说明后再查。"
+
+
+def _domains(text: str, registry: SemanticRegistry) -> tuple[str, ...]:
+    text = "".join(text.split())
+    explicit = tuple(k for k, pattern in _DOMAINS.items() if re.search(pattern, text, re.I))
+    if "待办" in text and not {"oa", "zhyw"}.intersection(explicit):
+        explicit += ("work",)
+    hints = tuple(key.split(".")[0] for key in registry.lookup_terms(text))
+    if "综合业务" in text and "zhzx" not in explicit:
+        hints = tuple(d for d in hints if d != "zhzx")
+    return tuple(dict.fromkeys((*explicit, *hints)))
+
+
+def _windows(text: str) -> tuple[str, ...]:
+    # “含今日” qualifies a rolling span, it does not introduce a separate day.
+    text = re.sub(r"含今[天日]", "", text) if re.search(r"(?:最近|过去|近).{1,4}天", text) else text
+    return tuple(dict.fromkeys(m[0] for m in _WINDOW.finditer(text)))
+
+
+def _entities(text: str) -> tuple[str, ...]:
+    names = []
+    prefixes = r"查询|查看|查|看|统计|对比|比较|关于|和|与|以及|的|体检|指定|仅|只|全监|所有"
+    for m in _ENTITY.finditer(_WINDOW.sub(" ", text)):
+        name = re.split(prefixes, m[0])[-1]
+        if name and name not in {
+            "各监区",
+            "所有监区",
+            "全监区",
+            "监区",
+            "分公司",
+            "车间",
+            "科室",
+            "产线",
+            "全部",
+            "各科室",
+            "各分公司",
+        }:
+            names.append(name)
+    return tuple(dict.fromkeys(names))
+
+
+def classify_turn_complexity(
+    message: str,
+    *,
+    clock: TurnClock,
+    registry: SemanticRegistry,
+    has_card_context: bool,
+) -> Mode:
+    """An explicit interval is one window. A card alone adds no second question."""
+    text = "".join(message.split())
+    if (
+        _CHAIN.search(text)
+        or _COMPLEX.search(text)
+        or len(_domains(text, registry)) > 1
+        or len(_entities(text)) > 1
+        or len(_windows(text)) > 1
+        or has_card_context
+        and re.search("另一个|其他系统|除此之外", text)
+    ):
+        return "graph"
+    return "fast"
+
+
+def _time(requested: str, clock: TurnClock) -> TimeScope:
+    if not requested:
+        return TimeScope("", ())
+    days: tuple[str, ...]
+    if requested == "当日":
+        days = (clock.today.isoformat(),)
+    elif requested in {"本月", "这个月", "这月"}:
+        days = clock.month_days()
+    elif requested in {"上月", "上个月"}:
+        days = clock.month_days(previous=True)
+    elif requested in {"今年", "去年"} or re.fullmatch(r"\d{4}年", requested):
+        year = (
+            int(requested[:4])
+            if requested[0].isdigit()
+            else clock.today.year - (requested == "去年")
+        )
+        days = (str(year),)
+    elif re.fullmatch(r"(未来|接下来|今后)([7七]天|一周)", requested):
+        days = tuple((clock.today + timedelta(days=i)).isoformat() for i in range(7))
+    elif (
+        re.search(r"[年月周]$", requested)
+        and not requested.endswith("一周")
+        and requested != "本周"
+    ):
+        days = ()
+    elif re.search(r"(?:最近|过去|近|未来|接下来|今后)", requested) and not re.fullmatch(
+        r"(?:最近|过去|近)(?:[\d三七]+天|一周)",
+        requested,
+    ):
+        days = ()
+    else:
+        days = parse_days(requested, None, clock.today)
+    return TimeScope(requested, days)
+
+
+def _gap(node: QuestionNode, clock: TurnClock) -> str | None:
+    scope = node.time_scope
+    if not scope.requested:
+        return None
+    today = (clock.today.isoformat(),)
+    if "menjin" in node.domains:
+        if re.search("在内|滞留|未出", node.intent) and scope.compiled != today:
+            return "门禁在内人数仅支持当前快照，无法核实该历史时段。"
+        detail = "记录" in node.intent or "明细" in node.intent
+        if scope.compiled != today and scope.requested not in {"本月", "这个月", "这月"}:
+            if not detail or scope.compiled != clock.recent_days(7):
+                return "门禁进出统计仅支持今日或本月，通行记录另支持近七天。请指定可用时段。"
+    if (
+        "zhyw" in node.domains
+        and scope.compiled != today
+        and not ("待释" in node.intent and scope.requested in {"本月", "这月", "这个月"})
+    ):
+        return "综合业务仅提供当前快照，无法核实该历史时段。"
+    if (
+        not scope.compiled
+        or len(scope.compiled[0]) == 4
+        and not ("u8" in node.domains or "隐患" in node.intent)
+    ):
+        return "无法按所问时段查询，请明确支持的日期范围。"
+    return None
+
+
+def failed_plan(reason: str) -> QuestionPlan:
+    # Without a validated split there is no proof that a qualifier is local.
+    return QuestionPlan("graph", (), _CLARIFY, reason)
+
+
+def compile_question_plan(
+    raw_json: object,
+    *,
+    message: str,
+    clock: TurnClock,
+    registry: SemanticRegistry,
+    card_context: object | None,
+) -> QuestionPlan:
+    mode = classify_turn_complexity(
+        message,
+        clock=clock,
+        registry=registry,
+        has_card_context=card_context is not None,
+    )
+    windows = _windows(message)
+    entities = _entities(message)
+    domains = _domains(message, registry)
+    if mode == "graph" and isinstance(raw_json, str):
+        try:
+            raw_json = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return failed_plan("invalid_json")
+    rows: list[dict[str, Any]]
+    if mode == "fast":
+        rows = [
+            {
+                "id": "Q1",
+                "intent": message,
+                "domains": domains,
+                "target_entities": entities,
+                "requested": "",
+                "depends_on": (),
+                "exclude_detail": False,
+            }
+        ]
+    elif isinstance(raw_json, dict) and _VALIDATOR.is_valid(raw_json):
+        rows = raw_json["nodes"]
+    else:
+        return failed_plan("invalid_schema")
+    if len(rows) == 1 and (len(domains) > 1 or len(windows) > 1):
+        return failed_plan("incomplete_split")
+    if not 1 <= len(rows) <= 12:
+        return failed_plan("node_count")
+    known = set(_DOMAINS) | {p.domain for p in registry.packs} | set(domains)
+    nodes: list[QuestionNode] = []
+    seen: set[str] = set()
+    for row in rows:
+        key, intent = row["id"], row["intent"].strip()
+        deps = tuple(dict.fromkeys(row["depends_on"]))
+        if (
+            key != f"Q{len(nodes) + 1}"
+            or not intent
+            or intent not in message
+            or not seen.issuperset(deps)
+            or not known.issuperset(row["domains"])
+        ):
+            return failed_plan("invalid_node")
+        seen.add(key)
+        local = _domains(intent, registry)
+        if "综合业务" in message and "zhzx" not in domains and local == ("zhzx",):
+            local = ("zhyw",)
+        targets = local or tuple(row["domains"]) or domains
+        if domains and not set(targets).issubset(domains):
+            return failed_plan("unknown_domain")
+        names: tuple[str, ...] = tuple(row["target_entities"])
+        if any(not x.strip() or x not in message for x in names):
+            return failed_plan("unknown_entity")
+        if mode == "graph" and any(x not in intent for x in names):
+            return failed_plan("ambiguous_entity")
+        names = tuple(dict.fromkeys((*_entities(intent), *names)))
+        if not names and len(entities) == 1 and len(domains) <= 1:
+            names = entities
+        times = _windows(intent)
+        if len(times) > 1:
+            return failed_plan("ambiguous_window")
+        requested = times[0] if len(times) == 1 else row["requested"]
+        if len(windows) == 1 and (len(domains) <= 1 or len(rows) == 1):
+            requested = windows[0]
+        if requested and requested not in windows:
+            return failed_plan("unknown_window")
+        scope = _time(requested, clock)
+        if not requested and "menjin" in targets:
+            period = getattr(card_context, "period", None)
+            card_days = {"today": (clock.today.isoformat(),), "7d": clock.recent_days(7),
+                         "month": clock.month_days()}
+            scope = TimeScope("", card_days.get(period or "", ()))
+        if not requested and "zhzx" in targets:
+            day = getattr(card_context, "date", None) or clock.today.isoformat()
+            scope = TimeScope("", (day,))
+        node = QuestionNode(
+            key,
+            intent,
+            targets,
+            names,
+            scope,
+            deps,
+            excludes_detail(message) or row["exclude_detail"],
+        )
+        nodes.append(replace(node, gap=_gap(node, clock)))
+    if (
+        _CHAIN.search(message)
+        and not any(n.depends_on for n in nodes)
+        or _CHAIN.search(message) and any(
+            n.independent and re.search("再查|然后|接着", n.intent) for n in nodes
+        )
+        or not set(windows).issubset(n.time_scope.requested for n in nodes)
+        or not set(entities).issubset(e for n in nodes for e in n.target_entities)
+        or not set(domains).issubset(d for n in nodes for d in n.domains)
+    ):
+        return failed_plan("lost_constraint")
+    gaps = tuple(dict.fromkeys(n.gap for n in nodes if n.gap))
+    return QuestionPlan(mode, tuple(nodes), " ".join(gaps) if gaps else None)
+
+
+def recover_independent(
+    failure: QuestionPlan, *, message: str, clock: TurnClock, registry: SemanticRegistry,
+) -> QuestionPlan:
+    """Only separately stated, self-contained aggregate reads survive a failed split."""
+    parts = re.split(r"[；;。]|另外|同时", message.strip("；;。"))
+    if not 2 <= len(parts) <= 12 or _CHAIN.search(message) or re.search(
+        r"不|勿|别|仅|只|除|指定|名单|明细|这些|其中|该|上述|相同|如果|根据|按|对比|比较", message,
+    ):
+        return failure
+    nodes: list[QuestionNode] = []
+    for part in parts:
+        if not re.search(r"人数|人次|总数|数量|汇总|统计", part) or not registry.lookup_terms(part):
+            return failure
+        single = compile_question_plan(
+            None, message=part, clock=clock, registry=registry, card_context=None,
+        )
+        if single.mode != "fast" or not single.executable:
+            return failure
+        node = single.nodes[0]
+        if not node.time_scope.requested or len(node.domains) != 1 or node.target_entities:
+            return failure
+        nodes.append(replace(node, id=f"Q{len(nodes)+1}", exclude_detail=True))
+    return replace(failure, nodes=tuple(nodes), clarification=None)
+
+
+def compile_read_arguments(
+    plan: QuestionPlan,
+    capability: str,
+    arguments: dict[str, Any],
+    refs: object,
+    *,
+    registry: SemanticRegistry,
+    custody_reference: bool = False,
+) -> tuple[str, ...]:
+    """Apply explicit locks before SDK validation. Reject ambiguous or locked bindings."""
+    domain = capability.split(".")[0]
+    candidates = [n for n in plan.executable if not n.domains or domain in n.domains]
+    if not candidates and len(plan.nodes) == 1 and domain not in _DOMAINS:
+        # A source outside the registered domains may support a read without a pack.
+        # Its business parameters pass through unchanged.
+        candidates = list(plan.executable)
+
+    if custody_reference and not candidates and capability == "zhyw.get_summary":
+        candidates = [n for n in plan.executable if "zhzx" in n.domains and not n.target_entities]
+    if refs is None:
+        if any(n.depends_on and domain in n.domains for n in plan.nodes):
+            return ()
+        if len(candidates) > 1:
+            day = arguments.get("date") or arguments.get("date_from")
+            if day:
+                candidates = [n for n in candidates if day in n.time_scope.compiled]
+        if len(candidates) != 1:
+            return ()
+        selected = candidates
+    else:
+        ids = [refs] if isinstance(refs, str) else refs
+        if not isinstance(ids, list) or not ids or not all(isinstance(v, str) for v in ids):
+            return ()
+        selected = [n for n in candidates if n.id in ids]
+        if len(selected) != len(set(ids)):
+            return ()
+    spec = registry.get(capability)
+    if spec and spec.exposure.explicit_only and any(n.exclude_detail for n in selected):
+        return ()
+    if capability == "menjin.get_stats" and any(
+        len(n.time_scope.compiled) == 7 and "月" not in n.time_scope.requested
+        for n in selected if n.time_scope.requested
+    ):
+        return ()
+    updates = [_locked_arguments(n, capability, arguments, registry) for n in selected]
+    if any(u != updates[0] for u in updates):
+        return ()
+    locks = updates[0]
+    if "date_from" in locks:
+        arguments.pop("date", None)
+        arguments.pop("effective_month", None)
+    if "month" in locks:
+        arguments.pop("date", None)
+    if "date" in locks:
+        arguments.pop("year", None)
+        arguments.pop("month", None)
+        arguments.pop("date_from", None)
+        arguments.pop("date_to", None)
+    if "gate_name" in locks:
+        arguments.pop("gate_id", None)
+        arguments.pop("all_gates", None)
+    arguments.update(locks)
+    return tuple(n.id for n in selected)
+
+
+def _locked_arguments(
+    node: QuestionNode,
+    capability: str,
+    args: dict[str, Any],
+    registry: SemanticRegistry,
+) -> dict[str, Any]:
+    locks: dict[str, Any] = {}
+    spec = registry.get(capability)
+    scope = node.time_scope
+    days = scope.compiled
+    if capability == "u8.get_budget" and days and len(days[0]) == 4:
+        locks["fiscal_year"] = days[0]
+    if not spec:
+        return locks
+    params = spec.time.parameters
+    if capability in {"zhyw.get_summary", "zhyw.drilldown"} and "待释" in node.intent:
+        if scope.requested in {"本月", "这月", "这个月"}:
+            locks["metric_key"] = "sf_bywsf"
+        elif scope.requested in {"今日", "今天", "当日"}:
+            locks["metric_key"] = "sf_0"
+    fill_default = "menjin" not in node.domains and not any(k in args for k in params)
+    if days and (scope.requested or fill_default):
+        if "date_from" in params and ("date" not in params or len(days) > 1):
+            locks.update(date_from=days[0], date_to=days[-1])
+        elif "month" in params and len(days) > 1:
+            locks.update(year=int(days[0][:4]), month=int(days[0][5:7]))
+        elif "date" in params:
+            locks["date"] = args.get("date") if args.get("date") in days else days[-1]
+        elif "year" in params:
+            locks["year"] = int(days[0][:4])
+        elif "as_of_date" in params:
+            locks["as_of_date"] = days[-1]
+            if "effective_month" in params:
+                locks["effective_month"] = days[-1][:8] + "01"
+        elif "period" in params or "range" in params:
+            period = (
+                "month"
+                if "月" in scope.requested and not DATE_PATTERN.search(scope.requested)
+                else "7d"
+                if len(days) == 7
+                else "today"
+            )
+            locks[params[0]] = period
+    for entity in node.target_entities:
+        for field, suffix in (
+            ("dept", ("分公司", "车间")),
+            ("line_name", ("产线",)),
+            ("unit", ("监区", "中心", "严管", "科", "处")),
+            ("department_name", ("科", "处", "部", "科室", "监区")),
+            ("gate_name", ("门", "门岗")),
+        ):
+            if field in spec.filters and entity.endswith(suffix):
+                locks[field] = entity
+    return locks

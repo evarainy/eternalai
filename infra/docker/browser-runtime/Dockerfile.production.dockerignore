@@ -334,6 +334,7 @@ services/decision/*
 !app/infra/orchestration/agentscope_runtime/personal_memory.py
 !app/infra/orchestration/agentscope_runtime/proposal.py
 !app/infra/orchestration/agentscope_runtime/runtime.py
+!app/infra/orchestration/agentscope_runtime/semantic_plan.py
 !app/infra/orchestration/agentscope_runtime/session.py
 !app/infra/orchestration/agentscope_runtime/toolkit.py
 !app/infra/orchestration/overview_evaluation.py
@@ -469,11 +470,14 @@ services/decision/*
 !app/semantics/clock_time.py
 !app/semantics/contracts.py
 !app/semantics/entities.py
+!app/semantics/planner.py
 !app/semantics/registry.py
 !app/semantics/packs/__init__.py
 !app/semantics/packs/erp.py
 !app/semantics/packs/menjin.py
+!app/semantics/packs/oa.py
 !app/semantics/packs/tijian.py
+!app/semantics/packs/work.py
 !app/semantics/packs/zhyw.py
 !app/semantics/packs/zhzx.py
 !app/server.py

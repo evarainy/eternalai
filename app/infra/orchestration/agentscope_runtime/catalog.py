@@ -28,6 +28,7 @@ from pydantic import ValidationError
 
 from app.infra.workflow.catalog import OVERVIEW_ID
 from app.knowledge.capability_selection import (
+    MAX_TOOL_SCHEMA_BYTES,
     CandidateBinding,
     ToolDefinitionRejected,
     canonical_json,
@@ -813,6 +814,15 @@ def _group_instructions(primary: str, members: Sequence[CatalogTool]) -> str | N
         if any(key in (tool.capability_id, _suffix(tool)) for tool in members)
     ]
     return "\n".join(texts) or None
+
+
+def question_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Extend a model projection only. Never mutate the registry or Gateway schema."""
+    ref = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
+    extended = {**schema, "properties": {**schema["properties"], "question_ref": ref}}
+    if len(canonical_json(extended).encode("utf-8")) > MAX_TOOL_SCHEMA_BYTES:
+        raise ValueError("semantic_tool_schema_over_budget")
+    return extended
 
 
 def _description(spec: CapabilitySpec, schema: dict[str, Any]) -> str:

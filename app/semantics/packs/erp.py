@@ -71,7 +71,7 @@ ERP = DomainPack("erp", (
         notes="in_progress 当日尚未结算，不判达标或未达标。rest_day、undetermined 单列。",
     ),
     CapabilitySemantics(
-        "erp.list_line_progress", (TermAlias("产线", ("产线进度",)), TermAlias("车间")),
+        "erp.list_line_progress", (TermAlias("产线", ("产线进度",)),),
         TimeAxisRule("有效月", _MONTH, ("effective_month",)),
         filters=("dept", "line_name"), entities=(_DEPT, _LINE), coverage=_PAGE,
         fields=("items[].achieved_tier", "items[].target_source"),

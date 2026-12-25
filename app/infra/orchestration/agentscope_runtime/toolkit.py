@@ -90,7 +90,12 @@ from app.infra.orchestration.agentscope_read_tools import (
     ToolExecutor,
     session_matches,
 )
-from app.infra.orchestration.agentscope_runtime.catalog import GROUP_RULES, CatalogTool, ToolCatalog
+from app.infra.orchestration.agentscope_runtime.catalog import (
+    GROUP_RULES,
+    CatalogTool,
+    ToolCatalog,
+    question_schema,
+)
 from app.infra.orchestration.agentscope_runtime.ledger import (
     FIRST_TURN_READ_TOOLS,
     AuthorizationRequired,
@@ -121,7 +126,7 @@ from app.knowledge.capability_selection import canonical_json
 from app.ports.auth import authenticated_session
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.runtime import chat_attachment_context, chat_client_request_id
-from app.semantics.registry import exposure_for
+from app.semantics.registry import exposure_for, is_capability_semantic_eligible
 from app.sheet_fill import PROPOSAL_INPUT_SCHEMA, SheetFillAdmission, SheetFillProposal
 from app.sheet_workbench.schemas import FILL_TOOLS
 from app.turn_datasets import SheetFillRejected, extract_turn_datasets
@@ -258,13 +263,21 @@ async def build_turn_toolkit(
             if tool.kind == "authorization":
                 tools.append(AuthorizationPlaceholder(ledger, tool, authorization_recheck))
                 continue
+            schema = tool.input_schema
+            if (ledger.semantic_turn is not None and deps.semantic_qa == "on"
+                    and is_capability_semantic_eligible(
+                        tool.capability_id,
+                        has_chat_read_request=chat_read_request.get() is not None,
+                    )):
+                schema = question_schema(schema)
+                ledger.question_tools.add(tool.name)
             executor = ToolExecutor(scope, deps, ledger, tool.binding, tool.name, limits)
             tools.append(
                 FunctionTool(
                     executor.run,
                     name=tool.name,
                     description=tool.description,
-                    input_schema=tool.input_schema,
+                    input_schema=schema,
                     is_concurrency_safe=(
                         ledger.parallel_reads and ledger.batch_read_source(tool.name) is not None
                     ),
@@ -1203,10 +1216,14 @@ class M1Middleware(MiddlewareBase):
                     "\n首轮已提供的只读工具可直接调用，其他工具仍从目录选组。"
                 )
         active = agent.state.tool_context.activated_groups
+        promoted = (
+            {self._group_of[name] for name in self._initial_read_names}
+            if self._ledger.semantic_turn is not None and not self._call_index else set()
+        )
         texts = [
-            f'<group name="{group.name}">{group.instructions}</group>'
+            f'<group name="{group.name}">{group.instructions or group.description}</group>'
             for group in self._catalog.groups
-            if group.name in active and group.instructions
+            if group.name in promoted or (group.name in active and group.instructions)
         ]
         prompt = current_prompt
         if texts:
@@ -1354,6 +1371,12 @@ class M1Middleware(MiddlewareBase):
         next_handler: Callable[..., AsyncGenerator[Any, None]],
     ) -> AsyncGenerator[Any, None]:
         call_id = input_kwargs["tool_call"].id
+        if call_id in self._ledger.rejected_questions:
+            yield ToolResponse(
+                content=[TextBlock(text="子问未解锁或条件不匹配。仅按独立子问编号分别查询，勿猜测。")],
+                state=ToolResultState.ERROR, metadata={"error_code": "question_not_executable"},
+            )
+            return
         if call_id in self._ledger.rejected_details:
             yield ToolResponse(
                 content=[TextBlock(text="用户未明确要求此项明细或已拒绝。请仅使用获准的汇总，勿重试。")],
@@ -1379,6 +1402,8 @@ class M1Middleware(MiddlewareBase):
         ledger = self._ledger
         code = metadata.get("error_code")
         # SDK argument validation can fail before on_acting.
+        if tool_call_id in ledger.rejected_questions:
+            return "discovery"
         if tool_call_id in ledger.rejected_details:
             return ledger.rejected_details[tool_call_id]
         if code in DISCOVERY_CODES or name == RESET_TOOLS:

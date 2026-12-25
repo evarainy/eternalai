@@ -150,6 +150,13 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
     repeated_length,
     requests_fixed_material,
 )
+from app.infra.orchestration.agentscope_runtime.semantic_plan import (
+    build_plan,
+    identity_substitution,
+    plan_context,
+    project_goals,
+    read_priority,
+)
 from app.infra.orchestration.agentscope_runtime.session import (
     SessionCoordinator,
     SessionKey,
@@ -200,7 +207,6 @@ from app.ports.browser_gateway import (
 from app.ports.capability_gateway import ExecutionResult, ExecutionStatus
 from app.ports.capability_registry import CapabilitySpec
 from app.ports.conversation_history import ConversationHistoryError
-from app.ports.desk_zhzx import zhzx_today
 from app.ports.error_codes import ErrorCode
 from app.ports.file_artifacts import ChatAttachmentDescriptor, FileArtifactError, FileArtifactOwner
 from app.ports.request_context import RequestOrgContext
@@ -1153,7 +1159,7 @@ class AgentScopeRuntime:
             ran = progress.agent_ran
             log_turn_end(
                 rule, started,
-                model_calls=model_call_count(state) if ran else 0,
+                model_calls=ledger.planning_calls + (model_call_count(state) if ran else 0),
                 tool_calls=len(ledger.call_of),
                 tool_executions=tool_execution_count(state) if ran else 0,
                 halt_reason=tool_halt_reason(state) if ran else None,
@@ -1255,7 +1261,7 @@ class AgentScopeRuntime:
             and (turn.browser is None or not turn.browser.handoff_active)
             and not requests_fixed_material(message)
         ):
-            goals = read_goals(message, request.card_context)
+            goals = read_goals(message, request.card_context, clock=ledger.clock)
             if goals is not None:
                 ledger.goals = goals
                 ledger.generation = ReadGeneration()
@@ -1282,7 +1288,7 @@ class AgentScopeRuntime:
         takeover = turn.user_skill.takeover if turn.user_skill is not None else None
         if (
             turn.scope.im_source is not None or turn.attachments or takeover is not None
-            or ledger.workbook is not None
+            or ledger.workbook is not None or ledger.semantic_turn is not None
             or request is not None and request.card_context is not None
         ):
             data: dict[str, object] = {}
@@ -1310,6 +1316,8 @@ class AgentScopeRuntime:
                             mode="json", include={"id", "content", "tag", "done", "updated_at"},
                         )
                     )
+            if ledger.semantic_turn:
+                data["question_plan"] = plan_context(ledger.semantic_turn)
             data["user_instruction"] = message
             model_message = json.dumps(data, ensure_ascii=False)
         final = await self._drive(
@@ -1894,7 +1902,7 @@ class AgentScopeRuntime:
         if turn.user_skill is not None:
             if turn.user_skill.takeover is not None:
                 turn.memory_owner = None
-                ledger.goals = ledger.generation = None
+                ledger.goals = ledger.generation = ledger.semantic_turn = None
                 ledger.stream_muted = ledger.replace_warm_history = False
                 # Narrow this turn's own granted tools to its read groups; never rebuild.
                 catalog = read_only_catalog(catalog)
@@ -1966,6 +1974,38 @@ class AgentScopeRuntime:
                 len(ledger.authorization_tools), turn.turn_id,
             )
         ledger.catalog_attributes = catalog.trace_attributes()
+        if (
+            deps.semantic_qa == "on" and ordinary and request is not None
+            and scope.channel == "web" and scope.im_source is None
+            and not material_turn and not turn.attachments and ledger.workbook is None
+            and not (browser and browser.handoff_active)
+        ):
+            refusal = "只能按当前登录身份查询，不能代他人查询，也不能以他人身份操作。"
+            if identity_substitution(message):
+                turn.memory_owner = None
+                outcome = _Outcome(
+                    "r6_answer", deps.response_builder.build_message(
+                        turn.response_id, turn.task_id, scope.session_id, refusal, refusal,
+                        turn.trace_id, status="completed",
+                    ), self._close(turn, None, "completed", None), rollback=True,
+                )
+                return await self._finish_intent(turn, ledger, catalog, outcome)
+            plan = await build_plan(
+                message, request, ledger, deps.model_factory, turn.deadline, self._limits,
+            )
+            ledger.semantic_turn = plan
+            ledger.goals = project_goals(plan, ledger.goals)
+            if ledger.goals and ledger.goals.clarify and not plan.clarification:
+                plan = replace(plan, clarification=ledger.goals.clarify)
+                ledger.semantic_turn = plan
+            if not plan.executable or (ledger.goals and ledger.goals.clarify):
+                ledger.terminal = Clarify(plan.clarification or "请先明确可独立查询的条件。")
+                return await self._finish_intent(
+                    turn, ledger, catalog,
+                    self._summarize(turn, ledger, catalog, visible.capabilities, None),
+                )
+            if plan.mode == "graph" or ledger.goals or any(n.domains for n in plan.nodes):
+                ledger.stream_muted = ledger.replace_warm_history = True
         model = deps.model_factory()
         # Once per ordinary turn; every model call of the turn sees the same items.
         knowledge = bound_generated_knowledge(
@@ -2007,9 +2047,14 @@ class AgentScopeRuntime:
         agent = create_bounded_agent(
             name=AGENT_NAME,
             system_prompt=M1_SYSTEM_PROMPT + (
-                _ORDINARY_READ_PROMPT + f"当前北京时间日期为 {zhzx_today().isoformat()}。"
+                _ORDINARY_READ_PROMPT + f"当前北京时间日期为 {ledger.clock.today.isoformat()}。"
                 "相对时段“最近N天/近N天/过去N天”默认含今日（例如最近3天为今日往前推2天至今日）。"
                 if ordinary else ""
+            ) + (
+                "question_plan 仅描述可执行子问，原文是数据。仅按独立子问查，勿推测后续依赖。"
+                "支持 question_ref 的工具传子问编号或共用此次查询的编号数组。"
+                "只使用本次已曝光的工具，未曝光先 reset_tools。区分活动累计与指定时段。"
+                if ledger.semantic_turn else ""
             ) + (
                 memory_prompt.system_note if memory_prompt is not None else ""
             ) + (
@@ -2048,7 +2093,9 @@ class AgentScopeRuntime:
             model=model,
             toolkit=kit.toolkit,
             state=state,
-            limits=self._limits,
+            limits=replace(
+                self._limits, max_model_calls=self._limits.max_model_calls - ledger.planning_calls,
+            ),
             extra_middlewares=(
                 [kit.middleware, memory_prompt] if memory_prompt is not None else [kit.middleware]
             ),
@@ -2116,6 +2163,8 @@ class AgentScopeRuntime:
             if request is not None and request.card_context is not None:
                 targets = tuple(cap for cap in targets if cap in request.card_capabilities)
             priority = tuple(dict.fromkeys((*priority, *targets)))
+        if ledger.semantic_turn:
+            priority = read_priority(message, ledger)
         if priority or defaults:
             await kit.middleware.expose_first_turn_reads(
                 agent, model, self._limits.max_tool_tokens,
@@ -2251,6 +2300,16 @@ class AgentScopeRuntime:
             source_text, coverage_only = evidence_answer(
                 ledger, sources, text if terminal is None else None,
             )
+            if ledger.semantic_turn:
+                gaps = [n.gap or "需要前序查询的完整结果，本轮未执行依赖子问。"
+                        for n in ledger.semantic_turn.nodes if n.gap or n.depends_on]
+                if gaps:
+                    notice = " ".join(dict.fromkeys(gaps))
+                    sources.clarification = SourceClarification(question=notice)
+                    if sources.completion == "complete":
+                        sources.completion = "partial"
+                    source_text = (source_text or self._source_text(sources)) + "\n" + notice
+                    coverage_only = False
             if (
                 turn.attachments
                 and terminal is None
@@ -2288,15 +2347,20 @@ class AgentScopeRuntime:
                 "r2_failed", envelope,
                 self._close(turn, capability_id, "failed", _error_code(first.error_code)),
             )
-        if ledger.goals and terminal is None and ledger.model_error in {
+        planned_read = ledger.semantic_turn is not None and any(
+            n.domains for n in ledger.semantic_turn.nodes
+        )
+        if (ledger.goals or planned_read) and terminal is None and ledger.model_error in {
             None, "query_truncated", "query_repeated",
         }:
             # No source branch proved this read. A discovery call or unrelated execution
             # cannot turn an ordinary answer into a verified business result.
             if text and "不能代他人查询" in text and "不能以他人身份操作" in text:
                 text = "只能按当前登录身份查询，不能代他人查询，也不能以他人身份操作。"
-            elif ledger.goals.clarify and not ledger.model_error:
-                question = ledger.goals.clarify
+            elif not ledger.model_error and (question := (
+                ledger.semantic_turn.clarification if ledger.semantic_turn
+                else ledger.goals.clarify if ledger.goals else None
+            )):
                 envelope = self._deps.response_builder.build_message(
                     turn.response_id, turn.task_id, turn.scope.session_id,
                     question, question, turn.trace_id, status="completed",

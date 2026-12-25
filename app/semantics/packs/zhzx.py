@@ -31,7 +31,8 @@ ZHZX = DomainPack("zhzx", (
         notes="全监总数与单位行分开。同日同范围比较在册和在押，快照差额不能推算收押或出监人数。",
     ),
     CapabilitySemantics(
-        "zhzx.list_daily_reports", (TermAlias("数据日报", ("在押趋势", "在册趋势")), *_CUSTODY),
+        "zhzx.list_daily_reports",
+        (TermAlias("数据日报", ("在押趋势", "在册趋势", "日报")), *_CUSTODY),
         TimeAxisRule("逐日快照", ("date", *_RANGE), ("daily_totals[].date", "items[].date")),
         filters=("unit", "period", "row_level"), entities=(_UNIT,),
         coverage=CoverageRule(paged=True, full_aggregate="daily_totals",

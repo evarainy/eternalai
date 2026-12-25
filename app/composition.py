@@ -42,6 +42,7 @@ from app.background_jobs import (
     oa_pending_report_kind,
 )
 from app.chat_sources import (
+    COMPOSITE_READ_SOURCES,
     LOCAL_READ_OUTPUT_SCHEMAS,
     LOCAL_READS,
     SourceCoverage,
@@ -806,6 +807,7 @@ def build_agentscope_runtime_stack(
         document_qa=document_qa,
         model_factory=model_factory,
         model_name=intent_model,
+        semantic_qa=os.environ.get("ETERNALAI_SEMANTIC_QA", "off"),
         session_idle_ttl_seconds=session_idle_ttl_seconds,
     )
     return runtime
@@ -844,6 +846,7 @@ def _build_agentscope_runtime(
     chat_history: ConversationHistoryPort | None = None,
     personal_memory: PersonalMemory | None = None,
     first_turn_reads: bool = False,
+    semantic_qa: str = "off",
 ) -> tuple[RuntimePort, Callable[..., None]]:
     """The single wiring of the AgentScope path; AgentScope is imported only here.
 
@@ -912,6 +915,7 @@ def _build_agentscope_runtime(
             chat_history=chat_history,
             personal_memory=personal_memory,
             first_turn_reads=first_turn_reads,
+            semantic_qa=semantic_qa,
         )
     )
     return runtime, runtime.install_browser
@@ -939,6 +943,9 @@ def reconcile_semantic_packs(registry: SemanticRegistry = DEFAULT_REGISTRY) -> d
     registry.validate_against_capabilities(LOCAL_READS.keys())
     counts: dict[str, int] = {}
     for pack in registry.packs:
+        for key, _ in pack.discovery_terms:
+            if COMPOSITE_READ_SOURCES.get(key) != pack.domain:
+                raise ValueError(f"unknown_semantic_discovery_source: {key}")
         expected = {key for key in LOCAL_READS if key.startswith(pack.domain + ".")}
         missing = expected - registry.capabilities.keys()
         if missing:
@@ -949,7 +956,7 @@ def reconcile_semantic_packs(registry: SemanticRegistry = DEFAULT_REGISTRY) -> d
             mismatch = set(spec.parameters) ^ parameters.keys()
             if mismatch:
                 raise ValueError(f"semantic_parameters_mismatch: {key} {sorted(mismatch)}")
-            schema = LOCAL_READ_OUTPUT_SCHEMAS[key]
+            schema = LOCAL_READ_OUTPUT_SCHEMAS.get(key, LOCAL_READS[key].spec.output_schema)
             for output in spec.output_fields:
                 path: list[str | int] = [] if output.startswith("scope.") else ["data"]
                 for part in output.split("."):
@@ -1526,6 +1533,7 @@ def build_production_components(
             user_skills=user_skills,
             chat_history=chat_history,
             first_turn_reads=settings.agentscope_first_turn_reads,
+            semantic_qa=settings.semantic_qa,
             personal_memory=PersonalMemory(
                 user_memories, chat_model_factory, settings.session_binding_key
             ),

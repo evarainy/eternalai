@@ -18,7 +18,8 @@ MENJIN = DomainPack("menjin", (
         fields=("items[].id", "items[].name", "items[].app_type_name"),
     ),
     CapabilitySemantics(
-        "menjin.get_stats", (TermAlias("进出人次"),), TimeAxisRule("今日或本月", ("period",)),
+        "menjin.get_stats", (TermAlias("进出人次", ("门禁", "进出统计", "通行情况")),),
+        TimeAxisRule("今日或本月", ("period",)),
         filters=_GATES, measures=(MeasureSpec("person_in_total", "人次"),
                                   MeasureSpec("person_out_total", "人次")),
     ),
