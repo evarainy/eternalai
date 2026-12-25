@@ -407,7 +407,8 @@ def _reuse_target(
 ) -> AtomicFact | None:
     """A follow-up scalar can already be present in the parent's full breakdown."""
     if len(node.depends_on) != 1 or re.search(
-        "率|占比|排名|变化|趋势|明细|名单|对比|新增|分布|男|女|机构|未报|剩余|名额|年龄",
+        "率|占比|排名|变化|趋势|明细|名单|对比|新增|分布|男|女|机构|未报|剩余|名额|年龄"
+        "|产线|产品|客户|各|每|清单|谁|哪些人|姓名|周",
         node.intent,
     ):
         return None

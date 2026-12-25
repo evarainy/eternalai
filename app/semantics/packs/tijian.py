@@ -82,4 +82,4 @@ TIJIAN = DomainPack("tijian", (
         ),
         notes="名单只供明确请求后的卡片展示，否定请求不准入。",
     ),
-))
+), display_name="体检")

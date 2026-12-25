@@ -1099,26 +1099,42 @@ class ProposeSheetFill(_ControlTool):
         return _error(message, "sheet_fill_proposal_rejected")
 
 
-def _compact_results(ledger: TurnLedger, messages: Sequence[Msg]) -> None:
-    """Project only settled tool blocks of this turn. Never touch the execution payload."""
+def _compact_results(ledger: TurnLedger, messages: Sequence[Msg]) -> list[Msg]:
+    """Copy only changed messages and blocks. Warm history retains the original results."""
+    projected = list(messages)
     registry = ledger.fact_registry
     if not registry or not registry.claims:
-        return
-    for message in reversed(messages):
+        return projected
+    for index in reversed(range(len(messages))):
+        message = messages[index]
         if message.role == "user":
             break
-        for block in message.get_content_blocks("tool_result"):
+        content = list(message.content)
+        changed = False
+        for position, block in enumerate(content):
             if not isinstance(block, ToolResultBlock):
                 continue
             item = ledger.physical_reads.get(block.id)
             if not item or not item.branch_id or item.task_id not in ledger.read_summaries:
                 continue
             original = ledger.read_summaries[item.task_id]
-            compact = render_compact_tool_facts(registry, item.branch_id)
+            view = item.projected or {}
+            compact = ""
+            if (item.capability_id != "tijian.list_events"
+                    and not ledger.summary_questions(item.branch_id, item.capability_id)):
+                compact = render_compact_tool_facts(
+                    registry, item.branch_id, view.get("coverage") or view.get("data"),
+                )
             if compact:
-                block.output = [TextBlock(text=compact)]
-            ledger.tool_bytes_before += len(original.encode())
-            ledger.tool_bytes_after += len((compact or original).encode())
+                content[position] = block.model_copy(update={"output": [TextBlock(text=compact)]})
+                changed = True
+            if block.id not in ledger.measured_calls:
+                ledger.measured_calls.add(block.id)
+                ledger.tool_bytes_before += len(original.encode())
+                ledger.tool_bytes_after += len((compact or original).encode())
+        if changed:
+            projected[index] = message.model_copy(update={"content": content})
+    return projected
 
 
 class M1Middleware(MiddlewareBase):
@@ -1294,9 +1310,12 @@ class M1Middleware(MiddlewareBase):
                 halt_tool_use(agent.state, reason)
             tail = dependency_context(ledger)
             if ledger.fact_registry and ledger.fact_registry.claims:
-                _compact_results(ledger, input_kwargs["messages"])
+                input_kwargs = {**input_kwargs, "messages": _compact_results(
+                    ledger, input_kwargs["messages"],
+                )}
                 instructions = render_trailing_facts_message(
                     ledger.fact_registry, ledger.semantic_turn, ledger.semantic_facts,
+                    ledger.direct_answers,
                 )
                 tail = f"{tail}\n{instructions}" if tail else instructions
             if tail:
@@ -1345,7 +1364,7 @@ class M1Middleware(MiddlewareBase):
             read_generation.reset(token)
         if isinstance(response, ChatResponse):
             calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
-            if any(c.name in WORKBOOK_TOOLS or c.name == EXPORT_DATASET_XLSX for c in calls):
+            if any(c.name == EXPORT_DATASET_XLSX for c in calls):
                 ledger.fact_registry = None
             request = chat_read_request.get()
             if request is not None:

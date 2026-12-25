@@ -1996,7 +1996,7 @@ class AgentScopeRuntime:
                 message, request, ledger, deps.model_factory, turn.deadline, self._limits,
             )
             ledger.semantic_turn = plan
-            if _compact_turn(message, turn.attachments, ledger):
+            if _compact_turn(message):
                 ledger.fact_registry = _turn_registry(state)
             ledger.goals = project_goals(plan, ledger.goals)
             if ledger.goals and ledger.goals.clarify and not plan.clarification:
@@ -2337,7 +2337,6 @@ class AgentScopeRuntime:
                     gaps.append("只核实了部分部门，结果不能代表全厂。")
                 if gaps:
                     notice = " ".join(dict.fromkeys(gaps))
-                    sources.clarification = SourceClarification(question=notice)
                     if sources.completion == "complete":
                         sources.completion = "partial"
                     if not verified:
@@ -3095,20 +3094,23 @@ def _sync_warm_answer(state: AgentState, ledger: TurnLedger, text: str) -> None:
         return
     registry = ledger.fact_registry
     # AgentScope 2.0.11 coalesces calls, results and the draft in one reply.
-    # Replace that entire settled reply, retaining only the numbering metadata.
-    if registry and registry.claims:
+    if registry is not None:
         if state.get_unfinished_tool_calls(AGENT_NAME) or state.has_awaiting_tool_calls(AGENT_NAME):
             return
-        state.context[-1] = AssistantMsg(
-            name=AGENT_NAME, content=text, metadata={"semantic_ids": registry.high_water},
-        )
+        reply = state.context[-1]
+        paired = [b for b in reply.content if b.type in {"tool_call", "tool_result"}]
+        state.context[-1] = reply.model_copy(update={
+            "content": [*paired, TextBlock(text=text)],
+            "metadata": {**(reply.metadata or {}), "semantic_ids": registry.high_water},
+        })
     elif not state.context[-1].get_content_blocks("tool_call"):
         state.context[-1] = AssistantMsg(name=AGENT_NAME, content=text)
 
 
-def _compact_turn(message: str, attachments: object, ledger: TurnLedger) -> bool:
-    return not attachments and ledger.workbook is None and not re.search(
-        r"导出|填表|填报|表格|工作簿|电子表|excel|xlsx|sheet_workbench|生成.{0,6}表|下载",
+def _compact_turn(message: str) -> bool:
+    return not re.search(
+        r"导出|填表|填报|表格|工作簿|电子表|excel|xlsx|sheet_workbench|生成.{0,6}表|下载"
+        r"|报表|统计表|明细表|汇总表|清单表|[做出存].{0,4}表",
         message, re.I,
     )
 

@@ -80,4 +80,4 @@ ZHZX = DomainPack("zhzx", (
         filters=("status",), coverage=_PAGE, fields=("items[].report_type", "items[].status"),
         measures=(MeasureSpec("items[]", "条", "count"),),
     ),
-))
+), display_name="指挥中心")

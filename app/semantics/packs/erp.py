@@ -144,4 +144,4 @@ ERP = DomainPack("erp", (
             "registered", "working", "hospitalized", "outside", "on_duty", "auxiliary", "new_staff",
         )),
     ),
-))
+), display_name="ERP")

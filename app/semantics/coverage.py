@@ -206,6 +206,7 @@ def prove_coverage(
     ):
         status = "partial_scope"
     elif (spec.time.month_snapshot and len(scope.compiled) > 1
+          and not (scope.requested == "本周" and measure.field.startswith("data.weekly_"))
           and scope.requested not in {"本月", "这个月", "这月", "上月", "上个月"}):
         status, reason = "unsupported_window", "monthly_snapshot_only"
     elif scope.compiled and spec.time.window_measure and (

@@ -262,14 +262,14 @@ def _grounded_intent(intent: str, message: str, split: bool) -> bool:
     # Only omit peer names and their conjunctions. Do not assemble a new
     # entity, metric, negation or time expression from individual characters.
     names = _entities(message)
-    peers = [name for name in names if name not in intent]
-    if not peers or not any(name in intent for name in names):
+    kept = set(_entities(intent))
+    if not kept or not kept < set(names):
         return False
-    for name in peers:
-        connector = r"(?:以及|和|与|及|、)"
-        escaped = re.escape(name)
-        message = re.sub(rf"{connector}{escaped}|{escaped}{connector}?", "", message)
-    return intent in message
+    # Tokenize once, longest first, so deleting 一监区 cannot split 十一监区.
+    pattern = "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+    reduced = re.sub(pattern, lambda m: m[0] if m[0] in kept else "\0", message)
+    connector = r"(?:以及|和|与|及|、)"
+    return intent in re.sub(rf"{connector}\0|\0{connector}?", "", reduced)
 
 
 def compile_question_plan(

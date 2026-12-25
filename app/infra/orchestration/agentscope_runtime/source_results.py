@@ -51,7 +51,7 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
 from app.semantics.entities import resolve_entity
 from app.semantics.registry import DEFAULT_REGISTRY
-from app.semantics.render import verify_and_render_fra
+from app.semantics.render import descriptive_rows, verify_and_render_fra
 
 _ACTIONS = {
     "identity_unbound": SourceAction(kind="bind_oa", label="去绑定 OA"),
@@ -683,17 +683,38 @@ def semantic_answer(
     registry = ledger.fact_registry
     if not registry or not ledger.semantic_turn or sources.retention != "normal":
         return None
-    valid = {b.id for b in sources.branches if b.status == "completed" and not b.error_code}
+    valid = {b.id for b in sources.branches
+             if b.status == "completed" and not b.error_code and b.retention == "normal"}
     invalid_dept = {b.id for b in sources.branches if b.error_code == "erp_invalid_dept"}
-    if not (registry.claims or invalid_dept or ledger.semantic_facts.coverage
-            or ledger.repeated_failures):
-        return None
-    plan = ledger.active_plan()
-    if any(a.branch_id not in valid for a in ledger.semantic_facts.atomic):
+    rejected = any(a.branch_id not in valid for a in ledger.semantic_facts.atomic)
+    if rejected:
         # A projected branch may have been ruled out by the scope checks above.
         # Recompute rather than keeping a delta whose second operand was rejected.
         ledger.reconcile_facts(valid)
-        plan = ledger.active_plan()
+    plan = ledger.active_plan()
+    nodes = {node.id: node for node in plan.nodes}
+    summaries: dict[str, list[str]] = {}
+    for branch in sources.branches:
+        if branch.id not in valid or not branch.capability_id:
+            continue
+        for qid in ledger.summary_questions(branch.id, branch.capability_id):
+            data = branch.data or {}
+            rows = descriptive_rows(branch.capability_id, data)
+            if branch.capability_id == SITUATION and not nodes[qid].target_entities:
+                intent = nodes[qid].intent.replace("值班领导", "值班长")
+                for key, label in _POLICE_LABEL.items():
+                    value = data.get(key)
+                    if isinstance(value, list):
+                        value = "、".join(value)
+                    if label.removeprefix("各单位") in intent and value:
+                        rows.append(f"{label} {value}")
+            lines = [source_branch_text(branch)]
+            lines.extend(row for row in rows if row and row not in branch.summary)
+            summaries.setdefault(qid, []).append("\n".join(lines))
+    ledger.direct_answers = set(summaries)
+    if not (registry.claims or invalid_dept or ledger.semantic_facts.coverage
+            or rejected or ledger.repeated_failures or summaries):
+        return None
     gaps: dict[str, str] = {}
     for cid, item in ledger.physical_reads.items():
         if (item.branch_id in invalid_dept
@@ -704,9 +725,6 @@ def semantic_answer(
                         "未找到匹配的有效分公司或车间，请核对名称。"
                         if item.branch_id in invalid_dept else "来源查询失败，未取得可核实结果。"
                     )
-    for node in plan.nodes:
-        if node.depends_on:
-            gaps[node.id] = "前项未能确定唯一对象，未执行后续查询。"
     answered = {claim.question for claim in registry.claims.values()}
     if sources.completion == "complete" and any(
         n.domains and n.id not in answered and not ledger.question_answered(n.id)
@@ -714,7 +732,7 @@ def semantic_answer(
     ):
         sources.completion = "partial"
     answer = verify_and_render_fra(
-        draft, registry, plan, gaps=gaps,
+        draft, registry, plan, gaps=gaps, summaries=summaries,
         ask_cause=bool(ledger.goals and ledger.goals.ask_cause),
     )
     ledger.replace_warm_history = True

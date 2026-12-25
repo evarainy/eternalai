@@ -206,6 +206,7 @@ class DomainPack:
     capabilities: tuple[CapabilitySemantics, ...]
     # Non-local reads can be promoted without changing their model contract.
     discovery_terms: tuple[tuple[str, TermAlias], ...] = ()
+    display_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)

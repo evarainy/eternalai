@@ -51,4 +51,4 @@ WORK = DomainPack("work", (
         "work.series_history", (TermAlias("周期事项历史"),), _HISTORY,
         filters=("series_id", "limit", "cursor", "view"),
     ),
-))
+), display_name="工作台")
