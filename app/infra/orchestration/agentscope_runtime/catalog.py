@@ -170,8 +170,8 @@ GROUP_INSTRUCTIONS: dict[str, str] = {
     ),
     "tijian.get_stats": (
         "查体检报名总数、剩余名额及机构/部门/性别/年龄/每日/交叉统计用 tijian__get_stats"
-        "（可省 event_id）；查某人或某部门名单用 tijian__list_registrations，"
-        "不主动透出手机号和身份证。"
+        "（可省 event_id）；仅用户明确要报名名单或明细时用 tijian__list_registrations，"
+        "名单仅在临时卡片展示，不复写明细，不主动透出手机号和身份证。"
     ),
     "person_find": (
         "按姓名查人员时，用户没有指定页码或每页条数就不要填写 page、pageSize，"
@@ -191,6 +191,20 @@ GROUP_INSTRUCTIONS: dict[str, str] = {
         "不支持历史或指定单位，在册、实际在押总量先查指挥中心。只问能否下钻时仍查汇总，由平台按当前可见能力说明入口；明确请求某项人员名单时使用下钻。"
     ),
 }
+
+
+def _check_group_instructions() -> None:
+    groups = dict.fromkeys(WRITE_GROUP_BY_TARGET.values(), WRITE_GROUP_INSTRUCTIONS)
+    for key, text in GROUP_INSTRUCTIONS.items():
+        domain, _, _ = key.rpartition(".")
+        group = LOCAL_GROUP_BY_SOURCE.get(domain, GROUP_BY_TARGET.get(domain, "business_query"))
+        groups[group] = "\n".join(filter(None, (groups.get(group), text)))
+    for group, instructions in groups.items():
+        if len(instructions) > MAX_GROUP_INSTRUCTIONS_CHARS:
+            raise RuntimeError(f"group_instructions_over_budget: {group}")
+
+
+_check_group_instructions()
 
 
 def _rules_digest() -> str:
@@ -798,10 +812,7 @@ def _group_instructions(primary: str, members: Sequence[CatalogTool]) -> str | N
         for key, text in GROUP_INSTRUCTIONS.items()
         if any(key in (tool.capability_id, _suffix(tool)) for tool in members)
     ]
-    instructions = "\n".join(texts)
-    if len(instructions) > MAX_GROUP_INSTRUCTIONS_CHARS:
-        raise RuntimeError(f"group_instructions_over_budget: {primary}")
-    return instructions or None
+    return "\n".join(texts) or None
 
 
 def _description(spec: CapabilitySpec, schema: dict[str, Any]) -> str:

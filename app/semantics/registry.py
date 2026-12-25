@@ -3,7 +3,7 @@
 from collections.abc import Collection
 from types import MappingProxyType
 
-from app.semantics.contracts import CapabilitySemantics, DomainPack
+from app.semantics.contracts import CapabilitySemantics, DomainPack, ExposurePolicy
 from app.semantics.packs import DEFAULT_PACKS
 
 
@@ -40,6 +40,12 @@ class SemanticRegistry:
 
 
 DEFAULT_REGISTRY = SemanticRegistry()
+_DEFAULT_EXPOSURE = ExposurePolicy()
+
+
+def exposure_for(capability_id: str) -> ExposurePolicy:
+    spec = DEFAULT_REGISTRY.get(capability_id)
+    return spec.exposure if spec else _DEFAULT_EXPOSURE
 
 
 def is_semantic_qa_enabled(setting: str) -> bool:

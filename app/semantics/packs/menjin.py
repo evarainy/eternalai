@@ -1,0 +1,38 @@
+"""Access totals and separately authorized personal records."""
+
+from app.semantics.contracts import (
+    CapabilitySemantics,
+    CoverageRule,
+    DomainPack,
+    MeasureSpec,
+    TermAlias,
+    TimeAxisRule,
+    card_only,
+)
+
+_GATES = ("gate_id", "gate_name", "all_gates")
+_NOW = TimeAxisRule("当前快照")
+MENJIN = DomainPack("menjin", (
+    CapabilitySemantics(
+        "menjin.list_gates", (TermAlias("门岗", ("门禁点位",)),), _NOW,
+        fields=("items[].id", "items[].name", "items[].app_type_name"),
+    ),
+    CapabilitySemantics(
+        "menjin.get_stats", (TermAlias("进出人次"),), TimeAxisRule("今日或本月", ("period",)),
+        filters=_GATES, measures=(MeasureSpec("person_in_total", "人次"),
+                                  MeasureSpec("person_out_total", "人次")),
+    ),
+    CapabilitySemantics(
+        "menjin.get_in_prison", (TermAlias("当前在内"),), _NOW, filters=_GATES,
+        measures=(MeasureSpec("person_total", "人"), MeasureSpec("vehicle_total", "辆")),
+    ),
+    CapabilitySemantics(
+        "menjin.search_access", (TermAlias("通行记录"),),
+        TimeAxisRule("今日、近七天或本月", ("range",)), filters=(*_GATES, "name", "names"),
+        coverage=CoverageRule(paged=True), fields=("batch", "partial", "person_summaries[].status"),
+        exposure=card_only(
+            cues=("记录", "明细", "名单", "哪些人", "人员清单", "具体是谁"),
+            topics=("门禁", "门岗", "进出", "出入", "通行", "过门", "过岗"),
+        ),
+    ),
+))

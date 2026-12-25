@@ -5,10 +5,10 @@ from app.semantics.contracts import (
     CoverageRule,
     DomainPack,
     EntityDimension,
-    ExposurePolicy,
     MeasureSpec,
     TermAlias,
     TimeAxisRule,
+    card_only,
 )
 
 _EVENT = TimeAxisRule("活动累计", observed=("event.start_at", "event.end_at"))
@@ -68,10 +68,9 @@ TIJIAN = DomainPack("tijian", (
         entities=(EntityDimension("部门", "items[].department_name"),
                   EntityDimension("机构", "items[].institution_name")),
         coverage=CoverageRule(paged=True),
-        exposure=ExposurePolicy(
-            explicit_only=True, request_cues=("名单", "报名明细", "谁报名", "哪些人报名"),
-            allow_card=True, allow_model=False, allow_facts=False,
-            allow_history=False, allow_skill=False, allow_workbook_export=False,
+        exposure=card_only(
+            cues=("名单", "明细", "人员清单", "谁报名", "哪些人", "都有谁", "具体是谁"),
+            topics=("体检", "报名"),
         ),
         notes="名单只供明确请求后的卡片展示，否定请求不准入。",
     ),

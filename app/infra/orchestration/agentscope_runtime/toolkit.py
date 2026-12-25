@@ -49,6 +49,7 @@ from agentscope.tool import (
     ToolChunk,
     ToolGroup,
     Toolkit,
+    ToolResponse,
 )
 from jinja2 import Template
 from pydantic import ValidationError
@@ -120,6 +121,7 @@ from app.knowledge.capability_selection import canonical_json
 from app.ports.auth import authenticated_session
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.runtime import chat_attachment_context, chat_client_request_id
+from app.semantics.registry import exposure_for
 from app.sheet_fill import PROPOSAL_INPUT_SCHEMA, SheetFillAdmission, SheetFillProposal
 from app.sheet_workbench.schemas import FILL_TOOLS
 from app.turn_datasets import SheetFillRejected, extract_turn_datasets
@@ -161,6 +163,7 @@ TERMINAL_TEXT = "本轮已结束。"
 DISCOVERY_CODES = frozenset(
     {
         "tool_not_exposed",
+        "detail_not_requested",
         "reset_unknown_group",
         "reset_too_many_groups",
         "reset_budget_exceeded",
@@ -817,6 +820,7 @@ def _collect_turn_datasets(
                 or item.projected is None
                 or capability not in capability_names
                 or source_retention(capability) == "temporary"
+                or not exposure_for(capability).allow_workbook_export
                 or (selected_memo and capability == "desk.list_memos")
             ):
                 continue
@@ -1151,14 +1155,22 @@ class M1Middleware(MiddlewareBase):
                 return
             ordered.pop()
 
-    def admit_read_response(
+    def is_read_response(
         self, calls: list[ToolCallBlock], exposed: frozenset[str],
     ) -> bool:
         ledger = self._ledger
         names = [call.name for call in calls]
-        if not names or any(name not in exposed for name in names):
+        if not names:
             return False
-        if len(names) == 1 and names[0] in WORKBOOK_TOOLS and ledger.workbook is not None:
+        if len(names) > 1:
+            # Inactive catalog reads can only yield SDK discovery errors. Never mix
+            # unknown tools, actions or controls into a parallel read batch.
+            return any(name in exposed for name in names) and all(
+                ledger.batch_read_source(name) is not None for name in names
+            )
+        if names[0] not in exposed:
+            return False
+        if names[0] in WORKBOOK_TOOLS and ledger.workbook is not None:
             return True
         if names == [RESET_TOOLS] and ledger.compound_read:
             try:
@@ -1178,13 +1190,7 @@ class M1Middleware(MiddlewareBase):
         ):
             # One terminal follow-up may use the remaining read turn after compound reads.
             return True
-        if len(names) > COMPOUND_READ_MAX_BATCH or any(
-            ledger.batch_read_source(name) is None for name in names
-        ):
-            return False
-        if len(names) > 1:
-            ledger.compound_read = True
-        return True
+        return ledger.batch_read_source(names[0]) is not None
 
     async def on_system_prompt(self, agent: Agent, current_prompt: str) -> str:
         if self._grouped_toolkit is not None:
@@ -1271,28 +1277,17 @@ class M1Middleware(MiddlewareBase):
         finally:
             read_generation.reset(token)
         if isinstance(response, ChatResponse):
-            names: list[str] = []
-            for block in response.content:
-                if isinstance(block, ToolCallBlock):
-                    ledger.call_of[block.id] = index
-                    names.append(block.name)
-                    if block.name in ledger.read_sources:
-                        ledger.admit_branch(block.id)
-                        if block.name in digests:
-                            ledger.selected_sources.setdefault(
-                                ledger.read_sources[block.name], None
-                            )
-                    capability_id = ledger.business_tools.get(block.name, "")
-                    request = chat_read_request.get()
-                    if request is not None and source_retention(capability_id) == "temporary":
-                        request.temporary = True
-                    if (
-                        block.name == "browser__form__fill_stop"
-                        and block.name in ledger.browser_tools
-                    ):
-                        _log_d_input_shape(block)
-            ledger.response_tools[index] = tuple(names)
+            calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
             request = chat_read_request.get()
+            if request is not None:
+                ledger.preflight_batch(calls, request, digests)
+            names: list[str] = []
+            for block in calls:
+                ledger.call_of[block.id] = index
+                names.append(block.name)
+                if block.name == "browser__form__fill_stop" and block.name in ledger.browser_tools:
+                    _log_d_input_shape(block)
+            ledger.response_tools[index] = tuple(names)
             if (
                 request is not None
                 and request.progress is not None
@@ -1317,8 +1312,7 @@ class M1Middleware(MiddlewareBase):
             ):
                 # Whole response: decided before any of its calls is dispatched.
                 ledger.terminal = await handle_user_skill_response(
-                    user_skill_turn, ledger,
-                    [block for block in response.content if isinstance(block, ToolCallBlock)],
+                    user_skill_turn, ledger, calls,
                 )
                 return ChatResponse(
                     content=[TextBlock(text=TERMINAL_TEXT)],
@@ -1359,7 +1353,14 @@ class M1Middleware(MiddlewareBase):
         input_kwargs: dict[str, Any],
         next_handler: Callable[..., AsyncGenerator[Any, None]],
     ) -> AsyncGenerator[Any, None]:
-        token = current_tool_call_id.set(input_kwargs["tool_call"].id)
+        call_id = input_kwargs["tool_call"].id
+        if call_id in self._ledger.rejected_details:
+            yield ToolResponse(
+                content=[TextBlock(text="用户未明确要求此项明细或已拒绝。请仅使用获准的汇总，勿重试。")],
+                state=ToolResultState.ERROR, metadata={"error_code": "detail_not_requested"},
+            )
+            return
+        token = current_tool_call_id.set(call_id)
         try:
             async for item in next_handler(**input_kwargs):
                 yield item
@@ -1377,7 +1378,11 @@ class M1Middleware(MiddlewareBase):
 
         ledger = self._ledger
         code = metadata.get("error_code")
-        if code in DISCOVERY_CODES or name == RESET_TOOLS:
+        # SDK argument validation can fail before on_acting.
+        if (
+            tool_call_id in ledger.rejected_details or code in DISCOVERY_CODES
+            or name == RESET_TOOLS
+        ):
             return "discovery"
         request = chat_read_request.get()
         if (

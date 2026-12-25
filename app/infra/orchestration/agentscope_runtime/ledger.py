@@ -8,19 +8,32 @@ Values stay in process memory and are never logged.
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from collections.abc import Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from app.chat_sources import (
+    ZHYW_METRIC_LABELS,
+    ChatReadRequest,
+    is_card_detail_action,
+    source_retention,
+)
+from app.infra.orchestration.agentscope_runtime.read_goals import PERSON
 from app.ports.capability_gateway import ExecutionResult
 from app.ports.evaluation import BusinessVerification
 from app.ports.human_gate import VersionBinding
 from app.ports.response_envelope import ResponseEnvelope
 from app.ports.runtime import StagedWaiting
 from app.ports.sheet_workbench import SheetFillResultPayload
+from app.semantics.contracts import is_explicit_detail_authorized
+from app.semantics.registry import exposure_for
 
 if TYPE_CHECKING:
+    from agentscope.message import ToolCallBlock
+
     from app.chat_sources import BudgetOverrunScope, SourceBranch
     from app.infra.llm.agentscope_chat import ReadGeneration
     from app.infra.orchestration.agentscope_read_tools import TaskClose
@@ -300,6 +313,10 @@ class TurnLedger:
     budget_overrun: BudgetOverrunScope | None = None
     first_turn_read_trace: FirstTurnReadTrace | None = None
     goals: ReadGoals | None = None
+    person_lookup: bool = False
+    stream_muted: bool = False
+    replace_warm_history: bool = False
+    rejected_details: set[str] = field(default_factory=set)
     generation: ReadGeneration | None = None
     supplement: tuple[str, CallSnapshot] | None = None
     blocked_read_branches: list[SourceBranch] = field(default_factory=list)
@@ -309,6 +326,58 @@ class TurnLedger:
     call_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict)
     compound_read: bool = False
     parallel_reads: bool = False
+
+    def protect_read(self, request: ChatReadRequest, capability_id: str) -> None:
+        if capability_id == PERSON:
+            self.person_lookup = True
+        if source_retention(capability_id) == "temporary":
+            request.temporary = True
+        if not exposure_for(capability_id).allow_skill:
+            request.record_blocked = True
+
+    def preflight_batch(
+        self, calls: list[ToolCallBlock], request: ChatReadRequest, exposed: Collection[str],
+    ) -> None:
+        """Set retention before any sibling can start, even under parallel dispatch."""
+        admitted = 0
+        self.rejected_details.clear()
+        for call in calls:
+            capability = self.business_tools.get(call.name, "")
+            policy = exposure_for(capability)
+            if policy.explicit_only:
+                message = request.original_message
+                card = request.card_context
+                card_action = capability in request.card_capabilities and is_card_detail_action(
+                    card, capability, message,
+                )
+                if not is_explicit_detail_authorized(message, policy, has_card_action=card_action):
+                    self.rejected_details.add(call.id)
+                    # Never replay proposed free-text filters in the SDK's warm context.
+                    call.input = _rejected_input(capability, call.input)
+                    logging.getLogger("uvicorn.error.agentscope_runtime").info(
+                        "preflight_batch_rejected capability_id=%s reason=detail_not_requested "
+                        "batch_size=%d", capability, len(calls),
+                    )
+                    continue
+                if call.name not in exposed:
+                    continue
+                if card_action and card is not None and card.metric is not None:
+                    # The SDK checks required arguments before invoking the executor.
+                    try:
+                        args = json.loads(call.input)
+                    except ValueError:
+                        args = None  # Leave malformed input for the SDK to reject.
+                    if isinstance(args, dict):
+                        args["metric_key"] = card.metric
+                        call.input = json.dumps(args)
+            self.protect_read(request, capability)
+            if call.name in self.read_sources:
+                self.admit_branch(call.id)
+                if call.name in exposed:
+                    self.selected_sources.setdefault(self.read_sources[call.name], None)
+                    admitted += 1
+        if self.parallel_reads and admitted > 1:
+            self.compound_read = True
 
     def read_evidence(self) -> dict[str, Any]:
         assert self.goals is not None and self.generation is not None
@@ -368,6 +437,19 @@ class TurnLedger:
         self.failures.append(
             LedgerFailure("pre_exec", call_id, name, error_code, pre_exec_reason=reason)
         )
+
+
+def _rejected_input(capability: str, raw: str) -> str:
+    """Keep only a valid required enum for SDK schema validation before on_acting."""
+    if capability == "zhyw.drilldown":
+        try:
+            args = json.loads(raw)
+        except ValueError:
+            return "{}"
+        key = args.get("metric_key") if isinstance(args, dict) else None
+        if isinstance(key, str) and key in ZHYW_METRIC_LABELS:
+            return json.dumps({"metric_key": key})
+    return "{}"
 
 
 __all__ = (
