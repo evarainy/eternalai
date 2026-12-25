@@ -420,6 +420,8 @@ class _CallKey:
     # Digest includes the internal summary projection when one is requested.
     args_digest: str
     effective_keys: tuple[str, ...] = ()
+    page_scope: str = ""
+    filters: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,10 +529,17 @@ class ToolExecutor:
                 arguments, goals.summary or goals.background_keys, share=goals.share,
             )
         identity = (arguments, effective_keys) if effective_keys else arguments
+        spec = DEFAULT_REGISTRY.get(self._binding.capability_id) if ledger.semantic_turn else None
+        # Keep only a non-page fingerprint and filter names, never the argument payload.
+        selectors = {k: v for k, v in arguments.items() if k != "page"} if spec else {}
         call = _CallKey(
             snapshot.capability_fingerprints[self._name],
             sha256(canonical_json(identity).encode("utf-8")).hexdigest(),
             effective_keys,
+            sha256(canonical_json(selectors).encode()).hexdigest()
+            if spec and not spec.time.date_field else "",
+            tuple(k for k in selectors if selectors[k] not in (None, "", False))
+            if spec else (),
         )
         call_lock = ledger.call_locks.setdefault(
             (call.fingerprint, call.args_digest), asyncio.Lock(),
@@ -549,7 +558,8 @@ class ToolExecutor:
             ), None)
             if previous is not None:
                 if ledger.semantic_turn and set(ledger.question_refs.get(call_id, ())).difference(
-                    ledger.question_refs.get(previous.call_id, ()),
+                    q for cid, read in ledger.physical_reads.items() if read is previous
+                    for q in ledger.question_refs[cid]
                 ):
                     ledger.link_read(call_id, previous)
                     return _chunk(
@@ -559,6 +569,15 @@ class ToolExecutor:
                 # Strictly the same arguments already completed in this turn:
                 # a stop signal for the model; no task, no budget, no failure.
                 self._log("duplicate", "duplicate_success_call", 0.0)
+                if ledger.semantic_turn:
+                    key = (previous.capability_id, call.args_digest)
+                    ledger.duplicate_successes[key] = ledger.duplicate_successes.get(key, 0) + 1
+                    if ledger.duplicate_successes[key] >= 2:
+                        halt_tool_use(state, "duplicate_success_call")
+                        return _chunk(
+                            "同参数已有真实结果，禁止重查。请总结已有结果，空结果和缺项如实说明。",
+                            error_code="duplicate_success_limit",
+                        )
                 return _chunk(_DUPLICATE_TEXT, error_code="duplicate_success_call")
             if not reserve_tool_execution(
                 state, self._limits,
@@ -849,6 +868,7 @@ class ToolExecutor:
                 verification=outcome.verification,
                 projected=outcome.envelope.data if completed else None,
                 args_digest=call.args_digest,
+                page_scope=call.page_scope, filters=call.filters,
                 exposed_fingerprint=call.fingerprint,
                 call_id=call_id, branch_id=ledger.read_call_order.get(call_id),
                 capability_version=self._binding.version,

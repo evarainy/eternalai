@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
+from agentscope.message import TextBlock, ToolCallBlock, ToolResultState, UserMsg
 from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import (
@@ -107,6 +107,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Unsupported,
     current_tool_call_id,
 )
+from app.infra.orchestration.agentscope_runtime.semantic_plan import dependency_context
 from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
     PROPOSE_USER_SKILL,
     ProposeUserSkill,
@@ -1256,6 +1257,17 @@ class M1Middleware(MiddlewareBase):
             )
         self._call_index += 1
         index = self._call_index
+        if ledger.semantic_turn and index > 1:
+            ledger.reconcile_facts()
+            tail = dependency_context(ledger)
+            if tail:
+                input_kwargs = {**input_kwargs, "messages": [
+                    *input_kwargs["messages"], UserMsg(name="user", content=tail),
+                ]}
+            if tool_halt_reason(agent.state) in {
+                "duplicate_success_call", "dependency_locked",
+            }:
+                input_kwargs = {**input_kwargs, "tools": [], "tool_choice": None}
         tools: list[dict[str, Any]] = input_kwargs.get("tools") or []
         digests: dict[str, str] = {}
         for tool in tools:
@@ -1370,6 +1382,14 @@ class M1Middleware(MiddlewareBase):
         next_handler: Callable[..., AsyncGenerator[Any, None]],
     ) -> AsyncGenerator[Any, None]:
         call_id = input_kwargs["tool_call"].id
+        if call_id in self._ledger.dependency_hints:
+            if self._ledger.rejected_questions[call_id] == "business":
+                halt_tool_use(agent.state, "dependency_locked")
+            yield ToolResponse(
+                content=[TextBlock(text=self._ledger.dependency_hints[call_id])],
+                state=ToolResultState.ERROR, metadata={"error_code": "dependency_locked"},
+            )
+            return
         if call_id in self._ledger.rejected_questions:
             yield ToolResponse(
                 content=[TextBlock(text="子问未解锁或条件不匹配。仅按独立子问编号分别查询，勿猜测。")],
@@ -1402,9 +1422,14 @@ class M1Middleware(MiddlewareBase):
         code = metadata.get("error_code")
         # SDK argument validation can fail before on_acting.
         if tool_call_id in ledger.rejected_questions:
+            if (tool_call_id in ledger.dependency_hints
+                    and ledger.rejected_questions[tool_call_id] == "business"):
+                halt_tool_use(state, "dependency_locked")
             return ledger.rejected_questions[tool_call_id]
         if tool_call_id in ledger.rejected_details:
             return ledger.rejected_details[tool_call_id]
+        if code == "duplicate_success_limit":
+            return "business"
         if code in DISCOVERY_CODES or name == RESET_TOOLS:
             return "discovery"
         request = chat_read_request.get()

@@ -469,7 +469,9 @@ services/decision/*
 !app/semantics/__init__.py
 !app/semantics/clock_time.py
 !app/semantics/contracts.py
+!app/semantics/coverage.py
 !app/semantics/entities.py
+!app/semantics/kernel.py
 !app/semantics/planner.py
 !app/semantics/registry.py
 !app/semantics/packs/__init__.py

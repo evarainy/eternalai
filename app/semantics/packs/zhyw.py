@@ -25,6 +25,7 @@ ZHYW = DomainPack("zhyw", (
     SUMMARY,
     CapabilitySemantics(
         "zhyw.list_todos", (TermAlias("综合业务待办"),), _NOW, coverage=CoverageRule(paged=True),
+        measures=(MeasureSpec("items[]", "项", "count"),),
         fields=("items[].proc_inst_name", "items[].create_time"),
     ),
     CapabilitySemantics(

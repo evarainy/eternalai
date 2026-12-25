@@ -1098,6 +1098,9 @@ _ERP_SCOPE = {"scope": {
 }}
 _ERP_READS = (
     _platform_read(
+        "erp.list_depts", "ERP 分公司目录", "查询可用分公司和车间，查全厂前先查目录。",
+    ),
+    _platform_read(
         "erp.get_period", "ERP 生产统计期间", "查询有效月、计划与实际出工天数和周一至周日统计周。",
         {**_ERP_DEPT, "as_of_date": _ERP_DATE},
     ),
@@ -1557,6 +1560,7 @@ _ERP_READ_MODELS: dict[str, type[BaseModel]] = {
 }
 
 _LOCAL_READ_DATA_SCHEMAS = {
+    "erp.list_depts": _object_schema(items=_array_schema(_STRING)),
     "zhzx.get_situation": _ZHZX_SITUATION_SCHEMA,
     "zhzx.list_daily_reports": _object_schema(
         items=_array_schema(_ZHZX_DAILY_ROW),

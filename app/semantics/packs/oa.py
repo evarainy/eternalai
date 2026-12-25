@@ -1,11 +1,18 @@
 """Local OA reads and discovery-only hints for Gateway-managed OA tools."""
 
-from app.semantics.contracts import CapabilitySemantics, DomainPack, TermAlias, TimeAxisRule
+from app.semantics.contracts import (
+    CapabilitySemantics,
+    DomainPack,
+    MeasureSpec,
+    TermAlias,
+    TimeAxisRule,
+)
 
 OA = DomainPack("oa", (
     CapabilitySemantics(
         "oa.list_pending_documents", (TermAlias("待阅公文", ("OA待阅",)),),
         TimeAxisRule("当前待阅", observed=("items[].drafted_at",)),
+        measures=(MeasureSpec("items[]", "份", "count"),),
         filters=("page",), fields=("items[].title", "items[].drafter"),
     ),
 ), discovery_terms=(

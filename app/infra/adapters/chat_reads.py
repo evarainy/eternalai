@@ -297,7 +297,20 @@ def erp_chat_handlers(reader: DeskErpReaderPort | None) -> dict[str, AdditionalR
 
         return read
 
-    return {capability: bind(method) for capability, method in methods.items()}
+    async def departments(
+        principal: Principal, arguments: dict[str, Any], context: dict[str, Any],
+    ) -> SourceReadView:
+        result = await reader.list_depts(principal)
+        if result.status != "ok":
+            raise SourceReadUnavailable(result.status)
+        return SourceReadView(
+            summary=f"当前 ERP 可见 {len(result.items)} 个分公司或车间",
+            data={"items": result.items}, scope={"kind": "system_scope"},
+        )
+
+    handlers = {capability: bind(method) for capability, method in methods.items()}
+    handlers["erp.list_depts"] = departments
+    return handlers
 
 
 def _u8_scope(snapshot: U8BudgetSnapshot) -> dict[str, Any]:

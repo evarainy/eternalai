@@ -56,6 +56,8 @@ _PROMPT = (
     "每项含 id、intent（原文连续片段）、domains（系统标识数组）、target_entities（原文实体数组）、"
     "requested（原文时间短语或空串）、depends_on（依赖的前序编号数组）、exclude_detail（布尔值）。"
     "跨系统、不同时间、不同范围分项，保留否定和限定。不得补造实体、日期、身份或权限。"
+    "多对象对比按对象分项。集合词和指标不填实体。不要名单等仅置 exclude_detail=true，"
+    "不单独拆项。只有必须使用前项结果选择目标时才填 depends_on。"
     "系统标识 zhzx 指挥中心，zhyw 综合业务，menjin 门禁，tijian 体检，erp 生产，"
     "work 工作台，oa 办公，u8 预算，不确定用空数组。"
 )
@@ -173,6 +175,9 @@ def project_goals(plan: QuestionPlan, goals: ReadGoals | None) -> ReadGoals | No
                         for w in windows if w)
         goals = replace(goals, periods=periods)
     if custody and goals.custody:
+        if (goals.unit_mode == "ambiguous" and any(n.depends_on for n in plan.nodes)
+                and any(re.search("各监区|各单位|最多|最少|最高|最低", n.intent) for n in custody)):
+            goals = replace(goals, unit_mode="group", unit="各监区", clarify=None)
         days = tuple(sorted({day for n in custody for day in n.time_scope.compiled}))
         units = tuple(dict.fromkeys(e for n in custody for e in n.target_entities))
         if days:
@@ -185,7 +190,7 @@ def project_goals(plan: QuestionPlan, goals: ReadGoals | None) -> ReadGoals | No
                 relative_span=False, reference=goals.reference and len(days) == 1,
                 clarify=goals.clarify if goals.unit_mode == "ambiguous" else None,
             )
-        if units:
+        if units and all(n.target_entities for n in custody):
             goals = replace(
                 goals,
                 named_units=units,
@@ -205,6 +210,9 @@ def read_priority(message: str, ledger: TurnLedger) -> tuple[str, ...]:
     goals = ledger.goals
     safety = (PERSON,) if ledger.person_lookup else ()
     terms = DEFAULT_REGISTRY.lookup_terms("".join(message.split()))
+    if ledger.semantic_turn and any("erp" in n.domains for n in ledger.semantic_turn.nodes):
+        terms = ("erp.list_depts", "erp.list_daily_progress", "erp.get_output_total",
+                 "erp.list_line_progress", "erp.get_task_progress", *terms)
     extra: tuple[str, ...] = (SUMMARY,) if goals and goals.reference else ()
     if "待办" in message:
         if "工作台" in message or not re.search("OA|综合业务", message, re.I):
@@ -226,3 +234,30 @@ def plan_context(plan: QuestionPlan) -> list[dict[str, Any]]:
         )
         for n in plan.executable
     ]
+
+
+def dependency_context(ledger: TurnLedger) -> str | None:
+    """Request-local tail. Never append it to the session or the system prompt."""
+    if not ledger.semantic_turn or not any(n.depends_on for n in ledger.semantic_turn.nodes):
+        return None
+    facts = ledger.semantic_facts
+    unlocked = dict(facts.unlocked_nodes)
+    pending = [n for n in ledger.semantic_turn.nodes if not facts.answered(n.id) and not n.gap]
+    if not pending:
+        return None
+    parents = {d for n in pending for d in n.depends_on}
+    summary = [
+        dict(question=f.question_id, measure=f.measure, operation=f.operation,
+             entities=f.entities, value=str(f.value), unit=f.unit, dates=f.dates, tied=f.tied)
+        for f in facts.derived if f.question_id in parents and (f.rank == 1 or f.operation in {
+            "change", "difference", "peak", "trough",
+        })
+    ]
+    return json.dumps({
+        "pending": [n.id for n in pending],
+        "unlocked": [item for item in plan_context(ledger.active_plan())
+                     if item["id"] in unlocked and not facts.answered(item["id"])],
+        "coverage": {qid: sorted({p.status for p in facts.coverage if p.question_id == qid})
+                     for qid in sorted(parents)},
+        "derived": summary[:8],
+    }, ensure_ascii=False, separators=(",", ":"))
