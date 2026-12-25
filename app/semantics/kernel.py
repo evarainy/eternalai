@@ -388,17 +388,13 @@ def _directory_only(
 ) -> bool:
     if any(node.id in other.depends_on for other in plan.nodes):
         return False
-    if not any(c in node.intent for c in spec.directory_cues):
+    if not any(c in node.intent for c in spec.directory_cues) or _ranking(node.intent):
         return False
-    # Remove the directory's own title before looking for overlapping business terms.
-    intent = node.intent
-    for term in spec.terms:
-        for label in (term.term, *term.aliases):
-            intent = intent.replace(label, "")
-    hints = registry.lookup_terms(intent)
+    # “全厂” also scopes pure directory questions. Only business reads or terms disqualify them.
     return not any(
-        s.capability_id in available or s.capability_id in hints
-        or any(c in intent for m in s.measures for c in m.cues)
+        s.capability_id in available
+        or any(label in node.intent for t in s.terms for label in (t.term, *t.aliases))
+        or any(c in node.intent for m in s.measures for c in m.cues)
         for s in registry.capabilities.values()
         if any(d.discovery_source == spec.capability_id for d in s.entities)
     )

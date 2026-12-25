@@ -20,7 +20,6 @@ MENJIN = DomainPack("menjin", (
         entities=(EntityDimension("门岗", "items[].name"),
                   EntityDimension("门岗类型", "items[].app_type_name")),
         measures=(MeasureSpec("items[].id", "个", "count", group_by="items[].app_type_name"),),
-        directory_cues=("门岗", "门禁点位", "门禁点", "门列表", "门目录"),
         fields=("items[].id", "items[].name", "items[].app_type_name"),
     ),
     CapabilitySemantics(
