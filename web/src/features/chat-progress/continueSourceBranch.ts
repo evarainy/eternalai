@@ -48,15 +48,16 @@ function stripPaginationAnswerNotice(text: string): string {
 
 function annotateAnswerForPageContinuation(
   originalText: string,
+  branchCount: number,
   updatedBranch: SourceBranchView,
 ): string {
   const baseText = stripPaginationAnswerNotice(originalText.trim());
   const detail =
-    updatedBranch.status === 'completed' || updatedBranch.status === 'stale'
-      ? updatedBranch.coverage?.page != null
+    branchCount > 1
+      ? '下方部分来源已切页。'
+      : updatedBranch.coverage?.page != null
         ? `下方「${updatedBranch.target}」当前已切至第 ${updatedBranch.coverage.page} 页。`
-        : `下方「${updatedBranch.target}」当前已切至续查页。`
-      : `下方「${updatedBranch.target}」续查未返回新页数据。`;
+        : `下方「${updatedBranch.target}」当前已切至续查页。`;
   const notice = `${PAGINATION_ANSWER_NOTICE_PREFIX}${detail}`;
   return baseText.length > 0 ? `${notice}\n\n${baseText}` : notice;
 }
@@ -142,14 +143,8 @@ export async function continueSourceBranch({
       return { status: 'failed', message: '续查结果未能匹配原来源分支，请重新发起查询。' };
     }
     const updatedBranch = merged.branches.find((branch) => branch.id === branchId);
-    const triggeredActionKind = previousBranch?.actions.find(
-      (action) => action.reference === reference,
-    )?.kind;
     const isPageContinuation =
-      triggeredActionKind === 'next_page' ||
-      (previousBranch?.coverage?.page != null &&
-        updatedBranch?.coverage?.page != null &&
-        previousBranch.coverage.page !== updatedBranch.coverage.page);
+      previousBranch?.actions.find((action) => action.reference === reference)?.kind === 'next_page';
     const keepOriginalAnswer =
       shouldShowMultiSourceAnswer(currentEntry) &&
       !isTemporaryMultiSource(merged) &&
@@ -157,7 +152,7 @@ export async function continueSourceBranch({
       !merged.hasConfirmationData;
     const nextText = keepOriginalAnswer
       ? isPageContinuation && updatedBranch !== undefined
-        ? annotateAnswerForPageContinuation(currentEntry.text, updatedBranch)
+        ? annotateAnswerForPageContinuation(currentEntry.text, merged.branches.length, updatedBranch)
         : currentEntry.text
       : multiSourceSafeSummaryText(merged);
     useAIDockStore

@@ -2247,7 +2247,9 @@ class AgentScopeRuntime:
         attach = next((item for item in ledger.executions if item.mode == "attach"), None)
         capability_id = attach.capability_id if attach is not None else None
         if sources is not None:
-            source_text = evidence_answer(ledger, sources, text if terminal is None else None)
+            source_text, coverage_only = evidence_answer(
+                ledger, sources, text if terminal is None else None,
+            )
             if (
                 turn.attachments
                 and terminal is None
@@ -2259,7 +2261,9 @@ class AgentScopeRuntime:
                     "请补充说明或重新上传后再试。"
                 )
                 source_text = f"{source_text}\n\n{notice}" if source_text else notice
-            return self._source_outcome(turn, sources, text=source_text)
+            return self._source_outcome(
+                turn, sources, text=source_text, coverage_only=coverage_only,
+            )
         if isinstance(ledger.terminal, BindingCard):  # R1
             item = ledger.executions[ledger.terminal.execution_index]
             envelope = self._rebind(turn, item.envelope, None)
@@ -2404,10 +2408,10 @@ class AgentScopeRuntime:
         return "\n".join(lines)
 
     def _source_outcome(
-        self, turn: _Turn, sources: MultiSourceResult, *, text: str | None = None,
+        self, turn: _Turn, sources: MultiSourceResult, *, text: str | None, coverage_only: bool,
     ) -> _Outcome:
         fallback = self._source_text(sources)
-        complete = sources.completion == "complete"
+        complete = sources.completion == "complete" or coverage_only
         empty = sources.completion == "none"
         status: Literal["blocked", "completed"] = "blocked" if empty else "completed"
         message = text if text and sources.retention == "normal" and not empty else fallback

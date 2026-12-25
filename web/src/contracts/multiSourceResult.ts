@@ -310,13 +310,13 @@ function isPartialBranchCoverage(branch: SourceBranchView): boolean {
     return true;
   }
   const coverage = branch.coverage;
-  if (coverage == null) return false;
+  if (coverage === null) return false;
   // Daily totals span the entire query; only raw rows are paginated (matches backend is_partial_coverage).
   const aggregated =
     branch.capabilityId === 'zhzx.list_daily_reports' &&
     Array.isArray(branch.data?.daily_totals) &&
     branch.data.daily_totals.length > 0;
-  return coverage.truncated === true || (coverage.hasMore === true && !aggregated);
+  return coverage.truncated || (coverage.hasMore === true && !aggregated);
 }
 
 /**
@@ -338,9 +338,14 @@ export function mergeContinuationBranch(
   );
   // A page read uses the original scope, so a pending clarification still needs an answer.
   // Only replacing a previously uncompleted branch (e.g. u8_verify) may lift an incomplete
-  // result to `complete`; paginating an already-completed branch replaces the prior page in-place.
+  // result to `complete`, provided no other branch is already showing a later page (> 1).
+  const otherBranchesUnpaginated = existing.branches.every(
+    (branch, idx) =>
+      idx === index || branch.coverage?.page == null || branch.coverage.page <= 1,
+  );
   const canPromoteCompletion =
-    existing.completion === 'complete' || replacedBranch.status !== 'completed';
+    existing.completion === 'complete' ||
+    (replacedBranch.status !== 'completed' && otherBranchesUnpaginated);
   const complete =
     existing.clarification === undefined &&
     incoming.completion === 'complete' &&
@@ -407,12 +412,7 @@ export function sanitizeMultiSourceForPersistence(
     (branch) => branch.status === 'completed' || branch.status === 'stale',
   );
   const hadTemporary = isTemporaryMultiSource(result);
-  const complete =
-    result.completion === 'complete' &&
-    !hadTemporary &&
-    normalBranches.every(
-      (branch) => branch.status === 'completed' && !isPartialBranchCoverage(branch),
-    );
+  const complete = result.completion === 'complete' && !hadTemporary;
   const safeSheetFillResult =
     !hadTemporary && result.sheetFillResult?.status === 'published'
       ? result.sheetFillResult
