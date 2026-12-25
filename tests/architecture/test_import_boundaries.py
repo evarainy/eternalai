@@ -66,6 +66,11 @@ _AGENTSCOPE_FREE_PACKAGES = (
 def _boundary_rules() -> list[BoundaryRule]:
     return [
         BoundaryRule(
+            name="semantics_no_infra_or_agentscope",
+            source="app.semantics",
+            forbidden_imports=("app.infra", "agentscope"),
+        ),
+        BoundaryRule(
             name="ports_no_infra_imports",
             source="app.ports",
             forbidden_imports=("app.infra",),

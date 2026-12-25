@@ -1,0 +1,7 @@
+"""Built-in read semantics, independent of the live capability registry."""
+
+from app.semantics.packs.erp import ERP
+from app.semantics.packs.tijian import TIJIAN
+from app.semantics.packs.zhzx import ZHZX
+
+DEFAULT_PACKS = (TIJIAN, ERP, ZHZX)
