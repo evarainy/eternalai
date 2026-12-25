@@ -132,6 +132,8 @@ def _extract(
             if day and days and day not in days:
                 continue
             observed = (day,) if day else interval
+            if measure.field == spec.time.today_measure and scope.is_today:
+                observed = scope.compiled
             if not observed and not date_field and not spec.time.interval:
                 observed = tuple(dict.fromkeys(
                     v for path in spec.time.observed if "[]" not in path
@@ -242,7 +244,7 @@ def _derive(
             emit("distribution", total(ids), ids, names=(name,))
             if total(indices) and re.search("占|比例", node.intent):
                 emit("share", total(ids) * 100 / total(indices), indices, unit="%", names=(name,))
-        if by_entity and "极差" in node.intent:
+        if by_entity and re.search("极差|相差", node.intent):
             counts = [total(ids) for ids in by_entity.values()]
             emit("range", max(counts) - min(counts), indices)
         return output
@@ -476,7 +478,7 @@ def collective_request(
     )
 
 
-def _directory_only(
+def directory_only(
     node: QuestionNode, spec: CapabilitySemantics, plan: QuestionPlan,
     available: Mapping[str, list[SemanticRead]], registry: SemanticRegistry,
 ) -> bool:
@@ -573,7 +575,7 @@ def compute_facts(
                 available[read.capability_id].append(read)
         for capability, results in available.items():
             spec = registry.capabilities[capability]
-            if spec.directory_cues and not _directory_only(node, spec, plan, available, registry):
+            if spec.directory_cues and not directory_only(node, spec, plan, available, registry):
                 continue
             missing_scope: tuple[str, ...] = ()
             incomplete_scope = False
@@ -607,6 +609,11 @@ def compute_facts(
                 matched, ambiguous = match_entities(node, spec, group)
                 totals: dict[str, int] = {}
                 for measure in spec.measures:
+                    if (measure.field == spec.time.window_measure and node.time_scope.is_today
+                            and not node.target_entities and spec.time.today_measure
+                            and any(_number(v) is not None
+                                    for _, v in values(group[0], spec.time.today_measure))):
+                        continue
                     scope_key = (
                         measure.field, str(sorted(group[0].scope.items())),
                         *(group[0].data.get(k) for k in spec.time.parameters

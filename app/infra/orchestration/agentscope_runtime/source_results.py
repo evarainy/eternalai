@@ -468,10 +468,6 @@ def source_projection(
         return None
 
     branches.sort(key=lambda branch: int(branch.id[1:]))
-    if ledger.person_lookup:
-        # Even a wrong tool can echo the search term in a normally retained scope.
-        for branch in branches:
-            branch.retention = "temporary"
     covered = _include_budget_pages(ledger, branches)
     question = (
         SourceClarification(question=sanitize_response_data(clarify.question))
@@ -479,6 +475,28 @@ def source_projection(
     )
     if ledger.semantic_turn:
         _scope_cards(ledger, branches)
+    if ledger.person_lookup:
+        # A misrouted tool can echo the lookup in any free-text field. Only retain
+        # a fresh, independently scoped aggregate rebuilt from typed fields.
+        for index, branch in enumerate(branches):
+            goals = ledger.goals
+            data = branch.data or {}
+            day = data.get("date")
+            if (branch.capability_id == SITUATION and branch.retention == "normal"
+                    and branch.status == "completed" and not branch.error_code
+                    and goals and goals.custody and not goals.unit and not goals.all_units
+                    and isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)
+                    and day == branch.scope.get("date") and day in goals.days
+                    and not data.get("message")):
+                summary, missing = _custody_line(goals, f"{day} 全监", data, total=True)
+                if not missing:
+                    branches[index] = SourceBranch(
+                        id=branch.id, source=branch.source, target=LOCAL_READS[SITUATION].spec.name,
+                        capability_id=SITUATION, capability_version=branch.capability_version,
+                        status="completed", summary=summary, scope={"date": day},
+                    )
+                    continue
+            branch.retention = "temporary"
     if ledger.semantic_turn and not temporary:
         for branch in branches:
             if (branch.capability_id != "menjin.list_gates" or branch.status != "completed"
@@ -510,11 +528,15 @@ def source_projection(
         p.status == "partial_paginated" for p in ledger.semantic_facts.coverage
     ):
         complete = False
-    usable = any(branch.status in {"completed", "stale"} for branch in branches)
+    usable = any(
+        branch.status == "completed"
+        or branch.status == "stale" and branch.capability_id != "u8.get_budget"
+        for branch in branches
+    )
     retained: SourceRetention = (
         "temporary"
         if (
-            temporary or question is not None
+            temporary or ledger.person_lookup or question is not None
             or any(branch.retention == "temporary" for branch in branches)
         )
         else "normal"
@@ -809,6 +831,10 @@ def semantic_answer(
     """Apply the final card scope before accepting references from the model."""
     registry = ledger.fact_registry
     if not registry or not ledger.semantic_turn or sources.retention != "normal":
+        return None
+    if sources.completion == "none" and any(
+        b.status == "stale" and b.capability_id == "u8.get_budget" for b in sources.branches
+    ):
         return None
     valid = {b.id for b in sources.branches
              if b.status == "completed" and not b.error_code and b.retention == "normal"}

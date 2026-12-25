@@ -256,7 +256,7 @@ def _time(requested: str, clock: TurnClock) -> TimeScope:
         days = ()
     else:
         days = parse_days(requested, None, clock.today)
-    return TimeScope(requested, days)
+    return TimeScope(requested, days, is_today=days == (clock.today.isoformat(),))
 
 
 def _supports_year(spec: CapabilitySemantics) -> bool:
@@ -624,6 +624,17 @@ def compile_question_plan(
         or not set(domains).issubset(d for n in nodes for d in n.domains)
     ):
         return failed_plan("lost_constraint")
+    # Derived clauses over a single grouping share the original row set and scope.
+    if (len(domains) == 1 and not entities and len(windows) <= 1
+            and re.search("分类|分组|类型", message) and re.search("占|比例|极差|相差", message)
+            and all(n.domains == domains and not (n.gap or n.target_entities or n.depends_on)
+                    and n.exclude_detail == nodes[0].exclude_detail
+                    and n.time_scope == nodes[0].time_scope for n in nodes)
+            and any((spec := registry.get(key)) and any(m.group_by for m in spec.measures)
+                    and all(re.search("占|比例|极差|相差|最[多少]", n.intent)
+                            and set(registry.lookup_terms(n.intent)) <= {key} for n in nodes[1:])
+                    for key in registry.lookup_terms(message))):
+        nodes = [replace(nodes[0], intent=message)]
     gaps = tuple(dict.fromkeys(n.gap for n in nodes if n.gap))
     return QuestionPlan(mode, tuple(nodes), " ".join(gaps) if gaps else None)
 

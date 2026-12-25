@@ -82,11 +82,12 @@ def _focus(n: "QuestionNode", a: "AtomicFact") -> int | None:
 
 ERP = DomainPack("erp", (
     CapabilitySemantics(
-        "erp.list_depts", (TermAlias("分公司目录", ("各车间", "全厂")),),
+        ERP_DIRECTORY, (TermAlias("分公司目录", ("各车间", "全厂")),),
         TimeAxisRule("当前目录"), entities=(EntityDimension("分公司/车间", "items[]"),),
         measures=(MeasureSpec("items[]", "个", "count"),),
         directory_cues=("目录", "清单", "列表", "有哪些", "哪些分公司", "哪些车间",
-                        "多少个分公司", "多少个车间", "几家分公司"),
+                        "多少个分公司", "多少个车间", "几家分公司", "多少家分公司",
+                        "几个分公司", "多少分公司"),
     ),
     CapabilitySemantics(
         "erp.get_period", (TermAlias("生产期间", ("有效月", "出工天数")),),
@@ -215,11 +216,11 @@ ERP = DomainPack("erp", (
                     r"|(?:车间|分公司)(?:间|排名|排行)"),
     nested_entity=(r"(?:分公司|车间)$", r"(?:产线|[一二三四五六七八九十\d]线)$"),
     priority=("erp.list_line_progress", "erp.get_output_total", "erp.get_task_progress",
-              "erp.list_daily_progress", "erp.list_line_products", "erp.list_depts"),
+              "erp.list_daily_progress", "erp.list_line_products", ERP_DIRECTORY),
     compare_months=True,
     non_time_phrases=("当前分公司", "当前车间", "当前产线", "实时产值"),
     generic_pattern=r"(?:ERP)?(?:当前|默认)分公司|(?:人均|实时|月)?产值|达标天数|达标"
-                    r"|完成率|任务进度|产线进度|产品构成",
+                    r"|完成率|任务进度|产线进度|(?:产线)?挂图|产品构成",
     labels=(
         ("month_planned_workdays", "计划工作日"),
         ("month_worked_days", "已工作天数"),

@@ -53,7 +53,7 @@ def _focus(n: "QuestionNode", a: "AtomicFact") -> int | None:
             return 3 if "总名额" in text or "名额" in text.partition("剩")[0] else 0
         if not re.search("报名", text):
             return 0
-    if m == "totals.today" and re.search("今日|今天", text):
+    if m == "totals.today" and n.time_scope.is_today:
         return 3
     if m == "breakdown[].count":
         return 3 if re.search("交叉|分项|按性别|男女分别", text) else 0
@@ -98,7 +98,7 @@ TIJIAN = DomainPack("tijian", (
     CapabilitySemantics(
         "tijian.get_stats", (TermAlias("体检", ("报名率", "体检报名", "今日新增")),),
         TimeAxisRule("活动累计", event_year=True, observed=(*_EVENT.observed, "daily[].date"),
-                     window_measure="daily[].count"),
+                     window_measure="daily[].count", today_measure="totals.today"),
         filters=("event_id",),
         fields=("event.id", "event.title", "age_groups[].label", "breakdown[].institution_name",
                 "breakdown[].department_name", "breakdown[].gender"),
@@ -108,7 +108,7 @@ TIJIAN = DomainPack("tijian", (
                   EntityDimension("机构", "breakdown[].institution_name"),
                   EntityDimension("性别", "breakdown[].gender")),
         focus=_focus, measures=(
-            *_TOTALS, MeasureSpec("totals.today", "人"),
+            *_TOTALS, MeasureSpec("totals.today", "人", axis="今日新增"),
             MeasureSpec("totals.rate_pct", "%", "ratio", positive_denominator="totals.quota"),
             MeasureSpec("departments[].count", "人", "sum", share_total="totals.registrations",
                         cues=("报名人数", "人数", "报名数", "报名"),
@@ -157,7 +157,7 @@ TIJIAN = DomainPack("tijian", (
         ("quota_total", "总名额"),
         ("remaining", "剩余名额"),
         ("remaining_total", "剩余名额"),
-        ("today", "今日报名"),
+        ("today", "今日新增报名"),
         ("rate_pct", "报名率"),
         ("male", "男性报名"),
         ("female", "女性报名"),

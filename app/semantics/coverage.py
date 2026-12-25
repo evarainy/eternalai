@@ -262,7 +262,9 @@ def prove_coverage(
         for r in reads
     ):
         status, reason = "unsupported_window", "event_year_unverified"
-    elif scope.compiled and spec.time.window_measure and (
+    elif scope.compiled and spec.time.window_measure and not (
+        scope.is_today and measure.field == spec.time.today_measure
+    ) and (
         (measure.field == spec.time.window_measure) == bool(event_year)
     ):
         status, reason = "partial_scope", "different_time_axis"

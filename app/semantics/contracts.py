@@ -155,6 +155,7 @@ class TimeAxisRule:
     month_field: str | None = None
     event_year: bool = False
     week_fields: tuple[str, ...] = ()
+    today_measure: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

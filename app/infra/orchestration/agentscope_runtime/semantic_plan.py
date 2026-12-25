@@ -28,7 +28,7 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
 )
 from app.ports.capability_registry import CapabilityRegistryPort
 from app.semantics.contracts import TermAlias
-from app.semantics.kernel import collective_request
+from app.semantics.kernel import collective_request, directory_only
 from app.semantics.packs import SUMMARY_TERMS, zhyw
 from app.semantics.packs.erp import ERP, ERP_DIRECTORY
 from app.semantics.planner import (
@@ -213,6 +213,18 @@ def project_goals(
     )
 
 
+def erp_directory_question(plan: QuestionPlan) -> bool:
+    if len(plan.nodes) != 1 or not plan.executable:
+        return False
+    node = plan.nodes[0]
+    return bool(
+        node.domains == (ERP.domain,) and not node.target_entities
+        and re.search("分公司|车间", node.intent)
+        and not re.search("工作日|天数|产量|出勤|值班|员工|人数|产品|进度|客户|订单", node.intent)
+        and directory_only(node, DEFAULT_REGISTRY.capabilities[ERP_DIRECTORY], plan, {}, _READS)
+    )
+
+
 async def erp_scope_prompt(
     plan: QuestionPlan, request: ChatReadRequest, visible: VisibleCatalog,
     registry: CapabilityRegistryPort,
@@ -240,6 +252,8 @@ async def erp_scope_prompt(
 def read_priority(message: str, ledger: TurnLedger) -> tuple[str, ...]:
     goals = ledger.goals
     safety = (PERSON,) if ledger.person_lookup else ()
+    if ledger.semantic_turn and erp_directory_question(ledger.semantic_turn):
+        return (*safety, ERP_DIRECTORY)
     terms = _READS.lookup_terms("".join(message.split()))
     domains = {d for n in ledger.semantic_turn.nodes for d in n.domains} if (
         ledger.semantic_turn

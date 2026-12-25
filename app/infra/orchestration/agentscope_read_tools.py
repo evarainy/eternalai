@@ -486,6 +486,12 @@ class ToolExecutor:
     async def supplement_custody(
         self, state: AgentState, snapshot: CallSnapshot, missing: tuple[str, ...],
     ) -> None:
+        arguments = {"metric_key": missing[0]} if len(missing) == 1 else {}
+        await self.rule_read(state, snapshot, "zhzx", arguments)
+
+    async def rule_read(
+        self, state: AgentState, snapshot: CallSnapshot, domain: str, arguments: dict[str, Any],
+    ) -> None:
         """One rule-driven read using a real exposure, never a model tool call."""
         ledger = self._ledger
         request = chat_read_request.get()
@@ -496,11 +502,10 @@ class ToolExecutor:
         ledger.supplement = (call_id, snapshot)
         if ledger.semantic_turn:
             ledger.question_refs[call_id] = tuple(
-                n.id for n in ledger.semantic_turn.executable if "zhzx" in n.domains
+                n.id for n in ledger.semantic_turn.executable if domain in n.domains
             )
         ledger.admit_branch(call_id)
         ledger.selected_sources.setdefault(source, None)
-        arguments = {"metric_key": missing[0]} if len(missing) == 1 else {}
         token = current_tool_call_id.set(call_id)
         try:
             await self._run_read(state, call_id, snapshot, arguments, source=source)
@@ -755,7 +760,8 @@ class ToolExecutor:
                 event_type="task_created", status="ok",
                 attributes={
                     "turn_task_id": ledger.task_id, "turn_id": current_turn_id(),
-                    **({"read_rule": "missing_custody"} if ledger.supplement else {}),
+                    **({"read_rule": "erp_directory" if capability_id.startswith("erp.")
+                        else "missing_custody"} if ledger.supplement else {}),
                 },
             )
             outcome = await self._run_with_read_deadline(
