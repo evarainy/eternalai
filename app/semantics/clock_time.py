@@ -8,7 +8,22 @@ from zoneinfo import ZoneInfo
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATE_PATTERN = re.compile(r"(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})[日号]?")
-RELATIVE_SPAN = re.compile(r"(?:最近|近|过去)(\d+|七|三)天")
+SPAN_COUNT = r"(?:\d+|[零一二三四五六七八九十百两]+)"
+RELATIVE_SPAN = re.compile(rf"(?:最近|近|过去)({SPAN_COUNT})个?[天日]")
+_DIGITS = "零一二三四五六七八九"
+
+
+def _day_count(value: str) -> int:
+    if value.isdigit():
+        return int(value)
+    if value == "两":
+        return 2
+    if not re.fullmatch(r"[一二三四五六七八九]|[一二三]?十[一二三四五六七八九]?", value):
+        return 0
+    tens, separator, units = value.partition("十")
+    if not separator:
+        return _DIGITS.index(value)
+    return 10 * _DIGITS.index(tens or "一") + _DIGITS.index(units or "零")
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +84,7 @@ def parse_days(text: str, card_date: str | None, today: date) -> tuple[str, ...]
         )
         span = RELATIVE_SPAN.search(text)
         if span:
-            count = int(span[1].replace("七", "7").replace("三", "3"))
+            count = _day_count(span[1])
         elif re.search(r"近一周|这一周|过去一周|最近一周", text):
             count = 7
         elif "本周" in text:

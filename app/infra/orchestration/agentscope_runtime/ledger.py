@@ -12,8 +12,8 @@ import json
 import logging
 from collections.abc import Collection, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from app.chat_sources import (
     ZHYW_METRIC_LABELS,
@@ -28,8 +28,10 @@ from app.ports.human_gate import VersionBinding
 from app.ports.response_envelope import ResponseEnvelope
 from app.ports.runtime import StagedWaiting
 from app.ports.sheet_workbench import SheetFillResultPayload
-from app.semantics.contracts import is_explicit_detail_authorized
-from app.semantics.registry import exposure_for
+from app.semantics.clock_time import TimeScope, TurnClock
+from app.semantics.contracts import EvidenceLink, is_explicit_detail_authorized
+from app.semantics.planner import QuestionPlan, compile_read_arguments
+from app.semantics.registry import DEFAULT_REGISTRY, exposure_for
 
 if TYPE_CHECKING:
     from agentscope.message import ToolCallBlock
@@ -312,6 +314,17 @@ class TurnLedger:
     selected_sources: dict[str, None] = field(default_factory=dict)
     budget_overrun: BudgetOverrunScope | None = None
     first_turn_read_trace: FirstTurnReadTrace | None = None
+    clock: TurnClock = field(default_factory=TurnClock)
+    semantic_turn: QuestionPlan | None = None
+    planning_calls: int = 0
+    question_tools: set[str] = field(default_factory=set)
+    rejected_questions: dict[str, ToolErrorKind] = field(default_factory=dict)
+    rejected_question_capabilities: set[str] = field(default_factory=set)
+    question_refs: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Logical call -> actual execution. A read owns one unique task_id.
+    physical_reads: dict[str, LedgerExecution] = field(default_factory=dict, repr=False)
+    read_summaries: dict[str, str] = field(default_factory=dict, repr=False)
+    read_times: dict[tuple[str, str], TimeScope] = field(default_factory=dict)
     goals: ReadGoals | None = None
     person_lookup: bool = False
     stream_muted: bool = False
@@ -328,6 +341,50 @@ class TurnLedger:
     compound_read: bool = False
     parallel_reads: bool = False
 
+    def evidence_links(self) -> dict[str, EvidenceLink]:
+        links = {}
+        for node in self.semantic_turn.nodes if self.semantic_turn else ():
+            calls = tuple(k for k, ids in self.question_refs.items() if node.id in ids)
+            reads = [self.physical_reads[k] for k in calls if k in self.physical_reads]
+            reason = node.gap
+            if node.depends_on:
+                reason = "dependency_locked"
+            elif not reads:
+                reason = reason or "not_run"
+            elif all(item.execution.status != "completed" for item in reads):
+                reason = reads[0].execution.error_code or reads[0].execution.status
+            links[node.id] = EvidenceLink(
+                node.id, calls, tuple(dict.fromkeys(item.task_id for item in reads)),
+                tuple(dict.fromkeys(item.branch_id for item in reads if item.branch_id)),
+                (), (), unanswered_reason=reason,
+            )
+        return links
+
+    def link_read(self, call_id: str, item: LedgerExecution) -> None:
+        if call_id not in self.question_refs:
+            return
+        self.physical_reads[call_id] = item
+        if item.branch_id:
+            self.read_call_order[call_id] = item.branch_id
+        if item.execution.status != "completed" or not item.projected:
+            return
+        spec = DEFAULT_REGISTRY.get(item.capability_id)
+        view = item.projected
+        observed: list[str] = []
+        for path in spec.time.observed if spec else ():
+            values = [view if path.startswith("scope.") else view.get("data")]
+            for part in path.split("."):
+                values = [v.get(part.removesuffix("[]")) for v in values if isinstance(v, dict)]
+                if part.endswith("[]"):
+                    values = [row for rows in values if isinstance(rows, list) for row in rows]
+            observed.extend(v for v in values if isinstance(v, str))
+        for node in cast(QuestionPlan, self.semantic_turn).nodes:
+            if node.id in self.question_refs[call_id]:
+                self.read_times[node.id, item.task_id] = replace(
+                    node.time_scope, observed=tuple(dict.fromkeys(observed)),
+                    freshness="stale" if view.get("stale") else "fresh",
+                )
+
     def protect_read(self, request: ChatReadRequest, capability_id: str) -> None:
         if capability_id == PERSON:
             self.person_lookup = True
@@ -342,6 +399,7 @@ class TurnLedger:
         """Set retention before any sibling can start, even under parallel dispatch."""
         admitted = 0
         self.rejected_details.clear()
+        self.rejected_questions.clear()
         for call in calls:
             capability = self.business_tools.get(call.name, "")
             policy = exposure_for(capability)
@@ -375,8 +433,35 @@ class TurnLedger:
                     and is_card_detail_action(card, capability, message) and isinstance(args, dict)
                 ):
                     # The SDK checks required arguments before invoking the executor.
+                    # An explicit “this item” action locks the selected metric.
                     args["metric_key"] = card.metric
                     call.input = json.dumps(args)
+            if (self.semantic_turn and call.name in exposed and call.name in self.read_sources
+                    and call.name not in self.authorization_tools):
+                try:
+                    payload = json.loads(call.input)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    # The only consumer of the model-only field. SDK, recording, paging
+                    # and execution all see the very same business arguments.
+                    refs = payload.pop("question_ref", None)
+                    if call.name in self.question_tools:
+                        ids = compile_read_arguments(
+                            self.semantic_turn, capability, payload, refs,
+                            registry=DEFAULT_REGISTRY,
+                            custody_reference=bool(self.goals and self.goals.reference),
+                        )
+                        if not ids:
+                            repeated = capability in self.rejected_question_capabilities
+                            self.rejected_questions[call.id] = (
+                                "business" if repeated else "discovery"
+                            )
+                            self.rejected_question_capabilities.add(capability)
+                            call.input = json.dumps(payload, ensure_ascii=False)
+                            continue
+                        self.question_refs[call.id] = ids
+                    call.input = json.dumps(payload, ensure_ascii=False)
             self.protect_read(request, capability)
             if call.name in self.read_sources:
                 self.admit_branch(call.id)

@@ -113,7 +113,7 @@ from app.ports.trace import TracePort
 from app.ports.user_skills import RecordCall, RecordExclusion
 from app.runtime.document_qa import DocumentQAService
 from app.semantics.packs import zhyw
-from app.semantics.registry import exposure_for
+from app.semantics.registry import DEFAULT_REGISTRY, exposure_for
 from app.sheet_workbench.snapshots import extract, hint
 from app.user_skills.proposal import private_strings, temporary_argument_redactions
 
@@ -198,6 +198,7 @@ class AgentScopeRuntimeDependencies:
     chat_history: ConversationHistoryPort | None = None
     personal_memory: PersonalMemory | None = None
     first_turn_reads: bool = False
+    semantic_qa: str = "off"
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,6 +492,10 @@ class ToolExecutor:
         source = ledger.read_sources[self._name]
         call_id = f"rule:{uuid4()}"
         ledger.supplement = (call_id, snapshot)
+        if ledger.semantic_turn:
+            ledger.question_refs[call_id] = tuple(
+                n.id for n in ledger.semantic_turn.executable if "zhzx" in n.domains
+            )
         ledger.admit_branch(call_id)
         ledger.selected_sources.setdefault(source, None)
         arguments = {"metric_key": missing[0]} if len(missing) == 1 else {}
@@ -516,6 +521,7 @@ class ToolExecutor:
         if (
             self._binding.capability_id == zhyw.SUMMARY.capability_id and ledger.supplement is None
             and goals is not None and goals.clarify is None
+            and not (ledger.semantic_turn and "metric_key" in arguments and len(goals.summary) > 1)
         ):
             effective_keys = zhyw.project_summary(
                 arguments, goals.summary or goals.background_keys, share=goals.share,
@@ -535,13 +541,21 @@ class ToolExecutor:
             if source is not None else nullcontext()
         )
         async with call_lock, source_slot:
-            if any(
-                item.execution.status == "completed"
+            previous = next((
+                item for item in ledger.executions if item.execution.status == "completed"
                 and item.capability_id == self._binding.capability_id
                 and item.exposed_fingerprint == call.fingerprint
                 and item.args_digest == call.args_digest
-                for item in ledger.executions
-            ):
+            ), None)
+            if previous is not None:
+                if ledger.semantic_turn and set(ledger.question_refs.get(call_id, ())).difference(
+                    ledger.question_refs.get(previous.call_id, ()),
+                ):
+                    ledger.link_read(call_id, previous)
+                    return _chunk(
+                        ledger.read_summaries[previous.task_id], error_code=None,
+                        task_id=previous.task_id,
+                    )
                 # Strictly the same arguments already completed in this turn:
                 # a stop signal for the model; no task, no budget, no failure.
                 self._log("duplicate", "duplicate_success_call", 0.0)
@@ -579,6 +593,8 @@ class ToolExecutor:
             return supplied
         properties = definition.spec.input_schema["properties"]
         arguments = dict(supplied)
+        if self._ledger.semantic_turn and "dept" in properties and card.get("dept"):
+            arguments.setdefault("dept", card["dept"])
         metric = card.get("metric")
         goals = self._ledger.goals
         if (
@@ -841,6 +857,10 @@ class ToolExecutor:
         )
         self._log(execution.status, execution.error_code or "none", started,
                   task_id=task_id, trace_id=trace_id)
+        if ledger.semantic_turn:
+            ledger.link_read(call_id, ledger.executions[index])
+            if completed:
+                ledger.read_summaries[task_id] = outcome.text
         if completed:
             return _chunk(outcome.text, error_code=None, task_id=task_id)
         code = execution.error_code or execution.status
@@ -1172,6 +1192,13 @@ class ToolExecutor:
                 snapshot_failed = True
                 if workbook is not None:
                     hints.append("本次数据快照不可用，无法据此填表。")
+        if self._ledger.semantic_turn and execution.status == "completed":
+            spec = DEFAULT_REGISTRY.get(capability_id)
+            if spec and spec.exposure.allow_model:
+                effective = {k: arguments[k] for k in (*spec.time.parameters, "metric_key")
+                             if k in arguments}
+                if effective:
+                    model_message = "生效口径 " + canonical_json(effective) + "。" + model_message
         text = _model_text(
             execution, model_message, model_data, capability_id, allowed=self._allowed,
             workbook=workbook is not None, hints=hints, snapshot_failed=snapshot_failed,

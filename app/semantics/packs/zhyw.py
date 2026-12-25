@@ -16,7 +16,7 @@ from app.semantics.contracts import (
 _NOW = TimeAxisRule("当前快照")
 _METRIC = "metric_key"
 SUMMARY = CapabilitySemantics(
-    "zhyw.get_summary", (TermAlias("综合业务汇总", ("押犯态势", "释放预警")),), _NOW,
+    "zhyw.get_summary", (TermAlias("综合业务汇总", ("押犯态势", "释放预警", "待释")),), _NOW,
     filters=(_METRIC,),
     measures=tuple(MeasureSpec(f"counts.{key}", "人") for key in get_args(ZhywMetricKey)),
     fields=("metric_labels",),

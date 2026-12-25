@@ -251,7 +251,9 @@ def _days(text: str, card: DeskChatContext | None, today: date) -> tuple[str, ..
     return parse_days(text, card.date if card else None, today)
 
 
-def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals | None:
+def read_goals(
+    message: str, card: DeskChatContext | None = None, *, clock: TurnClock | None = None,
+) -> ReadGoals | None:
     """Recognize this instruction's explicit objects, not topics in the conversation."""
     text = "".join(message.split())
     if not text or re.search(r"导出|生成.{0,5}表格|填表|填写|提交|发起|代办申请|保存为", text):
@@ -333,7 +335,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         _EXCLUDE_ZHYW.search(text) or re.search(r"(?:只|仅)(?:用|查|看)指挥中心", text)
     )
     facts = _EXCLUDE_ZHYW.sub("", facts)
-    today = TurnClock().today
+    today = (clock or TurnClock()).today
     days = _days(facts, card, today)
     relative_span = bool(
         days and days[-1] == today.isoformat() and _RELATIVE_SPAN.search(facts)

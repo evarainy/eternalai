@@ -49,7 +49,8 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
     ReadGoals,
 )
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
-from app.ports.desk_zhzx import zhzx_today
+from app.semantics.entities import resolve_entity
+from app.semantics.registry import DEFAULT_REGISTRY
 
 _ACTIONS = {
     "identity_unbound": SourceAction(kind="bind_oa", label="去绑定 OA"),
@@ -411,7 +412,7 @@ def missing_custody(ledger: TurnLedger) -> tuple[str, ...]:
     """Only successful, same-day prison totals can trigger a single secondary read."""
     goals = ledger.goals
     if (
-        goals is None or not goals.reference or goals.days != (zhzx_today().isoformat(),)
+        goals is None or not goals.reference or goals.days != (ledger.clock.today.isoformat(),)
         or ledger.terminal is not None or ledger.staged is not None or ledger.model_error
         or ledger.failures or ledger.blocked_read_branches or ledger.supplement is not None
     ):
@@ -692,7 +693,10 @@ def evidence_answer(
     if goals is None:
         coverage_only = coverage_only_partial()
         return _with_coverage_notice(text, coverage_only), coverage_only
-    goals, situation_goals = _relative_windows(goals, sources)
+    if ledger.semantic_turn is None:
+        goals, situation_goals = _relative_windows(goals, sources)
+    else:
+        situation_goals = goals
     matched: set[str] = set()
     periods: set[str] = set()
     metrics: set[str] = set()
@@ -731,15 +735,37 @@ def evidence_answer(
             if (inmate_goals or goals.analytical) and cap in inmate_reads:
                 _outside_scope(branch, "该来源未查询本轮所问的人员或统计范围。")
             continue
+        scoped = situation_goals if cap == SITUATION else goals
+        if ledger.semantic_turn and cap in {SITUATION, TREND}:
+            ids = {qid for cid, item in ledger.physical_reads.items() if item.branch_id == branch.id
+                   for qid in ledger.question_refs[cid]}
+            nodes = [n for n in ledger.semantic_turn.executable if n.id in ids]
+            if nodes:
+                days = nodes[0].time_scope.compiled
+                units = tuple(dict.fromkeys(e for n in nodes for e in n.target_entities))
+                scoped = replace(scoped, days=days or scoped.days)
+                if units:
+                    scoped = replace(
+                        scoped, named_units=units, unit="、".join(units),
+                        unit_mode="specific" if len(units) == 1 else "group",
+                    )
         if cap == SITUATION:
-            facts, absent = _situation(situation_goals, branch, data)
+            if ledger.semantic_turn and scoped.named_units:
+                dimension = DEFAULT_REGISTRY.capabilities[SITUATION].entities[0]
+                names = tuple(
+                    match.candidates[0] if match.status == "exact" else name
+                    for name in scoped.named_units
+                    for match in [resolve_entity(name, data.get("units") or [], dimension)]
+                )
+                scoped = replace(scoped, named_units=names)
+            facts, absent = _situation(scoped, branch, data)
             if not facts:
                 _outside_scope(branch, goals.clarify or "本次未取得指定日期或单位的监管态势。")
                 continue
             missing.update(absent)
             branch.summary = "；".join(facts)
         elif cap == TREND:
-            facts, complete = _trend(goals, branch, data)
+            facts, complete = _trend(scoped, branch, data)
             if not facts:
                 _outside_scope(
                     branch,

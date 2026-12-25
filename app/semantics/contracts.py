@@ -50,6 +50,10 @@ _NO_DETAIL = re.compile(
 DETAIL_CLAUSES = re.compile(r"[，,。；;！？?!、]|同时|另外|以及|顺便|和|并且")
 
 
+def excludes_detail(message: str) -> bool:
+    return bool(_NO_DETAIL.search("".join(message.split())))
+
+
 def _named_lookup(message: str, policy: ExposurePolicy, arguments: Mapping[str, object]) -> bool:
     values: list[object] = []
     for field in policy.lookup_fields:
@@ -170,6 +174,8 @@ class CapabilitySemantics:
 class DomainPack:
     domain: str
     capabilities: tuple[CapabilitySemantics, ...]
+    # Non-local reads can be promoted without changing their model contract.
+    discovery_terms: tuple[tuple[str, TermAlias], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
