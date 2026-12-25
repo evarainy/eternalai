@@ -100,7 +100,15 @@ def match_entities(
         hits: set[str] = set()
         fuzzy = False
         for dim in spec.entities:
-            names = (v for r in reads for _, v in values(r, dim.field) if isinstance(v, str))
+            names = [v for r in reads for _, v in values(r, dim.field) if isinstance(v, str)]
+            # The daily board validates an exact unit across all pages. The first
+            # raw page alone may contain only longer names from the fuzzy search.
+            selector = spec.coverage.aggregate_entity
+            if selector and dim.field.endswith("." + selector):
+                names.extend(
+                    unit for r in reads if isinstance(unit := r.scope.get(selector), str)
+                    and any(aggregate_exempt(spec, m, r) for m in spec.measures)
+                )
             match = resolve_entity(target, names, dim)
             if match.status == "exact":
                 hits.update(match.candidates)

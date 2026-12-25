@@ -22,7 +22,7 @@ from app.semantics.coverage import (
     values,
 )
 from app.semantics.entities import normalize_entity
-from app.semantics.planner import QuestionNode, QuestionPlan, default_department
+from app.semantics.planner import RANK_LIMIT, QuestionNode, QuestionPlan, default_department
 from app.semantics.registry import DEFAULT_REGISTRY, SemanticRegistry
 
 
@@ -129,6 +129,11 @@ def _extract(
             value = _number(raw)
             text = raw if measure.text and isinstance(raw, str) and raw.strip() else None
             state = raw if measure.count_if and isinstance(raw, str) else None
+            if measure.field == "items[].strive_rate":
+                status = related(read, row, "items[].status")
+                if status in measure.exclude_states:
+                    state = status
+                    value = None
             if measure.aggregation == "count" and raw is not None:
                 value = Decimal(int(not measure.count_if or raw in measure.count_if))
                 if state in measure.exclude_states:
@@ -149,7 +154,7 @@ def _extract(
             entity = dims[-1] if dims else None
             if measure.group_by:
                 label = related(read, row, measure.group_by)
-                entity = label.strip() if isinstance(label, str) and label.strip() else None
+                entity = label.strip() if isinstance(label, str) and label.strip() else "未标注"
             result.append(AtomicFact(
                 node.id, read.branch_id, entity, time, measure.field,
                 value, measure.unit, quality, spec.capability_id, measure.axis or spec.time.axis,
@@ -159,12 +164,8 @@ def _extract(
 
 
 def _ranking(intent: str) -> tuple[str, int] | None:
-    number = r"[一二三四五六七八九十\d]"
-    match = re.search(
-        rf"(前|后|倒数|最高|最低|最少|最多)\s*(?:的\s*)?({number}+)"
-        rf"(?!{number}|\s*个?[天日周月年])", intent,
-    )
-    low = re.search(r"最少|最低|最小|倒数|最差|垫底|升序|从低到高|从少到多", intent)
+    match = RANK_LIMIT.search(intent)
+    low = re.search(r"最少|最低|最小|较少|较低|倒数|最差|垫底|升序|从低到高|从少到多", intent)
     high = re.search(r"最多|最高|最大|领先|最好|第一(?!监区|分公司|车间|产线)|降序", intent)
     if not (match or low or high or re.search("排名|排行|排序|名次", intent)):
         return None
@@ -237,8 +238,17 @@ def _derive(
         emit("change", change, pair, dates=(start, end))
         if before:
             emit("change_rate", change * 100 / before, pair, dates=(start, end), unit="%")
-    if not by_entity or (len(by_day) > 1 and measure.aggregation not in {"sum", "count"}):
+    if not by_entity:
         return output
+    if len(by_day) > 1 and measure.aggregation not in {"sum", "count"}:
+        if measure.aggregation != "value" or not _ranking(node.intent):
+            return output
+        by_entity.clear()
+        for i in by_day[max(by_day)]:
+            if snapshot_entity := atoms[i].entity:
+                by_entity[snapshot_entity].append(i)
+        if len(by_entity) < 2:
+            return output
     if (len(by_entity) == 1 and default_department(node)
             and measure.date_field and not measure.share_total):
         return output  # Daily extrema are not a ranking of the one department's total.
@@ -253,8 +263,15 @@ def _derive(
         a, b = amounts
         emit("difference", amounts[a]-amounts[b], by_entity[a]+by_entity[b], names=(a, b))
     ranking = _ranking(node.intent)
-    if ranking and (len(amounts) > 1 or not node.target_entities):
-        operation, k = ranking
+    rankings: tuple[tuple[str, int], ...]
+    if not ranking or (len(amounts) == 1 and node.target_entities):
+        rankings = ()
+    elif (re.search("最高|最多|最大", node.intent) and re.search("最低|最少|最小", node.intent)
+          and not RANK_LIMIT.search(node.intent)):
+        rankings = (("rank_top_k", 1), ("rank_bottom_k", 1))
+    else:
+        rankings = (ranking,)
+    for operation, k in rankings:
         ordered = sorted(amounts, key=amounts.__getitem__, reverse=operation == "rank_top_k")
         position = 1
         for amount, group in groupby(ordered, key=amounts.__getitem__):
@@ -567,14 +584,27 @@ def compute_facts(
                             totals[measure.field] = len(atoms)
                             atoms.extend(scalar)
                         continue
-                    batch = _measure_batch(node, spec, measure, group, matched)
+                    # A unit ranking is a snapshot even when the same question includes
+                    # a multi-day prison trend. Prove it against its own day's rows.
+                    scope_node, source = node, group
+                    if (spec.time.date_field and measure.target_terms and not node.target_entities
+                            and measure.aggregation == "value" and _ranking(node.intent)
+                            and len(node.time_scope.compiled) > 1):
+                        snapshots = [(r, related(r, {}, spec.time.date_field)) for r in group]
+                        days = [d for _, d in snapshots if d in node.time_scope.compiled]
+                        if not days:
+                            continue
+                        day = max(days)
+                        source = [r for r, d in snapshots if d == day]
+                        scope_node = replace(
+                            node, time_scope=replace(node.time_scope, compiled=(day,)),
+                        )
+                    batch = _measure_batch(scope_node, spec, measure, source, matched)
                     if not batch:
                         continue
                     observed = {d for a in batch for d in a.time_scope.observed}
                     unknown = any(a.quality == "unknown_value" and a.state not in
                                   measure.exclude_states for a in batch)
-                    if measure.count_if:
-                        unknown |= all(a.value is None for a in batch)
                     if measure.date_field:
                         unknown |= len({(a.day, a.entity) for a in batch}) != len(batch)
                     if measure.share_total:
@@ -587,10 +617,18 @@ def compute_facts(
                         parents = {(a.parent, a.value) for a in batch}
                         unknown |= len(parents) != len({a.parent for a in batch})
                     proof = prove_coverage(
-                        node, spec, measure, group, observed=observed, matched=matched,
+                        scope_node, spec, measure, source, observed=observed, matched=matched,
                         ambiguous=ambiguous, missing_scope=missing_scope, unknown=unknown,
                         incomplete_scope=incomplete_scope,
                     )
+                    if measure.field == "compare.output_amount":
+                        # The request is covered by the primary interval. Display the
+                        # opposite operand with its own observed dates.
+                        compare = source[0].data.get("compare") or {}
+                        dates = tuple(compare[k] for k in ("date_from", "date_to")
+                                      if compare.get(k))
+                        batch = [replace(a, time_scope=replace(a.time_scope, observed=dates))
+                                 for a in batch]
                     indices = list(range(len(atoms), len(atoms)+len(batch)))
                     atoms.extend(batch)
                     # Only the unreported rows of a single snapshot may be
@@ -602,7 +640,7 @@ def compute_facts(
                         omitted = tuple(a.entity for a in batch if a.entity and a.value is None)
                         known = [i for i in indices if atoms[i].value is not None]
                         nulls = sum(
-                            raw is None for r in group for _, raw in values(r, measure.field)
+                            raw is None for r in source for _, raw in values(r, measure.field)
                         )
                         if omitted and known and len(omitted) == nulls:
                             proof = replace(proof, omitted_unknown_entities=omitted)

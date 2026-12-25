@@ -61,6 +61,7 @@ from app.ports.desk_tijian import (
 from app.ports.desk_zhzx import DeskZhzxReaderPort, ZhzxPageResult, clean_person_name
 from app.ports.error_codes import ErrorCode
 from app.ports.work_object_dispatch import WorkDispatchError
+from app.semantics.entities import gate_candidate
 
 _LOG = logging.getLogger("uvicorn.error.chat_sources")
 _SELF = {"kind": "self"}
@@ -784,13 +785,16 @@ class DeskChatReadAdapter:
             elif needle:
                 matches = [item for item in gates.items if gate_name_key(item.name) == needle]
                 if not matches:
-                    matches = [item for item in gates.items if needle in gate_name_key(item.name)]
+                    matches = [item for item in gates.items
+                               if gate_candidate(needle, item.name, item.app_type_name)]
             else:
                 matches = []
-            if len(matches) != 1:
+            if len(matches) != 1 or (
+                gate_id is None and needle not in gate_name_key(matches[0].name)
+            ):
                 return "needs_binding_scope", SourceReadView(
                     summary=(
-                        "当前范围有多个匹配门岗，请指定门岗编号。"
+                        "匹配到门岗：" + "、".join(item.name for item in matches) + "，请确认门岗。"
                         if matches else "请核对门岗编号和名称，或从当前可见门岗中选择。"
                     ),
                     data={"candidates": [

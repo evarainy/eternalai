@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from app.semantics.kernel import AtomicFact, DerivedFact, SemanticFacts
-from app.semantics.planner import QuestionNode, QuestionPlan
+from app.semantics.planner import RANK_LIMIT, QuestionNode, QuestionPlan
 from app.semantics.registry import DEFAULT_REGISTRY, is_capability_semantic_eligible
 
 _LABELS = {
@@ -29,7 +29,7 @@ _LABELS = {
     "realtime_month_output": "本月实时产值", "weekly_actual": "本周产值",
     "month_progress_rate": "月任务进度", "weekly_progress_rate": "周任务进度",
     "output_amount": "产值", "compare.output_amount": "对照期产值", "diff_amount": "产值差额",
-    "change_rate": "变化率", "actual_output": "实际产值", "strive_rate": "奋斗目标完成率",
+    "change_rate": "变化率", "actual_output": "实际产值", "strive_rate": "力争档完成率",
     "status": "达标天数", "undetermined_days": "待定天数", "mtd_output": "月累计产值",
     "avg_headcount": "平均人数", "est_month_per_capita": "预估月人均产值",
     "line_total_amount": "产线总额", "share_ratio": "产值占比", "working": "开工",
@@ -37,6 +37,16 @@ _LABELS = {
     "new_staff": "新增员工",
 }
 _DUTY = re.compile("指挥长|值班|主班|备勤|警力|民警")
+_OUTPUT_COMPARE = re.compile("对比|比较|相比|环比|同比|变化率|对照|差额|比上")
+_LINE_DETAILS = re.compile(
+    "分项|各条?产线|每条|分别|排名|排行|排序|最[高低多少]|人均|档|达标|力争|超争|进度"
+)
+_DAILY_STATUS = {
+    "in_progress": "进行中（未结算）", "rest_day": "休息日", "undetermined": "待定",
+    "zero_output": "零入库（未达力争档）", "below_ensure": "未达保底档，未达力争档",
+    "met_ensure": "达保底档，未达力争档", "met_strive": "达力争档",
+    "met_stretch": "达超争档（已达力争档）",
+}
 _LIST_FIELDS = {
     "oa.list_pending_documents": ("title", "drafter"),
     "zhyw.list_todos": ("proc_inst_name",),
@@ -78,7 +88,7 @@ _CAUSE_NOTE = "当前系统数据仅包含统计数值，未记录具体变动�
 def _period(dates: tuple[str, ...], axis: str) -> str:
     if not dates:
         return axis
-    start, end = dates[0][:10], dates[-1][:10]
+    start, end = min(dates)[:10], max(dates)[:10]
     return start if start == end else f"{start}至{end}"
 
 
@@ -128,9 +138,12 @@ def _atomic(a: AtomicFact, labels: Mapping[str, str]) -> _Claim:
     if label.startswith(subject) and label != subject:
         label = label[len(subject):]
     amount = a.text or (_number(a.value) + a.unit if a.value is not None else "未报")
+    if a.measure == "items[].achieved_tier" and a.text:
+        amount = {"ensure": "保底档", "strive": "力争档", "stretch": "超争档"}.get(
+            a.text, "待定",
+        )
     if a.state:
-        amount = {"in_progress": "尚未结算", "rest_day": "休息日",
-                  "undetermined": "待定"}.get(a.state, "达标" if a.value else "未达标")
+        amount = _DAILY_STATUS.get(a.state, "待定")
         label = "生产状态"
     return _Claim(a.question_id, a.branch_id, a.measure, period, subject, label, amount)
 
@@ -149,8 +162,8 @@ def _derived(d: DerivedFact, sources: list[_Claim]) -> _Claim:
     period = _period(d.dates, first.period)
     if d.operation in {"peak", "trough"}:
         period = "、".join(d.dates)
-    if not d.dates and first.period != sources[-1].period:
-        period = _period((first.period, sources[-1].period), first.period)
+    if not d.dates and any(s.period != first.period for s in sources):
+        period = _period(tuple(s.period for s in sources), first.period)
     value = d.value
     if d.rank:
         low = d.operation == "rank_bottom_k"
@@ -228,8 +241,17 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
             return 3 if re.search("进度|完成率", text) else 0
         if "月" not in text:
             return 0
-    if m.endswith("diff_amount") and "差额" in text:
+    if a.capability_id == "erp.get_output_total" and (
+        n.comparison or _OUTPUT_COMPARE.search(text)
+    ):
         return 3
+    if a.capability_id == "erp.list_line_progress":
+        if ".products[]" in m and not re.search("产品|构成|占比", text):
+            return 0
+        if m == "items[].avg_headcount" and not re.search("人数|人头", text):
+            return 0
+        if m == "items[].est_month_per_capita" and not re.search("人均|进度", text):
+            return 0
     if a.capability_id in {"erp.list_line_products", "erp.list_line_progress"} and "占比" in text:
         if m.endswith(".share_ratio"):
             return 3
@@ -254,11 +276,14 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
             return 0
     if m == "handling[].count" and re.search("待办|办理|分类", text):
         return 3
-    if a.capability_id == "erp.list_daily_progress" and re.search("产值|产量", text):
-        if m != "items[].actual_output" and not re.search("达标|档|率|未定|判定", text):
-            return 0
-    if m == "items[].status" and "达标" in text:
-        return 5
+    if a.capability_id == "erp.list_daily_progress":
+        if m == "items[].strive_rate":
+            return 3 if not a.state and re.search("率|百分比", text) else 0
+        if m == "items[].status":
+            return 3 if re.search("达|档|力争|超争|入库|逐日|每天|每日|状态|判定", text) else 0
+        if m == "undetermined_days":
+            return 3 if re.search("待定|未定", text) else 0
+        return 3
     if m == "week[].count" and not re.search("到期|本周|七天|7天|未来", text):
         return 0
     if a.capability_id.startswith("tijian."):
@@ -300,7 +325,7 @@ def _focus(n: QuestionNode, a: AtomicFact) -> int:
         ):
             return 4 if m.endswith("in_custody") else 0
         if ("在册" if "registered" in m else "在押") in text:
-            return 3 if m.endswith("_total") and not re.search("各|每|最|排名", text) else 2
+            return 3 if m.endswith("_total") and not re.search("各|每|最|排名|较少", text) else 2
         if re.search("在册|在押", text):
             return 0
     spec = DEFAULT_REGISTRY.capabilities[a.capability_id]
@@ -388,6 +413,10 @@ class FactRegistry:
             if a.value is None and not (a.text or a.state):
                 continue
             allowed[i] = item
+            if (a.measure == "departments[].count" and RANK_LIMIT.search(node.intent)
+                    and any(d.question_id == node.id and d.measure == a.measure and d.rank
+                            for d in facts.derived)):
+                continue  # Keep the operands for shares, expose the ranked rows below.
             add("F", item, score)
         for d in facts.derived:
             if (not d.source_fact_indices or not all(i in allowed for i in d.source_fact_indices)
@@ -620,6 +649,30 @@ def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
     top = registry.claims[keys[0]]
     leading = [k for k in keys if registry.priority[k] == registry.priority[keys[0]]]
     measures = {registry.claims[k].measure for k in leading}
+    claims = registry.claims
+    if any(claims[k].measure == "compare.output_amount" for k in keys):
+        return [k for k in keys if claims[k].measure in {
+            "primary.output_amount", "compare.output_amount", "diff_amount", "change_rate",
+        } and not claims[k].operation]
+    if any(claims[k].measure == "items[].mtd_output" for k in keys):
+        if (_LINE_DETAILS.search(node.intent) or RANK_LIMIT.search(node.intent)
+                or "产线" in node.intent and not re.search("合计|总计|总额|总产值", node.intent)):
+            fields = {"items[].mtd_output", "items[].est_month_per_capita", "items[].achieved_tier"}
+            return [k for k in keys if claims[k].measure in fields and (
+                not claims[k].operation or claims[k].operation == "sum" or claims[k].rank
+            )]
+    if any(claims[k].measure == "items[].actual_output" for k in keys) and re.search(
+        "逐日|每日|每天|哪天|哪些|达|档|力争|超争|入库|状态|判定|完成率", node.intent,
+    ):
+        daily = [k for k in keys if claims[k].measure in {
+            "items[].actual_output", "items[].status", "items[].strive_rate", "undetermined_days",
+        } and (not claims[k].operation or claims[k].operation == "sum"
+               or claims[k].operation == "count" and "天数" in node.intent
+               or claims[k].operation in {"peak", "trough"} and re.search("峰|最|谷", node.intent))]
+        return sorted(daily, key=lambda k: (not claims[k].operation, claims[k].period))
+    ranked = [k for k in keys if claims[k].rank]
+    if ranked and (RANK_LIMIT.search(node.intent) or re.search("较少|较低", node.intent)):
+        top = claims[ranked[0]]
     if top.measure == "week[].count":
         return [k for k in keys if registry.claims[k].measure == top.measure
                 and registry.claims[k].operation in {"peak", ""}]
@@ -640,18 +693,26 @@ def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
                 and registry.claims[k].operation not in {"sum", "difference"}
                 and not (top.rank and not registry.claims[k].operation)]
     if top.rank:
-        single = not re.search(
-            r"(?:前|后|倒数|最高|最低|最少|最多)\s*的?\s*[一二三四五六七八九十\d]|排名|排行|排序",
-            node.intent,
-        )
+        single = not (RANK_LIMIT.search(node.intent) or re.search(
+            "排名|排行|排序|较少|较低", node.intent,
+        ))
         ranks = [registry.claims[k] for k in keys if registry.claims[k].measure == top.measure
                  and registry.claims[k].rank and (not single or registry.claims[k].rank == 1)]
-        return [k for k in keys if (f := registry.claims[k]) in ranks
-                or f.measure == top.measure and f.operation == "share"
-                and any(f.subject in r.subject.split("、") for r in ranks)
-                or f.measure == "totals.registrations" and top.measure == "departments[].count"
+        selected = []
+        for k in keys:
+            rank = claims[k]
+            if rank not in ranks:
+                continue
+            selected.append(k)
+            selected.extend(s for s in keys if (f := claims[s]).measure == rank.measure
+                            and f.operation == "share" and f.period == rank.period
+                            and f.subject in rank.subject.split("、"))
+        return selected + [k for k in keys
+                if (f := claims[k]).measure == "totals.registrations"
+                and top.measure == "departments[].count"
                 or f.measure in {"registered_total", "in_custody_total"} and "全监" in node.intent
-                or f.measure.startswith("daily_totals[].") and f.operation in {"change", ""}]
+                or f.measure.startswith("daily_totals[].") and f.operation in {"change", ""}
+                or f.measure.endswith("_total") and f.operation == "change"]
     if top.operation == "difference":
         return [*leading, *(k for k in keys if k.startswith("F")
                             and registry.claims[k].measure in measures)]
@@ -676,6 +737,11 @@ def _required(node: QuestionNode, registry: FactRegistry) -> list[str]:
 
 
 def _details(items: list[_Claim]) -> str:
+    if (any(f.measure == "departments[].count" and f.rank for f in items)
+            and all(f.period == items[0].period for f in items)):
+        return items[0].period + "，" + "；".join(
+            f.subject + f.label + f.amount for f in items
+        ) + "。"
     groups: dict[tuple[str, str], list[_Claim]] = defaultdict(list)
     for f in items:
         groups[f.period, f.label].append(f)
@@ -702,6 +768,15 @@ def verify_and_render_fra(
     cause = ask_cause or any(re.search("原因|为何|为什么|成因", n.intent) for n in plan.nodes)
     used: set[str] = set()
     emitted: set[str] = set()
+    required_by_node = {n.id: _required(n, registry) for n in plan.nodes}
+    # A partial or reverse-ordered draft cannot determine the order of a series.
+    ordered = {
+        k for keys in required_by_node.values() for k in keys
+        if claims[k].measure in {"items[].actual_output", "items[].status", "items[].strive_rate"}
+        or claims[k].rank
+        or claims[k].operation == "share" and claims[k].measure == "departments[].count"
+    }
+    deferred: set[str] = set()
 
     def unique(keys: list[str]) -> list[str]:
         fresh = []
@@ -789,7 +864,8 @@ def verify_and_render_fra(
             # Preserve model order and safe connective prose. For assertions
             # around a reference, the cited full phrase alone is authoritative.
             subject, period = claims[refs[-1]].subject, claims[refs[-1]].period
-            fresh = unique(refs)
+            deferred.update(k for k in refs if k in ordered)
+            fresh = unique([k for k in refs if k not in ordered])
             if not fresh:
                 continue
             first = first or fresh[0]
@@ -801,13 +877,13 @@ def verify_and_render_fra(
             else:
                 lines.append("；".join(claims[k].phrase for k in fresh) + "。")
 
-    result.model_draft_adopted = bool(used or creative)
+    result.model_draft_adopted = bool(used or deferred or creative)
     notes: list[str] = []
     for index, node in enumerate(plan.nodes):
-        required = _required(node, registry)
+        required = required_by_node[node.id]
         direct = (summaries or {}).get(node.id, [])
         missing = unique(required)
-        if missing or not (required or direct):
+        if any(k not in deferred for k in missing) or not (required or direct):
             result.repaired_subquestions += 1
         if index == 0 and required:
             lead = [required[0]]

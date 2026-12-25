@@ -50,7 +50,7 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
     ReadGoals,
 )
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
-from app.semantics.entities import resolve_entity
+from app.semantics.entities import gate_candidate, resolve_entity
 from app.semantics.registry import DEFAULT_REGISTRY
 from app.semantics.render import descriptive_rows, verify_and_render_fra
 
@@ -395,21 +395,23 @@ def source_projection(
             if (branch.capability_id != "menjin.list_gates" or branch.status != "completed"
                     or branch.error_code or is_partial_coverage(branch)):
                 continue
-            names = [row["name"] for row in (branch.data or {}).get("items", [])
+            gates = [row for row in (branch.data or {}).get("items", [])
                      if isinstance(row.get("name"), str)]
             for node in ledger.active_plan().executable:
                 if "menjin" not in node.domains or len(node.target_entities) != 1:
                     continue
                 needle = gate_name_key(node.target_entities[0])
-                matches = [name for name in names if gate_name_key(name) == needle] or [
-                    name for name in names if needle and needle in gate_name_key(name)
+                matches = [g["name"] for g in gates if gate_name_key(g["name"]) == needle] or [
+                    g["name"] for g in gates
+                    if gate_candidate(needle, g["name"], g.get("app_type_name"))
                 ]
                 if len(matches) > 1:
                     prompt = "匹配到多个门岗：" + "、".join(matches) + "。请确认要查询的门岗。"
-                    if len(prompt) > 200:
-                        prompt = "匹配到多个门岗，请从门岗列表中确认完整名称。"
                     branch.summary = sanitize_response_data(prompt)
-                    question = SourceClarification(question=branch.summary, branch_id=branch.id)
+                    question = SourceClarification(
+                        question=branch.summary if len(branch.summary) <= 200 else
+                        "匹配到多个门岗，请从门岗列表中确认完整名称。", branch_id=branch.id,
+                    )
                     break
     complete = question is None and all(
         _branch_completed(branch) and not is_partial_coverage(branch) for branch in branches
@@ -801,6 +803,16 @@ def evidence_answer(
     summaries: list[SourceBranch] = []
     situations: dict[str, SourceBranch] = {}
     ignored: set[str] = set()
+    fallback_days: dict[str, set[str]] = {}
+    unlocked = dict(ledger.semantic_facts.unlocked_nodes) if ledger.semantic_turn else {}
+    children = {
+        item.branch_id: node
+        for cid, item in ledger.physical_reads.items()
+        if item.branch_id and item.capability_id in {SITUATION, TREND}
+        and item.execution.status == "completed" and not item.execution.error_code
+        for node in ledger.active_plan().executable
+        if node.id in unlocked and node.id in ledger.question_refs[cid]
+    } if unlocked else {}
     if goals.all_units:
         # Keep the latest successful read per date. The ledger retains every execution.
         for branch in sources.branches:
@@ -812,7 +824,8 @@ def evidence_answer(
                 and day == branch.scope.get("date")
                 and data.get("units")
             ):
-                if day in situations:
+                if (day in situations and situations[day].id not in children
+                        and branch.id not in children):
                     ignored.add(situations[day].id)
                 situations[day] = branch
     # Other reads can answer independent parts of a mixed request even when the
@@ -827,7 +840,8 @@ def evidence_answer(
         if cap == SUMMARY and (goals.custody or SUMMARY in goals.capabilities):
             summaries.append(branch)
             continue
-        if cap not in goals.capabilities:
+        child = children.get(branch.id)
+        if cap not in goals.capabilities and not child:
             if (inmate_goals or goals.analytical) and cap in inmate_reads:
                 _outside_scope(branch, "该来源未查询本轮所问的人员或统计范围。")
             continue
@@ -835,9 +849,14 @@ def evidence_answer(
         if ledger.semantic_turn and cap in {SITUATION, TREND}:
             ids = {qid for cid, item in ledger.physical_reads.items() if item.branch_id == branch.id
                    for qid in ledger.question_refs[cid]}
-            nodes = [n for n in ledger.active_plan().executable if n.id in ids]
+            nodes = [child] if child else [
+                n for n in ledger.active_plan().executable if n.id in ids
+            ]
             if nodes:
                 days = nodes[0].time_scope.compiled
+                if child and cap == SITUATION and data.get("date") in days:
+                    # A fallback read proves one day of the child's interval, not just its end.
+                    days = (data["date"],)
                 units = tuple(dict.fromkeys(e for n in nodes for e in n.target_entities))
                 scoped = replace(scoped, days=days or scoped.days, group_days=())
                 if units:
@@ -859,6 +878,8 @@ def evidence_answer(
                 _outside_scope(branch, goals.clarify or "本次未取得指定日期或单位的监管态势。")
                 continue
             missing.update(absent)
+            if child and scoped.custody and not absent and branch.retention == "normal":
+                fallback_days.setdefault(child.id, set()).add(data["date"])
             branch.summary = "；".join(facts)
         elif cap == TREND:
             facts, complete = _trend(scoped, branch, data)
@@ -884,6 +905,12 @@ def evidence_answer(
         matched.add(cap)
         if branch.retention == "normal":
             lines.append(source_branch_text(branch))
+    if fallback_days and ledger.semantic_turn:
+        windows = [n for n in ledger.active_plan().executable
+                   if "zhzx" in n.domains and len(n.time_scope.compiled) > 1]
+        if windows and all(set(n.time_scope.compiled) <= fallback_days.get(n.id, set())
+                           for n in windows):
+            matched.add(TREND)
     if TREND in matched or (SITUATION in matched and TREND not in goals.capabilities):
         ignored.update(
             b.id for b in sources.branches

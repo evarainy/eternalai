@@ -1186,6 +1186,7 @@ class M1Middleware(MiddlewareBase):
         self._prompt_version = prompt_version
         self._fingerprints = {tool.name: tool.binding.fingerprint for tool in catalog.tools}
         self._call_index = 0
+        self._reconciled_call = 0
         self._grouped_toolkit: Toolkit | None = None
         self._initial_read_names: frozenset[str] = frozenset()
 
@@ -1298,6 +1299,7 @@ class M1Middleware(MiddlewareBase):
             n.depends_on or "erp" in n.domains for n in ledger.semantic_turn.nodes
         )):
             ledger.reconcile_facts()
+            self._reconciled_call = self._call_index + 1
             unlocked = dict(ledger.semantic_facts.unlocked_nodes)
             request = chat_read_request.get()
             priority: list[str] = []
@@ -1365,7 +1367,7 @@ class M1Middleware(MiddlewareBase):
         self._call_index += 1
         index = self._call_index
         if ledger.semantic_turn and index > 1:
-            if not any(n.depends_on for n in ledger.semantic_turn.nodes):
+            if self._reconciled_call != index:
                 ledger.reconcile_facts()
             reason = ledger.batch_halt_reason()
             if reason:

@@ -27,6 +27,13 @@ def normalize_entity(name: str) -> str:
     return _NUMBER.sub(_number, "".join(name.casefold().split()))
 
 
+def gate_candidate(needle: str, name: str, app_type: str | None) -> bool:
+    """A type match is a clarification candidate, never an exact gate identifier."""
+    return bool(needle) and any(
+        needle in "".join(field.casefold().split()) for field in (name, app_type or "")
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class EntityMatch:
     status: Literal["exact", "ambiguous", "not_found"]

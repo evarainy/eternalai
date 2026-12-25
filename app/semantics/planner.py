@@ -122,10 +122,14 @@ _GENERIC = re.compile(
     r"|(?:本|当前|全|整个|默认)?账套(?:全部)?(?:预算)?(?:指标|明细|项目)?"
     r"|(?:本页|全部|所有|今年)?(?:预算|超支)?(?:指标|明细|项目|指标明细|执行率|预算额|超支)"
     r"|(?:第|每页)?[\d一二三四五六七八九十]+(?:页|条)|(?:本|下一?|上一?|末|首|当前)页"
-    r"|(?:该|这个|那个|上述)(?:对象|单位|部门|监区|产线)|其|上述"
+    r"|(?:该|这个|那个|上述)对象|其|上述(?:单位|部门|监区|产线)?"
     r"|(?:在押|在册|体检|报名|体检报名|员工|开工)?"
     r"(?:人数|人次|数|总数|数量|情况|态势|趋势|走势|统计|汇总|分布|进度)?"
     r"|(?:人均|实时|月)?产值|达标天数|达标|完成率|任务进度|产线进度|产品构成|报名率|占比"
+)
+RANK_LIMIT = re.compile(
+    r"(前|后|倒数|最高|最低|最少|最多)\s*(?:的\s*)?([一二三四五六七八九十两\d]+)"
+    r"(?![一二三四五六七八九十两\d]|\s*个?[天日周月年])"
 )
 _DOMAINS = {
     "zhzx": "指挥中心|监管态势|监区|收教中心|严管|日报|指挥长|值班长|全监",
@@ -465,6 +469,20 @@ def compile_question_plan(
         if len(domains) == 1 and (not local or set(local + domains) <= {"zhyw", "zhzx"}):
             local = domains
         targets = local or tuple(row["domains"])
+        if (targets == ("zhzx",) and re.search("监区|单位", intent)
+                and re.search("人数|排名|较少|较低", intent)
+                and not re.search("在册|在押|警力|民警|值班", intent)):
+            metrics = set(re.findall("在册|在押", message))
+            if len(metrics) == 1:
+                intent += " " + metrics.pop()
+        # A split count/share request can leave the limit only in the shared clause.
+        if (targets == ("tijian",) and re.search("科室|部门", intent)
+                and not RANK_LIMIT.search(intent) and not re.search("各科室|各部门|全部", intent)):
+            limits = [rank for part in re.split("同时|另外|以及|[，,；;。]", message)
+                      if re.search("科室|部门", part) and not re.search("医院|机构|年龄", part)
+                      for rank in RANK_LIMIT.finditer(part)]
+            if len(limits) == 1:
+                intent += " " + limits[0][0] + "名"
         if domains and not set(targets).issubset(domains):
             return failed_plan("unknown_domain")
         names = _grounded_names(
