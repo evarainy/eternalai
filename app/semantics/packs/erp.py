@@ -15,6 +15,7 @@ from app.semantics.contracts import (
 _DEPT = EntityDimension("分公司/车间", "scope.dept", discovery_source="erp.list_depts")
 _LINE = EntityDimension("产线", "items[].line_name")
 _ALL = ("全厂", "各分公司", "各车间", "各产线", "所有分公司", "所有车间", "全部产线")
+_COMPANY = ("车间", "分公司")
 _PAGE = CoverageRule(paged=True, collective_cues=_ALL, narrowing_filters=(
     "line_name", "product_keyword", "customer_keyword", "only_unmet", "planned_only",
 ))
@@ -36,10 +37,13 @@ ERP = DomainPack("erp", (
         "erp.list_depts", (TermAlias("分公司目录", ("各车间", "全厂")),),
         TimeAxisRule("当前目录"), entities=(EntityDimension("分公司/车间", "items[]"),),
         measures=(MeasureSpec("items[]", "个", "count"),),
+        directory_cues=("目录", "清单", "列表", "有哪些", "哪些分公司", "哪些车间",
+                        "多少个分公司", "多少个车间", "几家分公司"),
     ),
     CapabilitySemantics(
         "erp.get_period", (TermAlias("生产期间", ("有效月", "出工天数")),),
         TimeAxisRule("工作日历", ("as_of_date",), ("data.current_date", "data.effective_month")),
+        coverage=CoverageRule(collective_cues=_ALL),
         filters=("dept",), entities=(_DEPT,),
         measures=(MeasureSpec("data.month_planned_workdays", "天"),
                   MeasureSpec("data.month_worked_days", "天")),
@@ -48,12 +52,16 @@ ERP = DomainPack("erp", (
         "erp.get_task_progress", (TermAlias("任务进度", ("月周任务", "人均产值")),),
         TimeAxisRule("月周任务", _MONTH, ("data.effective_month", "data.latest_work_date"),
                      month_snapshot=True),
+        coverage=CoverageRule(collective_cues=_ALL),
         filters=("dept",), entities=(_DEPT,),
         measures=(
-            MeasureSpec("data.realtime_month_output", "元"),
+            MeasureSpec("data.realtime_month_output", "元", cues=("产值", "产量"),
+                        target_terms=_COMPANY),
             MeasureSpec("data.weekly_actual", "元"),
-            MeasureSpec("data.est_month_per_capita", "元/人"),
-            MeasureSpec("data.month_progress_rate", "%", "ratio", scale=100),
+            MeasureSpec("data.est_month_per_capita", "元/人", cues=("人均产值", "人均"),
+                        target_terms=_COMPANY),
+            MeasureSpec("data.month_progress_rate", "%", "ratio", scale=100,
+                        cues=("进度", "完成率", "进度率"), target_terms=_COMPANY),
             MeasureSpec("data.weekly_progress_rate", "%", "ratio", scale=100),
         ),
     ),
@@ -63,7 +71,8 @@ ERP = DomainPack("erp", (
                                   "compare_date_to", "compare_effective_month"),
                      ("primary.date_from", "primary.date_to", "compare.date_from",
                       "compare.date_to"), interval=("primary.date_from", "primary.date_to")),
-        filters=("dept", "line_name", "scope"), entities=(_DEPT,),
+        filters=("dept", "line_name", "scope"),
+        entities=(_DEPT, EntityDimension("产线", "primary.line_name")),
         coverage=CoverageRule(collective_cues=_ALL, narrowing_filters=("line_name",)),
         fields=("primary.line_name", "primary.scope", "compare.scope"),
         measures=(MeasureSpec("primary.output_amount", "元", cues=("产值", "产量"),
@@ -122,11 +131,14 @@ ERP = DomainPack("erp", (
         TimeAxisRule("值班日期", ("date",),
                      ("duty_leader.source_date", "labor_deputy.source_date")),
         filters=("dept", "mode"), entities=(_DEPT,),
-        fields=("duty_leader.name", "labor_deputy.name"),
+        coverage=CoverageRule(collective_cues=_ALL),
+        measures=(MeasureSpec("duty_leader.name", "值班领导", text=True, cues=("值班", "主班")),
+                  MeasureSpec("labor_deputy.name", "分管劳务", text=True, cues=("分管", "劳务"))),
     ),
     CapabilitySemantics(
         "erp.get_staff_counts", (TermAlias("员工分布", ("在册员工", "开工人数")),),
         TimeAxisRule("最新快照", observed=("snapshot_date",)),
+        coverage=CoverageRule(collective_cues=_ALL),
         filters=("dept",), entities=(_DEPT,),
         measures=tuple(MeasureSpec(field, "人") for field in (
             "registered", "working", "hospitalized", "outside", "on_duty", "auxiliary", "new_staff",

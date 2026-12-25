@@ -573,7 +573,7 @@ class ToolExecutor:
                     key = (previous.capability_id, call.args_digest)
                     ledger.duplicate_successes[key] = ledger.duplicate_successes.get(key, 0) + 1
                     if ledger.duplicate_successes[key] >= 2:
-                        halt_tool_use(state, "duplicate_success_call")
+                        ledger.duplicate_limit = True
                         return _chunk(
                             "同参数已有真实结果，禁止重查。请总结已有结果，空结果和缺项如实说明。",
                             error_code="duplicate_success_limit",

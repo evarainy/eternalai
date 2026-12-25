@@ -128,6 +128,7 @@ class MeasureSpec:
     target_terms: tuple[str, ...] = ()
     exclude_states: tuple[str, ...] = ()
     text: bool = False
+    group_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +167,7 @@ class CapabilitySemantics:
     coverage: CoverageRule = CoverageRule()
     exposure: ExposurePolicy = ExposurePolicy()
     notes: str = ""
+    directory_cues: tuple[str, ...] = ()
 
     @property
     def parameters(self) -> tuple[str, ...]:
@@ -183,6 +185,8 @@ class CapabilitySemantics:
             paths.append(self.time.window_measure)
         for measure in self.measures:
             paths.append(measure.field)
+            if measure.group_by:
+                paths.append(measure.group_by)
             if measure.date_field:
                 paths.append(measure.date_field)
             if measure.share_total:

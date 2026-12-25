@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, timedelta
 from typing import Any
 
 from app.semantics.contracts import CapabilitySemantics, MeasureSpec
@@ -131,11 +132,6 @@ def _pages_complete(reads: Sequence[SemanticRead], paged: bool) -> bool:
     last = pages[-1]
     if last.get("has_more"):
         return False
-    for r in reads:
-        items = r.data.get("items")
-        count = r.paging.get("returned_count")
-        if isinstance(items, list) and count is not None and count != len(items):
-            return False
     total = last.get("total")
     if total is None:
         return last.get("has_more") is False
@@ -153,19 +149,29 @@ def aggregate_exempt(spec: CapabilitySemantics, measure: MeasureSpec, read: Sema
     )
 
 
+def calendar_days(compiled: tuple[str, ...]) -> tuple[str, ...]:
+    if len(compiled) != 1 or len(compiled[0]) != 4:
+        return compiled
+    year = int(compiled[0])
+    first = date(year, 1, 1)
+    return tuple((first + timedelta(days=i)).isoformat()
+                 for i in range((date(year, 12, 31) - first).days + 1))
+
+
 def prove_coverage(
     node: QuestionNode, spec: CapabilitySemantics, measure: MeasureSpec,
     reads: Sequence[SemanticRead], *, observed: set[str], matched: Mapping[str, str],
     ambiguous: tuple[str, ...] = (), missing_scope: tuple[str, ...] = (),
-    unknown: bool = False,
+    unknown: bool = False, incomplete_scope: bool = False,
 ) -> CoverageProof:
     """All pages in a group must share the physical query except its page number."""
     rule = spec.coverage
     scope = node.time_scope
     missing = tuple(e for e in node.target_entities if e not in matched) + missing_scope
-    dates = tuple(d for d in scope.compiled if d not in observed) if (
-        measure.date_field or spec.time.date_field or spec.time.interval or node.gap
-    ) else ()
+    expected = calendar_days(scope.compiled) if (
+        measure.date_field or spec.time.date_field or spec.time.interval
+    ) else scope.compiled if node.gap else ()
+    dates = tuple(d for d in expected if d not in observed)
     last = max(reads, key=lambda r: r.paging.get("page") or 0)
     status = "complete"
     reason = None
@@ -179,15 +185,24 @@ def prove_coverage(
         aggregate_exempt(spec, measure, r) for r in reads
     ):
         status = "partial_paginated"
-    elif missing:
+    elif ambiguous or any(e not in matched for e in node.target_entities):
         status = "ambiguous_entity" if ambiguous else "missing_entity"
+    elif incomplete_scope:
+        status, reason = "partial_scope", "collective_scope_unverified"
+    elif missing_scope:
+        status, reason = "missing_entity", "collective_scope_unverified"
     elif rule.aggregate_entity and any(
         r.scope.get(rule.aggregate_entity)
         and r.scope[rule.aggregate_entity] not in matched.values()
         for r in reads
     ):
         status = "partial_scope"
-    elif any(k in r.filters for r in reads for k in rule.narrowing_filters):
+    elif any(
+        k in r.filters and not any(
+            v in matched.values() for dim in spec.entities if dim.field.split(".")[-1] == k
+            for _, v in values(r, dim.field)
+        ) for r in reads for k in rule.narrowing_filters
+    ):
         status = "partial_scope"
     elif (spec.time.month_snapshot and len(scope.compiled) > 1
           and scope.requested not in {"本月", "这个月", "这月", "上月", "上个月"}):
@@ -200,7 +215,7 @@ def prove_coverage(
         k in r.filters or r.scope.get(k) for k in rule.excluded_filters for r in reads
     ):
         status = "partial_scope"
-    elif spec.time.interval and scope.compiled and observed - set(scope.compiled):
+    elif spec.time.interval and expected and observed - set(expected):
         status, reason = "partial_scope", "different_interval"
     elif dates:
         status = "missing_dates"

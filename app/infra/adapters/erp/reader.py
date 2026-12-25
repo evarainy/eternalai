@@ -16,6 +16,7 @@ import pymysql
 from pydantic import BaseModel
 from pymysql.cursors import DictCursor
 
+from app.chat_sources import chat_read_request
 from app.config import ErpSettings
 from app.infra.adapters.erp.people import PeopleQueries
 from app.infra.adapters.erp.production import (
@@ -158,7 +159,10 @@ class DeskErpReader:
         self, result_type: type[Result], dept: str | None,
         work: Callable[[Sql, str, date, str, list[str]], Result], **fields: Any,
     ) -> Result:
+        available: list[str] = []
+
         def read(sql: Sql) -> Result:
+            nonlocal available
             available = self._departments(sql)
             selected = dept if dept is not None else (available[0] if available else "")
             if selected not in available:
@@ -169,7 +173,12 @@ class DeskErpReader:
                 sql, selected, datetime.now(_CST).date(), datetime.now(UTC).isoformat(), available,
             )
 
-        return await self._run(result_type, read, dept=dept or "", **fields)
+        result = await self._run(result_type, read, dept=dept or "", **fields)
+        request = chat_read_request.get()
+        if request and request.erp_departments == () and getattr(result, "status") == "ok":
+            # Reuse the same read-only transaction, without changing the response schema.
+            request.erp_departments = tuple(available)
+        return result
 
     async def list_depts(self, principal: Principal) -> ErpDeptsResult:
         def read(sql: Sql) -> ErpDeptsResult:

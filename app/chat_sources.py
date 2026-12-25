@@ -283,9 +283,11 @@ DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "zhzx_situation": ("zhzx.get_situation",),
     "zhzx_custody": ("zhzx.list_daily_reports", "zhzx.get_situation"),
     "erp_production": (
+        "erp.list_depts",
         "erp.get_period", "erp.get_task_progress", "erp.get_duty", "erp.get_staff_counts",
     ),
     "erp_lines": (
+        "erp.list_depts",
         "erp.list_line_progress", "erp.list_line_products",
         "erp.list_daily_progress", "erp.search_stage_targets",
     ),
@@ -404,6 +406,8 @@ class ChatReadRequest:
     original_message: str = field(default="", repr=False)
     pending_skill_records: list[RecordCall] = field(default_factory=list, repr=False)
     ephemeral_sensitive_values: set[str] = field(default_factory=set, repr=False)
+    # None disables discovery. Only an authorized semantic ERP read can fill this snapshot.
+    erp_departments: tuple[str, ...] | None = field(default=None, repr=False)
 
     async def issue_continuation(
         self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,

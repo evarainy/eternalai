@@ -2,7 +2,7 @@
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
@@ -15,6 +15,7 @@ from app.semantics.coverage import (
     CoverageProof,
     SemanticRead,
     aggregate_exempt,
+    calendar_days,
     match_entities,
     prove_coverage,
     related,
@@ -99,6 +100,7 @@ def _extract(
 ) -> list[AtomicFact]:
     result: list[AtomicFact] = []
     date_field = measure.date_field or spec.time.date_field
+    days = set(calendar_days(node.time_scope.compiled)) if date_field else set()
     for read in reads:
         interval = _interval(read, spec)
         for row, raw in values(read, measure.field):
@@ -111,7 +113,7 @@ def _extract(
             if node.target_entities and not set(dims).intersection(matched.values()):
                 continue
             day = related(read, row, date_field) if date_field else None
-            if day and node.time_scope.compiled and day not in node.time_scope.compiled:
+            if day and days and day not in days:
                 continue
             observed = (day,) if day else interval
             if not observed and not date_field and not spec.time.interval:
@@ -141,27 +143,36 @@ def _extract(
                 "ok" if text else "unknown_value" if value is None
                 else "true_zero" if value == 0 else "ok"
             )
+            entity = dims[-1] if dims else None
+            if measure.group_by:
+                label = related(read, row, measure.group_by)
+                entity = label.strip() if isinstance(label, str) and label.strip() else None
             result.append(AtomicFact(
-                node.id, read.branch_id, dims[-1] if dims else None, time, measure.field,
+                node.id, read.branch_id, entity, time, measure.field,
                 value, measure.unit, quality, spec.capability_id, measure.axis or spec.time.axis,
                 day, parent, dims, text, state,
             ))
     return result
 
 
-def _ranking(intent: str) -> tuple[str, int]:
-    high = bool(re.search(
-        r"最多|最高|最大|前[一二三四五六七八九十\d]|领先|最好|(?<!倒数)第一", intent,
-    ))
-    match = re.search(r"(?:前|后|倒数|最高|最低)\s*([一二三四五六七八九十\d]+)", intent)
-    count = normalize_entity(match[1]) if match else ""
+def _ranking(intent: str) -> tuple[str, int] | None:
+    number = r"[一二三四五六七八九十\d]"
+    match = re.search(
+        rf"(前|后|倒数|最高|最低)\s*({number}+)(?!{number}|\s*个?[天日周月年])", intent,
+    )
+    low = re.search(r"最少|最低|最小|倒数|最差|垫底|升序|从低到高|从少到多", intent)
+    high = re.search(r"最多|最高|最大|领先|最好|第一(?!监区|分公司|车间|产线)|降序", intent)
+    if not (match or low or high or re.search("排名|排行|排序|名次", intent)):
+        return None
+    ascending = low or (not high and match and match[1] == "后")
+    count = normalize_entity(match[2]) if match else ""
     k = int(count) if count.isdecimal() and len(count) < 5 else 5
-    return ("rank_top_k" if high else "rank_bottom_k", k)
+    return ("rank_bottom_k" if ascending else "rank_top_k", k)
 
 
 def _derive(
     node: QuestionNode, measure: MeasureSpec, atoms: list[AtomicFact],
-    indices: list[int], denominator: int | None,
+    indices: list[int], denominator: int | None, *, directory: bool = False,
 ) -> list[DerivedFact]:
     if measure.text:
         return []
@@ -189,6 +200,8 @@ def _derive(
         indices = list(parents.values())
     if measure.aggregation in {"count", "sum", "unique_parent_sum"}:
         emit(measure.aggregation, total(indices), indices)
+    if directory and not measure.group_by:
+        return output
 
     by_entity: dict[str, list[int]] = defaultdict(list)
     by_day: dict[str, list[int]] = defaultdict(list)
@@ -198,6 +211,10 @@ def _derive(
             by_entity[atom.entity].append(i)
         if atom.day:
             by_day[atom.day].append(i)
+    if measure.group_by:
+        for name, ids in by_entity.items():
+            emit("distribution", total(ids), ids, names=(name,))
+        return output
     if not measure.count_if and len(by_day) >= 2 and all(len(ids) == 1 for ids in by_day.values()):
         days = sorted(by_day)
         start, end = days[0], days[-1]
@@ -223,15 +240,17 @@ def _derive(
     if len(amounts) == 2:
         a, b = amounts
         emit("difference", amounts[a]-amounts[b], by_entity[a]+by_entity[b], names=(a, b))
-    operation, k = _ranking(node.intent)
-    ordered = sorted(amounts, key=amounts.__getitem__, reverse=operation == "rank_top_k")
-    position = 1
-    for amount, group in groupby(ordered, key=amounts.__getitem__):
-        names = tuple(group)
-        if position <= k:
-            emit(operation, amount, [i for name in names for i in by_entity[name]],
-                 names=names, rank=position, tied=len(names) > 1)
-        position += len(names)
+    ranking = _ranking(node.intent)
+    if ranking and (len(amounts) > 1 or not node.target_entities):
+        operation, k = ranking
+        ordered = sorted(amounts, key=amounts.__getitem__, reverse=operation == "rank_top_k")
+        position = 1
+        for amount, group in groupby(ordered, key=amounts.__getitem__):
+            names = tuple(group)
+            if position <= k:
+                emit(operation, amount, [i for name in names for i in by_entity[name]],
+                     names=names, rank=position, tied=len(names) > 1)
+            position += len(names)
     if (measure.aggregation in {"sum", "count", "unique_parent_sum"} and not measure.count_if
             and (len(amounts) > 1 or measure.share_total)):
         base = [denominator] if denominator is not None else indices
@@ -247,7 +266,7 @@ def _derive(
 def _target(node: QuestionNode, derived: list[DerivedFact], atoms: list[AtomicFact],
             proofs: list[CoverageProof], registry: SemanticRegistry) -> str | None:
     # A unique minimum/maximum is meaningful only for the requested metric and dimension.
-    if not re.search("最低|最少|最小|最高|最多|最大|第一", node.intent):
+    if not re.search("最低|最少|最小|最高|最多|最大|第一(?!监区|分公司|车间|产线)", node.intent):
         if len(node.target_entities) == 1:
             completed = {(bid, p.measure) for p in proofs if p.question_id == node.id
                          and p.complete for bid in p.branch_ids}
@@ -259,15 +278,19 @@ def _target(node: QuestionNode, derived: list[DerivedFact], atoms: list[AtomicFa
                 return exact.pop()
         return None
     candidates: list[DerivedFact] = []
+    specificity = 0
     for fact in derived:
         if fact.question_id != node.id or fact.rank != 1:
             continue
         atom = atoms[fact.source_fact_indices[0]]
         spec = registry.capabilities[atom.capability_id]
         measure = next(m for m in spec.measures if m.field == fact.measure)
-        if (any(cue in node.intent for cue in measure.cues)
-                and any(t in node.intent for t in measure.target_terms)
-                and spec.exposure.allow_model):
+        score = max((len(c) for c in measure.cues if c in node.intent), default=0)
+        if (score and score >= specificity and spec.exposure.allow_model
+                and any(t in node.intent for t in measure.target_terms)):
+            if score > specificity:
+                candidates.clear()
+                specificity = score
             candidates.append(fact)
     if len(candidates) == 1 and not candidates[0].tied:
         return candidates[0].entities[0]
@@ -328,7 +351,7 @@ def _pair_differences(
 ) -> Iterable[DerivedFact]:
     """A peer comparison may have been split into two independently bound reads."""
     peers = [n for n in plan.executable if len(n.target_entities) == 1]
-    if len(peers) != 2 or peers[0].time_scope != peers[1].time_scope:
+    if len(peers) != 2 or peers[0].time_scope.compiled != peers[1].time_scope.compiled:
         return
     left, right = peers
     if left.domains != right.domains or left.target_entities == right.target_entities:
@@ -352,9 +375,39 @@ def _pair_differences(
                 )
 
 
+def collective_request(node: QuestionNode, spec: CapabilitySemantics) -> bool:
+    cues = spec.coverage.collective_cues
+    return not node.target_entities and bool(cues) and (
+        any(c in node.intent for c in cues) or _ranking(node.intent) is not None
+    )
+
+
+def _directory_only(
+    node: QuestionNode, spec: CapabilitySemantics, plan: QuestionPlan,
+    available: Mapping[str, list[SemanticRead]], registry: SemanticRegistry,
+) -> bool:
+    if any(node.id in other.depends_on for other in plan.nodes):
+        return False
+    if not any(c in node.intent for c in spec.directory_cues):
+        return False
+    # Remove the directory's own title before looking for overlapping business terms.
+    intent = node.intent
+    for term in spec.terms:
+        for label in (term.term, *term.aliases):
+            intent = intent.replace(label, "")
+    hints = registry.lookup_terms(intent)
+    return not any(
+        s.capability_id in available or s.capability_id in hints
+        or any(c in intent for m in s.measures for c in m.cues)
+        for s in registry.capabilities.values()
+        if any(d.discovery_source == spec.capability_id for d in s.entities)
+    )
+
+
 def compute_facts(
     plan: QuestionPlan, reads: Sequence[SemanticRead], *,
     registry: SemanticRegistry = DEFAULT_REGISTRY,
+    discoveries: Mapping[str, tuple[str, ...]] | None = None,
 ) -> SemanticFacts:
     atoms: list[AtomicFact] = []
     derived: list[DerivedFact] = []
@@ -391,11 +444,11 @@ def compute_facts(
                 available[read.capability_id].append(read)
         for capability, results in available.items():
             spec = registry.capabilities[capability]
+            if spec.directory_cues and not _directory_only(node, spec, plan, available, registry):
+                continue
             missing_scope: tuple[str, ...] = ()
-            collective = not node.target_entities and bool(spec.coverage.collective_cues) and (
-                any(c in node.intent for c in spec.coverage.collective_cues)
-                or bool(re.search("最高|最低|最多|最少|排名|排行", node.intent))
-            )
+            incomplete_scope = False
+            collective = collective_request(node, spec)
             if collective:
                 for dim in spec.entities:
                     if not dim.discovery_source:
@@ -407,8 +460,13 @@ def compute_facts(
                                 or r.paging.get("truncated") or (r.paging.get("page") or 1) > 1)
                         for _, name in values(r, directory.entities[0].field)
                     }
+                    from_context = not expected
+                    if from_context and discoveries:
+                        expected.update(discoveries.get(dim.discovery_source, ()))
                     seen = {name for r in results for _, name in values(r, dim.field)}
-                    missing_scope = tuple(sorted(expected-seen)) if expected else (dim.name,)
+                    missing_scope = tuple(sorted(expected - seen))
+                    incomplete_scope = (not expected or not seen.issubset(expected)
+                                        or from_context and bool(missing_scope))
             groups = list(_groups(results, spec))
             gathered: dict[str, list[int]] = defaultdict(list)
             complete_groups: dict[str, int] = defaultdict(int)
@@ -417,6 +475,18 @@ def compute_facts(
                 totals: dict[str, int] = {}
                 for measure in spec.measures:
                     if measure.text and not any(t in node.intent for t in measure.cues):
+                        continue
+                    if node.target_entities and any(
+                        m.share_total == measure.field for m in spec.measures
+                    ):
+                        # Preserve the global divisor and its provenance without claiming
+                        # coverage of a named entity from an event-wide scalar.
+                        scalar = _extract(
+                            replace(node, target_entities=()), spec, measure, group, {},
+                        )
+                        if len(scalar) == 1 and scalar[0].value is not None:
+                            totals[measure.field] = len(atoms)
+                            atoms.extend(scalar)
                         continue
                     batch = _measure_batch(node, spec, measure, group, matched)
                     if not batch:
@@ -428,16 +498,19 @@ def compute_facts(
                         unknown |= all(a.value is None for a in batch)
                     if measure.date_field:
                         unknown |= len({(a.day, a.entity) for a in batch}) != len(batch)
-                    if measure.share_total and not node.target_entities:
+                    if measure.share_total:
                         denom = totals.get(measure.share_total)
                         if denom is not None:
-                            unknown |= sum(a.value or 0 for a in batch) != atoms[denom].value
+                            divisor = atoms[denom].value
+                            if divisor is not None:
+                                unknown |= sum(a.value or 0 for a in batch) > divisor
                     if measure.parent_key:
                         parents = {(a.parent, a.value) for a in batch}
                         unknown |= len(parents) != len({a.parent for a in batch})
                     proof = prove_coverage(
                         node, spec, measure, group, observed=observed, matched=matched,
                         ambiguous=ambiguous, missing_scope=missing_scope, unknown=unknown,
+                        incomplete_scope=incomplete_scope,
                     )
                     proofs.append(proof)
                     indices = list(range(len(atoms), len(atoms)+len(batch)))
@@ -449,8 +522,10 @@ def compute_facts(
                             continue
                         if len(batch) == 1:
                             totals[measure.field] = indices[0]
-                        derived.extend(_derive(node, measure, atoms, indices,
-                                               totals.get(measure.share_total or "")))
+                        derived.extend(_derive(
+                            node, measure, atoms, indices, totals.get(measure.share_total or ""),
+                            directory=bool(spec.directory_cues),
+                        ))
             for measure in spec.measures:
                 if complete_groups[measure.field] == len(groups):
                     derived.extend(_derive(node, measure, atoms, gathered[measure.field], None))

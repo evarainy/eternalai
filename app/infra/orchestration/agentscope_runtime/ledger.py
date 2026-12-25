@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from app.chat_sources import (
     ZHYW_METRIC_LABELS,
     ChatReadRequest,
+    chat_read_request,
     is_card_detail_action,
     source_retention,
 )
@@ -322,6 +323,10 @@ class TurnLedger:
     semantic_turn: QuestionPlan | None = None
     semantic_facts: SemanticFacts = field(default_factory=SemanticFacts, repr=False)
     rejected_dependencies: set[str] = field(default_factory=set)
+    repeated_locks: set[str] = field(default_factory=set)
+    duplicate_limit: bool = False
+    batch_progress: bool = False
+    discoveries: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
     dependency_hints: dict[str, str] = field(default_factory=dict)
     planning_calls: int = 0
     question_tools: set[str] = field(default_factory=set)
@@ -360,12 +365,40 @@ class TurnLedger:
             if (not item or not item.branch_id or item.execution.status != "completed"
                     or item.execution.error_code or not item.projected):
                 continue
+            spec = DEFAULT_REGISTRY.get(item.capability_id)
+            if not spec or not spec.exposure.allow_facts or not spec.measures:
+                continue
             for qid in ids:
                 reads[qid, item.task_id] = SemanticRead(
                     qid, item.branch_id, item.capability_id, item.projected,
                     item.page_scope, item.filters,
                 )
-        self.semantic_facts = compute_facts(self.semantic_turn, tuple(reads.values()))
+        self.semantic_facts = compute_facts(
+            self.semantic_turn, tuple(reads.values()), discoveries=self.discoveries,
+        )
+
+    def question_answered(self, qid: str) -> bool:
+        if self.semantic_facts.answered(qid):
+            return True
+        if not self.semantic_turn or not any(n.id == qid for n in self.active_plan().executable):
+            return False
+        for cid, item in self.physical_reads.items():
+            if qid not in self.question_refs[cid]:
+                continue
+            spec = DEFAULT_REGISTRY.get(item.capability_id)
+            if (spec and (not spec.exposure.allow_facts or not spec.measures)
+                    and item.execution.status == "completed" and not item.execution.error_code
+                    and not (item.projected or {}).get("error_code")):
+                return True
+        return False
+
+    def batch_halt_reason(self) -> str | None:
+        # Only evaluate after all sibling reads have settled and unlocked their children.
+        if self.repeated_locks.difference(dict(self.semantic_facts.unlocked_nodes)):
+            return "dependency_locked"
+        if self.duplicate_limit and not self.batch_progress:
+            return "duplicate_success_limit"
+        return None
 
     def active_plan(self) -> QuestionPlan:
         assert self.semantic_turn is not None
@@ -399,13 +432,21 @@ class TurnLedger:
         return links
 
     def link_read(self, call_id: str, item: LedgerExecution) -> None:
+        succeeded = (item.execution.status == "completed" and not item.execution.error_code
+                     and not (item.projected or {}).get("error_code"))
+        if succeeded:
+            self.batch_progress = True
         if call_id not in self.question_refs:
             return
         self.physical_reads[call_id] = item
         if item.branch_id:
             self.read_call_order[call_id] = item.branch_id
-        if item.execution.status != "completed" or not item.projected:
+        if not succeeded or not item.projected:
             return
+        request = chat_read_request.get()
+        if (request and request.erp_departments and item.capability_id.startswith("erp.")
+                and not item.projected.get("stale")):
+            self.discoveries["erp.list_depts"] = request.erp_departments
         spec = DEFAULT_REGISTRY.get(item.capability_id)
         view = item.projected
         observed: list[str] = []
@@ -439,6 +480,9 @@ class TurnLedger:
         self.rejected_details.clear()
         self.rejected_questions.clear()
         self.dependency_hints.clear()
+        self.repeated_locks.clear()
+        self.duplicate_limit = self.batch_progress = False
+        rejected: set[str] = set()
         plan = self.active_plan() if self.semantic_turn else None
         for call in calls:
             capability = self.business_tools.get(call.name, "")
@@ -488,14 +532,18 @@ class TurnLedger:
                     refs = payload.pop("question_ref", None)
                     if call.name in self.question_tools:
                         requested = refs if isinstance(refs, list) else [refs]
+                        domain = capability.split(".")[0]
+                        unbound = refs is None and not any(
+                            domain in n.domains for n in plan.executable
+                        )
                         locked = [n for n in plan.nodes if n.depends_on and (
-                            n.id in requested or refs is None and capability.split(".")[0]
-                            in n.domains
+                            n.id in requested or unbound and domain in n.domains
                         )]
                         if locked:
                             keys = {n.id for n in locked}
                             repeated = bool(keys & self.rejected_dependencies)
-                            self.rejected_dependencies.update(keys)
+                            rejected.update(keys)
+                            self.repeated_locks.update(keys & self.rejected_dependencies)
                             self.rejected_questions[call.id] = (
                                 "business" if repeated else "discovery"
                             )
@@ -527,6 +575,7 @@ class TurnLedger:
                 if call.name in exposed:
                     self.selected_sources.setdefault(self.read_sources[call.name], None)
                     admitted += 1
+        self.rejected_dependencies.update(rejected)
         if self.parallel_reads and admitted > 1:
             self.compound_read = True
 

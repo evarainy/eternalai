@@ -20,6 +20,7 @@ from app.infra.llm.agentscope_chat import (
     TurnLimits,
     read_generation,
 )
+from app.infra.orchestration.agentscope_runtime.catalog import VisibleCatalog
 from app.infra.orchestration.agentscope_runtime.ledger import TurnLedger
 from app.infra.orchestration.agentscope_runtime.read_goals import (
     PERSON,
@@ -28,6 +29,8 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
     TREND,
     ReadGoals,
 )
+from app.ports.capability_registry import CapabilityRegistryPort
+from app.semantics.kernel import collective_request
 from app.semantics.planner import (
     QUESTION_PLAN_JSON_SCHEMA,
     QuestionPlan,
@@ -179,6 +182,8 @@ def project_goals(plan: QuestionPlan, goals: ReadGoals | None) -> ReadGoals | No
                 and any(re.search("各监区|各单位|最多|最少|最高|最低", n.intent) for n in custody)):
             goals = replace(goals, unit_mode="group", unit="各监区", clarify=None)
         days = tuple(sorted({day for n in custody for day in n.time_scope.compiled}))
+        group_days = tuple(sorted({day for n in custody if not n.target_entities
+                                   for day in n.time_scope.compiled}))
         units = tuple(dict.fromkeys(e for n in custody for e in n.target_entities))
         if days:
             targets = [TREND if len(n.time_scope.compiled) > 1 else SITUATION for n in custody]
@@ -187,6 +192,7 @@ def project_goals(plan: QuestionPlan, goals: ReadGoals | None) -> ReadGoals | No
             caps = [c for c in goals.capabilities if c not in {SITUATION, TREND}]
             goals = replace(
                 goals, days=days, capabilities=tuple(dict.fromkeys((*targets, *caps))),
+                group_days=group_days if units else (),
                 relative_span=False, reference=goals.reference and len(days) == 1,
                 clarify=goals.clarify if goals.unit_mode == "ambiguous" else None,
             )
@@ -206,20 +212,45 @@ def project_goals(plan: QuestionPlan, goals: ReadGoals | None) -> ReadGoals | No
     return goals
 
 
+async def erp_scope_prompt(
+    plan: QuestionPlan, request: ChatReadRequest, visible: VisibleCatalog,
+    registry: CapabilityRegistryPort,
+) -> str:
+    ids = {item.capability_id for item in visible.capabilities}
+    if "erp.list_depts" in ids:
+        return "全厂先查分公司目录，逐部门分批查，单一默认部门不能代表全厂。"
+    if not any(
+        "erp" in n.domains and collective_request(n, spec)
+        for n in plan.executable for key in ids
+        if key.startswith("erp.") and (spec := DEFAULT_REGISTRY.get(key))
+    ):
+        return ""
+    # An inactive or policy-hidden directory must never be substituted.
+    if await registry.get("erp.list_depts") is None:
+        request.erp_departments = ()
+        return ("全厂先执行所问 ERP 业务查询，再按临时上下文 available_depts 逐部门分批补查，"
+                "跳过已查部门。未取得完整范围时明确说明只查到的部门。")
+    return "单一默认部门不能代表全厂，未取得完整范围时明确说明只查到的部门。"
+
+
 def read_priority(message: str, ledger: TurnLedger) -> tuple[str, ...]:
     goals = ledger.goals
     safety = (PERSON,) if ledger.person_lookup else ()
     terms = DEFAULT_REGISTRY.lookup_terms("".join(message.split()))
-    if ledger.semantic_turn and any("erp" in n.domains for n in ledger.semantic_turn.nodes):
-        terms = ("erp.list_depts", "erp.list_daily_progress", "erp.get_output_total",
-                 "erp.list_line_progress", "erp.get_task_progress", *terms)
+    domains = {d for n in ledger.semantic_turn.nodes for d in n.domains} if (
+        ledger.semantic_turn
+    ) else set()
+    declared = tuple(s.capability_id for pack in DEFAULT_REGISTRY.packs if pack.domain in domains
+                     for s in pack.capabilities if s.exposure.allow_model)
     extra: tuple[str, ...] = (SUMMARY,) if goals and goals.reference else ()
     if "待办" in message:
         if "工作台" in message or not re.search("OA|综合业务", message, re.I):
             extra += ("work.list_assigned",)
         if "oa" in message.casefold():
             extra += ("oa.list_pending_workflows",)
-    return tuple(dict.fromkeys((*safety, *terms, *(goals.capabilities if goals else ()), *extra)))
+    return tuple(dict.fromkeys((
+        *safety, *terms, *(goals.capabilities if goals else ()), *extra, *declared,
+    )))
 
 
 def plan_context(plan: QuestionPlan) -> list[dict[str, Any]]:
@@ -238,11 +269,14 @@ def plan_context(plan: QuestionPlan) -> list[dict[str, Any]]:
 
 def dependency_context(ledger: TurnLedger) -> str | None:
     """Request-local tail. Never append it to the session or the system prompt."""
-    if not ledger.semantic_turn or not any(n.depends_on for n in ledger.semantic_turn.nodes):
+    if not ledger.semantic_turn or not (
+        ledger.discoveries or any(n.depends_on for n in ledger.semantic_turn.nodes)
+    ):
         return None
     facts = ledger.semantic_facts
     unlocked = dict(facts.unlocked_nodes)
-    pending = [n for n in ledger.semantic_turn.nodes if not facts.answered(n.id) and not n.gap]
+    pending = [n for n in ledger.semantic_turn.nodes if not ledger.question_answered(n.id)
+               and not n.gap]
     if not pending:
         return None
     parents = {d for n in pending for d in n.depends_on}
@@ -254,9 +288,11 @@ def dependency_context(ledger: TurnLedger) -> str | None:
         })
     ]
     return json.dumps({
+        **({"available_depts": ledger.discoveries["erp.list_depts"]}
+           if "erp.list_depts" in ledger.discoveries else {}),
         "pending": [n.id for n in pending],
         "unlocked": [item for item in plan_context(ledger.active_plan())
-                     if item["id"] in unlocked and not facts.answered(item["id"])],
+                     if item["id"] in unlocked and not ledger.question_answered(item["id"])],
         "coverage": {qid: sorted({p.status for p in facts.coverage if p.question_id == qid})
                      for qid in sorted(parents)},
         "derived": summary[:8],

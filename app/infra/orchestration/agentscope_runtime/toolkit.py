@@ -1259,13 +1259,16 @@ class M1Middleware(MiddlewareBase):
         index = self._call_index
         if ledger.semantic_turn and index > 1:
             ledger.reconcile_facts()
+            reason = ledger.batch_halt_reason()
+            if reason:
+                halt_tool_use(agent.state, reason)
             tail = dependency_context(ledger)
             if tail:
                 input_kwargs = {**input_kwargs, "messages": [
                     *input_kwargs["messages"], UserMsg(name="user", content=tail),
                 ]}
             if tool_halt_reason(agent.state) in {
-                "duplicate_success_call", "dependency_locked",
+                "duplicate_success_limit", "dependency_locked",
             }:
                 input_kwargs = {**input_kwargs, "tools": [], "tool_choice": None}
         tools: list[dict[str, Any]] = input_kwargs.get("tools") or []
@@ -1383,8 +1386,6 @@ class M1Middleware(MiddlewareBase):
     ) -> AsyncGenerator[Any, None]:
         call_id = input_kwargs["tool_call"].id
         if call_id in self._ledger.dependency_hints:
-            if self._ledger.rejected_questions[call_id] == "business":
-                halt_tool_use(agent.state, "dependency_locked")
             yield ToolResponse(
                 content=[TextBlock(text=self._ledger.dependency_hints[call_id])],
                 state=ToolResultState.ERROR, metadata={"error_code": "dependency_locked"},
@@ -1392,7 +1393,7 @@ class M1Middleware(MiddlewareBase):
             return
         if call_id in self._ledger.rejected_questions:
             yield ToolResponse(
-                content=[TextBlock(text="子问未解锁或条件不匹配。仅按独立子问编号分别查询，勿猜测。")],
+                content=[TextBlock(text="子问条件不匹配。请用 question_ref 指明可执行子问编号。")],
                 state=ToolResultState.ERROR, metadata={"error_code": "question_not_executable"},
             )
             return
@@ -1422,14 +1423,15 @@ class M1Middleware(MiddlewareBase):
         code = metadata.get("error_code")
         # SDK argument validation can fail before on_acting.
         if tool_call_id in ledger.rejected_questions:
-            if (tool_call_id in ledger.dependency_hints
-                    and ledger.rejected_questions[tool_call_id] == "business"):
-                halt_tool_use(state, "dependency_locked")
+            if tool_call_id in ledger.dependency_hints:
+                # The guard stops execution immediately for business errors. Defer
+                # dependency and duplicate limits to the next model boundary.
+                return "discovery"
             return ledger.rejected_questions[tool_call_id]
         if tool_call_id in ledger.rejected_details:
             return ledger.rejected_details[tool_call_id]
         if code == "duplicate_success_limit":
-            return "business"
+            return "discovery"
         if code in DISCOVERY_CODES or name == RESET_TOOLS:
             return "discovery"
         request = chat_read_request.get()
