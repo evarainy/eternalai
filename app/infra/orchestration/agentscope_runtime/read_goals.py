@@ -254,10 +254,17 @@ def _days(text: str, card: DeskChatContext | None, today: date) -> tuple[str, ..
     return parse_days(text, card.date if card else None, today)
 
 
-def read_goals(
-    message: str, card: DeskChatContext | None = None, *, clock: TurnClock | None = None,
-) -> ReadGoals | None:
-    """Recognize this instruction's explicit objects, not topics in the conversation."""
+@dataclass(frozen=True, slots=True)
+class _ReadInput:
+    parts: list[str]
+    capabilities: list[str]
+    clarify: str | None
+    creative: bool
+    gate_distribution: bool
+
+
+def _read_input(message: str, card: DeskChatContext | None) -> _ReadInput | ReadGoals | None:
+    """Resolve private lookups and explicit card actions before any planning."""
     text = "".join(message.split())
     if not text or re.search(r"导出|生成.{0,5}表格|填表|填写|提交|发起|代办申请|保存为", text):
         return None
@@ -333,6 +340,30 @@ def read_goals(
                     clarify = "请提供要查询的罪犯姓名或业务编号。"
                     continue
         other_parts.append(part)
+    return _ReadInput(other_parts, caps, clarify, creative, bool(gate_distribution))
+
+
+def read_guards(message: str, card: DeskChatContext | None) -> ReadGoals | None:
+    request = _read_input(message, card)
+    if not isinstance(request, _ReadInput):
+        return request
+    if request.capabilities:
+        return ReadGoals(tuple(request.capabilities), clarify=request.clarify)
+    return None
+
+
+def read_goals(
+    message: str, card: DeskChatContext | None = None, *, clock: TurnClock | None = None,
+) -> ReadGoals | None:
+    """Legacy intent and analysis are only selected by the off path."""
+    request = _read_input(message, card)
+    if not isinstance(request, _ReadInput):
+        return request
+    text = "".join(message.split())
+    card_id = card.card_id if card else None
+    other_parts, caps = request.parts, request.capabilities
+    clarify, creative = request.clarify, request.creative
+    gate_distribution = request.gate_distribution
     facts = "".join(other_parts)
     exclude_summary = bool(
         _EXCLUDE_ZHYW.search(text) or re.search(r"(?:只|仅)(?:用|查|看)指挥中心", text)
@@ -531,8 +562,10 @@ def repeated_length(text: str) -> int:
     return longest
 
 
-def abnormal_history_pair(question: str, answer: str) -> bool:
-    return (
-        repeated_length(answer) >= 256 and read_goals(question) is not None
-        and not re.search(r"重复|连续输出|复读", question)
-    )
+def abnormal_history_pair(question: str, answer: str, *, semantic: bool = False) -> bool:
+    if repeated_length(answer) < 256 or re.search(r"重复|连续输出|复读", question):
+        return False
+    # A corrupt historical answer needs no fresh intent analysis or date resolution.
+    if semantic:
+        return _read_input(question, None) is not None
+    return read_goals(question) is not None

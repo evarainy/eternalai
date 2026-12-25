@@ -593,7 +593,7 @@ class ProductionSettings:
     session_renew_min_interval_seconds: int = _DEFAULT_SESSION_RENEW_MIN_INTERVAL_SECONDS
     # Runtime behind /api/v1/runtime; AgentScope is the default, legacy stays selectable.
     runtime_engine: RuntimeEngine = "agentscope"
-    semantic_qa: Literal["off", "on"] = "off"
+    semantic_qa: Literal["off", "on"] = "on"
     agentscope_first_turn_reads: bool = True
     oa_read_adapter_mode: OAReadAdapterMode = "mock"
     oa_read_contract_pack_dir: Path | None = None
@@ -1229,7 +1229,7 @@ def _canonical_origin_host(hostname: str, name: str) -> str:
 
 
 def _semantic_qa(source: Mapping[str, str]) -> Literal["off", "on"]:
-    value = source.get("ETERNALAI_SEMANTIC_QA", "off")
+    value = source.get("ETERNALAI_SEMANTIC_QA", "on")
     if value not in {"off", "on"}:
         raise RuntimeError("ETERNALAI_SEMANTIC_QA must be off or on")
     return cast(Literal["off", "on"], value)

@@ -480,6 +480,7 @@ services/decision/*
 !app/semantics/packs/menjin.py
 !app/semantics/packs/oa.py
 !app/semantics/packs/tijian.py
+!app/semantics/packs/u8.py
 !app/semantics/packs/work.py
 !app/semantics/packs/zhyw.py
 !app/semantics/packs/zhzx.py

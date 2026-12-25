@@ -807,7 +807,7 @@ def build_agentscope_runtime_stack(
         document_qa=document_qa,
         model_factory=model_factory,
         model_name=intent_model,
-        semantic_qa=os.environ.get("ETERNALAI_SEMANTIC_QA", "off"),
+        semantic_qa=os.environ.get("ETERNALAI_SEMANTIC_QA", "on"),
         session_idle_ttl_seconds=session_idle_ttl_seconds,
     )
     return runtime
@@ -846,7 +846,7 @@ def _build_agentscope_runtime(
     chat_history: ConversationHistoryPort | None = None,
     personal_memory: PersonalMemory | None = None,
     first_turn_reads: bool = False,
-    semantic_qa: str = "off",
+    semantic_qa: str = "on",
 ) -> tuple[RuntimePort, Callable[..., None]]:
     """The single wiring of the AgentScope path; AgentScope is imported only here.
 

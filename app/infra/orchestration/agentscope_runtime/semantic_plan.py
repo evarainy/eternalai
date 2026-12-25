@@ -5,7 +5,6 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import replace
 from time import monotonic
 from typing import Any
 
@@ -13,7 +12,7 @@ import openai
 from agentscope.message import SystemMsg, TextBlock, UserMsg
 from agentscope.model import ChatModelBase, ChatResponse, FinishedReason
 
-from app.chat_sources import ChatReadRequest
+from app.chat_sources import LOCAL_READS, ZHYW_METRIC_LABELS, ChatReadRequest
 from app.infra.llm.agentscope_chat import (
     AgentScopeModelError,
     ReadGeneration,
@@ -24,13 +23,14 @@ from app.infra.orchestration.agentscope_runtime.catalog import VisibleCatalog
 from app.infra.orchestration.agentscope_runtime.ledger import TurnLedger
 from app.infra.orchestration.agentscope_runtime.read_goals import (
     PERSON,
-    SITUATION,
     SUMMARY,
-    TREND,
     ReadGoals,
 )
 from app.ports.capability_registry import CapabilityRegistryPort
+from app.semantics.contracts import TermAlias
 from app.semantics.kernel import collective_request
+from app.semantics.packs import SUMMARY_TERMS, zhyw
+from app.semantics.packs.erp import ERP, ERP_DIRECTORY
 from app.semantics.planner import (
     QUESTION_PLAN_JSON_SCHEMA,
     QuestionPlan,
@@ -39,7 +39,13 @@ from app.semantics.planner import (
     failed_plan,
     recover_independent,
 )
-from app.semantics.registry import DEFAULT_REGISTRY
+from app.semantics.registry import DEFAULT_REGISTRY, SemanticRegistry
+
+# Recognize other registered sources by declaration, without granting them typed facts.
+_READS = SemanticRegistry(DEFAULT_REGISTRY.packs, SUMMARY_TERMS + tuple(
+    (key, TermAlias(read.spec.name.replace(" ", ""))) for key, read in LOCAL_READS.items()
+    if not DEFAULT_REGISTRY.get(key) and read.retention == "normal"
+))
 
 _IDENTITY = re.compile(
     r"(?:切换到?|以|使用|用|登录).{0,16}(?:他人|别人|同事|其他人|其他租户|其他账号)"
@@ -62,11 +68,11 @@ _PROMPT = (
     "跨系统、不同时间、不同范围分项，保留否定和限定。不得补造实体、日期、身份或权限。"
     "多对象对比按对象分项。集合词和指标不填实体。不要名单等仅置 exclude_detail=true，"
     "不单独拆项。创作不拆查询。只有必须使用前项结果选择目标时才填 depends_on，保留指代词。"
-    "同源的计算、排名、原因分析共用一项。账套范围、页码和预算指标名不是实体。"
-    "在押、在册、日报归 zhzx，明确指定综合业务或待释归 zhyw。明确要求名单保留名单词，"
-    "未否定时 exclude_detail=false。"
-    "系统标识 zhzx 指挥中心，zhyw 综合业务，menjin 门禁，tijian 体检，erp 生产，"
-    "work 工作台，oa 办公，u8 预算，不确定用空数组。"
+    "同源的计算、排名、原因分析共用一项。明确要求名单保留名单词，未否定时 exclude_detail=false。"
+    + "".join(pack.prompt for pack in DEFAULT_REGISTRY.packs)
+    + "系统标识 "
+    + "，".join(f"{key} {name}" for key, name in _READS.domain_names.items())
+    + "，不确定用空数组。"
 )
 
 
@@ -128,7 +134,7 @@ async def build_plan(
     mode = classify_turn_complexity(
         message,
         clock=ledger.clock,
-        registry=DEFAULT_REGISTRY,
+        registry=_READS,
         has_card_context=request.card_context is not None,
     )
     raw: object = None
@@ -154,13 +160,13 @@ async def build_plan(
             raw,
             message=message,
             clock=ledger.clock,
-            registry=DEFAULT_REGISTRY,
+            registry=_READS,
             card_context=request.card_context, previous_question=previous_question,
         )
     )
     if plan.fallback_reason and request.card_context is None:
         plan = recover_independent(
-            plan, message=message, clock=ledger.clock, registry=DEFAULT_REGISTRY,
+            plan, message=message, clock=ledger.clock, registry=_READS,
         )
     logging.getLogger("uvicorn.error.agentscope_runtime").info(
         "semantic_plan_built mode=%s node_count=%d elapsed_ms=%d fallback_reason=%s",
@@ -172,52 +178,39 @@ async def build_plan(
     return plan
 
 
-def project_goals(plan: QuestionPlan, goals: ReadGoals | None) -> ReadGoals | None:
-    """Legacy renderer input only. Never use another domain's days for custody."""
-    if not goals or not plan.executable:
-        return goals
-    # Include the expected source of a child in the settlement goals. Execution
-    # still requires the active plan's unique, verified parent target.
-    custody = [n for n in plan.nodes if "zhzx" in n.domains and not n.gap]
-    if "menjin.get_stats" in goals.capabilities:
-        windows = [n.time_scope.requested for n in plan.executable if "menjin" in n.domains]
-        periods = tuple("month" if w in {"本月", "这月", "这个月"} else "today"
-                        for w in windows if w)
-        goals = replace(goals, periods=periods)
-    if custody and goals.custody:
-        if (goals.unit_mode == "ambiguous" and any(n.depends_on for n in plan.nodes)
-                and any(re.search("各监区|各单位|最多|最少|最高|最低", n.intent) for n in custody)):
-            goals = replace(goals, unit_mode="group", unit="各监区", clarify=None)
-        days = tuple(sorted({day for n in custody for day in n.time_scope.compiled}))
-        group_days = tuple(sorted({day for n in custody if n.independent and not n.target_entities
-                                   and len(n.time_scope.compiled) == 1
-                                   for day in n.time_scope.compiled}))
-        units = tuple(dict.fromkeys(e for n in custody for e in n.target_entities))
-        if days:
-            targets = [TREND if len(n.time_scope.compiled) > 1 else SITUATION for n in custody]
-            if goals.all_units and TREND in targets:
-                targets.append(SITUATION)
-            caps = [c for c in goals.capabilities if c not in {SITUATION, TREND}]
-            goals = replace(
-                goals, days=days, capabilities=tuple(dict.fromkeys((*targets, *caps))),
-                group_days=group_days,
-                relative_span=False, reference=goals.reference and len(days) == 1,
-                clarify=goals.clarify if goals.unit_mode == "ambiguous" else None,
+def project_goals(
+    plan: QuestionPlan, guards: ReadGoals | None, message: str, ledger: TurnLedger,
+) -> ReadGoals | None:
+    """Compatibility projection for metric slicing and the single authorized secondary read."""
+    if not plan.executable:
+        return guards
+    targets = dict.fromkeys(guards.capabilities if guards else ())
+    summary: dict[str, None] = {}
+    custody: dict[str, None] = {}
+    days: set[str] = set()
+    share = False
+    for node in plan.executable:
+        targets.update(dict.fromkeys(_READS.lookup_terms(node.intent)))
+        if zhyw.SUMMARY.reference_domain in node.domains and not node.target_entities:
+            days.update(node.time_scope.compiled)
+            custody.update(dict.fromkeys(zhyw.stock_keys(node.intent)))
+        if zhyw.ZHYW.domain in node.domains:
+            keys, ratio = zhyw.summary_keys(
+                node, {str(k): v for k, v in ZHYW_METRIC_LABELS.items()},
             )
-        if units and all(n.target_entities for n in custody):
-            goals = replace(
-                goals,
-                named_units=units,
-                unit="、".join(units),
-                reference=False,
-                unit_mode="group" if len(units) > 1 else "specific",
-                clarify=None,
-            )
-    releases = [n for n in plan.executable if "待释" in n.intent]
-    if len(releases) == 1 and releases[0].time_scope.requested == "本月":
-        keys = tuple(k for k in goals.summary if k not in {"sf_0", "sf_30", "sf_bysf"})
-        goals = replace(goals, summary=tuple(dict.fromkeys((*keys, "sf_bywsf"))))
-    return goals
+            summary.update(dict.fromkeys(keys))
+            share |= ratio
+    if not targets and not custody and not summary and not any(n.domains for n in plan.nodes):
+        return guards
+    reference = bool(
+        custody and days == {ledger.clock.today.isoformat()}
+        and not re.search("综合业务|指挥中心|只查|仅查", message)
+        and all(not n.target_entities and not n.depends_on for n in plan.nodes)
+    )
+    return ReadGoals(
+        tuple(targets), summary=tuple(summary), custody=tuple(custody), days=tuple(sorted(days)),
+        share=share, reference=reference, clarify=guards.clarify if guards else None,
+    )
 
 
 async def erp_scope_prompt(
@@ -226,52 +219,39 @@ async def erp_scope_prompt(
 ) -> str:
     ids = {item.capability_id for item in visible.capabilities}
     if not any(
-        "erp" in n.domains and collective_request(n, spec)
+        ERP.domain in n.domains and collective_request(n, spec)
         for n in plan.executable for key in ids
-        if key.startswith("erp.") and (spec := DEFAULT_REGISTRY.get(key))
+        if key.startswith(ERP.domain + ".") and (spec := DEFAULT_REGISTRY.get(key))
     ):
-        if any("erp" in n.domains and re.search("当前分公司|默认分公司", n.intent)
+        if any(ERP.domain in n.domains and re.search("当前分公司|默认分公司", n.intent)
                for n in plan.executable):
             return "当前或默认分公司省略 dept，只在该分公司内计算。"
         return ""
-    if "erp.list_depts" in ids:
+    if ERP_DIRECTORY in ids:
         return "全厂先查分公司目录，逐部门分批查，单一默认部门不能代表全厂。"
     # An inactive or policy-hidden directory must never be substituted.
-    if await registry.get("erp.list_depts") is None:
+    if await registry.get(ERP_DIRECTORY) is None:
         request.erp_departments = ()
         return ("全厂先执行所问 ERP 业务查询，再按临时上下文 available_depts 逐部门分批补查，"
                 "跳过已查部门。未取得完整范围时明确说明只查到的部门。")
     return "单一默认部门不能代表全厂，未取得完整范围时明确说明只查到的部门。"
 
 
-ERP_READS = (
-    "erp.list_line_progress", "erp.get_output_total", "erp.get_task_progress",
-    "erp.list_daily_progress", "erp.list_line_products", "erp.list_depts",
-)
-
-
 def read_priority(message: str, ledger: TurnLedger) -> tuple[str, ...]:
     goals = ledger.goals
     safety = (PERSON,) if ledger.person_lookup else ()
-    terms = DEFAULT_REGISTRY.lookup_terms("".join(message.split()))
+    terms = _READS.lookup_terms("".join(message.split()))
     domains = {d for n in ledger.semantic_turn.nodes for d in n.domains} if (
         ledger.semantic_turn
     ) else set()
     declared = tuple(s.capability_id for pack in DEFAULT_REGISTRY.packs if pack.domain in domains
                      for s in pack.capabilities if s.exposure.allow_model)
     extra: tuple[str, ...] = (SUMMARY,) if goals and goals.reference else ()
-    preferred: tuple[str, ...] = ()
-    if ledger.semantic_turn and any(
-        "menjin" in n.domains and n.target_entities for n in ledger.semantic_turn.executable
-    ):
-        preferred = ("menjin.list_gates",)
-    if "erp" in domains:
-        preferred += ERP_READS
-    if "待办" in message:
-        if "工作台" in message or not re.search("OA|综合业务", message, re.I):
-            extra += ("work.list_assigned",)
-        if "oa" in message.casefold():
-            extra += ("oa.list_pending_workflows",)
+    named = {d for n in ledger.active_plan().executable if n.target_entities
+             for d in n.domains} if ledger.semantic_turn else set()
+    preferred = tuple(key for pack in DEFAULT_REGISTRY.packs if pack.domain in domains
+                      for key in (*pack.priority, *(pack.named_priority
+                                                    if pack.domain in named else ())))
     return tuple(dict.fromkeys((
         *safety, *preferred, *terms, *(goals.capabilities if goals else ()), *extra, *declared,
     )))
@@ -313,8 +293,8 @@ def dependency_context(ledger: TurnLedger) -> str | None:
         })
     ]
     return json.dumps({
-        **({"available_depts": ledger.discoveries["erp.list_depts"]}
-           if "erp.list_depts" in ledger.discoveries else {}),
+        **({"available_depts": ledger.discoveries[ERP_DIRECTORY]}
+           if ERP_DIRECTORY in ledger.discoveries else {}),
         "pending": [n.id for n in pending],
         "unlocked": [item for item in plan_context(ledger.active_plan())
                      if item["id"] in unlocked and not ledger.question_answered(item["id"])],

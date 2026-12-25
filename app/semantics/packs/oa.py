@@ -14,8 +14,12 @@ OA = DomainPack("oa", (
         TimeAxisRule("当前待阅", observed=("items[].drafted_at",)),
         measures=(MeasureSpec("items[]", "份", "count"),),
         filters=("page",), fields=("items[].title", "items[].drafter"),
+        list_fields=("title", "drafter"),
     ),
 ), discovery_terms=(
     ("oa.list_pending_workflows", TermAlias("OA待办", ("待办流程", "待办事宜"))),
     ("oa.list_system_messages", TermAlias("系统消息")),
-), display_name="OA")
+), display_name="OA",
+    domain_pattern="oa|公文|系统消息",
+    generic_pattern="公文",
+)

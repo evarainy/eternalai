@@ -114,7 +114,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Unsupported,
     current_tool_call_id,
 )
-from app.infra.orchestration.agentscope_runtime.semantic_plan import ERP_READS, dependency_context
+from app.infra.orchestration.agentscope_runtime.semantic_plan import dependency_context
 from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
     PROPOSE_USER_SKILL,
     ProposeUserSkill,
@@ -134,7 +134,7 @@ from app.knowledge.capability_selection import canonical_json
 from app.ports.auth import authenticated_session
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.runtime import chat_attachment_context, chat_client_request_id
-from app.semantics.registry import exposure_for, is_capability_semantic_eligible
+from app.semantics.registry import DEFAULT_REGISTRY, exposure_for, is_capability_semantic_eligible
 from app.semantics.render import (
     descriptive_rows,
     render_compact_tool_facts,
@@ -278,7 +278,7 @@ async def build_turn_toolkit(
                 continue
             schema = tool.input_schema
             if ledger.semantic_turn is not None and is_capability_semantic_eligible(
-                tool.capability_id, has_chat_read_request=True,
+                tool.capability_id, has_chat_read_request=chat_read_request.get() is not None,
             ):
                 schema = question_schema(schema)
                 if schema is not tool.input_schema:
@@ -1296,7 +1296,9 @@ class M1Middleware(MiddlewareBase):
             for item in ledger.executions
         )
         if self._call_index and ledger.semantic_turn and (gate_directory or any(
-            n.depends_on or "erp" in n.domains for n in ledger.semantic_turn.nodes
+            n.depends_on or any(p.priority and p.domain in n.domains
+                                for p in DEFAULT_REGISTRY.packs)
+            for n in ledger.semantic_turn.nodes
         )):
             ledger.reconcile_facts()
             self._reconciled_call = self._call_index + 1
@@ -1308,8 +1310,9 @@ class M1Middleware(MiddlewareBase):
                     priority.extend(("menjin.get_stats", "menjin.get_in_prison"))
                 if ledger.question_answered(node.id):
                     continue
-                if "erp" in node.domains:
-                    priority.extend(ERP_READS)
+                for pack in DEFAULT_REGISTRY.packs:
+                    if pack.domain in node.domains:
+                        priority.extend(pack.priority)
                 if node.id not in unlocked:
                     continue
                 if "zhzx" in node.domains and len(node.time_scope.compiled) > 1:

@@ -147,6 +147,7 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
     budget_overrun_scope,
     is_restricted_original,
     read_goals,
+    read_guards,
     repeated_length,
     requests_fixed_material,
 )
@@ -167,6 +168,7 @@ from app.infra.orchestration.agentscope_runtime.session import (
     start_parked_interrupt,
 )
 from app.infra.orchestration.agentscope_runtime.source_results import (
+    coverage_only_partial,
     evidence_answer,
     missing_custody,
     semantic_answer,
@@ -235,6 +237,7 @@ from app.ports.user_skills import UserSkillOwner
 from app.runtime.browser_request import BrowserRequestHelpers
 from app.runtime.d_form_collection import CAPABILITY_ID as D_FORM_ID
 from app.runtime.d_form_collection import CategoryEvidence
+from app.semantics.registry import is_capability_semantic_eligible
 from app.semantics.render import FactRegistry
 from app.sheet_workbench.schemas import SYSTEM_PROMPT as WORKBOOK_PROMPT
 from app.sheet_workbench.service import uploaded_workbook
@@ -1264,7 +1267,10 @@ class AgentScopeRuntime:
             and (turn.browser is None or not turn.browser.handoff_active)
             and not requests_fixed_material(message)
         ):
-            goals = read_goals(message, request.card_context, clock=ledger.clock)
+            goals = (
+                read_guards(message, request.card_context) if self._deps.semantic_qa == "on"
+                else read_goals(message, request.card_context, clock=ledger.clock)
+            )
             if goals is not None:
                 ledger.goals = goals
                 ledger.generation = ReadGeneration()
@@ -1956,6 +1962,12 @@ class AgentScopeRuntime:
                     and tool.binding.capability_type == "query"
                 ):
                     ledger.read_sources[tool.name] = "business_platform"
+                elif (ordinary and deps.semantic_qa == "on" and tool.kind == "read"
+                      and tool.binding.capability_type == "query"
+                      and is_capability_semantic_eligible(
+                          tool.capability_id, has_chat_read_request=True,
+                      )):
+                    ledger.read_sources[tool.name] = tool.capability_id.partition(".")[0]
         if ordinary:
             ledger.budget_overrun = budget_overrun_scope(message)
             ledger.parallel_reads = True
@@ -2000,7 +2012,9 @@ class AgentScopeRuntime:
             ledger.semantic_turn = plan
             if _compact_turn(message):
                 ledger.fact_registry = _turn_registry(state)
-            ledger.goals = project_goals(plan, ledger.goals)
+            ledger.goals = project_goals(plan, ledger.goals, message, ledger)
+            if ledger.goals and ledger.generation is None:
+                ledger.generation = ReadGeneration()
             if ledger.goals and ledger.goals.clarify and not plan.clarification:
                 plan = replace(plan, clarification=ledger.goals.clarify)
                 ledger.semantic_turn = plan
@@ -2135,7 +2149,7 @@ class AgentScopeRuntime:
             else:
                 for (role, question), (reply_role, answer) in zip(messages[::2], messages[1::2]):
                     if role == "user" and reply_role == "assistant" and not abnormal_history_pair(
-                        question, answer,
+                        question, answer, semantic=ledger.semantic_turn is not None,
                     ):
                         state.context.extend((
                             UserMsg(name="user", content=question),
@@ -2165,8 +2179,8 @@ class AgentScopeRuntime:
             )
         defaults = ledger.first_turn_read_trace is not None and deps.first_turn_reads
         goals = ledger.goals
-        priority = goals.initial_reads if goals else ()
-        if goals is not None and goals.clarify is None:
+        priority = goals.initial_reads if goals and not ledger.semantic_turn else ()
+        if not ledger.semantic_turn and goals is not None and goals.clarify is None:
             targets = goals.capabilities
             if goals.ask_cause and goals.all_units and goals.background_keys:
                 targets = (*targets, SUMMARY)
@@ -2215,8 +2229,6 @@ class AgentScopeRuntime:
         if ledger.semantic_turn:
             ledger.reconcile_facts()
             facts = ledger.semantic_facts
-            if facts.unlocked_nodes:
-                ledger.goals = project_goals(ledger.active_plan(), ledger.goals)
             summary: dict[str, int] = {}
             for proof in facts.coverage:
                 summary[proof.status] = summary.get(proof.status, 0) + 1
@@ -2326,12 +2338,17 @@ class AgentScopeRuntime:
         attach = next((item for item in ledger.executions if item.mode == "attach"), None)
         capability_id = attach.capability_id if attach is not None else None
         if sources is not None:
-            source_text, coverage_only = evidence_answer(
-                ledger, sources, text if terminal is None else None,
-            )
-            verified = semantic_answer(ledger, sources, text) if terminal is None else None
-            if verified:
-                source_text = verified
+            verified = None
+            source_text: str | None
+            if ledger.semantic_turn:
+                if terminal is None:
+                    verified = semantic_answer(ledger, sources, text)
+                coverage_only = coverage_only_partial(sources)
+                source_text = verified or self._source_text(sources)
+            else:
+                source_text, coverage_only = evidence_answer(
+                    ledger, sources, text if terminal is None else None,
+                )
             if ledger.semantic_turn:
                 gaps = [n.gap or "依赖子问缺少完整结果或唯一目标，本轮未能核实。"
                         for n in ledger.semantic_turn.nodes

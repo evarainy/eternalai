@@ -51,7 +51,7 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
 )
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
 from app.semantics.entities import gate_candidate, resolve_entity
-from app.semantics.registry import DEFAULT_REGISTRY
+from app.semantics.registry import DEFAULT_REGISTRY, exposure_for
 from app.semantics.render import descriptive_rows, verify_and_render_fra
 
 _ACTIONS = {
@@ -179,11 +179,16 @@ def _branch(
 ) -> SourceBranch:
     definition = LOCAL_READS.get(item.capability_id)
     if (
-        definition is not None
+        (definition is not None or DEFAULT_REGISTRY.get(item.capability_id) is not None)
         and item.envelope.data is not None
         and "summary" in item.envelope.data
     ):
         view = SourceReadView.model_validate(item.envelope.data)
+    elif not definition and DEFAULT_REGISTRY.get(item.capability_id):
+        view = SourceReadView(
+            summary="来源未提供可核实的查询视图。",
+            error_code=item.execution.error_code or "adapter_missing_required_field",
+        )
     elif source == "business_platform":
         view = _mcp_view(item)
     else:
@@ -192,7 +197,7 @@ def _branch(
     status: SourceBranchStatus = "failed"
     if view.stale:
         status = "stale"
-    elif item.execution.status == "completed":
+    elif item.execution.status == "completed" and (not error or definition is not None):
         status = "completed"
         if (item.capability_id == "knowledge.fixed_documents" and view.data is not None
                 and view.data.get("outcome") != "answered"):
@@ -322,6 +327,58 @@ def _branch_completed(branch: SourceBranch) -> bool:
     )
 
 
+def _scope_cards(ledger: TurnLedger, branches: list[SourceBranch]) -> None:
+    """Apply the admitted plan to cards before FRA. Do not expose unrelated unit rows."""
+    plan = ledger.active_plan()
+    for branch in branches:
+        if branch.status != "completed" or branch.error_code or not branch.data:
+            continue
+        ids = {qid for cid, read in ledger.physical_reads.items() if read.branch_id == branch.id
+               for qid in ledger.question_refs[cid]}
+        nodes = [n for n in plan.executable if n.id in ids]
+        if not nodes:
+            continue
+        data = branch.data
+        if branch.capability_id == SITUATION:
+            day = data.get("date")
+            if day != branch.scope.get("date") or not any(
+                day in n.time_scope.compiled for n in nodes
+            ):
+                _outside_scope(branch, "本次未取得指定日期的监管态势。")
+                continue
+            if all(n.target_entities for n in nodes):
+                dimension = DEFAULT_REGISTRY.capabilities[SITUATION].entities[0]
+                rows = data.get("units") or []
+                names = {
+                    m.candidates[0] for n in nodes for name in n.target_entities
+                    if (m := resolve_entity(name, rows, dimension)).status == "exact"
+                }
+                if not names:
+                    _outside_scope(branch, "未匹配到准确单位，人数未知。")
+                    continue
+                branch.data = {"date": day, "units": [u for u in rows if u["unit"] in names]}
+                branch.summary = f"{day} 指定单位监管态势"
+        elif branch.capability_id == TREND:
+            scope = branch.scope
+            unit = scope.get("unit")
+            dimension = DEFAULT_REGISTRY.capabilities[TREND].entities[0]
+            if not any(
+                (not n.target_entities and not unit)
+                or (isinstance(unit, str) and any(
+                    resolve_entity(name, [unit], dimension).status == "exact"
+                    for name in n.target_entities
+                )) for n in nodes
+            ):
+                _outside_scope(branch, "未取得指定单位的逐日汇总。")
+                continue
+            days = nodes[0].time_scope.compiled
+            if days and not (
+                (scope.get("date_from"), scope.get("date_to")) == (days[0], days[-1])
+                or len(days) == 1 and scope.get("date") == days[0]
+            ):
+                _outside_scope(branch, "未取得指定日期的逐日汇总。")
+
+
 def source_projection(
     ledger: TurnLedger,
     *,
@@ -390,6 +447,8 @@ def source_projection(
         SourceClarification(question=sanitize_response_data(clarify.question))
         if clarify is not None else None
     )
+    if ledger.semantic_turn:
+        _scope_cards(ledger, branches)
     if ledger.semantic_turn and not temporary:
         for branch in branches:
             if (branch.capability_id != "menjin.list_gates" or branch.status != "completed"
@@ -416,6 +475,10 @@ def source_projection(
     complete = question is None and all(
         _branch_completed(branch) and not is_partial_coverage(branch) for branch in branches
     )
+    if ledger.semantic_turn and any(
+        p.status == "partial_paginated" for p in ledger.semantic_facts.coverage
+    ):
+        complete = False
     usable = any(branch.status in {"completed", "stale"} for branch in branches)
     retained: SourceRetention = (
         "temporary"
@@ -736,6 +799,16 @@ def semantic_answer(
             lines.extend(row for row in rows if row and row not in branch.summary)
             summaries.setdefault(qid, []).append("\n".join(lines))
     ledger.direct_answers = set(summaries)
+    # An unpacked read can accompany a typed query without any model-side reference.
+    # Keep the authorized source's own summary separate from every typed claim.
+    siblings = [
+        source_branch_text(branch) for branch in sources.branches
+        if branch.id in valid and branch.capability_id
+        and not DEFAULT_REGISTRY.get(branch.capability_id)
+        and not ledger.summary_questions(branch.id, branch.capability_id)
+        and source_retention(branch.capability_id) == "normal"
+        and exposure_for(branch.capability_id).allow_model
+    ]
     if not (registry.claims or invalid_dept or ledger.semantic_facts.coverage
             or rejected or ledger.repeated_failures or summaries):
         return None
@@ -757,7 +830,6 @@ def semantic_answer(
         sources.completion = "partial"
     answer = verify_and_render_fra(
         draft, registry, plan, gaps=gaps, summaries=summaries,
-        ask_cause=bool(ledger.goals and ledger.goals.ask_cause),
     )
     ledger.replace_warm_history = True
     count = sum(k.startswith("F") for k in registry.claims)
@@ -770,31 +842,27 @@ def semantic_answer(
         answer.repaired_subquestions, ledger.tool_bytes_before, ledger.tool_bytes_after,
         answer.r5_direction_warnings,
     )
-    return answer.text
+    return "\n".join(dict.fromkeys((answer.text, *siblings)))
+
+
+def coverage_only_partial(sources: MultiSourceResult) -> bool:
+    return (
+        sources.completion == "partial" and sources.clarification is None
+        and all(_branch_completed(b) and not b.error_code for b in sources.branches)
+        and any(is_partial_coverage(b) for b in sources.branches)
+    )
 
 
 def evidence_answer(
     ledger: TurnLedger, sources: MultiSourceResult, text: str | None,
 ) -> tuple[str | None, bool]:
     """Return the checked answer and whether only data coverage is partial."""
-    # Filtering redundant reads below can hide a not_run branch from the displayed list.
-    projected = sources.branches
-
-    def coverage_only_partial() -> bool:
-        return (
-            sources.completion == "partial" and sources.clarification is None
-            and all(_branch_completed(b) and not b.error_code for b in projected)
-            and any(is_partial_coverage(b) for b in sources.branches)
-        )
 
     goals = ledger.goals
     if goals is None:
-        coverage_only = coverage_only_partial()
+        coverage_only = coverage_only_partial(sources)
         return _with_coverage_notice(text, coverage_only), coverage_only
-    if ledger.semantic_turn is None:
-        goals, situation_goals = _relative_windows(goals, sources)
-    else:
-        situation_goals = goals
+    goals, situation_goals = _relative_windows(goals, sources)
     matched: set[str] = set()
     periods: set[str] = set()
     metrics: set[str] = set()
@@ -803,16 +871,6 @@ def evidence_answer(
     summaries: list[SourceBranch] = []
     situations: dict[str, SourceBranch] = {}
     ignored: set[str] = set()
-    fallback_days: dict[str, set[str]] = {}
-    unlocked = dict(ledger.semantic_facts.unlocked_nodes) if ledger.semantic_turn else {}
-    children = {
-        item.branch_id: node
-        for cid, item in ledger.physical_reads.items()
-        if item.branch_id and item.capability_id in {SITUATION, TREND}
-        and item.execution.status == "completed" and not item.execution.error_code
-        for node in ledger.active_plan().executable
-        if node.id in unlocked and node.id in ledger.question_refs[cid]
-    } if unlocked else {}
     if goals.all_units:
         # Keep the latest successful read per date. The ledger retains every execution.
         for branch in sources.branches:
@@ -824,8 +882,7 @@ def evidence_answer(
                 and day == branch.scope.get("date")
                 and data.get("units")
             ):
-                if (day in situations and situations[day].id not in children
-                        and branch.id not in children):
+                if day in situations:
                     ignored.add(situations[day].id)
                 situations[day] = branch
     # Other reads can answer independent parts of a mixed request even when the
@@ -840,46 +897,17 @@ def evidence_answer(
         if cap == SUMMARY and (goals.custody or SUMMARY in goals.capabilities):
             summaries.append(branch)
             continue
-        child = children.get(branch.id)
-        if cap not in goals.capabilities and not child:
+        if cap not in goals.capabilities:
             if (inmate_goals or goals.analytical) and cap in inmate_reads:
                 _outside_scope(branch, "该来源未查询本轮所问的人员或统计范围。")
             continue
         scoped = situation_goals if cap == SITUATION else goals
-        if ledger.semantic_turn and cap in {SITUATION, TREND}:
-            ids = {qid for cid, item in ledger.physical_reads.items() if item.branch_id == branch.id
-                   for qid in ledger.question_refs[cid]}
-            nodes = [child] if child else [
-                n for n in ledger.active_plan().executable if n.id in ids
-            ]
-            if nodes:
-                days = nodes[0].time_scope.compiled
-                if child and cap == SITUATION and data.get("date") in days:
-                    # A fallback read proves one day of the child's interval, not just its end.
-                    days = (data["date"],)
-                units = tuple(dict.fromkeys(e for n in nodes for e in n.target_entities))
-                scoped = replace(scoped, days=days or scoped.days, group_days=())
-                if units:
-                    scoped = replace(
-                        scoped, named_units=units, unit="、".join(units),
-                        unit_mode="specific" if len(units) == 1 else "group",
-                    )
         if cap == SITUATION:
-            if ledger.semantic_turn and scoped.named_units:
-                dimension = DEFAULT_REGISTRY.capabilities[SITUATION].entities[0]
-                names = tuple(
-                    match.candidates[0] if match.status == "exact" else name
-                    for name in scoped.named_units
-                    for match in [resolve_entity(name, data.get("units") or [], dimension)]
-                )
-                scoped = replace(scoped, named_units=names)
             facts, absent = _situation(scoped, branch, data)
             if not facts:
                 _outside_scope(branch, goals.clarify or "本次未取得指定日期或单位的监管态势。")
                 continue
             missing.update(absent)
-            if child and scoped.custody and not absent and branch.retention == "normal":
-                fallback_days.setdefault(child.id, set()).add(data["date"])
             branch.summary = "；".join(facts)
         elif cap == TREND:
             facts, complete = _trend(scoped, branch, data)
@@ -905,12 +933,6 @@ def evidence_answer(
         matched.add(cap)
         if branch.retention == "normal":
             lines.append(source_branch_text(branch))
-    if fallback_days and ledger.semantic_turn:
-        windows = [n for n in ledger.active_plan().executable
-                   if "zhzx" in n.domains and len(n.time_scope.compiled) > 1]
-        if windows and all(set(n.time_scope.compiled) <= fallback_days.get(n.id, set())
-                           for n in windows):
-            matched.add(TREND)
     if TREND in matched or (SITUATION in matched and TREND not in goals.capabilities):
         ignored.update(
             b.id for b in sources.branches
@@ -992,7 +1014,7 @@ def evidence_answer(
             source=source, target=target, capability_id=cap, capability_version=None,
             status="not_run", summary=notice, retention=source_retention(cap),
         ))
-    coverage_only = not incomplete and coverage_only_partial()
+    coverage_only = not incomplete and coverage_only_partial(sources)
     if goals.work_peak and "work.list_assigned" in missing:
         # Keep _work_peak's coverage verdict instead of reranking an invalid series.
         if goals.ask_cause:

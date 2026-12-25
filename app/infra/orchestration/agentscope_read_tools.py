@@ -198,7 +198,7 @@ class AgentScopeRuntimeDependencies:
     chat_history: ConversationHistoryPort | None = None
     personal_memory: PersonalMemory | None = None
     first_turn_reads: bool = False
-    semantic_qa: str = "off"
+    semantic_qa: str = "on"
 
 
 @dataclass(frozen=True, slots=True)
