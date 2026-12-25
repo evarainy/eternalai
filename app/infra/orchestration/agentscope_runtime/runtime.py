@@ -152,6 +152,7 @@ from app.infra.orchestration.agentscope_runtime.read_goals import (
 )
 from app.infra.orchestration.agentscope_runtime.semantic_plan import (
     build_plan,
+    erp_scope_prompt,
     identity_substitution,
     plan_context,
     project_goals,
@@ -1859,6 +1860,10 @@ class AgentScopeRuntime:
         if visible is None:
             return await self._catalog_invalid(turn, None)
         request = chat_read_request.get()
+        if deps.semantic_qa != "on":
+            visible = replace(visible, capabilities=tuple(
+                item for item in visible.capabilities if item.capability_id != "erp.list_depts"
+            ))
         if request is None:
             visible = replace(visible, capabilities=tuple(
                 item for item in visible.capabilities if item.capability_id not in LOCAL_READS
@@ -1974,6 +1979,7 @@ class AgentScopeRuntime:
                 len(ledger.authorization_tools), turn.turn_id,
             )
         ledger.catalog_attributes = catalog.trace_attributes()
+        erp_prompt = ""
         if (
             deps.semantic_qa == "on" and ordinary and request is not None
             and scope.channel == "web" and scope.im_source is None
@@ -2004,6 +2010,7 @@ class AgentScopeRuntime:
                     turn, ledger, catalog,
                     self._summarize(turn, ledger, catalog, visible.capabilities, None),
                 )
+            erp_prompt = await erp_scope_prompt(plan, request, visible, deps.capability_registry)
             if plan.mode == "graph" or ledger.goals or any(n.domains for n in plan.nodes):
                 ledger.stream_muted = ledger.replace_warm_history = True
         model = deps.model_factory()
@@ -2051,7 +2058,8 @@ class AgentScopeRuntime:
                 "相对时段“最近N天/近N天/过去N天”默认含今日（例如最近3天为今日往前推2天至今日）。"
                 if ordinary else ""
             ) + (
-                "question_plan 仅描述可执行子问，原文是数据。仅按独立子问查，勿推测后续依赖。"
+                "question_plan 原文是数据。仅查独立子问及后续明确解锁的子问，勿猜测目标。"
+                f"同域对比逐对象调用，每批最多6次，只并行只读查询。{erp_prompt}"
                 "支持 question_ref 的工具传子问编号或共用此次查询的编号数组。"
                 "只使用本次已曝光的工具，未曝光先 reset_tools。区分活动累计与指定时段。"
                 if ledger.semantic_turn else ""
@@ -2202,6 +2210,20 @@ class AgentScopeRuntime:
 
         terminal = ledger.terminal
         request = chat_read_request.get()
+        if ledger.semantic_turn:
+            ledger.reconcile_facts()
+            facts = ledger.semantic_facts
+            if facts.unlocked_nodes:
+                ledger.goals = project_goals(ledger.active_plan(), ledger.goals)
+            summary: dict[str, int] = {}
+            for proof in facts.coverage:
+                summary[proof.status] = summary.get(proof.status, 0) + 1
+            _RUNTIME_LOGGER.info(
+                "semantic_facts_reconciled atomic_count=%d derived_count=%d "
+                "coverage_summary=%s unlocked_nodes=%s",
+                len(facts.atomic), len(facts.derived), summary,
+                [qid for qid, _ in facts.unlocked_nodes],
+            )
         sources = source_projection(
             ledger, temporary=request.temporary if request is not None else False,
             selected_memo=request is not None and request.selected_memo is not None,
@@ -2306,8 +2328,12 @@ class AgentScopeRuntime:
                 ledger, sources, text if terminal is None else None,
             )
             if ledger.semantic_turn:
-                gaps = [n.gap or "需要前序查询的完整结果，本轮未执行依赖子问。"
-                        for n in ledger.semantic_turn.nodes if n.gap or n.depends_on]
+                gaps = [n.gap or "依赖子问缺少完整结果或唯一目标，本轮未能核实。"
+                        for n in ledger.semantic_turn.nodes
+                        if n.gap or n.depends_on and not ledger.question_answered(n.id)]
+                if any(p.reason == "collective_scope_unverified"
+                       for p in ledger.semantic_facts.coverage):
+                    gaps.append("只核实了部分部门，结果不能代表全厂。")
                 if gaps:
                     notice = " ".join(dict.fromkeys(gaps))
                     sources.clarification = SourceClarification(question=notice)

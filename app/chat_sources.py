@@ -283,9 +283,11 @@ DESK_CARD_CAPABILITIES: dict[DeskCardId, tuple[str, ...]] = {
     "zhzx_situation": ("zhzx.get_situation",),
     "zhzx_custody": ("zhzx.list_daily_reports", "zhzx.get_situation"),
     "erp_production": (
+        "erp.list_depts",
         "erp.get_period", "erp.get_task_progress", "erp.get_duty", "erp.get_staff_counts",
     ),
     "erp_lines": (
+        "erp.list_depts",
         "erp.list_line_progress", "erp.list_line_products",
         "erp.list_daily_progress", "erp.search_stage_targets",
     ),
@@ -404,6 +406,8 @@ class ChatReadRequest:
     original_message: str = field(default="", repr=False)
     pending_skill_records: list[RecordCall] = field(default_factory=list, repr=False)
     ephemeral_sensitive_values: set[str] = field(default_factory=set, repr=False)
+    # None disables discovery. Only an authorized semantic ERP read can fill this snapshot.
+    erp_departments: tuple[str, ...] | None = field(default=None, repr=False)
 
     async def issue_continuation(
         self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,
@@ -1098,6 +1102,9 @@ _ERP_SCOPE = {"scope": {
 }}
 _ERP_READS = (
     _platform_read(
+        "erp.list_depts", "ERP 分公司目录", "查询可用分公司和车间，查全厂前先查目录。",
+    ),
+    _platform_read(
         "erp.get_period", "ERP 生产统计期间", "查询有效月、计划与实际出工天数和周一至周日统计周。",
         {**_ERP_DEPT, "as_of_date": _ERP_DATE},
     ),
@@ -1557,6 +1564,7 @@ _ERP_READ_MODELS: dict[str, type[BaseModel]] = {
 }
 
 _LOCAL_READ_DATA_SCHEMAS = {
+    "erp.list_depts": _object_schema(items=_array_schema(_STRING)),
     "zhzx.get_situation": _ZHZX_SITUATION_SCHEMA,
     "zhzx.list_daily_reports": _object_schema(
         items=_array_schema(_ZHZX_DAILY_ROW),

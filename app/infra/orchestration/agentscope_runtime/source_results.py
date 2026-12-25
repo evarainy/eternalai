@@ -739,7 +739,7 @@ def evidence_answer(
         if ledger.semantic_turn and cap in {SITUATION, TREND}:
             ids = {qid for cid, item in ledger.physical_reads.items() if item.branch_id == branch.id
                    for qid in ledger.question_refs[cid]}
-            nodes = [n for n in ledger.semantic_turn.executable if n.id in ids]
+            nodes = [n for n in ledger.active_plan().executable if n.id in ids]
             if nodes:
                 days = nodes[0].time_scope.compiled
                 units = tuple(dict.fromkeys(e for n in nodes for e in n.target_entities))

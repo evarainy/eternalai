@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from app.chat_sources import (
     ZHYW_METRIC_LABELS,
     ChatReadRequest,
+    chat_read_request,
     is_card_detail_action,
     source_retention,
 )
@@ -30,6 +31,8 @@ from app.ports.runtime import StagedWaiting
 from app.ports.sheet_workbench import SheetFillResultPayload
 from app.semantics.clock_time import TimeScope, TurnClock
 from app.semantics.contracts import EvidenceLink, is_explicit_detail_authorized
+from app.semantics.coverage import SemanticRead
+from app.semantics.kernel import SemanticFacts, compute_facts
 from app.semantics.planner import QuestionPlan, compile_read_arguments
 from app.semantics.registry import DEFAULT_REGISTRY, exposure_for
 
@@ -92,6 +95,8 @@ class LedgerExecution:
     projected: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     # sha256 of the canonical SDK-parsed arguments; argument values are not kept.
     args_digest: str = ""
+    page_scope: str = ""
+    filters: tuple[str, ...] = ()
     # Capability fingerprint in the exposure snapshot of the issuing call.
     exposed_fingerprint: str = ""
     call_id: str = ""
@@ -316,10 +321,18 @@ class TurnLedger:
     first_turn_read_trace: FirstTurnReadTrace | None = None
     clock: TurnClock = field(default_factory=TurnClock)
     semantic_turn: QuestionPlan | None = None
+    semantic_facts: SemanticFacts = field(default_factory=SemanticFacts, repr=False)
+    rejected_dependencies: set[str] = field(default_factory=set)
+    repeated_locks: set[str] = field(default_factory=set)
+    duplicate_limit: bool = False
+    batch_progress: bool = False
+    discoveries: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
+    dependency_hints: dict[str, str] = field(default_factory=dict)
     planning_calls: int = 0
     question_tools: set[str] = field(default_factory=set)
     rejected_questions: dict[str, ToolErrorKind] = field(default_factory=dict)
     rejected_question_capabilities: set[str] = field(default_factory=set)
+    duplicate_successes: dict[tuple[str, str], int] = field(default_factory=dict)
     question_refs: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Logical call -> actual execution. A read owns one unique task_id.
     physical_reads: dict[str, LedgerExecution] = field(default_factory=dict, repr=False)
@@ -341,13 +354,68 @@ class TurnLedger:
     compound_read: bool = False
     parallel_reads: bool = False
 
+    def reconcile_facts(self) -> None:
+        if not self.semantic_turn:
+            return
+        # Iterate admission order, not parallel completion order. A shared execution
+        # contributes at most once per question, even when reused in another batch.
+        reads: dict[tuple[str, str], SemanticRead] = {}
+        for cid, ids in self.question_refs.items():
+            item = self.physical_reads.get(cid)
+            if (not item or not item.branch_id or item.execution.status != "completed"
+                    or item.execution.error_code or not item.projected):
+                continue
+            spec = DEFAULT_REGISTRY.get(item.capability_id)
+            if not spec or not spec.exposure.allow_facts or not spec.measures:
+                continue
+            for qid in ids:
+                reads[qid, item.task_id] = SemanticRead(
+                    qid, item.branch_id, item.capability_id, item.projected,
+                    item.page_scope, item.filters,
+                )
+        self.semantic_facts = compute_facts(
+            self.semantic_turn, tuple(reads.values()), discoveries=self.discoveries,
+        )
+
+    def question_answered(self, qid: str) -> bool:
+        if self.semantic_facts.answered(qid):
+            return True
+        if not self.semantic_turn or not any(n.id == qid for n in self.active_plan().executable):
+            return False
+        for cid, item in self.physical_reads.items():
+            if qid not in self.question_refs[cid]:
+                continue
+            spec = DEFAULT_REGISTRY.get(item.capability_id)
+            if (spec and (not spec.exposure.allow_facts or not spec.measures)
+                    and item.execution.status == "completed" and not item.execution.error_code
+                    and not (item.projected or {}).get("error_code")):
+                return True
+        return False
+
+    def batch_halt_reason(self) -> str | None:
+        # Only evaluate after all sibling reads have settled and unlocked their children.
+        if self.repeated_locks.difference(dict(self.semantic_facts.unlocked_nodes)):
+            return "dependency_locked"
+        if self.duplicate_limit and not self.batch_progress:
+            return "duplicate_success_limit"
+        return None
+
+    def active_plan(self) -> QuestionPlan:
+        assert self.semantic_turn is not None
+        unlocked = dict(self.semantic_facts.unlocked_nodes)
+        return replace(self.semantic_turn, nodes=tuple(
+            replace(n, depends_on=(), target_entities=(unlocked[n.id],))
+            if n.id in unlocked else n for n in self.semantic_turn.nodes
+        ))
+
     def evidence_links(self) -> dict[str, EvidenceLink]:
         links = {}
         for node in self.semantic_turn.nodes if self.semantic_turn else ():
             calls = tuple(k for k, ids in self.question_refs.items() if node.id in ids)
             reads = [self.physical_reads[k] for k in calls if k in self.physical_reads]
             reason = node.gap
-            if node.depends_on:
+            proofs = [p for p in self.semantic_facts.coverage if p.question_id == node.id]
+            if node.depends_on and node.id not in dict(self.semantic_facts.unlocked_nodes):
                 reason = "dependency_locked"
             elif not reads:
                 reason = reason or "not_run"
@@ -356,18 +424,29 @@ class TurnLedger:
             links[node.id] = EvidenceLink(
                 node.id, calls, tuple(dict.fromkeys(item.task_id for item in reads)),
                 tuple(dict.fromkeys(item.branch_id for item in reads if item.branch_id)),
-                (), (), unanswered_reason=reason,
+                tuple(dict.fromkeys(p.measure for p in proofs if p.complete)), (),
+                coverage=next((p.status for p in proofs if not p.complete),
+                              "complete" if proofs else None),
+                unanswered_reason=reason,
             )
         return links
 
     def link_read(self, call_id: str, item: LedgerExecution) -> None:
+        succeeded = (item.execution.status == "completed" and not item.execution.error_code
+                     and not (item.projected or {}).get("error_code"))
+        if succeeded:
+            self.batch_progress = True
         if call_id not in self.question_refs:
             return
         self.physical_reads[call_id] = item
         if item.branch_id:
             self.read_call_order[call_id] = item.branch_id
-        if item.execution.status != "completed" or not item.projected:
+        if not succeeded or not item.projected:
             return
+        request = chat_read_request.get()
+        if (request and request.erp_departments and item.capability_id.startswith("erp.")
+                and not item.projected.get("stale")):
+            self.discoveries["erp.list_depts"] = request.erp_departments
         spec = DEFAULT_REGISTRY.get(item.capability_id)
         view = item.projected
         observed: list[str] = []
@@ -400,6 +479,11 @@ class TurnLedger:
         admitted = 0
         self.rejected_details.clear()
         self.rejected_questions.clear()
+        self.dependency_hints.clear()
+        self.repeated_locks.clear()
+        self.duplicate_limit = self.batch_progress = False
+        rejected: set[str] = set()
+        plan = self.active_plan() if self.semantic_turn else None
         for call in calls:
             capability = self.business_tools.get(call.name, "")
             policy = exposure_for(capability)
@@ -436,7 +520,7 @@ class TurnLedger:
                     # An explicit “this item” action locks the selected metric.
                     args["metric_key"] = card.metric
                     call.input = json.dumps(args)
-            if (self.semantic_turn and call.name in exposed and call.name in self.read_sources
+            if (plan and call.name in exposed and call.name in self.read_sources
                     and call.name not in self.authorization_tools):
                 try:
                     payload = json.loads(call.input)
@@ -447,8 +531,31 @@ class TurnLedger:
                     # and execution all see the very same business arguments.
                     refs = payload.pop("question_ref", None)
                     if call.name in self.question_tools:
+                        requested = refs if isinstance(refs, list) else [refs]
+                        domain = capability.split(".")[0]
+                        unbound = refs is None and not any(
+                            domain in n.domains for n in plan.executable
+                        )
+                        locked = [n for n in plan.nodes if n.depends_on and (
+                            n.id in requested or unbound and domain in n.domains
+                        )]
+                        if locked:
+                            keys = {n.id for n in locked}
+                            repeated = bool(keys & self.rejected_dependencies)
+                            rejected.update(keys)
+                            self.repeated_locks.update(keys & self.rejected_dependencies)
+                            self.rejected_questions[call.id] = (
+                                "business" if repeated else "discovery"
+                            )
+                            prerequisites = dict.fromkeys(d for n in locked for d in n.depends_on)
+                            self.dependency_hints[call.id] = (
+                                f"请先完成{'、'.join(prerequisites)}，覆盖完整且目标唯一后，"
+                                "等下一批解锁再查。无法确定时请报告缺项。"
+                            )
+                            call.input = json.dumps(payload, ensure_ascii=False)
+                            continue
                         ids = compile_read_arguments(
-                            self.semantic_turn, capability, payload, refs,
+                            plan, capability, payload, refs,
                             registry=DEFAULT_REGISTRY,
                             custody_reference=bool(self.goals and self.goals.reference),
                         )
@@ -468,6 +575,7 @@ class TurnLedger:
                 if call.name in exposed:
                     self.selected_sources.setdefault(self.read_sources[call.name], None)
                     admitted += 1
+        self.rejected_dependencies.update(rejected)
         if self.parallel_reads and admitted > 1:
             self.compound_read = True
 

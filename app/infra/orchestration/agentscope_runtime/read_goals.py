@@ -211,9 +211,12 @@ class ReadGoals:
     named_units: tuple[str, ...] = ()
     units_today: bool = False
     relative_span: bool = False
+    group_days: tuple[str, ...] = ()
 
     @property
     def situation_days(self) -> tuple[str, ...]:
+        if self.all_units and self.group_days:
+            return self.group_days
         return self.days if self.all_units and not self.units_today else self.days[-1:]
 
     @property

@@ -20,14 +20,22 @@ _CUSTODY = (TermAlias("在押", ("实际在押",)), TermAlias("在册"))
 ZHZX = DomainPack("zhzx", (
     CapabilitySemantics(
         "zhzx.get_situation", (*_CUSTODY, TermAlias("监管态势", ("指挥长", "值班警力"))),
-        TimeAxisRule("单日快照", ("date",), ("date",)),
+        TimeAxisRule("单日快照", ("date",), ("date",), date_field="date"),
         entities=(EntityDimension("单位", "units[].unit", _UNITS),),
         fields=("commander", "duty_leader", "unit_leader_names", "duty_police",
                 "reserve_police", "data_level"),
         measures=tuple(MeasureSpec(field, "人") for field in (
             "registered_total", "in_custody_total", "prev_registered_total",
-            "prev_in_custody_total", "units[].registered", "units[].in_custody",
-        )),
+            "prev_in_custody_total",
+        )) + (
+            MeasureSpec("units[].registered", "人", date_field="date", cues=("在册",),
+                        target_terms=("监区", "单位")),
+            MeasureSpec("units[].in_custody", "人", date_field="date", cues=("在押",),
+                        target_terms=("监区", "单位")),
+            MeasureSpec("units[].duty_leader", "值班领导", text=True, cues=("值班", "主班")),
+            MeasureSpec("units[].duty_police", "值班警力", text=True, cues=("值班", "警力")),
+            MeasureSpec("units[].reserve_police", "备勤警力", text=True, cues=("备勤", "警力")),
+        ),
         notes="全监总数与单位行分开。同日同范围比较在册和在押，快照差额不能推算收押或出监人数。",
     ),
     CapabilitySemantics(
@@ -35,11 +43,12 @@ ZHZX = DomainPack("zhzx", (
         (TermAlias("数据日报", ("在押趋势", "在册趋势", "日报")), *_CUSTODY),
         TimeAxisRule("逐日快照", ("date", *_RANGE), ("daily_totals[].date", "items[].date")),
         filters=("unit", "period", "row_level"), entities=(_UNIT,),
-        coverage=CoverageRule(paged=True, full_aggregate="daily_totals",
+        coverage=CoverageRule(paged=True, full_aggregate="daily_totals", aggregate_entity="unit",
                               excluded_filters=("date", "period", "row_level"), max_days=31),
         fields=("items[].row_level", "items[].registered", "items[].actual_custody", "message"),
-        measures=(MeasureSpec("daily_totals[].registered", "人"),
-                  MeasureSpec("daily_totals[].in_custody", "人")),
+        measures=(MeasureSpec("daily_totals[].registered", "人", date_field="daily_totals[].date"),
+                  MeasureSpec("daily_totals[].in_custody", "人",
+                              date_field="daily_totals[].date")),
         notes="仅日期区间、单位精确匹配且逐日有证据时豁免聚合分页。缺日缺值不补零，存量不跨日求和。",
     ),
     CapabilitySemantics(

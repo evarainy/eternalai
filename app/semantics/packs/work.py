@@ -3,6 +3,7 @@
 from app.semantics.contracts import (
     CapabilitySemantics,
     DomainPack,
+    EntityDimension,
     MeasureSpec,
     TermAlias,
     TimeAxisRule,
@@ -15,18 +16,24 @@ WORK = DomainPack("work", (
     CapabilitySemantics(
         "work.list_assigned", (TermAlias("工作台待办", ("我的待办", "到期", "办理方式")),),
         TimeAxisRule("未来七天", observed=("scope.business_date", "week[].date")),
-        measures=tuple(MeasureSpec(path, "项") for path in (
-            "week[].count", "without_due", "handling[].count", "oa_total",
-        )), fields=("handling[].label", "due.today[].id", "due.overdue[].id", "oa_sync"),
+        entities=(EntityDimension("办理分类", "handling[].label"),),
+        measures=(
+            MeasureSpec("week[].count", "项", date_field="week[].date", cues=("到期",)),
+            MeasureSpec("without_due", "项", axis="当前待办"),
+            MeasureSpec("handling[].count", "项", "sum", axis="当前待办", cues=("分类",)),
+            MeasureSpec("oa_total", "项", axis="OA 同步快照"),
+        ), fields=("handling[].label", "due.today[].id", "due.overdue[].id", "oa_sync"),
         notes="OA 同步数不能替代 OA 实源，两个来源不直接相加。",
     ),
     CapabilitySemantics(
         "work.list_sent", (TermAlias("我交办", ("我派发",)),), _NOW,
+        measures=tuple(MeasureSpec(key, "项") for key in ("active", "overdue", "due_today")),
         fields=("items[].title", "items[].due_at", "active", "overdue", "due_today"),
     ),
     CapabilitySemantics(
         "work.list_completed", (TermAlias("办结事项", ("我办结",)),),
         TimeAxisRule("近三十天", observed=("scope.from", "scope.to")),
+        measures=tuple(MeasureSpec(key, "项") for key in ("completed", "with_due", "on_time")),
         fields=("completed", "with_due", "on_time"),
     ),
     CapabilitySemantics(

@@ -4,6 +4,7 @@ from app.semantics.contracts import (
     CapabilitySemantics,
     CoverageRule,
     DomainPack,
+    EntityDimension,
     MeasureSpec,
     TermAlias,
     TimeAxisRule,
@@ -12,19 +13,24 @@ from app.semantics.contracts import (
 
 _GATES = ("gate_id", "gate_name", "all_gates")
 _NOW = TimeAxisRule("当前快照")
+_GATE = EntityDimension("门岗", "scope.gate_name", discovery_source="menjin.list_gates")
 MENJIN = DomainPack("menjin", (
     CapabilitySemantics(
         "menjin.list_gates", (TermAlias("门岗", ("门禁点位",)),), _NOW,
+        entities=(EntityDimension("门岗", "items[].name"),
+                  EntityDimension("门岗类型", "items[].app_type_name")),
+        measures=(MeasureSpec("items[].id", "个", "count", group_by="items[].app_type_name"),),
         fields=("items[].id", "items[].name", "items[].app_type_name"),
     ),
     CapabilitySemantics(
         "menjin.get_stats", (TermAlias("进出人次", ("门禁", "进出统计", "通行情况")),),
         TimeAxisRule("今日或本月", ("period",)),
-        filters=_GATES, measures=(MeasureSpec("person_in_total", "人次"),
+        filters=_GATES, entities=(_GATE,), measures=(MeasureSpec("person_in_total", "人次"),
                                   MeasureSpec("person_out_total", "人次")),
     ),
     CapabilitySemantics(
         "menjin.get_in_prison", (TermAlias("当前在内"),), _NOW, filters=_GATES,
+        entities=(_GATE,),
         measures=(MeasureSpec("person_total", "人"), MeasureSpec("vehicle_total", "辆")),
     ),
     CapabilitySemantics(

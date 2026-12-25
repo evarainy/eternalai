@@ -9,6 +9,7 @@ from jsonschema import Draft202012Validator
 
 from app.semantics.clock_time import DATE_PATTERN, SPAN_COUNT, TimeScope, TurnClock, parse_days
 from app.semantics.contracts import CapabilitySemantics, excludes_detail
+from app.semantics.entities import normalize_entity
 from app.semantics.registry import SemanticRegistry
 
 Mode = Literal["fast", "graph"]
@@ -83,9 +84,25 @@ _COMPLEX = re.compile(
 )
 _ENTITY = re.compile(
     r"收教中心|严管(?:监区)?|第?[一二三四五六七八九十百零〇两\d]+(?:监区|分公司|车间|产线)"
-    r"|[a-zA-Z]+门(?:岗)?|[\u4e00-\u9fffA-Za-z0-9]{1,20}?(?:分公司|车间|监区|产线|科室|科|处|部)(?=的|有|多少|在押|在册|体检|报名|产值|进度|最近|今天|[，。、与和及\s]|$)"
+    r"|[a-zA-Z]+门(?:岗)?|[东南西北]门(?:岗)?|办公室|纪检监察室|特警队"
+    r"|[\u4e00-\u9fffA-Za-z0-9]{1,20}?(?:分公司|车间|监区|产线|科室|科|处|部|医院|[一二三四五六七八九十]线)"
+    r"(?=的|有|多少|在押|在册|体检|报名|产值|进度|最近|今天|哪条产线|[\d一二三四五六七八九十]+号?产线|[，。、与和及\s]|$)"
+)
+_COLLECTIVE = re.compile(
+    r"全监|全厂|所有|全部|(?:各|每个|每一)(?:监区|单位|科室?|部门|车间|产线|门岗|分公司)"
+)
+_NEGATIVE = re.compile(
+    r"(?:请)?(?:不要|不用|无需|不看|不查|别|勿)(?:看|查|列出|提供|展示|给我)?"
+    r"(?:个人|人员|具体)?(?:名单|明细|清单|姓名|记录|个人信息)[。！!，, ]*"
 )
 _NON_DEPARTMENTS = ("干部", "内部", "全部", "外部", "部门", "部分", "处理", "科学", "本科")
+_GENERIC = re.compile(
+    r"(?:该|其|本|哪条|有?哪些|有?哪个|有?多少个?|有?几家|所有|全部)?"
+    r"(?:监区|单位|分公司|车间|科室|部门|产线|门岗|科|部|处)"
+    r"|它|该|其中|(?:在押|在册|体检|报名|体检报名|员工|开工)?"
+    r"(?:人数|人次|数|总数|数量|情况|态势|趋势|走势|统计|汇总|分布|进度)?"
+    r"|(?:人均|实时|月)?产值|达标天数|达标|完成率|任务进度|产线进度|产品构成|报名率|占比"
+)
 _DOMAINS = {
     "zhzx": "指挥中心|监管态势|监区|收教中心|严管|日报",
     "zhyw": "综合业务|待释|释放预警|罪犯快查",
@@ -116,23 +133,28 @@ def _windows(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(m[0] for m in _WINDOW.finditer(text)))
 
 
+def _specific(name: str) -> bool:
+    return bool(name and not _COLLECTIVE.search(name) and not _GENERIC.fullmatch(name)
+                and not name.endswith(_NON_DEPARTMENTS))
+
+
+def _line(name: str) -> bool:
+    return name.endswith("产线") or bool(re.search(r"[一二三四五六七八九十\d]线$", name))
+
+
+def _dept_line(names: tuple[str, ...]) -> bool:
+    return len(names) == 2 and names[0].endswith(("分公司", "车间")) and _line(names[1])
+
+
 def _entities(text: str) -> tuple[str, ...]:
     names = []
-    prefixes = r"查询|查看|查|看|统计|对比|比较|关于|和|与|以及|的|体检|指定|仅|只|全监|所有"
+    prefixes = (
+        r"查询|查看|查|看|统计|对比|比较|一下|关于|和|与|以及|的|体检|指定|仅|只|"
+        r"全监|所有|分别|然后|找出|最低|最高|最多|最少|ERP"
+    )
     for m in _ENTITY.finditer(_WINDOW.sub(" ", text)):
-        name = re.split(prefixes, m[0])[-1]
-        if name and not name.endswith(_NON_DEPARTMENTS) and name not in {
-            "各监区",
-            "所有监区",
-            "全监区",
-            "监区",
-            "分公司",
-            "车间",
-            "科室",
-            "产线",
-            "各科室",
-            "各分公司",
-        }:
+        name = re.split(prefixes, m[0], flags=re.I)[-1]
+        if _specific(name):
             names.append(name)
     return tuple(dict.fromkeys(names))
 
@@ -146,11 +168,12 @@ def classify_turn_complexity(
 ) -> Mode:
     """An explicit interval is one window. A card alone adds no second question."""
     text = "".join(message.split())
+    entities = _entities(text)
     if (
         _CHAIN.search(text)
         or _COMPLEX.search(text)
         or len(_domains(text, registry)) > 1
-        or len(_entities(text)) > 1
+        or len(entities) > 1 and not _dept_line(entities)
         or len(_windows(text)) > 1
         or has_card_context
         and re.search("另一个|其他系统|除此之外", text)
@@ -265,40 +288,47 @@ def compile_question_plan(
         rows = raw_json["nodes"]
     else:
         return failed_plan("invalid_schema")
-    if len(rows) == 1 and (len(domains) > 1 or len(windows) > 1):
-        return failed_plan("incomplete_split")
     if not 1 <= len(rows) <= 12:
         return failed_plan("node_count")
+    # Validate references against the original graph before dropping constraint-only rows.
+    retained: list[dict[str, Any]] = []
+    remap: dict[str, str] = {}
+    for i, row in enumerate(rows, 1):
+        key, intent = row["id"], row["intent"].strip()
+        if (key != f"Q{i}" or not intent or intent not in message
+                or not set(row["depends_on"]).issubset(remap)):
+            return failed_plan("invalid_node")
+        if _NEGATIVE.fullmatch(intent):
+            remap[key] = ""
+            continue
+        remap[key] = f"Q{len(retained) + 1}"
+        retained.append(dict(row, id=remap[key], depends_on=[
+            remap[d] for d in row["depends_on"] if remap[d]
+        ]))
+    exclude = len(retained) != len(rows) or excludes_detail(message)
+    rows = retained
+    if not rows or len(rows) == 1 and (len(domains) > 1 or len(windows) > 1):
+        return failed_plan("incomplete_split")
     known = set(_DOMAINS) | {p.domain for p in registry.packs} | set(domains)
     nodes: list[QuestionNode] = []
-    seen: set[str] = set()
     for row in rows:
         key, intent = row["id"], row["intent"].strip()
         deps = tuple(dict.fromkeys(row["depends_on"]))
-        if (
-            key != f"Q{len(nodes) + 1}"
-            or not intent
-            or intent not in message
-            or not seen.issuperset(deps)
-            or not known.issuperset(row["domains"])
-        ):
+        if not known.issuperset(row["domains"]):
             return failed_plan("invalid_node")
-        seen.add(key)
         local = _domains(intent, registry)
         if "综合业务" in message and "zhzx" not in domains and local == ("zhzx",):
             local = ("zhyw",)
         targets = local or tuple(row["domains"])
         if domains and not set(targets).issubset(domains):
             return failed_plan("unknown_domain")
-        names: tuple[str, ...] = tuple(row["target_entities"])
+        names = tuple(row["target_entities"])
         if any(not x.strip() or x not in message for x in names):
             return failed_plan("unknown_entity")
         if mode == "graph" and any(x not in intent for x in names):
             return failed_plan("ambiguous_entity")
-        names = tuple(dict.fromkeys(
-            name for name in (*_entities(intent), *names) if not name.endswith(_NON_DEPARTMENTS)
-        ))
-        if not names and len(entities) == 1 and len(domains) <= 1:
+        names = tuple(dict.fromkeys((*_entities(intent), *(x for x in names if _specific(x)))))
+        if not names and not deps and len(entities) == 1 and len(domains) <= 1:
             names = entities
         times = _windows(intent)
         if len(times) > 1:
@@ -324,9 +354,17 @@ def compile_question_plan(
             names,
             scope,
             deps,
-            excludes_detail(message) or row["exclude_detail"],
+            exclude or row["exclude_detail"],
         )
         nodes.append(replace(node, gap=_gap(node, clock, registry)))
+    if len(nodes) == 1 and len(entities) > 1 and not _dept_line(entities):
+        # A single shared time window and domain are already proven. Split peers
+        # deterministically without another model call or mixing their filters.
+        if (len(domains) != 1 or len(entities) > 12
+                or set(nodes[0].target_entities) != set(entities)):
+            return failed_plan("incomplete_split")
+        nodes = [replace(nodes[0], id=f"Q{i}", target_entities=(entity,))
+                 for i, entity in enumerate(entities, 1)]
     if (
         _CHAIN.search(message)
         and not any(n.depends_on for n in nodes)
@@ -387,10 +425,20 @@ def compile_read_arguments(
         if any(n.depends_on and domain in n.domains for n in plan.nodes):
             return ()
         if len(candidates) > 1:
+            named = {normalize_entity(v) for k in (
+                "dept", "line_name", "unit", "gate_name", "department_name", "responsible_unit",
+            ) if isinstance(v := arguments.get(k), str)}
+            if named:
+                candidates = [n for n in candidates if named.intersection(
+                    normalize_entity(e) for e in n.target_entities
+                )]
             day = arguments.get("date") or arguments.get("date_from")
             if day:
                 candidates = [n for n in candidates if day in n.time_scope.compiled]
-        if len(candidates) != 1:
+        if len(candidates) != 1 and not (
+            candidates and all(n.target_entities for n in candidates)
+            and len({n.time_scope for n in candidates}) == 1
+        ):
             return ()
         selected = candidates
     else:
@@ -478,13 +526,17 @@ def _locked_arguments(
             locks[params[0]] = period
     for field, suffix in (
         ("dept", ("分公司", "车间")),
-        ("line_name", ("产线",)),
         ("unit", ("监区", "中心", "严管", "科", "处")),
-        ("department_name", ("科", "处", "部", "科室", "监区")),
+        ("department_name", ("科", "处", "部", "室", "监区", "队", "院")),
+        ("responsible_unit", ("科", "处", "部", "室", "监区", "队", "院", "中心")),
         ("gate_name", ("门", "门岗")),
     ):
         if field in spec.filters:
             matches = {entity for entity in node.target_entities if entity.endswith(suffix)}
             if len(matches) == 1:
                 locks[field] = matches.pop()
+    if "line_name" in spec.filters:
+        lines = [entity for entity in node.target_entities if _line(entity)]
+        if len(lines) == 1:
+            locks["line_name"] = lines[0]
     return locks

@@ -120,6 +120,15 @@ class MeasureSpec:
     parent_key: str | None = None
     positive_denominator: str | None = None
     scale: int = 1
+    date_field: str | None = None
+    axis: str | None = None
+    share_total: str | None = None
+    count_if: tuple[str, ...] = ()
+    cues: tuple[str, ...] = ()
+    target_terms: tuple[str, ...] = ()
+    exclude_states: tuple[str, ...] = ()
+    text: bool = False
+    group_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +136,11 @@ class TimeAxisRule:
     axis: str
     parameters: tuple[str, ...] = ()
     observed: tuple[str, ...] = ()
+    date_field: str | None = None
+    interval: tuple[str, str] | None = None
+    # A bounded user window cannot be inferred from an all-time snapshot.
+    window_measure: str | None = None
+    month_snapshot: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +150,9 @@ class CoverageRule:
     full_aggregate: str | None = None
     excluded_filters: tuple[str, ...] = ()
     max_days: int | None = None
+    collective_cues: tuple[str, ...] = ()
+    aggregate_entity: str | None = None
+    narrowing_filters: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +167,7 @@ class CapabilitySemantics:
     coverage: CoverageRule = CoverageRule()
     exposure: ExposurePolicy = ExposurePolicy()
     notes: str = ""
+    directory_cues: tuple[str, ...] = ()
 
     @property
     def parameters(self) -> tuple[str, ...]:
@@ -159,8 +177,20 @@ class CapabilitySemantics:
     @property
     def output_fields(self) -> tuple[str, ...]:
         paths = [*self.fields, *self.time.observed, *(item.field for item in self.entities)]
+        if self.time.date_field:
+            paths.append(self.time.date_field)
+        if self.time.interval:
+            paths.extend(self.time.interval)
+        if self.time.window_measure:
+            paths.append(self.time.window_measure)
         for measure in self.measures:
             paths.append(measure.field)
+            if measure.group_by:
+                paths.append(measure.group_by)
+            if measure.date_field:
+                paths.append(measure.date_field)
+            if measure.share_total:
+                paths.append(measure.share_total)
             if measure.parent_key:
                 paths.append(measure.parent_key)
             if measure.positive_denominator:
