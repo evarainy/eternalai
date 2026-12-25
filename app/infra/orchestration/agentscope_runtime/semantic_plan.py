@@ -246,6 +246,8 @@ def read_priority(message: str, ledger: TurnLedger) -> tuple[str, ...]:
     ) else set()
     declared = tuple(s.capability_id for pack in DEFAULT_REGISTRY.packs if pack.domain in domains
                      for s in pack.capabilities if s.exposure.allow_model)
+    discovery = tuple(key for pack in DEFAULT_REGISTRY.packs if pack.domain in domains
+                      for key, _ in pack.discovery_terms)
     extra: tuple[str, ...] = (SUMMARY,) if goals and goals.reference else ()
     named = {d for n in ledger.active_plan().executable if n.target_entities
              for d in n.domains} if ledger.semantic_turn else set()
@@ -253,7 +255,8 @@ def read_priority(message: str, ledger: TurnLedger) -> tuple[str, ...]:
                       for key in (*pack.priority, *(pack.named_priority
                                                     if pack.domain in named else ())))
     return tuple(dict.fromkeys((
-        *safety, *preferred, *terms, *(goals.capabilities if goals else ()), *extra, *declared,
+        *safety, *preferred, *terms, *(goals.capabilities if goals else ()), *extra,
+        *discovery, *declared,
     )))
 
 

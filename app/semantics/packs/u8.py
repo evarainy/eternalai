@@ -22,16 +22,17 @@ if TYPE_CHECKING:
 
 def _view(node: "QuestionNode") -> str:
     text = node.intent
-    if re.search("表合计|指标合计|指标表总", text):
-        return "total"
     if re.search("月|季度|走势|趋势", text + node.time_scope.requested):
         return "months"
     if node.target_entities or re.search(
-        r"超支|明细|指标|分项|项目|排名|排行|排序|最[高低多少]|前\d|后\d|第.{1,5}页|本页|末页",
+        r"超支|明细|分项|项目|排名|排行|排序|最[高低多少]|倒数|[前后]\s*[一二三四五六七八九十两\d]"
+        r"|第.{1,5}页|本页|末页",
         text,
     ):
         return "rows"
-    return "summary"
+    if re.search("表合计|指标合计|指标表总", text):
+        return "total"
+    return "rows" if "指标" in text else "summary"
 
 
 def _gap(node: "QuestionNode", clock: "TurnClock") -> str | None:
@@ -58,7 +59,13 @@ def _locks(node: "QuestionNode") -> dict[str, object]:
     return result
 
 
+def _overrun_summary(node: "QuestionNode") -> bool:
+    return "超支" in node.intent and not node.target_entities
+
+
 def _focus(node: "QuestionNode", atom: "AtomicFact") -> int:
+    if _overrun_summary(node):
+        return 0
     view = _view(node)
     root = {"rows": "items[]", "total": "total_row", "months": "months[]"}.get(view, view)
     if not atom.measure.startswith(root + "."):
@@ -109,7 +116,7 @@ U8 = DomainPack("u8", (
         measures=_MEASURES, fields=("schemes[]", "scope.unit", "items[].department"),
         coverage=CoverageRule(paged=True, paged_root="items", row_key="items[].zbid"),
         exposure=ExposurePolicy(), argument_locks=_locks, focus=_focus,
-        summary_when=lambda n: "超支" in n.intent and not n.target_entities,
+        summary_when=_overrun_summary,
         notes="金额单位万元，执行率为百分数。超支额取负结余的绝对值，禁止从执行率反推。",
     ),
 ), display_name="U8", domain_pattern="u8|预算|账套", scope_gap=_gap,

@@ -51,7 +51,7 @@ def _summary(node: "QuestionNode") -> bool:
 
 def _focus(n: "QuestionNode", a: "AtomicFact") -> int | None:
     m, text = a.measure, n.intent
-    if _DUTY.search(text):
+    if a.capability_id == "zhzx.get_situation" and _DUTY.search(text):
         if m.startswith("units[].") and (n.target_entities or re.search("各单位|各监区", text)):
             if m.endswith("duty_leader"):
                 return 3 if re.search("领导|班长|主班", text) else 0
@@ -130,7 +130,7 @@ ZHZX = DomainPack("zhzx", (
         "zhzx.list_supervision", (TermAlias("督察", ("督导",)),), _DATE,
         filters=("status", "unit", "approval_status"), entities=(_UNIT,), coverage=_PAGE,
         fields=("items[].status", "items[].approval_status", "items[].problem"),
-        focus=_focus, measures=(MeasureSpec("items[]", "条", "count"),),
+        measures=(MeasureSpec("items[]", "条", "count"),),
         list_fields=("unit", "problem"),
     ),
     CapabilitySemantics(
@@ -139,13 +139,13 @@ ZHZX = DomainPack("zhzx", (
         filters=("responsible_unit", "is_closed"), coverage=_PAGE,
         entities=(EntityDimension("责任单位", "items[].responsible_unit", _UNITS),),
         fields=("items[].is_closed", "items[].problem", "items[].deadline"),
-        focus=_focus, measures=(MeasureSpec("items[]", "条", "count"),),
+        measures=(MeasureSpec("items[]", "条", "count"),),
         list_fields=("responsible_unit", "problem", "deadline"),
     ),
     CapabilitySemantics(
         "zhzx.list_reports", (TermAlias("协调处置", ("协调报表",)),), _DATE,
         filters=("status",), coverage=_PAGE, fields=("items[].report_type", "items[].status"),
-        focus=_focus, measures=(MeasureSpec("items[]", "条", "count"),),
+        measures=(MeasureSpec("items[]", "条", "count"),),
         list_fields=("report_type", "status"),
     ),
 ), display_name="指挥中心",
@@ -158,7 +158,7 @@ ZHZX = DomainPack("zhzx", (
         r"(?=报|在|本月|上月|今天|昨天|[”’\"？：]|的|有|多少|体检|报名|最近|[，。、与和及\s]|$)"
     ),
     domain_pattern="指挥中心|监管态势|监区|收教中心|严管|日报|指挥长|值班长|全监",
-    snapshot_terms=("在册", "在押", "监区"), snapshot_override="zhyw",
+    snapshot_terms=("在册", "在押"), snapshot_override="zhyw",
     followup=(r"[这那该某]个?监区", "指挥长|值班|警力", "请提供要查询的监区名称。"),
     default_scope=_scope, qualify=_qualify,
     non_time_phrases=("当前单位",),

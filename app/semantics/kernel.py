@@ -72,7 +72,11 @@ class SemanticFacts:
     unlocked_nodes: tuple[tuple[str, str], ...] = ()
 
     def answered(self, question_id: str) -> bool:
-        return any(p.complete and p.question_id == question_id for p in self.coverage)
+        proofs = [p for p in self.coverage if p.question_id == question_id]
+        # A table total may already be complete while the requested rows are not.
+        return any(p.complete for p in proofs) and not any(
+            p.status == "partial_paginated" for p in proofs
+        )
 
 
 def _number(value: Any) -> Decimal | None:
@@ -103,7 +107,8 @@ def _extract(
 ) -> list[AtomicFact]:
     result: list[AtomicFact] = []
     date_field = measure.date_field or spec.time.date_field
-    days = set(calendar_days(node.time_scope.compiled)) if date_field else set()
+    scope = node.time_scope
+    days = set(calendar_days(scope.month_days or scope.compiled)) if date_field else set()
     for read in reads:
         interval = _interval(read, spec)
         for row, raw in values(read, spec.source_path(measure.field)):
@@ -192,7 +197,8 @@ def _ranking(intent: str) -> tuple[str, int] | None:
 
 def _derive(
     node: QuestionNode, measure: MeasureSpec, atoms: list[AtomicFact],
-    indices: list[int], denominator: int | None, *, directory: bool = False,
+    indices: list[int], denominator: int | None, *, registry: SemanticRegistry,
+    directory: bool = False,
 ) -> list[DerivedFact]:
     if measure.text:
         return []
@@ -267,7 +273,7 @@ def _derive(
                 by_entity[snapshot_entity].append(i)
         if len(by_entity) < 2:
             return output
-    if (len(by_entity) == 1 and default_department(node)
+    if (len(by_entity) == 1 and default_department(node, registry)
             and measure.date_field and not measure.share_total):
         return output  # Daily extrema are not a ranking of the one department's total.
     if len(by_entity) == 1 and not measure.share_total and not (
@@ -683,7 +689,9 @@ def compute_facts(
                             derived.extend(
                                 replace(f, coverage_status=proof.status,
                                         omitted_unknown_entities=omitted)
-                                for f in _derive(node, measure, atoms, known, None)
+                                for f in _derive(
+                                    node, measure, atoms, known, None, registry=registry,
+                                )
                                 if f.rank is not None
                             )
                     proofs.append(proof)
@@ -698,12 +706,14 @@ def compute_facts(
                             totals[measure.field] = indices[0]
                         derived.extend(_derive(
                             node, measure, atoms, indices, totals.get(measure.share_total or ""),
-                            directory=bool(spec.directory_cues),
+                            registry=registry, directory=bool(spec.directory_cues),
                         ))
             for measure in spec.measures:
                 count = complete_groups[measure.field]
                 if count and count + redundant[measure.field] == len(groups):
-                    derived.extend(_derive(node, measure, atoms, gathered[measure.field], None))
+                    derived.extend(_derive(
+                        node, measure, atoms, gathered[measure.field], None, registry=registry,
+                    ))
         resolved = _target(node, derived, atoms, proofs, registry)
         if resolved:
             targets[node.id] = resolved

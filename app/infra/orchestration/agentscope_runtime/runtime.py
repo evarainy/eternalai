@@ -168,9 +168,11 @@ from app.infra.orchestration.agentscope_runtime.session import (
     start_parked_interrupt,
 )
 from app.infra.orchestration.agentscope_runtime.source_results import (
+    _with_coverage_notice,
     coverage_only_partial,
     evidence_answer,
     missing_custody,
+    requires_fact_check,
     semantic_answer,
     source_projection,
 )
@@ -237,7 +239,6 @@ from app.ports.user_skills import UserSkillOwner
 from app.runtime.browser_request import BrowserRequestHelpers
 from app.runtime.d_form_collection import CAPABILITY_ID as D_FORM_ID
 from app.runtime.d_form_collection import CategoryEvidence
-from app.semantics.registry import is_capability_semantic_eligible
 from app.semantics.render import FactRegistry
 from app.sheet_workbench.schemas import SYSTEM_PROMPT as WORKBOOK_PROMPT
 from app.sheet_workbench.service import uploaded_workbook
@@ -1962,12 +1963,6 @@ class AgentScopeRuntime:
                     and tool.binding.capability_type == "query"
                 ):
                     ledger.read_sources[tool.name] = "business_platform"
-                elif (ordinary and deps.semantic_qa == "on" and tool.kind == "read"
-                      and tool.binding.capability_type == "query"
-                      and is_capability_semantic_eligible(
-                          tool.capability_id, has_chat_read_request=True,
-                      )):
-                    ledger.read_sources[tool.name] = tool.capability_id.partition(".")[0]
         if ordinary:
             ledger.budget_overrun = budget_overrun_scope(message)
             ledger.parallel_reads = True
@@ -2188,12 +2183,9 @@ class AgentScopeRuntime:
                 targets = tuple(cap for cap in targets if cap in request.card_capabilities)
             priority = tuple(dict.fromkeys((*priority, *targets)))
         if ledger.semantic_turn:
-            ranked = read_priority(message, ledger)
+            priority = read_priority(message, ledger)
             if request is not None and request.card_context is not None:
-                ranked = tuple(cap for cap in ranked if cap in request.card_capabilities)
-                priority = tuple(dict.fromkeys((*priority, *ranked)))
-            else:
-                priority = ranked
+                priority = tuple(cap for cap in priority if cap in request.card_capabilities)
         if priority or defaults:
             await kit.middleware.expose_first_turn_reads(
                 agent, model, self._limits.max_tool_tokens,
@@ -2344,7 +2336,10 @@ class AgentScopeRuntime:
                 if terminal is None:
                     verified = semantic_answer(ledger, sources, text)
                 coverage_only = coverage_only_partial(sources)
-                source_text = verified or self._source_text(sources)
+                source_text = verified
+                if (verified is None and terminal is None and sources.retention == "normal"
+                        and (ledger.fact_registry is None or not requires_fact_check(sources))):
+                    source_text = _with_coverage_notice(text, coverage_only)
             else:
                 source_text, coverage_only = evidence_answer(
                     ledger, sources, text if terminal is None else None,
@@ -3130,8 +3125,8 @@ def _sync_warm_answer(state: AgentState, ledger: TurnLedger, text: str) -> None:
 
 def _compact_turn(message: str) -> bool:
     return not re.search(
-        r"导出|填表|填报|表格|工作簿|电子表|excel|xlsx|sheet_workbench|生成.{0,6}表|下载"
-        r"|报表|统计表|明细表|汇总表|清单表|[做出存].{0,4}表",
+        r"导出|填表|填报|工作簿|电子表|excel|xlsx|sheet_workbench|生成.{0,6}表|下载"
+        r"|[做出存].{0,4}表",
         message, re.I,
     )
 

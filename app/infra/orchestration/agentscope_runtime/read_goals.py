@@ -81,7 +81,7 @@ def requests_fixed_material(phrase: str) -> bool:
 
 
 def budget_overrun_scope(message: str) -> BudgetOverrunScope | None:
-    if "超支" in message and ("预算" in message or "账套" in message or "u8" in message.casefold()):
+    if "超支" in message:
         return "page" if _BUDGET_PAGE.search(message) else "visible_account_set"
     return None
 

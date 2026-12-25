@@ -54,6 +54,7 @@ class TimeScope:
     compiled: tuple[str, ...]
     observed: tuple[str, ...] = ()
     freshness: Literal["fresh", "stale"] | None = None
+    month_days: tuple[str, ...] = ()
 
 
 def _ending_on(anchor: date, count: int) -> tuple[str, ...]:

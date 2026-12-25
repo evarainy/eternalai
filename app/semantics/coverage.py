@@ -191,7 +191,7 @@ def prove_coverage(
     missing = tuple(e for e in node.target_entities if e not in matched) + missing_scope
     event_year = (spec.time.window_measure and scope.requested == "今年"
                   and not re.search("新增|逐日|每日", node.intent))
-    expected = () if event_year else calendar_days(scope.compiled) if (
+    expected = () if event_year else calendar_days(scope.month_days or scope.compiled) if (
         measure.date_field or spec.time.date_field or spec.time.interval
     ) else scope.compiled if node.gap else ()
     fiscal = spec.time.fiscal_year
@@ -203,16 +203,6 @@ def prove_coverage(
         if not expected and len(scope.compiled) == 1 and len(scope.compiled[0]) == 4:
             expected = tuple(f"{scope.compiled[0]}-{i:02}" for i in range(1, 13))
     dates = tuple(d for d in expected if d not in observed)
-    if rule.narrowing_filters and not dates and not unknown and len(reads) > 1:
-        # A second, narrower empty check supplies no rows or dates. It cannot
-        # invalidate an independently complete proof for this very same scope.
-        full = [r for r in reads if not set(r.filters).intersection(rule.narrowing_filters)]
-        if full and _pages_complete(full, rule.paged) and all(
-            r in full or (narrowed_empty(r, spec) and r.scope == full[0].scope and all(
-                r.data.get(k) == full[0].data.get(k) for k in spec.time.parameters
-            )) for r in reads
-        ):
-            reads = full
     paged = rule.paged and (not rule.paged_root or measure.field.startswith(rule.paged_root + "[]"))
     keys = [v for r in reads for _, v in values(r, rule.row_key)] if paged and rule.row_key else []
     last = max(reads, key=lambda r: r.paging.get("page") or 0)
@@ -237,10 +227,12 @@ def prove_coverage(
                for r in reads)
     ):
         status, reason = "partial_scope", "unverified_rows"
-    elif not _pages_complete(reads, paged) and not (
+    elif (paged or not rule.paged_root) and not _pages_complete(reads, paged) and not (
         len(reads) == 1 and aggregate_exempt(spec, measure, last)
         and expected and not dates and not unknown
     ):
+        status = "partial_paginated"
+    elif not paged and rule.paged_root and any(r.paging.get("truncated") for r in reads):
         status = "partial_paginated"
     elif ambiguous or any(e not in matched for e in node.target_entities):
         status = "ambiguous_entity" if ambiguous else "missing_entity"

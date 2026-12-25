@@ -179,16 +179,11 @@ def _branch(
 ) -> SourceBranch:
     definition = LOCAL_READS.get(item.capability_id)
     if (
-        (definition is not None or DEFAULT_REGISTRY.get(item.capability_id) is not None)
+        definition is not None
         and item.envelope.data is not None
         and "summary" in item.envelope.data
     ):
         view = SourceReadView.model_validate(item.envelope.data)
-    elif not definition and DEFAULT_REGISTRY.get(item.capability_id):
-        view = SourceReadView(
-            summary="来源未提供可核实的查询视图。",
-            error_code=item.execution.error_code or "adapter_missing_required_field",
-        )
     elif source == "business_platform":
         view = _mcp_view(item)
     else:
@@ -197,7 +192,7 @@ def _branch(
     status: SourceBranchStatus = "failed"
     if view.stale:
         status = "stale"
-    elif item.execution.status == "completed" and (not error or definition is not None):
+    elif item.execution.status == "completed" and not error:
         status = "completed"
         if (item.capability_id == "knowledge.fixed_documents" and view.data is not None
                 and view.data.get("outcome") != "answered"):
@@ -320,6 +315,46 @@ def _include_budget_overrun(branch: SourceBranch, overrun: _BudgetOverrun) -> No
     branch.summary = f"{branch.summary}\n{outcome}"
 
 
+def _include_budget_pages(ledger: TurnLedger, branches: list[SourceBranch]) -> set[str]:
+    """Use the row proof for page continuity and identity, then verify the snapshot."""
+    scope = ledger.budget_overrun
+    if scope is None:
+        return set()
+    pages = {
+        b.id: b for b in branches
+        if b.capability_id == "u8.get_budget" and b.status in {"completed", "stale"}
+        and b.data is not None
+        and isinstance(rows := b.data.get(U8_BUDGET_VIEW_FIELDS["rows"]), list)
+        and all(isinstance(row, dict) for row in rows)
+    }
+    covered: set[str] = set()
+    if scope == "visible_account_set":
+        for proof in ledger.semantic_facts.coverage:
+            if (proof.measure != "items[].overrun" or not proof.complete
+                    or len(proof.branch_ids) < 2 or not set(proof.branch_ids) <= pages.keys()):
+                continue
+            group = [pages[bid] for bid in proof.branch_ids]
+            first = group[0]
+            if any(b.status != "completed" or b.observed_at != first.observed_at
+                   or (b.data or {}).get("schemes") != (first.data or {}).get("schemes")
+                   for b in group):
+                continue
+            checks = [_budget_overrun(b, "page") for b in group]
+            if any(c["completion"] != "complete" for c in checks):
+                continue
+            items = [item for check in checks for item in check["items"]]
+            _include_budget_overrun(first, {
+                "basis": "u8_negative_remaining_amount", "scope": scope,
+                "completion": "complete", "checked_count": sum(c["checked_count"] for c in checks),
+                "shown_count": len(items), "items": items,
+            })
+            covered.update(proof.branch_ids)
+    for branch in pages.values():
+        if branch.id not in covered:
+            _include_budget_overrun(branch, _budget_overrun(branch, scope))
+    return covered
+
+
 def _branch_completed(branch: SourceBranch) -> bool:
     return branch.status == "completed" and not (
         branch.capability_id == "menjin.search_access"
@@ -342,7 +377,7 @@ def _scope_cards(ledger: TurnLedger, branches: list[SourceBranch]) -> None:
         if branch.capability_id == SITUATION:
             day = data.get("date")
             if day != branch.scope.get("date") or not any(
-                day in n.time_scope.compiled for n in nodes
+                not n.time_scope.compiled or day in n.time_scope.compiled for n in nodes
             ):
                 _outside_scope(branch, "本次未取得指定日期的监管态势。")
                 continue
@@ -357,6 +392,9 @@ def _scope_cards(ledger: TurnLedger, branches: list[SourceBranch]) -> None:
                     _outside_scope(branch, "未匹配到准确单位，人数未知。")
                     continue
                 branch.data = {"date": day, "units": [u for u in rows if u["unit"] in names]}
+                for key in ("commander", "duty_leader", "duty_police", "reserve_police"):
+                    if data.get(key):
+                        branch.data[key] = data[key]
                 branch.summary = f"{day} 指定单位监管态势"
         elif branch.capability_id == TREND:
             scope = branch.scope
@@ -371,7 +409,8 @@ def _scope_cards(ledger: TurnLedger, branches: list[SourceBranch]) -> None:
             ):
                 _outside_scope(branch, "未取得指定单位的逐日汇总。")
                 continue
-            days = nodes[0].time_scope.compiled
+            window = nodes[0].time_scope
+            days = window.month_days or window.compiled
             if days and not (
                 (scope.get("date_from"), scope.get("date_to")) == (days[0], days[-1])
                 or len(days) == 1 and scope.get("date") == days[0]
@@ -433,16 +472,7 @@ def source_projection(
         # Even a wrong tool can echo the search term in a normally retained scope.
         for branch in branches:
             branch.retention = "temporary"
-    scope = ledger.budget_overrun
-    if scope is not None:
-        for branch in branches:
-            if (
-                branch.capability_id == "u8.get_budget" and branch.status in {"completed", "stale"}
-                and branch.data is not None
-                and isinstance(rows := branch.data.get(U8_BUDGET_VIEW_FIELDS["rows"]), list)
-                and all(isinstance(row, dict) for row in rows)
-            ):
-                _include_budget_overrun(branch, _budget_overrun(branch, scope))
+    covered = _include_budget_pages(ledger, branches)
     question = (
         SourceClarification(question=sanitize_response_data(clarify.question))
         if clarify is not None else None
@@ -473,7 +503,8 @@ def source_projection(
                     )
                     break
     complete = question is None and all(
-        _branch_completed(branch) and not is_partial_coverage(branch) for branch in branches
+        _branch_completed(branch) and (branch.id in covered or not is_partial_coverage(branch))
+        for branch in branches
     )
     if ledger.semantic_turn and any(
         p.status == "partial_paginated" for p in ledger.semantic_facts.coverage
@@ -763,6 +794,15 @@ def _with_coverage_notice(text: str | None, coverage_only: bool) -> str | None:
     return text
 
 
+def requires_fact_check(sources: MultiSourceResult) -> bool:
+    """Discovery terms alone do not turn a free list into a typed read."""
+    return any(
+        branch.capability_id and (spec := DEFAULT_REGISTRY.get(branch.capability_id))
+        and (spec.measures or spec.list_fields or spec.summary_when)
+        for branch in sources.branches if branch.status in {"completed", "stale"}
+    )
+
+
 def semantic_answer(
     ledger: TurnLedger, sources: MultiSourceResult, draft: str | None,
 ) -> str | None:
@@ -778,16 +818,24 @@ def semantic_answer(
         # A projected branch may have been ruled out by the scope checks above.
         # Recompute rather than keeping a delta whose second operand was rejected.
         ledger.reconcile_facts(valid)
+    if not (registry.claims or ledger.semantic_facts.coverage or invalid_dept or rejected
+            or ledger.repeated_failures or requires_fact_check(sources)):
+        return None
     plan = ledger.active_plan()
     nodes = {node.id: node for node in plan.nodes}
     summaries: dict[str, list[str]] = {}
     for branch in sources.branches:
         if branch.id not in valid or not branch.capability_id:
             continue
-        for qid in ledger.summary_questions(branch.id, branch.capability_id):
+        for qid in ledger.summary_questions(
+            branch.id, branch.capability_id, include_partial=True,
+        ):
             data = branch.data or {}
+            if (branch.capability_id == "u8.get_budget" and ledger.budget_overrun
+                    and "budget_overrun" not in data):
+                continue
             rows = descriptive_rows(branch.capability_id, data)
-            if branch.capability_id == SITUATION and not nodes[qid].target_entities:
+            if branch.capability_id == SITUATION:
                 intent = nodes[qid].intent.replace("值班领导", "值班长")
                 for key, label in _POLICE_LABEL.items():
                     value = data.get(key)
@@ -798,7 +846,9 @@ def semantic_answer(
             lines = [source_branch_text(branch)]
             lines.extend(row for row in rows if row and row not in branch.summary)
             summaries.setdefault(qid, []).append("\n".join(lines))
-    ledger.direct_answers = set(summaries)
+    ledger.direct_answers = set(summaries).difference(
+        p.question_id for p in ledger.semantic_facts.coverage if p.status == "partial_paginated"
+    )
     # An unpacked read can accompany a typed query without any model-side reference.
     # Keep the authorized source's own summary separate from every typed claim.
     siblings = [

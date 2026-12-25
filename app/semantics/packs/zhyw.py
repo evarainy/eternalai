@@ -73,7 +73,12 @@ ZHYW = DomainPack("zhyw", (
         detail_topic="待释", argument_locks=_locks,
     ),
 ), display_name="综合业务",
-    domain_pattern="综合业务|待释|释放预警|罪犯快查",
+    domain_pattern=(
+        r"综合业务|待释|释放预警|罪犯快查"
+        r"|(?:罪犯|(?<!罪)犯人|服刑人员|押犯|囚犯|在押人员)"
+        r"(?!的?情况|[^，,；;。！？!?]*(?:人数|多少|几[人名]|总数|统计|分布|占比|名单|列表|趋势))"
+        r"(?=[\w：:])"
+    ),
     scope_gap=_gap,
     generic_pattern=r"(?:待释|在押|在册|寄押|已释)?(?:人员|罪犯|犯人)",
 )

@@ -84,7 +84,10 @@ WORK = DomainPack("work", (
         filters=("series_id", "limit", "cursor", "view"),
     ),
 ), display_name="工作台",
-    domain_pattern="工作台|交办|到期|周期事项|(?<!OA)(?<!OA的)(?<!OA系统)(?<!综合业务)(?<!综合业务的)(?<!综合业务系统)待办",
+    domain_pattern=(
+        "工作台|交办|到期|周期事项|(?<!OA)(?<!OA的)(?<!OA系统)(?<!OA系统的)"
+        "(?<!综合业务)(?<!综合业务的)(?<!综合业务系统)(?<!综合业务系统的)待办"
+    ),
     non_time_phrases=("事项历史", "备注历史"),
     generic_pattern="待办(?:事项)?|事项|办理类型|超期",
     labels=(

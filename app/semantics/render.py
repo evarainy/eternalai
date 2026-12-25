@@ -192,6 +192,8 @@ def _focus(n: QuestionNode, a: AtomicFact, registry: SemanticRegistry) -> int:
     """Prefer the requested dimension over unrelated columns from the same read."""
     m, text = a.measure, n.intent
     spec = registry.capabilities[a.capability_id]
+    if spec.list_fields and needs_source_summary(n, a.capability_id, registry):
+        return 0
     if spec.focus and (priority := spec.focus(n, a)) is not None:
         return priority
     if needs_source_summary(n, a.capability_id, registry):

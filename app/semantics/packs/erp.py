@@ -84,7 +84,7 @@ ERP = DomainPack("erp", (
     CapabilitySemantics(
         "erp.list_depts", (TermAlias("分公司目录", ("各车间", "全厂")),),
         TimeAxisRule("当前目录"), entities=(EntityDimension("分公司/车间", "items[]"),),
-        focus=_focus, measures=(MeasureSpec("items[]", "个", "count"),),
+        measures=(MeasureSpec("items[]", "个", "count"),),
         directory_cues=("目录", "清单", "列表", "有哪些", "哪些分公司", "哪些车间",
                         "多少个分公司", "多少个车间", "几家分公司"),
     ),
@@ -93,7 +93,7 @@ ERP = DomainPack("erp", (
         TimeAxisRule("工作日历", ("as_of_date",), ("data.current_date", "data.effective_month")),
         coverage=CoverageRule(collective_cues=_ALL),
         filters=("dept",), entities=(_DEPT,),
-        focus=_focus, measures=(MeasureSpec("data.month_planned_workdays", "天"),
+        measures=(MeasureSpec("data.month_planned_workdays", "天"),
                   MeasureSpec("data.month_worked_days", "天")),
     ),
     CapabilitySemantics(
@@ -180,7 +180,7 @@ ERP = DomainPack("erp", (
         "erp.search_stage_targets", (TermAlias("挂牌", ("整改对策",)),),
         TimeAxisRule("挂牌创建日期", (*_RANGE, "measure_days"), ("items[].created_at",)),
         filters=("dept", "keyword", "target_id"), entities=(_DEPT,), coverage=_PAGE,
-        focus=_focus, measures=(MeasureSpec("items[].id", "项", "count"),),
+        measures=(MeasureSpec("items[].id", "项", "count"),),
     ),
     CapabilitySemantics(
         "erp.get_duty", (TermAlias("分公司值班", ("分管劳务",)),),
@@ -188,7 +188,6 @@ ERP = DomainPack("erp", (
                      ("duty_leader.source_date", "labor_deputy.source_date")),
         filters=("dept", "mode"), entities=(_DEPT,),
         coverage=CoverageRule(collective_cues=_ALL),
-        focus=_focus,
         measures=(MeasureSpec("duty_leader.name", "值班领导", text=True, cues=("值班", "主班")),
                   MeasureSpec("labor_deputy.name", "分管劳务", text=True, cues=("分管", "劳务"))),
     ),
@@ -197,7 +196,7 @@ ERP = DomainPack("erp", (
         TimeAxisRule("最新快照", observed=("snapshot_date",)),
         coverage=CoverageRule(collective_cues=_ALL),
         filters=("dept",), entities=(_DEPT,),
-        focus=_focus, measures=tuple(MeasureSpec(field, "人") for field in (
+        measures=tuple(MeasureSpec(field, "人") for field in (
             "registered", "working", "hospitalized", "outside", "on_duty", "auxiliary", "new_staff",
         )),
     ),
@@ -208,7 +207,7 @@ ERP = DomainPack("erp", (
         r"第?[一二三四五六七八九十百零〇两\d]+(?:分公司|车间|产线)"
         r"|[\u4e00-\u9fffA-Za-z0-9]{1,20}?(?:分公司|车间|产线|[一二三四五六七八九十]线)"
         r"(?=报|在|本月|上月|今天|昨天|[”’\"？：]|的|有|多少|产值|进度|最近|哪条产线"
-        r"|[\d一二三四五六七八九十]+号?产线|[，。、与和及\s]|$)"
+        r"|[A-Za-z\d一二三四五六七八九十]+号?产线|[，。、与和及\s]|$)"
     ),
     domain_pattern="erp|分公司|车间|产线|产值",
     default_filter=("dept", "当前分公司|默认分公司",

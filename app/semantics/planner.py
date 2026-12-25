@@ -1,6 +1,7 @@
 """Compile only user-grounded scopes. A plan neither binds an identity nor grants a read."""
 
 import re
+from calendar import monthrange
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, Literal
@@ -99,12 +100,16 @@ _NEGATIVE = re.compile(
     r"(?:个人|人员|具体)?(?:名单|明细|清单|姓名|记录|个人信息)[。！!，, ]*"
 )
 _NON_DEPARTMENTS = ("干部", "内部", "全部", "外部", "部门", "部分", "处理", "科学", "本科")
+_OBJECT_PREFIX = (
+    r"当前|默认|本|该|某|其|上述|[这那哪]个?|[这那哪]条|个|条|有?哪些|有?哪个|有?多少个?|"
+    r"有?几家|有?几个?|所有|全部"
+)
 _GENERIC = re.compile(
-    r"(?:当前|默认|本|该|某|其|[这那哪]个?|[这那哪]条|个|条|哪条|有?哪些|有?哪个|有?多少个?|有?几家|所有|全部)?"
-    r"(?:科|部|处)"
+    rf"(?:{_OBJECT_PREFIX})?(?:科|部|处)"
     r"|它|该|其中|本单位|全体|全院|当前|默认|目前|清单|名单|人员名单"
     r"|(?:第|每页)?[\d一二三四五六七八九十]+(?:页|条)|(?:本|下一?|上一?|末|首|当前)页"
     r"|(?:该|这个|那个|上述)对象|其|上述"
+    r"|(?:体检报名|报名|员工|开工)人数"
     r"|(?:人数|人次|数|总数|数量|情况|态势|趋势|走势|统计|汇总|分布|进度|占比)"
 )
 RANK_LIMIT = re.compile(
@@ -135,8 +140,7 @@ def _specific(name: str, registry: SemanticRegistry = DEFAULT_REGISTRY) -> bool:
                 and not registry.collective.search(name)
                 and not _GENERIC.fullmatch("".join(name.split()))
                 and not re.fullmatch(
-                    rf"(?:当前|默认|本|该|某|其|上述|[这那哪]个?|[这那哪]条|个|条|有?哪些|有?几个?)?"
-                    rf"(?:{registry.objects})", name,
+                    rf"(?:{_OBJECT_PREFIX})?(?:{registry.objects})", "".join(name.split()),
                 )
                 and not any(p.generic_pattern and re.fullmatch(p.generic_pattern, name, re.I)
                             for p in registry.packs)
@@ -173,7 +177,7 @@ def _entities(text: str, registry: SemanticRegistry = DEFAULT_REGISTRY) -> tuple
                   r"第\1", text)
     text = re.sub(r"(?:[前后]|倒数)?\s*[\d一二三四五六七八九十两]+\s*[个条]\s*"
                   rf"(?:{registry.objects})", " ", text)
-    text = re.sub(r"(?:这|那|哪|该|每|各|默认|当前)[个条些]?"
+    text = re.sub(r"(?:(?:这|那|哪|该|每|各|默认|当前)[个条些]?|有?多少个?|有?几家|有?几个?)"
                   rf"(?:{registry.objects})", " ", text)
     for m in registry.entity.finditer(_WINDOW.sub(" ", text)):
         name = re.split(prefixes, m[0], flags=re.I)[-1]
@@ -221,7 +225,15 @@ def _time(requested: str, clock: TurnClock) -> TimeScope:
             start = 3 * (int(normalize_entity(period[2])) - 1) + 1
             days = tuple(f"{year:04}-{i:02}" for i in range(start, start + 3))
         else:
-            days = (f"{year:04}-{int(period[3]):02}",)
+            month = int(period[3])
+            if not 1 <= month <= 12 or not year:
+                return TimeScope(requested, ())
+            key = f"{year:04}-{month:02}"
+            end = (clock.today.day if (year, month) == (clock.today.year, clock.today.month)
+                   else monthrange(year, month)[1])
+            return TimeScope(requested, (key,), month_days=tuple(
+                f"{key}-{day:02}" for day in range(1, end + 1)
+            ))
     elif requested == "当日" or requested in _NOW:
         days = (clock.today.isoformat(),)
     elif requested in {"本月", "这个月", "这月"}:
@@ -254,16 +266,27 @@ def _supports_year(spec: CapabilitySemantics) -> bool:
     )
 
 
+def _supports_month(spec: CapabilitySemantics, scope: TimeScope) -> bool:
+    params = spec.time.parameters
+    return spec.time.fiscal_year is not None or len(scope.compiled) == 1 and (
+        "month" in params or "effective_month" in params
+        or "date_from" in params and "date_to" in params
+        and (spec.coverage.max_days is None or spec.coverage.max_days >= 31)
+    )
+
+
 def _gap(node: QuestionNode, clock: TurnClock, registry: SemanticRegistry) -> str | None:
     scope = node.time_scope
     for domain in node.domains:
         pack = registry.by_domain.get(domain)
         if pack and pack.scope_gap and (gap := pack.scope_gap(node, clock)):
             return gap
-        if scope.requested and scope.compiled and len(scope.compiled[0]) == 7 and not (
-            pack and any(c.time.fiscal_year for c in pack.capabilities)
-        ):
-            return "该来源不支持按指定月份或季度查询。"
+        if scope.requested and scope.compiled and len(scope.compiled[0]) == 7:
+            hints = registry.lookup_terms(node.intent)
+            choices = pack.capabilities if pack else ()
+            matched = [c for c in choices if c.capability_id in hints]
+            if not any(_supports_month(c, scope) for c in matched or choices):
+                return "该来源不支持按指定月份或季度查询。"
     if not scope.requested:
         return None
     if not scope.compiled:
@@ -417,8 +440,11 @@ def compile_question_plan(
             remap[key] = ""
             continue
         if (len(rows) > 1 and _CREATIVE.search(message) and _CREATIVE.search(intent)
-                and not registry.lookup_terms(intent) and not re.search(
+                and not re.search(
                     "查询|统计|多少|人数|数量|占比|排名|名单|明细", intent,
+                ) and not any(
+                    cue in intent for spec in registry.capabilities.values()
+                    for measure in spec.measures for cue in measure.cues
                 )):
             remap[key] = ""
             continue
@@ -665,7 +691,9 @@ def compile_read_arguments(
                 )]
             day = arguments.get("date") or arguments.get("date_from")
             if day:
-                candidates = [n for n in candidates if day in n.time_scope.compiled]
+                candidates = [n for n in candidates if day in (
+                    n.time_scope.month_days or n.time_scope.compiled
+                )]
         if len(candidates) != 1 and not (
             candidates and len({n.time_scope for n in candidates}) == 1
             and (all(n.target_entities for n in candidates)
@@ -695,6 +723,11 @@ def compile_read_arguments(
         return ()
     if spec and spec.exposure.explicit_only and any(n.exclude_detail for n in selected):
         return ()
+    if spec and any(
+        n.time_scope.compiled and len(n.time_scope.compiled[0]) == 7
+        and not _supports_month(spec, n.time_scope) for n in selected
+    ):
+        return ()
     if spec and spec.time.parameters == ("period",) and any(
         len(n.time_scope.compiled) == 7 and "月" not in n.time_scope.requested
         for n in selected if n.time_scope.requested
@@ -720,6 +753,8 @@ def compile_read_arguments(
                 arguments.pop(field, None)
     if "month" in locks:
         arguments.pop("date", None)
+    if "effective_month" in locks and "as_of_date" not in locks:
+        arguments.pop("as_of_date", None)
     if "date" in locks:
         arguments.pop("year", None)
         arguments.pop("month", None)
@@ -754,7 +789,14 @@ def _locked_arguments(
         locks.update(spec.argument_locks(node))
     fill_default = not any(k in args for k in params) and not set(params) & {"range", "period"}
     if days and (scope.requested or fill_default):
-        if len(days[0]) == 4 and "date_from" in params:
+        if len(days) == 1 and len(days[0]) == 7:
+            if "month" in params:
+                locks.update(year=int(days[0][:4]), month=int(days[0][5:]))
+            elif "date_from" in params and "date_to" in params:
+                locks.update(date_from=scope.month_days[0], date_to=scope.month_days[-1])
+            elif "effective_month" in params:
+                locks["effective_month"] = days[0] + "-01"
+        elif len(days[0]) == 4 and "date_from" in params:
             locks.update(date_from=f"{days[0]}-01-01", date_to=f"{days[0]}-12-31")
         elif "date_from" in params and ("date" not in params or len(days) > 1):
             locks.update(date_from=days[0], date_to=days[-1])

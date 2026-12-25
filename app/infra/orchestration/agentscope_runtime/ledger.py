@@ -407,7 +407,9 @@ class TurnLedger:
             for qid, _ in self.semantic_facts.unlocked_nodes
         )
 
-    def summary_questions(self, branch_id: str, capability: str) -> tuple[str, ...]:
+    def summary_questions(
+        self, branch_id: str, capability: str, *, include_partial: bool = False,
+    ) -> tuple[str, ...]:
         """Use admitted references first. Frozen/unpacked reads have no question_ref."""
         policy = exposure_for(capability)
         if (not policy.allow_model or not policy.allow_history or not policy.allow_facts
@@ -425,6 +427,7 @@ class TurnLedger:
             proofs = [p for p in self.semantic_facts.coverage
                       if p.question_id == node.id and branch_id in p.branch_ids]
             if any(p.status in {"missing_entity", "ambiguous_entity", "partial_scope"}
+                   or not include_partial and p.status == "partial_paginated"
                    for p in proofs):
                 continue
             if needs_source_summary(node, capability) or (
