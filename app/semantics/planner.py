@@ -1,6 +1,5 @@
 """Compile only user-grounded scopes. A plan neither binds an identity nor grants a read."""
 
-import json
 import re
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -8,8 +7,8 @@ from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
 
-from app.semantics.clock_time import DATE_PATTERN, TimeScope, TurnClock, parse_days
-from app.semantics.contracts import excludes_detail
+from app.semantics.clock_time import DATE_PATTERN, SPAN_COUNT, TimeScope, TurnClock, parse_days
+from app.semantics.contracts import CapabilitySemantics, excludes_detail
 from app.semantics.registry import SemanticRegistry
 
 Mode = Literal["fast", "graph"]
@@ -72,8 +71,9 @@ QUESTION_PLAN_JSON_SCHEMA = {
 _VALIDATOR = Draft202012Validator(QUESTION_PLAN_JSON_SCHEMA)
 _WINDOW = re.compile(
     rf"(?:{DATE_PATTERN.pattern})(?:[至到~～](?:{DATE_PATTERN.pattern}|\d{{1,2}}[日号]))?"
-    r"|(?:最近|近|过去|未来|接下来|今后)(?:\d+|[一二三四五六七八九十两]+)个?(?:天|日|周|月|年)"
-    r"|当日|[今昨前明][日天]|[本上这]个?[月周]|今年|去年|明年|\d{4}年|(?<!事项)(?<!备注)历史|当前|目前|实时|现在"
+    rf"|(?:最近|近|过去|未来|接下来|今后){SPAN_COUNT}个?(?:天|日|周|月|年)"
+    r"|当日|[今昨前明][日天]|[本上这]个?[月周]|(?:[今去本上]|\d{4})年度?|明年"
+    r"|(?<!事项)(?<!备注)历史|当前|目前|实时|现在"
 )
 _CHAIN = re.compile(r"先.{1,80}(?:再|然后|接着)|根据.{1,40}结果|再查(?:它|该|其|这些)")
 _COMPLEX = re.compile(
@@ -85,6 +85,7 @@ _ENTITY = re.compile(
     r"收教中心|严管(?:监区)?|第?[一二三四五六七八九十百零〇两\d]+(?:监区|分公司|车间|产线)"
     r"|[a-zA-Z]+门(?:岗)?|[\u4e00-\u9fffA-Za-z0-9]{1,20}?(?:分公司|车间|监区|产线|科室|科|处|部)(?=的|有|多少|在押|在册|体检|报名|产值|进度|最近|今天|[，。、与和及\s]|$)"
 )
+_NON_DEPARTMENTS = ("干部", "内部", "全部", "外部", "部门", "部分", "处理", "科学", "本科")
 _DOMAINS = {
     "zhzx": "指挥中心|监管态势|监区|收教中心|严管|日报",
     "zhyw": "综合业务|待释|释放预警|罪犯快查",
@@ -120,7 +121,7 @@ def _entities(text: str) -> tuple[str, ...]:
     prefixes = r"查询|查看|查|看|统计|对比|比较|关于|和|与|以及|的|体检|指定|仅|只|全监|所有"
     for m in _ENTITY.finditer(_WINDOW.sub(" ", text)):
         name = re.split(prefixes, m[0])[-1]
-        if name and name not in {
+        if name and not name.endswith(_NON_DEPARTMENTS) and name not in {
             "各监区",
             "所有监区",
             "全监区",
@@ -129,7 +130,6 @@ def _entities(text: str) -> tuple[str, ...]:
             "车间",
             "科室",
             "产线",
-            "全部",
             "各科室",
             "各分公司",
         }:
@@ -169,24 +169,18 @@ def _time(requested: str, clock: TurnClock) -> TimeScope:
         days = clock.month_days()
     elif requested in {"上月", "上个月"}:
         days = clock.month_days(previous=True)
-    elif requested in {"今年", "去年"} or re.fullmatch(r"\d{4}年", requested):
+    elif re.fullmatch(r"(?:[今去本上]|\d{4})年度?", requested):
         year = (
             int(requested[:4])
             if requested[0].isdigit()
-            else clock.today.year - (requested == "去年")
+            else clock.today.year - (requested[0] in "去上")
         )
         days = (str(year),)
     elif re.fullmatch(r"(未来|接下来|今后)([7七]天|一周)", requested):
         days = tuple((clock.today + timedelta(days=i)).isoformat() for i in range(7))
-    elif (
-        re.search(r"[年月周]$", requested)
-        and not requested.endswith("一周")
-        and requested != "本周"
-    ):
-        days = ()
-    elif re.search(r"(?:最近|过去|近|未来|接下来|今后)", requested) and not re.fullmatch(
-        r"(?:最近|过去|近)(?:[\d三七]+天|一周)",
-        requested,
+    elif requested.startswith(("未来", "接下来", "今后")) or (
+        requested.endswith(("年", "月", "周"))
+        and requested not in {"本周", "近一周", "过去一周", "最近一周"}
     ):
         days = ()
     else:
@@ -194,7 +188,14 @@ def _time(requested: str, clock: TurnClock) -> TimeScope:
     return TimeScope(requested, days)
 
 
-def _gap(node: QuestionNode, clock: TurnClock) -> str | None:
+def _supports_year(spec: CapabilitySemantics) -> bool:
+    params = spec.time.parameters
+    return params == ("year",) or (
+        "date_from" in params and "date_to" in params and spec.coverage.max_days is None
+    )
+
+
+def _gap(node: QuestionNode, clock: TurnClock, registry: SemanticRegistry) -> str | None:
     scope = node.time_scope
     if not scope.requested:
         return None
@@ -212,12 +213,16 @@ def _gap(node: QuestionNode, clock: TurnClock) -> str | None:
         and not ("待释" in node.intent and scope.requested in {"本月", "这月", "这个月"})
     ):
         return "综合业务仅提供当前快照，无法核实该历史时段。"
-    if (
-        not scope.compiled
-        or len(scope.compiled[0]) == 4
-        and not ("u8" in node.domains or "隐患" in node.intent)
-    ):
+    if not scope.compiled:
         return "无法按所问时段查询，请明确支持的日期范围。"
+    if len(scope.compiled[0]) == 4:
+        hints = registry.lookup_terms(node.intent)
+        for pack in registry.packs:
+            if pack.domain not in node.domains:
+                continue
+            matched = [spec for spec in pack.capabilities if spec.capability_id in hints]
+            if not any(_supports_year(spec) for spec in matched or pack.capabilities):
+                return "无法按所问年度查询，请明确支持的日期范围。"
     return None
 
 
@@ -243,11 +248,6 @@ def compile_question_plan(
     windows = _windows(message)
     entities = _entities(message)
     domains = _domains(message, registry)
-    if mode == "graph" and isinstance(raw_json, str):
-        try:
-            raw_json = json.loads(raw_json)
-        except json.JSONDecodeError:
-            return failed_plan("invalid_json")
     rows: list[dict[str, Any]]
     if mode == "fast":
         rows = [
@@ -287,7 +287,7 @@ def compile_question_plan(
         local = _domains(intent, registry)
         if "综合业务" in message and "zhzx" not in domains and local == ("zhzx",):
             local = ("zhyw",)
-        targets = local or tuple(row["domains"]) or domains
+        targets = local or tuple(row["domains"])
         if domains and not set(targets).issubset(domains):
             return failed_plan("unknown_domain")
         names: tuple[str, ...] = tuple(row["target_entities"])
@@ -295,7 +295,9 @@ def compile_question_plan(
             return failed_plan("unknown_entity")
         if mode == "graph" and any(x not in intent for x in names):
             return failed_plan("ambiguous_entity")
-        names = tuple(dict.fromkeys((*_entities(intent), *names)))
+        names = tuple(dict.fromkeys(
+            name for name in (*_entities(intent), *names) if not name.endswith(_NON_DEPARTMENTS)
+        ))
         if not names and len(entities) == 1 and len(domains) <= 1:
             names = entities
         times = _windows(intent)
@@ -324,7 +326,7 @@ def compile_question_plan(
             deps,
             excludes_detail(message) or row["exclude_detail"],
         )
-        nodes.append(replace(node, gap=_gap(node, clock)))
+        nodes.append(replace(node, gap=_gap(node, clock, registry)))
     if (
         _CHAIN.search(message)
         and not any(n.depends_on for n in nodes)
@@ -376,11 +378,8 @@ def compile_read_arguments(
 ) -> tuple[str, ...]:
     """Apply explicit locks before SDK validation. Reject ambiguous or locked bindings."""
     domain = capability.split(".")[0]
-    candidates = [n for n in plan.executable if not n.domains or domain in n.domains]
-    if not candidates and len(plan.nodes) == 1 and domain not in _DOMAINS:
-        # A source outside the registered domains may support a read without a pack.
-        # Its business parameters pass through unchanged.
-        candidates = list(plan.executable)
+    scoped = any(n.domains for n in plan.nodes)
+    candidates = [n for n in plan.executable if not scoped or domain in n.domains]
 
     if custody_reference and not candidates and capability == "zhyw.get_summary":
         candidates = [n for n in plan.executable if "zhzx" in n.domains and not n.target_entities]
@@ -402,6 +401,10 @@ def compile_read_arguments(
         if len(selected) != len(set(ids)):
             return ()
     spec = registry.get(capability)
+    if spec and not _supports_year(spec) and any(
+        n.time_scope.compiled and len(n.time_scope.compiled[0]) == 4 for n in selected
+    ):
+        return ()
     if spec and spec.exposure.explicit_only and any(n.exclude_detail for n in selected):
         return ()
     if capability == "menjin.get_stats" and any(
@@ -440,8 +443,6 @@ def _locked_arguments(
     spec = registry.get(capability)
     scope = node.time_scope
     days = scope.compiled
-    if capability == "u8.get_budget" and days and len(days[0]) == 4:
-        locks["fiscal_year"] = days[0]
     if not spec:
         return locks
     params = spec.time.parameters
@@ -452,7 +453,9 @@ def _locked_arguments(
             locks["metric_key"] = "sf_0"
     fill_default = "menjin" not in node.domains and not any(k in args for k in params)
     if days and (scope.requested or fill_default):
-        if "date_from" in params and ("date" not in params or len(days) > 1):
+        if len(days[0]) == 4 and "date_from" in params:
+            locks.update(date_from=f"{days[0]}-01-01", date_to=f"{days[0]}-12-31")
+        elif "date_from" in params and ("date" not in params or len(days) > 1):
             locks.update(date_from=days[0], date_to=days[-1])
         elif "month" in params and len(days) > 1:
             locks.update(year=int(days[0][:4]), month=int(days[0][5:7]))
@@ -473,14 +476,15 @@ def _locked_arguments(
                 else "today"
             )
             locks[params[0]] = period
-    for entity in node.target_entities:
-        for field, suffix in (
-            ("dept", ("分公司", "车间")),
-            ("line_name", ("产线",)),
-            ("unit", ("监区", "中心", "严管", "科", "处")),
-            ("department_name", ("科", "处", "部", "科室", "监区")),
-            ("gate_name", ("门", "门岗")),
-        ):
-            if field in spec.filters and entity.endswith(suffix):
-                locks[field] = entity
+    for field, suffix in (
+        ("dept", ("分公司", "车间")),
+        ("line_name", ("产线",)),
+        ("unit", ("监区", "中心", "严管", "科", "处")),
+        ("department_name", ("科", "处", "部", "科室", "监区")),
+        ("gate_name", ("门", "门岗")),
+    ):
+        if field in spec.filters:
+            matches = {entity for entity in node.target_entities if entity.endswith(suffix)}
+            if len(matches) == 1:
+                locks[field] = matches.pop()
     return locks

@@ -18,6 +18,7 @@ external tool in its own group (M2 §3.3).
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -821,7 +822,10 @@ def question_schema(schema: dict[str, Any]) -> dict[str, Any]:
     ref = {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}
     extended = {**schema, "properties": {**schema["properties"], "question_ref": ref}}
     if len(canonical_json(extended).encode("utf-8")) > MAX_TOOL_SCHEMA_BYTES:
-        raise ValueError("semantic_tool_schema_over_budget")
+        logging.getLogger("uvicorn.error.agentscope_runtime").warning(
+            "semantic_tool_schema_over_budget skipped=question_ref limit=%d", MAX_TOOL_SCHEMA_BYTES,
+        )
+        return schema
     return extended
 
 

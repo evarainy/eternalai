@@ -13,7 +13,7 @@ import logging
 from collections.abc import Collection, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from app.chat_sources import (
     ZHYW_METRIC_LABELS,
@@ -318,7 +318,8 @@ class TurnLedger:
     semantic_turn: QuestionPlan | None = None
     planning_calls: int = 0
     question_tools: set[str] = field(default_factory=set)
-    rejected_questions: set[str] = field(default_factory=set)
+    rejected_questions: dict[str, ToolErrorKind] = field(default_factory=dict)
+    rejected_question_capabilities: set[str] = field(default_factory=set)
     question_refs: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # Logical call -> actual execution. A read owns one unique task_id.
     physical_reads: dict[str, LedgerExecution] = field(default_factory=dict, repr=False)
@@ -360,7 +361,7 @@ class TurnLedger:
         return links
 
     def link_read(self, call_id: str, item: LedgerExecution) -> None:
-        if not self.semantic_turn or call_id not in self.question_refs:
+        if call_id not in self.question_refs:
             return
         self.physical_reads[call_id] = item
         if item.branch_id:
@@ -377,7 +378,7 @@ class TurnLedger:
                 if part.endswith("[]"):
                     values = [row for rows in values if isinstance(rows, list) for row in rows]
             observed.extend(v for v in values if isinstance(v, str))
-        for node in self.semantic_turn.nodes:
+        for node in cast(QuestionPlan, self.semantic_turn).nodes:
             if node.id in self.question_refs[call_id]:
                 self.read_times[node.id, item.task_id] = replace(
                     node.time_scope, observed=tuple(dict.fromkeys(observed)),
@@ -445,19 +446,22 @@ class TurnLedger:
                     # The only consumer of the model-only field. SDK, recording, paging
                     # and execution all see the very same business arguments.
                     refs = payload.pop("question_ref", None)
-                    if refs is not None and call.name not in self.question_tools:
-                        self.rejected_questions.add(call.id)
-                        call.input = json.dumps(payload)
-                        continue
-                    ids = compile_read_arguments(
-                        self.semantic_turn, capability, payload, refs, registry=DEFAULT_REGISTRY,
-                        custody_reference=bool(self.goals and self.goals.reference),
-                    )
+                    if call.name in self.question_tools:
+                        ids = compile_read_arguments(
+                            self.semantic_turn, capability, payload, refs,
+                            registry=DEFAULT_REGISTRY,
+                            custody_reference=bool(self.goals and self.goals.reference),
+                        )
+                        if not ids:
+                            repeated = capability in self.rejected_question_capabilities
+                            self.rejected_questions[call.id] = (
+                                "business" if repeated else "discovery"
+                            )
+                            self.rejected_question_capabilities.add(capability)
+                            call.input = json.dumps(payload, ensure_ascii=False)
+                            continue
+                        self.question_refs[call.id] = ids
                     call.input = json.dumps(payload, ensure_ascii=False)
-                    if not ids:
-                        self.rejected_questions.add(call.id)
-                        continue
-                    self.question_refs[call.id] = ids
             self.protect_read(request, capability)
             if call.name in self.read_sources:
                 self.admit_branch(call.id)

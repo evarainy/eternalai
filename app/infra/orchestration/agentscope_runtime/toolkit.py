@@ -264,13 +264,12 @@ async def build_turn_toolkit(
                 tools.append(AuthorizationPlaceholder(ledger, tool, authorization_recheck))
                 continue
             schema = tool.input_schema
-            if (ledger.semantic_turn is not None and deps.semantic_qa == "on"
-                    and is_capability_semantic_eligible(
-                        tool.capability_id,
-                        has_chat_read_request=chat_read_request.get() is not None,
-                    )):
+            if ledger.semantic_turn is not None and is_capability_semantic_eligible(
+                tool.capability_id, has_chat_read_request=True,
+            ):
                 schema = question_schema(schema)
-                ledger.question_tools.add(tool.name)
+                if schema is not tool.input_schema:
+                    ledger.question_tools.add(tool.name)
             executor = ToolExecutor(scope, deps, ledger, tool.binding, tool.name, limits)
             tools.append(
                 FunctionTool(
@@ -1221,9 +1220,9 @@ class M1Middleware(MiddlewareBase):
             if self._ledger.semantic_turn is not None and not self._call_index else set()
         )
         texts = [
-            f'<group name="{group.name}">{group.instructions or group.description}</group>'
+            f'<group name="{group.name}">{group.instructions}</group>'
             for group in self._catalog.groups
-            if group.name in promoted or (group.name in active and group.instructions)
+            if group.instructions and (group.name in promoted or group.name in active)
         ]
         prompt = current_prompt
         if texts:
@@ -1403,7 +1402,7 @@ class M1Middleware(MiddlewareBase):
         code = metadata.get("error_code")
         # SDK argument validation can fail before on_acting.
         if tool_call_id in ledger.rejected_questions:
-            return "discovery"
+            return ledger.rejected_questions[tool_call_id]
         if tool_call_id in ledger.rejected_details:
             return ledger.rejected_details[tool_call_id]
         if code in DISCOVERY_CODES or name == RESET_TOOLS:

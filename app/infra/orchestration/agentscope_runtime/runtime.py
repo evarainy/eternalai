@@ -2164,7 +2164,12 @@ class AgentScopeRuntime:
                 targets = tuple(cap for cap in targets if cap in request.card_capabilities)
             priority = tuple(dict.fromkeys((*priority, *targets)))
         if ledger.semantic_turn:
-            priority = read_priority(message, ledger)
+            ranked = read_priority(message, ledger)
+            if request is not None and request.card_context is not None:
+                ranked = tuple(cap for cap in ranked if cap in request.card_capabilities)
+                priority = tuple(dict.fromkeys((*priority, *ranked)))
+            else:
+                priority = ranked
         if priority or defaults:
             await kit.middleware.expose_first_turn_reads(
                 agent, model, self._limits.max_tool_tokens,
