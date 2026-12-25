@@ -56,7 +56,6 @@ from app.chat_sources import (
     has_personal_number,
     mcp_paging_service,
     source_branch_text,
-    source_retention,
 )
 from app.contracts.sdui.models import UserAction
 from app.credential_markers import (
@@ -721,7 +720,7 @@ class AgentScopeRuntime:
         if request is not None:
             request.original_message = message
             if is_restricted_original(message):
-                request.temporary = True
+                request.temporary = request.record_blocked = True
         source = im_source_context.get()
         if source is not None:
             from app.ports.im_context import IMContextError
@@ -1037,7 +1036,7 @@ class AgentScopeRuntime:
             close = outcome.close
             if close is None:
                 return envelope
-            if ledger.goals is not None:
+            if ledger.generation is not None:
                 close = replace(close, response_attributes={
                     **(close.response_attributes or {}),
                     "read_evidence": {**ledger.read_evidence(), "outcome": rule},
@@ -1073,7 +1072,7 @@ class AgentScopeRuntime:
                     )
                 rule = "turn_unclosed"
             if (
-                ledger.goals and PERSON in ledger.goals.capabilities and not ledger.executions
+                ledger.person_lookup and not ledger.executions
                 and rule in {
                     "r4c_clarify", "r4c_low_confidence", "r4_unsupported", "r4_low_confidence",
                     "r5_model_error", "r2_rejected", "turn_unclosed", "r6_answer",
@@ -1256,11 +1255,13 @@ class AgentScopeRuntime:
             and (turn.browser is None or not turn.browser.handoff_active)
             and not requests_fixed_material(message)
         ):
-            ledger.goals = read_goals(message, request.card_context)
-            if ledger.goals is not None:
+            goals = read_goals(message, request.card_context)
+            if goals is not None:
+                ledger.goals = goals
                 ledger.generation = ReadGeneration()
-                if PERSON in ledger.goals.capabilities:
-                    request.temporary = request.record_blocked = True
+                ledger.stream_muted = ledger.replace_warm_history = True
+                if PERSON in goals.capabilities:
+                    ledger.protect_read(request, PERSON)
         # Preparation counts against the same absolute turn deadline.
         try:
             async with asyncio.timeout_at(turn.deadline):
@@ -1315,8 +1316,7 @@ class AgentScopeRuntime:
             turn, agent, proposals, model_message, ledger, progress,
             catalog_incomplete=catalog.incomplete,
         )
-        if ledger.goals and ledger.staged is None and ledger.terminal is None:
-            assert ledger.generation is not None
+        if ledger.generation is not None and ledger.staged is None and ledger.terminal is None:
             ledger.generation.repeated = repeated_length(_model_text(final) or "")
             if ledger.generation.repeated >= 256:
                 ledger.model_error = "query_repeated"
@@ -1335,7 +1335,7 @@ class AgentScopeRuntime:
                 raise ChatReadCancelled("chat_read_cancelled")
             self._publish(turn, agent, ledger)
         outcome = self._summarize(turn, ledger, catalog, visible, final)
-        if ledger.goals and outcome.rule.startswith("multi_source_"):
+        if ledger.replace_warm_history and outcome.rule.startswith("multi_source_"):
             if ledger.model_error or outcome.envelope.status != "completed":
                 outcome.rollback = True
             elif not outcome.rollback and final is not None and ledger.terminal is None:
@@ -1457,6 +1457,7 @@ class AgentScopeRuntime:
         continuation = request.continuation
         assert continuation is not None
         capability_id = continuation.capability_id
+        ledger.protect_read(request, capability_id)
         definition = LOCAL_READS.get(capability_id)
         capability = turn.continuation_capability or await self._source_capability(continuation)
         if capability is None:
@@ -1478,7 +1479,6 @@ class AgentScopeRuntime:
         ledger.budget_overrun = continuation.budget_overrun
         ledger.turn_task_claimed = True
         ledger.selected_sources[source] = None
-        request.temporary = source_retention(capability_id) == "temporary"
         executor = ToolExecutor(
             turn.scope, self._deps, ledger, tool.binding, tool.name, self._limits
         )
@@ -1552,7 +1552,7 @@ class AgentScopeRuntime:
             and turn.scope.im_source is None
             and not catalog_incomplete
             and not request.temporary
-            and ledger.goals is None
+            and not ledger.stream_muted
             and not has_personal_number(message)
             and not has_display_text_credential_marker(message)
             and not has_credential_assignment(message)
@@ -1895,6 +1895,7 @@ class AgentScopeRuntime:
             if turn.user_skill.takeover is not None:
                 turn.memory_owner = None
                 ledger.goals = ledger.generation = None
+                ledger.stream_muted = ledger.replace_warm_history = False
                 # Narrow this turn's own granted tools to its read groups; never rebuild.
                 catalog = read_only_catalog(catalog)
             elif turn.user_skill.tools or turn.user_skill.invalid_count:
@@ -2054,7 +2055,7 @@ class AgentScopeRuntime:
             classify_tool_error=kit.middleware.classify_tool_error,
             compound_read_active=(lambda: ledger.compound_read)
             if ledger.parallel_reads and ledger.read_sources else None,
-            admit_read_response=kit.middleware.admit_read_response
+            is_read_response=kit.middleware.is_read_response
             if ledger.parallel_reads else None,
         )
         progress.agent = agent

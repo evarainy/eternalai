@@ -369,7 +369,7 @@ def source_projection(
         return None
 
     branches.sort(key=lambda branch: int(branch.id[1:]))
-    if ledger.goals and PERSON in ledger.goals.capabilities:
+    if ledger.person_lookup:
         # Even a wrong tool can echo the search term in a normally retained scope.
         for branch in branches:
             branch.retention = "temporary"

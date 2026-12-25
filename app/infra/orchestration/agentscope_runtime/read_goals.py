@@ -8,15 +8,19 @@ from datetime import date
 from typing import Literal
 
 from app.chat_sources import (
+    DESK_CARD_CAPABILITIES,
     LOCAL_READS,
     ZHYW_METRIC_LABELS,
     BudgetOverrunScope,
     DeskChatContext,
     asks_private_messages,
+    is_card_detail_action,
 )
 from app.semantics.clock_time import DATE_PATTERN as _DATE
 from app.semantics.clock_time import RELATIVE_SPAN as _RELATIVE_SPAN
 from app.semantics.clock_time import TurnClock, parse_days
+from app.semantics.contracts import DETAIL_CLAUSES, is_explicit_detail_authorized
+from app.semantics.registry import exposure_for
 
 _FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "规章制度", "制度", "规范", "手册", "条款")
 _MATERIAL_SELECTOR = r"这份|这本|该份|该|上述|前述|所选|本"
@@ -87,6 +91,8 @@ def is_restricted_original(message: str) -> bool:
     text = "".join(message.casefold().split())
     return (
         asks_private_messages(message)
+        or is_explicit_detail_authorized(message, exposure_for("menjin.search_access"))
+        or is_explicit_detail_authorized(message, exposure_for("tijian.list_registrations"))
         or (
             _ZHYW_PERSON_LIST.search(message) is not None
             and any(
@@ -250,6 +256,10 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
     text = "".join(message.split())
     if not text or re.search(r"导出|生成.{0,5}表格|填表|填写|提交|发起|代办申请|保存为", text):
         return None
+    if card is not None:
+        for cap in DESK_CARD_CAPABILITIES[card.card_id]:
+            if is_card_detail_action(card, cap, text):
+                return ReadGoals(capabilities=(cap,))
     # Keep a separate verification clause even in a request for writing or explanation.
     clauses = re.split(
         r"[，,；;。！？?!]|(?:然后|顺便|并且|并|再|以及|同时|和|、)"
@@ -293,11 +303,17 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
     ):
         return None
     other_parts: list[str] = []
+    policy = exposure_for("zhyw.drilldown")
+    drilldown = is_explicit_detail_authorized(text, policy)
     for part in parts:
+        if drilldown and is_explicit_detail_authorized(part, policy):
+            for clause in DETAIL_CLAUSES.split(part):
+                if is_explicit_detail_authorized(clause, policy):
+                    caps.append("zhyw.drilldown")
+                elif clause:
+                    other_parts.append(clause)
+            continue
         if _PERSON.search(part) or (card_id == "zhyw_search" and re.search(_LOOKUP, part)):
-            if re.search(r"名单|人员明细|列出.{0,10}(?:犯人|罪犯)", part):
-                caps.append("zhyw.drilldown")
-                continue
             # An individual field takes precedence over generic wording such as "多少".
             personal_field = re.search(_PERSON_FIELD, part)
             if personal_field or not _AGGREGATE.search(part):
@@ -368,7 +384,10 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
                 summary.append(key)
         if "释放" in facts or "待释" in facts:
             summary.extend("sf_" + n for n in re.findall(r"(180|90|60|30|7)天", facts))
-            if re.search(r"今日|今天", facts):
+            if any(
+                re.search(r"今日|今天", part) and re.search(r"释放|待释", part)
+                for part in other_parts
+            ):
                 summary.append("sf_0")
             if "本月" in facts and "待释" in facts:
                 summary.append("sf_bywsf")
@@ -383,7 +402,12 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
             and re.search(r"本项|这项|这个指标", facts)
         ):
             (custody if card.metric in CUSTODY else summary).append(card.metric)
-        if "综合业务" in facts and "指挥中心" not in facts and not re.search(
+        # A separate release question must not move the situation's custody
+        # count into the owner's summary snapshot.
+        summary_custody = not summary or any(
+            "综合业务" in part and re.search(r"在册|(?<!不)在押", part) for part in other_parts
+        )
+        if summary_custody and "综合业务" in facts and "指挥中心" not in facts and not re.search(
             r"综合业务(?:平台)?(?:待办|的?寄押|的?释放)", facts
         ):
             if custody and (unit or days != (today.isoformat(),)):
@@ -423,7 +447,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
             not gates and re.search(r"当前|现在", facts)
         ):
             caps.append("menjin.get_in_prison")
-        if re.search(r"(?:进出门?|通行|出入).{0,4}记录", facts):
+        if is_explicit_detail_authorized(text, exposure_for("menjin.search_access")):
             caps.append("menjin.search_access")
         elif re.search(r"人次|进出|出入", facts):
             caps.append("menjin.get_stats")
@@ -439,11 +463,12 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         if "oa" in facts.casefold():
             caps.append("oa.list_pending_workflows")
     if "体检" in facts or card_id == "tj_exam" and "报名" in facts:
-        caps.append("tijian.list_registrations" if "名单" in facts else "tijian.get_stats")
+        detail = is_explicit_detail_authorized(text, exposure_for("tijian.list_registrations"))
+        caps.append("tijian.list_registrations" if detail else "tijian.get_stats")
     for capability, pattern in (
         ("oa.list_pending_documents", "待阅公文"), ("oa.list_system_messages", "系统消息"),
         ("emobile.latest_notifications", "旧版?IM.{0,6}通知|系统消息和通知|E-Mobile.{0,6}通知"),
-        ("work.list_assigned", "要办的事|我的待办里|到期的事|工作台待办"),
+        ("work.list_assigned", "要办的事|我的待办里|到期的事|工作台.{0,8}待办"),
         ("work.list_sent", "我交办"), ("work.list_completed", "我办结|办结.{0,4}事项"),
         ("desk.list_memos", "备忘录"), ("desk.list_applications", "常用应用"),
         ("u8.get_budget", "预算|账套"), ("erp.get_staff_counts", "员工在册|在册员工|员工分布"),

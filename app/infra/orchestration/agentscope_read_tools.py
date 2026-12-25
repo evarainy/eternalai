@@ -112,6 +112,8 @@ from app.ports.task_store import (
 from app.ports.trace import TracePort
 from app.ports.user_skills import RecordCall, RecordExclusion
 from app.runtime.document_qa import DocumentQAService
+from app.semantics.packs import zhyw
+from app.semantics.registry import exposure_for
 from app.sheet_workbench.snapshots import extract, hint
 from app.user_skills.proposal import private_strings, temporary_argument_redactions
 
@@ -512,17 +514,12 @@ class ToolExecutor:
         goals = ledger.goals
         effective_keys: tuple[str, ...] = ()
         if (
-            self._binding.capability_id == "zhyw.get_summary" and ledger.supplement is None
+            self._binding.capability_id == zhyw.SUMMARY.capability_id and ledger.supplement is None
             and goals is not None and goals.clarify is None
         ):
-            effective_keys = goals.summary or goals.background_keys
-            if goals.share and "zc" not in effective_keys:
-                effective_keys += ("zc",)
-            # The gateway accepts only a single metric or the owner's snapshot.
-            if len(effective_keys) == 1:
-                arguments["metric_key"] = effective_keys[0]
-            elif effective_keys:
-                arguments.pop("metric_key", None)
+            effective_keys = zhyw.project_summary(
+                arguments, goals.summary or goals.background_keys, share=goals.share,
+            )
         identity = (arguments, effective_keys) if effective_keys else arguments
         call = _CallKey(
             snapshot.capability_fingerprints[self._name],
@@ -768,8 +765,10 @@ class ToolExecutor:
 
         service, scope = self._deps.user_skills, self._scope
         request = chat_read_request.get()
-        if service is None or scope.im_source is not None or (
-            request is not None and request.record_blocked
+        if (
+            service is None or scope.im_source is not None
+            or request is not None and request.record_blocked
+            or not exposure_for(self._binding.capability_id).allow_skill
         ):
             return
         data = outcome.envelope.data
@@ -1127,17 +1126,18 @@ class ToolExecutor:
         # The model sees the builder-sanitized message, never fallback text.
         model_data = envelope.data
         model_message = envelope.message
-        if source_retention(capability_id) == "temporary" or (
+        exposure = exposure_for(capability_id)
+        if not exposure.allow_model or source_retention(capability_id) == "temporary" or (
             capability_id == "desk.list_memos" and current_request is not None
             and current_request.selected_memo is not None
         ):
-            model_data = {
-                key: value for key, value in (model_data or {}).items()
-                if key in {"coverage", "observed_at", "read_at", "stale", "total", "total_count"}
-            }
+            fields = {"coverage", "total", "total_count"}
+            if exposure.allow_model:
+                fields.update(("observed_at", "read_at", "stale"))
+            model_data = {k: v for k, v in (model_data or {}).items() if k in fields}
             model_message = (
-                "来源已返回仅供本人临时浏览的结果，详情见来源分支。"
-                if execution.status == "completed" else "临时来源查询未完成，详情见来源分支。"
+                "来源已返回仅供本人临时浏览的结果，详情请查看卡片。"
+                if execution.status == "completed" else "临时来源查询未完成，请查看卡片。"
             )
         elif model_data is not None:
             model_data = {
@@ -1152,6 +1152,7 @@ class ToolExecutor:
             bench is not None and execution.status == "completed" and model_data
             and scope.channel == "web" and scope.im_source is None
             and capability_id in self._ledger.read_labels
+            and exposure.allow_workbook_export
             and source_retention(capability_id) == "normal"
             and (current_request is None or not current_request.temporary)
             and not (current_request and current_request.selected_memo is not None

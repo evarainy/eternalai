@@ -7,6 +7,8 @@ from collections import Counter, defaultdict
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TYPE_CHECKING, Any
 
+from app.semantics.registry import exposure_for
+
 if TYPE_CHECKING:
     from app.chat_sources import MultiSourceResult, SourceBranch
     from app.infra.orchestration.agentscope_runtime.read_goals import ReadGoals
@@ -321,9 +323,11 @@ def extract_and_compute(goals: ReadGoals, sources: MultiSourceResult) -> tuple[s
     for branch in sources.branches:
         if branch.status != "completed" or branch.retention != "normal" or branch.error_code:
             continue
+        cap = branch.capability_id or ""
+        if not exposure_for(cap).allow_facts:
+            continue
         data = branch.data or {}
         truncated |= is_partial_coverage(branch)
-        cap = branch.capability_id or ""
         if cap in {"work.list_assigned", "oa.list_pending_workflows"} and branch.coverage:
             for count in (branch.coverage.returned_count, branch.coverage.total):
                 if count is not None:

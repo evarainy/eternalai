@@ -3,6 +3,8 @@
 [] denotes each member of an array. No contract grants access to a source.
 """
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -15,12 +17,80 @@ class ExposurePolicy:
 
     explicit_only: bool = False
     request_cues: tuple[str, ...] = ()
+    request_topics: tuple[str, ...] = ()
+    lookup_fields: tuple[str, ...] = ()
     allow_card: bool = True
     allow_model: bool = True
     allow_facts: bool = True
     allow_history: bool = True
     allow_skill: bool = True
     allow_workbook_export: bool = True
+
+
+def card_only(
+    *, cues: tuple[str, ...] = (), topics: tuple[str, ...] = (),
+    lookup_fields: tuple[str, ...] = (),
+) -> ExposurePolicy:
+    return ExposurePolicy(
+        explicit_only=bool(cues), request_cues=cues, request_topics=topics,
+        lookup_fields=lookup_fields,
+        allow_model=False, allow_facts=False, allow_history=False, allow_skill=False,
+        allow_workbook_export=False,
+    )
+
+
+_NO_DETAIL = re.compile(
+    r"(?:不(?:要|用|必|需|看|查|列|给|含|展示|显示|提供|返回|输出)|无需|别(?!忘|漏)|禁止|排除|勿)"
+    r"[^，,。；;！？?!]{0,16}(?:名单|明细|清单|个人信息|姓名|记录|下钻|哪些人|是谁)"
+    r"|(?:名单|明细|清单|记录)(?:就)?(?:不要|不用|不必|无需|别(?!忘|漏)|不看|不查)"
+    r"|(?<!不)(?<!不要)(?:只|仅)(?:要|需|查|看|给|返回|展示|显示|统计|提供|输出)?(?:看|给我)?"
+    r"[^，,。；;！？?!]{0,8}(?:汇总|统计|总数|人数|人次|数量|合计)"
+    r"|(?:能否|能不能|是否支持|怎么|如何).{0,10}下钻"
+)
+DETAIL_CLAUSES = re.compile(r"[，,。；;！？?!、]|同时|另外|以及|顺便|和|并且")
+
+
+def _named_lookup(message: str, policy: ExposurePolicy, arguments: Mapping[str, object]) -> bool:
+    values: list[object] = []
+    for field in policy.lookup_fields:
+        if field not in arguments:
+            continue
+        value = arguments[field]
+        if field == "names":
+            if not isinstance(value, list) or not value:
+                return False
+            values.extend(value)
+        else:
+            values.append(value)
+    return bool(values) and all(
+        isinstance(v, str) and bool(v.strip()) and v in message for v in values
+    )
+
+
+def is_explicit_detail_authorized(
+    user_message: str, policy: ExposurePolicy, *, has_card_action: bool = False,
+    arguments: Mapping[str, object] | None = None,
+) -> bool:
+    """A generic list cue for another source is not consent to this one."""
+    if not policy.explicit_only:
+        return True
+    # Packs are built from these contracts. Resolve their topics only at query time.
+    from app.semantics.packs import DEFAULT_PACKS
+
+    requested = _named_lookup(user_message, policy, arguments or {})
+    for clause in DETAIL_CLAUSES.split("".join(user_message.split())):
+        topic = any(t in clause for t in policy.request_topics)
+        if not topic and any(
+            t in clause for pack in DEFAULT_PACKS for spec in pack.capabilities
+            for t in spec.exposure.request_topics
+        ):
+            continue
+        # An unqualified refusal such as “不要个人名单” also covers the preceding request.
+        if _NO_DETAIL.search(clause):
+            return False
+        if topic or has_card_action or not policy.request_topics:
+            requested |= any(cue in clause for cue in policy.request_cues)
+    return requested
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,8 +111,7 @@ class EntityDimension:
 class MeasureSpec:
     field: str
     unit: str
-    aggregation: Literal["value", "sum", "unique_parent_sum", "avg", "ratio", "count"] = "value"
-    comparable: bool = True
+    aggregation: Literal["value", "sum", "unique_parent_sum", "ratio", "count"] = "value"
     # Deduplicate within the same authorized scope and time window, never by amount.
     parent_key: str | None = None
     positive_denominator: str | None = None

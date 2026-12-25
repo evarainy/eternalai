@@ -69,6 +69,7 @@ from app.ports.response_projection_contract import canonical_schema_digest
 from app.ports.sheet_workbench import SheetFillResultPayload
 from app.ports.user_skills import RecordCall
 from app.ports.work_object import DeskOARecentWork, OASyncStatusView
+from app.semantics.registry import exposure_for
 
 U8_BUDGET_VIEW_FIELDS = {
     "summary": "summary",
@@ -358,6 +359,23 @@ class DeskChatContext(BaseModel):
         }:
             raise ValueError("page is not a control on this card")
         return self
+
+
+def is_card_detail_action(
+    card: DeskChatContext | None, capability: str, message: str,
+) -> bool:
+    """A card supplies a target only for an explicit request about that card."""
+    if card is None:
+        return False
+    if capability == "zhyw.drilldown" and card.metric is None:
+        return False
+    match = re.fullmatch(
+        r"(?:请|帮我|展开|查看|看|一下|列出|给我|查|显示|打开)*"
+        r"(?:本项|这项|这个指标|当前卡片)?的?(?:个人|人员)?"
+        r"(名单|明细|人员清单|记录|具体是谁|哪些人)(?:第\d+页)?[。！？?!]?",
+        "".join(message.split()),
+    )
+    return match is not None and match[1] in exposure_for(capability).request_cues
 
 
 @dataclass(slots=True)
@@ -1723,7 +1741,7 @@ WORKER_EXPORTABLE_LOCAL_CAPABILITIES: frozenset[str] = frozenset({
     "erp.list_line_progress", "erp.list_line_products", "erp.search_stage_targets",
     "erp.get_duty", "erp.get_staff_counts",
     "tijian.list_events", "tijian.get_event", "tijian.get_stats",
-    "menjin.list_gates", "menjin.get_stats", "menjin.get_in_prison", "menjin.search_access",
+    "menjin.list_gates", "menjin.get_stats", "menjin.get_in_prison",
     "desk.list_memos",
 })
 
@@ -1750,6 +1768,9 @@ def expected_desk_chat_capabilities() -> tuple[CapabilitySpec, ...]:
 def source_retention(capability_id: str) -> SourceRetention:
     declaration = LOCAL_READS.get(capability_id)
     if declaration is not None:
+        # History keeps normal siblings even on a temporary turn.
+        if not exposure_for(capability_id).allow_history:
+            return "temporary"
         return declaration.retention
     if (
         capability_id.startswith("business.")

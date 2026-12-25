@@ -472,7 +472,9 @@ services/decision/*
 !app/semantics/registry.py
 !app/semantics/packs/__init__.py
 !app/semantics/packs/erp.py
+!app/semantics/packs/menjin.py
 !app/semantics/packs/tijian.py
+!app/semantics/packs/zhyw.py
 !app/semantics/packs/zhzx.py
 !app/server.py
 !app/im_deliveries.py
