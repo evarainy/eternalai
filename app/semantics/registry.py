@@ -96,8 +96,9 @@ class SemanticRegistry:
             if pack.display_name in text or override.display_name not in text:
                 continue
             parts = re.split(r"[，,。？！；;!?]|另外|顺便|同时", text)
-            if not any(override.display_name not in part and any(
-                term in part for term in pack.snapshot_terms
+            if not any(override.display_name not in part and (
+                any(term in part for term in pack.snapshot_terms)
+                or (pack.domain_pattern and re.search(pack.domain_pattern, part, re.I))
             ) for part in parts):
                 domains.pop(pack.domain)
         return tuple(domains)
