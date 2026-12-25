@@ -312,6 +312,13 @@ def _include_budget_overrun(branch: SourceBranch, overrun: _BudgetOverrun) -> No
     branch.summary = f"{branch.summary}\n{outcome}"
 
 
+def _branch_completed(branch: SourceBranch) -> bool:
+    return branch.status == "completed" and not (
+        branch.capability_id == "menjin.search_access"
+        and branch.data is not None and branch.data.get("partial") is True
+    )
+
+
 def source_projection(
     ledger: TurnLedger,
     *,
@@ -381,12 +388,7 @@ def source_projection(
         if clarify is not None else None
     )
     complete = question is None and all(
-        branch.status == "completed"
-        and not (
-            branch.capability_id == "menjin.search_access"
-            and branch.data is not None and branch.data.get("partial") is True
-        )
-        for branch in branches
+        _branch_completed(branch) and not is_partial_coverage(branch) for branch in branches
     )
     usable = any(branch.status in {"completed", "stale"} for branch in branches)
     retained: SourceRetention = (
@@ -666,13 +668,30 @@ def _analytical_answer(
     return "\n".join(parts)
 
 
+def _with_coverage_notice(text: str | None, coverage_only: bool) -> str | None:
+    if coverage_only and text and PARTIAL_NOTICE not in text:
+        return f"{PARTIAL_NOTICE}\n{text}"
+    return text
+
+
 def evidence_answer(
     ledger: TurnLedger, sources: MultiSourceResult, text: str | None,
-) -> str | None:
-    """Check each goal against real retained branches, keeping their actions and status."""
+) -> tuple[str | None, bool]:
+    """Return the checked answer and whether only data coverage is partial."""
+    # Filtering redundant reads below can hide a not_run branch from the displayed list.
+    projected = sources.branches
+
+    def coverage_only_partial() -> bool:
+        return (
+            sources.completion == "partial" and sources.clarification is None
+            and all(_branch_completed(b) and not b.error_code for b in projected)
+            and any(is_partial_coverage(b) for b in sources.branches)
+        )
+
     goals = ledger.goals
     if goals is None:
-        return text
+        coverage_only = coverage_only_partial()
+        return _with_coverage_notice(text, coverage_only), coverage_only
     goals, situation_goals = _relative_windows(goals, sources)
     matched: set[str] = set()
     periods: set[str] = set()
@@ -824,6 +843,7 @@ def evidence_answer(
             source=source, target=target, capability_id=cap, capability_version=None,
             status="not_run", summary=notice, retention=source_retention(cap),
         ))
+    coverage_only = not incomplete and coverage_only_partial()
     if goals.work_peak and "work.list_assigned" in missing:
         # Keep _work_peak's coverage verdict instead of reranking an invalid series.
         if goals.ask_cause:
@@ -839,8 +859,8 @@ def evidence_answer(
             TREND: "逐日汇总", "units": "部分指定单位", "share": "同口径占比",
             "work.list_assigned": "待办最多项",
         }[k] for k in sorted(missing))
-        return _analytical_answer(goals, sources, text, gaps)
-    if sources.completion != "complete":
+        return _analytical_answer(goals, sources, text, gaps), coverage_only
+    if sources.completion != "complete" and not coverage_only:
         lines.extend(
             source_branch_text(branch) for branch in sources.branches
             if branch.status != "completed" and branch.retention == "normal"
@@ -850,10 +870,10 @@ def evidence_answer(
     elif text and not (
         goals.custody or goals.summary or goals.creative or goals.police or goals.work_peak
     ):
-        return text
+        return _with_coverage_notice(text, coverage_only), coverage_only
     if goals.creative and matched:
         if missing and not metrics and len(missing) == len(goals.custody) and goals.custody:
             lines.append("没有可核实的人数，无法据此得出实际分析结论。")
         else:
             lines.append(_extra_text(text))
-    return "\n".join(lines)
+    return "\n".join(lines), coverage_only

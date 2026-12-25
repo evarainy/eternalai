@@ -1133,12 +1133,16 @@ class DeskChatReadAdapter:
             ev_dict = fmt_event(stats.event)
             totals = stats.totals
             rate_pct = (
-                round(totals.registrations / totals.quota * 100, 1) if totals.quota > 0 else 0.0
+                round(totals.registrations / totals.quota * 100, 1) if totals.quota > 0 else None
+            )
+            registration_summary = (
+                f"已报名 {totals.registrations}/{totals.quota} 人（报名率 {rate_pct:.1f}%）"
+                if rate_pct is not None
+                else f"已报名 {totals.registrations} 人（无总名额，报名率不适用）"
             )
             return "ok", SourceReadView(
                 summary=(
-                    f"{stats.event.title}（{ev_dict['phase_label']}）："
-                    f"已报名 {totals.registrations}/{totals.quota} 人（报名率 {rate_pct:.1f}%），"
+                    f"{stats.event.title}（{ev_dict['phase_label']}）：{registration_summary}，"
                     f"剩余 {totals.remaining} 名额，今日新增 {totals.today} 人"
                 ),
                 scope={"kind": "approved_pilot", "label": stats.event.title},

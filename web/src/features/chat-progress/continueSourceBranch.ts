@@ -9,6 +9,7 @@ import {
   isValidSourceActionRef,
   mergeContinuationBranch,
   multiSourceSafeSummaryText,
+  type SourceBranchView,
 } from '../../contracts/multiSourceResult';
 import {
   projectResponse,
@@ -35,6 +36,30 @@ export interface ContinueSourceBranchOptions {
     conversationGeneration: number,
   ) => void;
   readonly stopProgress: (requestId?: string) => void;
+}
+
+const PAGINATION_ANSWER_NOTICE_PREFIX = '注：以下总结基于首次查询结果，';
+
+function stripPaginationAnswerNotice(text: string): string {
+  if (!text.startsWith(PAGINATION_ANSWER_NOTICE_PREFIX)) return text;
+  const newlineIndex = text.indexOf('\n');
+  return newlineIndex === -1 ? '' : text.slice(newlineIndex + 1).replace(/^\n+/, '');
+}
+
+function annotateAnswerForPageContinuation(
+  originalText: string,
+  branchCount: number,
+  updatedBranch: SourceBranchView,
+): string {
+  const baseText = stripPaginationAnswerNotice(originalText.trim());
+  const detail =
+    branchCount > 1
+      ? '下方部分来源已切页。'
+      : updatedBranch.coverage?.page != null
+        ? `下方「${updatedBranch.target}」当前已切至第 ${updatedBranch.coverage.page} 页。`
+        : `下方「${updatedBranch.target}」当前已切至续查页。`;
+  const notice = `${PAGINATION_ANSWER_NOTICE_PREFIX}${detail}`;
+  return baseText.length > 0 ? `${notice}\n\n${baseText}` : notice;
 }
 
 export async function continueSourceBranch({
@@ -112,23 +137,27 @@ export async function continueSourceBranch({
         : entry;
     const baseMulti =
       currentEntry.multiSource !== undefined ? currentEntry.multiSource : entry.multiSource;
+    const previousBranch = baseMulti.branches.find((branch) => branch.id === branchId);
     const merged = mergeContinuationBranch(baseMulti, projected.multiSource, branchId);
     if (merged === null) {
       return { status: 'failed', message: '续查结果未能匹配原来源分支，请重新发起查询。' };
     }
+    const updatedBranch = merged.branches.find((branch) => branch.id === branchId);
+    const isPageContinuation =
+      previousBranch?.actions.find((action) => action.reference === reference)?.kind === 'next_page';
     const keepOriginalAnswer =
       shouldShowMultiSourceAnswer(currentEntry) &&
       !isTemporaryMultiSource(merged) &&
       merged.completion !== 'none' &&
       !merged.hasConfirmationData;
+    const nextText = keepOriginalAnswer
+      ? isPageContinuation && updatedBranch !== undefined
+        ? annotateAnswerForPageContinuation(currentEntry.text, merged.branches.length, updatedBranch)
+        : currentEntry.text
+      : multiSourceSafeSummaryText(merged);
     useAIDockStore
       .getState()
-      .updateMultiSourceEntry(
-        entry,
-        merged,
-        keepOriginalAnswer ? currentEntry.text : multiSourceSafeSummaryText(merged),
-        keepOriginalAnswer,
-      );
+      .updateMultiSourceEntry(entry, merged, nextText, keepOriginalAnswer);
     return { status: 'updated' };
   } catch (error) {
     if (!stillCurrent()) {
