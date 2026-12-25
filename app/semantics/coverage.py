@@ -1,5 +1,6 @@
 """Proofs over already authorized, settled read projections. No I/O."""
 
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -50,6 +51,7 @@ class CoverageProof:
     reason: str | None = None
     branch_ids: tuple[str, ...] = ()
     capability_id: str = ""
+    omitted_unknown_entities: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -58,7 +60,7 @@ class CoverageProof:
 
 def values(read: SemanticRead, path: str) -> Iterator[tuple[dict[str, Any], Any]]:
     """Retain each array ancestor so keys and measures always come from the same row."""
-    root = read.view if path.startswith("scope.") else read.data
+    root = read.view if path.startswith(("scope.", "coverage.")) else read.data
     parts = path.split(".")
 
     def walk(obj: Any, index: int, parents: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any]]:
@@ -98,7 +100,15 @@ def match_entities(
         hits: set[str] = set()
         fuzzy = False
         for dim in spec.entities:
-            names = (v for r in reads for _, v in values(r, dim.field) if isinstance(v, str))
+            names = [v for r in reads for _, v in values(r, dim.field) if isinstance(v, str)]
+            # The daily board validates an exact unit across all pages. The first
+            # raw page alone may contain only longer names from the fuzzy search.
+            selector = spec.coverage.aggregate_entity
+            if selector and dim.field.endswith("." + selector):
+                names.extend(
+                    unit for r in reads if isinstance(unit := r.scope.get(selector), str)
+                    and any(aggregate_exempt(spec, m, r) for m in spec.measures)
+                )
             match = resolve_entity(target, names, dim)
             if match.status == "exact":
                 hits.update(match.candidates)
@@ -144,6 +154,7 @@ def aggregate_exempt(spec: CapabilitySemantics, measure: MeasureSpec, read: Sema
     key = rule.full_aggregate
     return bool(
         key and measure.field.startswith(key + "[].") and read.data.get(key)
+        and (read.paging.get("page") or 1) == 1
         and not read.paging.get("truncated") and not read.data.get("message")
         and not any(k in read.filters or read.scope.get(k) for k in rule.excluded_filters)
     )
@@ -168,7 +179,9 @@ def prove_coverage(
     rule = spec.coverage
     scope = node.time_scope
     missing = tuple(e for e in node.target_entities if e not in matched) + missing_scope
-    expected = calendar_days(scope.compiled) if (
+    event_year = (spec.time.window_measure and scope.requested == "今年"
+                  and not re.search("新增|逐日|每日", node.intent))
+    expected = () if event_year else calendar_days(scope.compiled) if (
         measure.date_field or spec.time.date_field or spec.time.interval
     ) else scope.compiled if node.gap else ()
     dates = tuple(d for d in expected if d not in observed)
@@ -181,19 +194,20 @@ def prove_coverage(
         rule.max_days and len(scope.compiled) > rule.max_days
     ):
         status, reason = "unsupported_window", node.gap
-    elif not _pages_complete(reads, rule.paged) and not all(
-        aggregate_exempt(spec, measure, r) for r in reads
+    elif not _pages_complete(reads, rule.paged) and not (
+        len(reads) == 1 and aggregate_exempt(spec, measure, last)
+        and expected and not dates and not unknown
     ):
         status = "partial_paginated"
     elif ambiguous or any(e not in matched for e in node.target_entities):
         status = "ambiguous_entity" if ambiguous else "missing_entity"
-    elif incomplete_scope:
+    elif incomplete_scope or missing_scope:
         status, reason = "partial_scope", "collective_scope_unverified"
-    elif missing_scope:
-        status, reason = "missing_entity", "collective_scope_unverified"
     elif rule.aggregate_entity and any(
-        r.scope.get(rule.aggregate_entity)
-        and r.scope[rule.aggregate_entity] not in matched.values()
+        r.data.get("message") or (
+            (r.scope.get(rule.aggregate_entity) or node.target_entities)
+            and r.scope.get(rule.aggregate_entity) not in matched.values()
+        )
         for r in reads
     ):
         status = "partial_scope"
@@ -205,10 +219,16 @@ def prove_coverage(
     ):
         status = "partial_scope"
     elif (spec.time.month_snapshot and len(scope.compiled) > 1
+          and not (scope.requested == "本周" and measure.field.startswith("data.weekly_"))
           and scope.requested not in {"本月", "这个月", "这月", "上月", "上个月"}):
         status, reason = "unsupported_window", "monthly_snapshot_only"
+    elif event_year and not all(
+        str((r.data.get("event") or {}).get("start_at", "")).startswith(scope.compiled[0] + "-")
+        for r in reads
+    ):
+        status, reason = "unsupported_window", "event_year_unverified"
     elif scope.compiled and spec.time.window_measure and (
-        measure.field != spec.time.window_measure
+        (measure.field == spec.time.window_measure) == bool(event_year)
     ):
         status, reason = "partial_scope", "different_time_axis"
     elif rule.full_aggregate and any(

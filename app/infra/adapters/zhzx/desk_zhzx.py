@@ -859,19 +859,17 @@ class DeskZhzxReader:
                     await self._daily_rows(principal, key, params)
                     if result.has_more or page > 1 else result.items
                 )
-                grouped = _group_days(rows)
                 start = date.fromisoformat(str(params["date_from"]))
                 end = date.fromisoformat(str(params["date_to"]))
                 unit = _text(params.get("unit"))
-                # API unit search is fuzzy. Only an exact, unique scope maps to the board.
-                exact_scope = not params.get("unit") or (
-                    unit is not None and bool(rows) and all(
-                        row.get("row_level") == "district"
-                        and str(row.get("unit") or "").strip() == unit.strip()
-                        for row in rows
-                    )
-                )
-                if not exact_scope:
+                # Filter the complete fuzzy search before grouping. Keep the raw page intact.
+                if unit:
+                    rows = [row for row in rows if row.get("row_level") == "district"
+                            and str(row.get("unit") or "").strip() == unit.strip()]
+                grouped = _group_days(rows)
+                if params.get("unit") and (
+                    not unit or len({_text(row.get("prison")) for row in rows}) != 1
+                ):
                     # Retain the raw page, but never attribute a fuzzy match to one unit.
                     result.message = "未匹配到唯一准确单位，无法核实该单位的逐日人数。"
                 elif (

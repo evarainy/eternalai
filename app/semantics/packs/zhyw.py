@@ -42,7 +42,7 @@ ZHYW = DomainPack("zhyw", (
                     "已释", "释放", "重点罪", "涉毒", "涉枪", "涉黑", "涉恶", "死缓", "无期"),
         ),
     ),
-))
+), display_name="综合业务")
 
 
 def project_summary(

@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATE_PATTERN = re.compile(r"(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})[日号]?")
 SPAN_COUNT = r"(?:\d+|[零一二三四五六七八九十百两]+)"
-RELATIVE_SPAN = re.compile(rf"(?:最近|近|过去)({SPAN_COUNT})个?[天日]")
+RELATIVE_SPAN = re.compile(rf"(?:最近|近|过去)\s*({SPAN_COUNT})\s*个?\s*[天日]")
 _DIGITS = "零一二三四五六七八九"
 
 
@@ -64,13 +64,15 @@ def _ending_on(anchor: date, count: int) -> tuple[str, ...]:
 
 def parse_days(text: str, card_date: str | None, today: date) -> tuple[str, ...]:
     """Comparable dates only. An unresolved time must never default to a current snapshot."""
+    text = "".join(text.split())
     try:
+        matches = list(DATE_PATTERN.finditer(text))
         dates = [
             date(int(year) if year else today.year, int(month), int(day))
-            for year, month, day in DATE_PATTERN.findall(text)
+            for year, month, day in (m.groups() for m in matches)
         ]
         if len(dates) == 1 and (
-            end := re.search(r"月\d{1,2}[日号]?[至到~～](\d{1,2})[日号]", text)
+            end := re.search(r"月\d{1,2}[日号]?[至到~～-](\d{1,2})[日号]", text)
         ):
             dates.append(dates[0].replace(day=int(end[1])))
         if not dates:
@@ -83,13 +85,18 @@ def parse_days(text: str, card_date: str | None, today: date) -> tuple[str, ...]
             date.fromisoformat(card_date) if card_date else today
         )
         span = RELATIVE_SPAN.search(text)
+        if re.search(r"(?:未来|接下来|今后)(?:[7七]天|一周)", text):
+            return _ending_on(today + timedelta(days=6), 7)
         if span:
             count = _day_count(span[1])
         elif re.search(r"近一周|这一周|过去一周|最近一周", text):
             count = 7
         elif "本周" in text:
             count = anchor.weekday() + 1
-        elif len(dates) == 2 and re.search(r"至|到|[~～]", text):
+        elif len(dates) == 2 and matches and (
+            len(matches) == 1
+            or text[matches[0].end():matches[1].start()] in {"到", "至", "~", "～", "-"}
+        ):
             count = (dates[1] - dates[0]).days + 1
         elif len(dates) < 2 and re.search(
             r"历史|过去|近期|上周|上月|去年|明天|逐日|趋势|走势", text

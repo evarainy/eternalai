@@ -18,4 +18,4 @@ OA = DomainPack("oa", (
 ), discovery_terms=(
     ("oa.list_pending_workflows", TermAlias("OA待办", ("待办流程", "待办事宜"))),
     ("oa.list_system_messages", TermAlias("系统消息")),
-))
+), display_name="OA")

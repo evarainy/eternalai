@@ -35,6 +35,7 @@ from app.semantics.coverage import SemanticRead
 from app.semantics.kernel import SemanticFacts, compute_facts
 from app.semantics.planner import QuestionPlan, compile_read_arguments
 from app.semantics.registry import DEFAULT_REGISTRY, exposure_for
+from app.semantics.render import FactRegistry, needs_source_summary
 
 if TYPE_CHECKING:
     from agentscope.message import ToolCallBlock
@@ -322,10 +323,18 @@ class TurnLedger:
     clock: TurnClock = field(default_factory=TurnClock)
     semantic_turn: QuestionPlan | None = None
     semantic_facts: SemanticFacts = field(default_factory=SemanticFacts, repr=False)
+    fact_registry: FactRegistry | None = field(default=None, repr=False)
+    tool_bytes_before: int = 0
+    tool_bytes_after: int = 0
+    measured_calls: set[str] = field(default_factory=set)
+    direct_answers: set[str] = field(default_factory=set)
     rejected_dependencies: set[str] = field(default_factory=set)
     repeated_locks: set[str] = field(default_factory=set)
     duplicate_limit: bool = False
+    failed_arguments: dict[tuple[str, str], str] = field(default_factory=dict, repr=False)
+    repeated_failures: set[tuple[str, str]] = field(default_factory=set, repr=False)
     batch_progress: bool = False
+    unlocked_this_batch: bool = False
     discoveries: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
     dependency_hints: dict[str, str] = field(default_factory=dict)
     planning_calls: int = 0
@@ -354,7 +363,7 @@ class TurnLedger:
     compound_read: bool = False
     parallel_reads: bool = False
 
-    def reconcile_facts(self) -> None:
+    def reconcile_facts(self, valid_branches: set[str] | None = None) -> None:
         if not self.semantic_turn:
             return
         # Iterate admission order, not parallel completion order. A shared execution
@@ -363,6 +372,7 @@ class TurnLedger:
         for cid, ids in self.question_refs.items():
             item = self.physical_reads.get(cid)
             if (not item or not item.branch_id or item.execution.status != "completed"
+                    or valid_branches is not None and item.branch_id not in valid_branches
                     or item.execution.error_code or not item.projected):
                 continue
             spec = DEFAULT_REGISTRY.get(item.capability_id)
@@ -373,12 +383,58 @@ class TurnLedger:
                     qid, item.branch_id, item.capability_id, item.projected,
                     item.page_scope, item.filters,
                 )
+        previous = dict(self.semantic_facts.unlocked_nodes)
         self.semantic_facts = compute_facts(
             self.semantic_turn, tuple(reads.values()), discoveries=self.discoveries,
         )
+        if self.fact_registry is not None:
+            self.direct_answers = {
+                qid for item in self.executions
+                if item.branch_id and item.execution.status == "completed"
+                and not item.execution.error_code and not (item.projected or {}).get("error_code")
+                and not (item.projected or {}).get("stale")
+                and (valid_branches is None or item.branch_id in valid_branches)
+                for qid in self.summary_questions(item.branch_id, item.capability_id)
+            }
+            self.fact_registry.register(
+                self.semantic_facts, self.active_plan(),
+                {str(k): v for k, v in ZHYW_METRIC_LABELS.items()},
+            )
+            if self.fact_registry.claims:
+                self.stream_muted = True
+        self.unlocked_this_batch = any(
+            qid not in previous and not self.question_answered(qid)
+            for qid, _ in self.semantic_facts.unlocked_nodes
+        )
+
+    def summary_questions(self, branch_id: str, capability: str) -> tuple[str, ...]:
+        """Use admitted references first. Frozen/unpacked reads have no question_ref."""
+        policy = exposure_for(capability)
+        if (not policy.allow_model or not policy.allow_history or not policy.allow_facts
+                or source_retention(capability) != "normal"):
+            return ()
+        refs = {qid for cid, item in self.physical_reads.items() if item.branch_id == branch_id
+                for qid in self.question_refs[cid]}
+        domain = capability.partition(".")[0]
+        nodes = [n for n in self.active_plan().executable
+                 if (n.id in refs if refs else domain in n.domains)]
+        if not refs and len(nodes) > 1:
+            nodes = [n for n in nodes if capability in DEFAULT_REGISTRY.lookup_terms(n.intent)]
+        direct = []
+        for node in nodes:
+            proofs = [p for p in self.semantic_facts.coverage
+                      if p.question_id == node.id and branch_id in p.branch_ids]
+            if any(p.status in {"missing_entity", "ambiguous_entity", "partial_scope"}
+                   for p in proofs):
+                continue
+            if needs_source_summary(node, capability) or (
+                capability == "work.list_sent" and not proofs
+            ):
+                direct.append(node.id)
+        return tuple(direct)
 
     def question_answered(self, qid: str) -> bool:
-        if self.semantic_facts.answered(qid):
+        if qid in self.direct_answers or self.semantic_facts.answered(qid):
             return True
         if not self.semantic_turn or not any(n.id == qid for n in self.active_plan().executable):
             return False
@@ -396,6 +452,8 @@ class TurnLedger:
         # Only evaluate after all sibling reads have settled and unlocked their children.
         if self.repeated_locks.difference(dict(self.semantic_facts.unlocked_nodes)):
             return "dependency_locked"
+        if self.repeated_failures and not (self.batch_progress and self.unlocked_this_batch):
+            return "duplicate_failure_limit"
         if self.duplicate_limit and not self.batch_progress:
             return "duplicate_success_limit"
         return None
@@ -417,6 +475,11 @@ class TurnLedger:
             proofs = [p for p in self.semantic_facts.coverage if p.question_id == node.id]
             if node.depends_on and node.id not in dict(self.semantic_facts.unlocked_nodes):
                 reason = "dependency_locked"
+            elif not reads and self.semantic_facts.answered(node.id):
+                branches = {bid for p in proofs if p.complete for bid in p.branch_ids}
+                calls = tuple(k for k, item in self.physical_reads.items()
+                              if item.branch_id in branches)
+                reads = [self.physical_reads[k] for k in calls]
             elif not reads:
                 reason = reason or "not_run"
             elif all(item.execution.status != "completed" for item in reads):
@@ -438,6 +501,15 @@ class TurnLedger:
             self.batch_progress = True
         if call_id not in self.question_refs:
             return
+        key = (item.capability_id, item.args_digest)
+        error = (item.envelope.data or {}).get("error_code") or item.execution.error_code
+        if item.args_digest and not succeeded and error:
+            if self.failed_arguments.get(key) == error:
+                self.repeated_failures.add(key)
+            self.failed_arguments[key] = error
+        else:
+            self.failed_arguments.pop(key, None)
+            self.repeated_failures.discard(key)
         self.physical_reads[call_id] = item
         if item.branch_id:
             self.read_call_order[call_id] = item.branch_id

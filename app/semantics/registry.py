@@ -43,6 +43,7 @@ FROZEN_GOLDEN_CAPABILITIES = frozenset({
 class SemanticRegistry:
     def __init__(self, packs: tuple[DomainPack, ...] = DEFAULT_PACKS) -> None:
         self.packs = packs
+        self.domain_names = MappingProxyType({p.domain: p.display_name or p.domain for p in packs})
         capabilities: dict[str, CapabilitySemantics] = {}
         terms: dict[str, list[str]] = {}
         for pack in packs:

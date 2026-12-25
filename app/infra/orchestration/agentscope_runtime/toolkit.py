@@ -32,7 +32,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from agentscope.message import TextBlock, ToolCallBlock, ToolResultState, UserMsg
+from agentscope.message import (
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+    ToolResultState,
+    UserMsg,
+)
 from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import (
@@ -107,7 +114,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     Unsupported,
     current_tool_call_id,
 )
-from app.infra.orchestration.agentscope_runtime.semantic_plan import dependency_context
+from app.infra.orchestration.agentscope_runtime.semantic_plan import ERP_READS, dependency_context
 from app.infra.orchestration.agentscope_runtime.user_skill_turn import (
     PROPOSE_USER_SKILL,
     ProposeUserSkill,
@@ -128,6 +135,11 @@ from app.ports.auth import authenticated_session
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.runtime import chat_attachment_context, chat_client_request_id
 from app.semantics.registry import exposure_for, is_capability_semantic_eligible
+from app.semantics.render import (
+    descriptive_rows,
+    render_compact_tool_facts,
+    render_trailing_facts_message,
+)
 from app.sheet_fill import PROPOSAL_INPUT_SCHEMA, SheetFillAdmission, SheetFillProposal
 from app.sheet_workbench.schemas import FILL_TOOLS
 from app.turn_datasets import SheetFillRejected, extract_turn_datasets
@@ -369,6 +381,7 @@ async def build_turn_toolkit(
         catalog,
         ledger,
         group_of=group_of,
+        model=model, max_tool_tokens=limits.max_tool_tokens,
         model_name=model.model,
         prompt_version=prompt_version,
         knowledge=knowledge,
@@ -1091,6 +1104,57 @@ class ProposeSheetFill(_ControlTool):
         return _error(message, "sheet_fill_proposal_rejected")
 
 
+def _compact_results(ledger: TurnLedger, messages: Sequence[Msg]) -> list[Msg]:
+    """Copy only changed messages and blocks. Warm history retains the original results."""
+    projected = list(messages)
+    registry = ledger.fact_registry
+    if not registry or not registry.claims:
+        return projected
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        if message.role == "user":
+            break
+        content = list(message.content)
+        changed = False
+        for position, block in enumerate(content):
+            if not isinstance(block, ToolResultBlock):
+                continue
+            item = ledger.physical_reads.get(block.id)
+            if not item or not item.branch_id or item.task_id not in ledger.read_summaries:
+                continue
+            original = ledger.read_summaries[item.task_id]
+            view = item.projected or {}
+            compact = render_compact_tool_facts(
+                registry, item.branch_id, view.get("coverage") or view.get("data"),
+            )
+            if compact:
+                data = view.get("data") or {}
+                extra = []
+                if item.capability_id == "tijian.list_events":
+                    extra = [f"活动 {r['id']} {r.get('title', '')} {r.get('status', '')}"
+                             for r in data.get("items", []) if r.get("id") is not None]
+                elif ledger.summary_questions(item.branch_id, item.capability_id):
+                    extra = descriptive_rows(item.capability_id, data)
+                    if item.capability_id == "zhzx.get_situation":
+                        extra.extend(f"{label} {data[field]}" for field, label in (
+                            ("commander", "指挥长"), ("duty_leader", "值班长"),
+                            ("duty_police", "值班警力"), ("reserve_police", "备勤警力"),
+                        ) if data.get(field))
+                        if names := data.get("unit_leader_names"):
+                            extra.append(f"主班领导 {'、'.join(names)}")
+                if extra:
+                    compact += "\n" + "；".join(extra)
+                content[position] = block.model_copy(update={"output": [TextBlock(text=compact)]})
+                changed = True
+            if block.id not in ledger.measured_calls:
+                ledger.measured_calls.add(block.id)
+                ledger.tool_bytes_before += len(original.encode())
+                ledger.tool_bytes_after += len((compact or original).encode())
+        if changed:
+            projected[index] = message.model_copy(update={"content": content})
+    return projected
+
+
 class M1Middleware(MiddlewareBase):
     """Outermost layer: terminal short-circuit, exposure snapshots, call ids."""
 
@@ -1100,6 +1164,8 @@ class M1Middleware(MiddlewareBase):
         ledger: TurnLedger,
         *,
         group_of: Mapping[str, str],
+        model: ChatModelBase,
+        max_tool_tokens: int,
         model_name: str,
         prompt_version: str,
         knowledge: Sequence[str] = (),
@@ -1115,10 +1181,12 @@ class M1Middleware(MiddlewareBase):
         self._knowledge_digest = knowledge_digest
         self._ledger = ledger
         self._group_of = group_of
+        self._read_model, self._tool_budget = model, max_tool_tokens
         self._model_name = model_name
         self._prompt_version = prompt_version
         self._fingerprints = {tool.name: tool.binding.fingerprint for tool in catalog.tools}
         self._call_index = 0
+        self._reconciled_call = 0
         self._grouped_toolkit: Toolkit | None = None
         self._initial_read_names: frozenset[str] = frozenset()
 
@@ -1144,6 +1212,12 @@ class M1Middleware(MiddlewareBase):
             name for name in dict.fromkeys((*preferred, *defaults))
             if name in eligible and name in tools and self._group_of[name] not in active
         ]
+        plan = self._ledger.semantic_turn
+        if (not self._call_index and plan and any(
+            "menjin" in n.domains and n.target_entities for n in plan.executable
+        ) and any(self._ledger.business_tools.get(n) == "menjin.list_gates" for n in ordered)):
+            ordered = [name for name in ordered if self._ledger.business_tools.get(name)
+                       not in {"menjin.get_stats", "menjin.get_in_prison"}]
         while ordered:
             names = frozenset(ordered)
             initial = Toolkit(
@@ -1211,14 +1285,49 @@ class M1Middleware(MiddlewareBase):
                 # The SDK reads the next tool schemas after this prompt hook runs.
                 agent.toolkit = self._grouped_toolkit
                 self._grouped_toolkit = None
+                self._initial_read_names = frozenset()
             else:
                 current_prompt += (
                     "\n首轮已提供的只读工具可直接调用，其他工具仍从目录选组。"
                 )
+        ledger = self._ledger
+        gate_directory = any(
+            item.capability_id == "menjin.list_gates" and item.execution.status == "completed"
+            for item in ledger.executions
+        )
+        if self._call_index and ledger.semantic_turn and (gate_directory or any(
+            n.depends_on or "erp" in n.domains for n in ledger.semantic_turn.nodes
+        )):
+            ledger.reconcile_facts()
+            self._reconciled_call = self._call_index + 1
+            unlocked = dict(ledger.semantic_facts.unlocked_nodes)
+            request = chat_read_request.get()
+            priority: list[str] = []
+            for node in ledger.active_plan().executable:
+                if gate_directory and "menjin" in node.domains and node.target_entities:
+                    priority.extend(("menjin.get_stats", "menjin.get_in_prison"))
+                if ledger.question_answered(node.id):
+                    continue
+                if "erp" in node.domains:
+                    priority.extend(ERP_READS)
+                if node.id not in unlocked:
+                    continue
+                if "zhzx" in node.domains and len(node.time_scope.compiled) > 1:
+                    priority.append("zhzx.list_daily_reports")
+                priority.extend(t.capability_id for t in self._catalog.tools
+                                if t.capability_id.partition(".")[0] in node.domains
+                                and exposure_for(t.capability_id).allow_model)
+            if request and request.card_context:
+                priority = [c for c in priority if c in request.card_capabilities]
+            if priority:
+                await self.expose_first_turn_reads(
+                    agent, self._read_model, self._tool_budget,
+                    priority=tuple(dict.fromkeys(priority)), include_defaults=False,
+                )
         active = agent.state.tool_context.activated_groups
         promoted = (
             {self._group_of[name] for name in self._initial_read_names}
-            if self._ledger.semantic_turn is not None and not self._call_index else set()
+            if self._ledger.semantic_turn is not None else set()
         )
         texts = [
             f'<group name="{group.name}">{group.instructions}</group>'
@@ -1258,17 +1367,27 @@ class M1Middleware(MiddlewareBase):
         self._call_index += 1
         index = self._call_index
         if ledger.semantic_turn and index > 1:
-            ledger.reconcile_facts()
+            if self._reconciled_call != index:
+                ledger.reconcile_facts()
             reason = ledger.batch_halt_reason()
             if reason:
                 halt_tool_use(agent.state, reason)
             tail = dependency_context(ledger)
+            if ledger.fact_registry and ledger.fact_registry.claims:
+                input_kwargs = {**input_kwargs, "messages": _compact_results(
+                    ledger, input_kwargs["messages"],
+                )}
+                instructions = render_trailing_facts_message(
+                    ledger.fact_registry, ledger.semantic_turn, ledger.semantic_facts,
+                    ledger.direct_answers,
+                )
+                tail = f"{tail}\n{instructions}" if tail else instructions
             if tail:
                 input_kwargs = {**input_kwargs, "messages": [
                     *input_kwargs["messages"], UserMsg(name="user", content=tail),
                 ]}
             if tool_halt_reason(agent.state) in {
-                "duplicate_success_limit", "dependency_locked",
+                "duplicate_success_limit", "duplicate_failure_limit", "dependency_locked",
             }:
                 input_kwargs = {**input_kwargs, "tools": [], "tool_choice": None}
         tools: list[dict[str, Any]] = input_kwargs.get("tools") or []
@@ -1309,6 +1428,8 @@ class M1Middleware(MiddlewareBase):
             read_generation.reset(token)
         if isinstance(response, ChatResponse):
             calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
+            if any(c.name == EXPORT_DATASET_XLSX for c in calls):
+                ledger.fact_registry = None
             request = chat_read_request.get()
             if request is not None:
                 ledger.preflight_batch(calls, request, digests)
@@ -1468,7 +1589,7 @@ class M1Middleware(MiddlewareBase):
                 or name not in snapshot.tool_digests
                 or (
                     self._group_of.get(name) not in state.tool_context.activated_groups
-                    and not (snapshot.call_index == 1 and name in self._initial_read_names)
+                    and name not in self._initial_read_names
                 )
             ):
                 return "discovery"

@@ -958,7 +958,8 @@ def reconcile_semantic_packs(registry: SemanticRegistry = DEFAULT_REGISTRY) -> d
                 raise ValueError(f"semantic_parameters_mismatch: {key} {sorted(mismatch)}")
             schema = LOCAL_READ_OUTPUT_SCHEMAS.get(key, LOCAL_READS[key].spec.output_schema)
             for output in spec.output_fields:
-                path: list[str | int] = [] if output.startswith("scope.") else ["data"]
+                at_root = output.startswith(("scope.", "coverage."))
+                path: list[str | int] = [] if at_root else ["data"]
                 for part in output.split("."):
                     path.append(part.removesuffix("[]"))
                     if part.endswith("[]"):

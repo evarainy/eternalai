@@ -174,6 +174,11 @@ class CapabilitySemantics:
         paging = ("page", "page_size") if self.coverage.paged else ()
         return self.time.parameters + self.filters + paging
 
+    def source_path(self, field: str) -> str:
+        if self.capability_id == "work.list_assigned" and field == "total":
+            return "coverage.total"
+        return field
+
     @property
     def output_fields(self) -> tuple[str, ...]:
         paths = [*self.fields, *self.time.observed, *(item.field for item in self.entities)]
@@ -197,7 +202,7 @@ class CapabilitySemantics:
                 paths.append(measure.positive_denominator)
         if self.coverage.full_aggregate:
             paths.append(self.coverage.full_aggregate)
-        return tuple(dict.fromkeys(paths))
+        return tuple(dict.fromkeys(self.source_path(path) for path in paths))
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +211,7 @@ class DomainPack:
     capabilities: tuple[CapabilitySemantics, ...]
     # Non-local reads can be promoted without changing their model contract.
     discovery_terms: tuple[tuple[str, TermAlias], ...] = ()
+    display_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)

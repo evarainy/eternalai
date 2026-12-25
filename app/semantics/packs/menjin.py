@@ -24,9 +24,13 @@ MENJIN = DomainPack("menjin", (
     ),
     CapabilitySemantics(
         "menjin.get_stats", (TermAlias("进出人次", ("门禁", "进出统计", "通行情况")),),
-        TimeAxisRule("今日或本月", ("period",)),
+        TimeAxisRule("今日或本月", ("period",), observed=("scope.period",)),
         filters=_GATES, entities=(_GATE,), measures=(MeasureSpec("person_in_total", "人次"),
-                                  MeasureSpec("person_out_total", "人次")),
+                                  MeasureSpec("person_out_total", "人次"),
+                                  MeasureSpec("vehicle_in_total", "辆次"),
+                                  MeasureSpec("vehicle_out_total", "辆次"),
+                                  MeasureSpec("item_in_total", "次"),
+                                  MeasureSpec("item_out_total", "次")),
     ),
     CapabilitySemantics(
         "menjin.get_in_prison", (TermAlias("当前在内"),), _NOW, filters=_GATES,
@@ -43,4 +47,4 @@ MENJIN = DomainPack("menjin", (
             topics=("门禁", "门岗", "进出", "出入", "通行", "过门", "过岗"),
         ),
     ),
-))
+), display_name="门禁")
