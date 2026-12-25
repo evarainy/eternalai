@@ -120,6 +120,10 @@ app/memory/*
 app/ports/*
 !app/runtime/
 app/runtime/*
+!app/semantics/
+app/semantics/*
+!app/semantics/packs/
+app/semantics/packs/*
 !app/work_dispatch/
 app/work_dispatch/*
 !app/workflow/
@@ -461,6 +465,15 @@ services/decision/*
 !app/runtime/models.py
 !app/runtime/response_projection.py
 !app/runtime/runtime.py
+!app/semantics/__init__.py
+!app/semantics/clock_time.py
+!app/semantics/contracts.py
+!app/semantics/entities.py
+!app/semantics/registry.py
+!app/semantics/packs/__init__.py
+!app/semantics/packs/erp.py
+!app/semantics/packs/tijian.py
+!app/semantics/packs/zhzx.py
 !app/server.py
 !app/im_deliveries.py
 !app/personal_agents.py

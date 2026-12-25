@@ -48,7 +48,7 @@ from app.ports.request_context import RequestChannel, RequestOrgContext
 TOOL_GROUP_PROTOCOL_VERSION = "agentscope-tool-groups-v1"
 G_MAX = 10
 MAX_GROUP_DESCRIPTION_CHARS = 800
-MAX_GROUP_INSTRUCTIONS_CHARS = 1200
+MAX_GROUP_INSTRUCTIONS_CHARS = 400
 # A member appears in its group description as "name: summary", the summary
 # being the first sentence of its short description when it is this short.
 DISCOVERY_SUMMARY_MAX_CHARS = 50
@@ -191,11 +191,6 @@ GROUP_INSTRUCTIONS: dict[str, str] = {
         "不支持历史或指定单位，在册、实际在押总量先查指挥中心。只问能否下钻时仍查汇总，由平台按当前可见能力说明入口；明确请求某项人员名单时使用下钻。"
     ),
 }
-if (
-    sum(len(text) for text in GROUP_INSTRUCTIONS.values()) + len(WRITE_GROUP_INSTRUCTIONS)
-    > MAX_GROUP_INSTRUCTIONS_CHARS
-):
-    raise RuntimeError("group_instructions_over_budget")
 
 
 def _rules_digest() -> str:
@@ -388,6 +383,8 @@ def build_tool_catalog(
         group = (WRITE_GROUP_BY_TARGET if kind == "write" else GROUP_BY_TARGET).get(
             spec.target_system
         )
+        if kind == "read" and group is None:
+            group = "general_query"
         if kind == "read" and spec.target_system is None:
             group = LOCAL_GROUP_BY_SOURCE.get(spec.capability_id.split(".", 1)[0], group)
         if group is None:
@@ -801,7 +798,10 @@ def _group_instructions(primary: str, members: Sequence[CatalogTool]) -> str | N
         for key, text in GROUP_INSTRUCTIONS.items()
         if any(key in (tool.capability_id, _suffix(tool)) for tool in members)
     ]
-    return "\n".join(texts) if texts else None
+    instructions = "\n".join(texts)
+    if len(instructions) > MAX_GROUP_INSTRUCTIONS_CHARS:
+        raise RuntimeError(f"group_instructions_over_budget: {primary}")
+    return instructions or None
 
 
 def _description(spec: CapabilitySpec, schema: dict[str, Any]) -> str:

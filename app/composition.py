@@ -41,7 +41,13 @@ from app.background_jobs import (
     build_job_kinds,
     oa_pending_report_kind,
 )
-from app.chat_sources import SourceCoverage, SourceReadView, worker_exportable_local_capabilities
+from app.chat_sources import (
+    LOCAL_READ_OUTPUT_SCHEMAS,
+    LOCAL_READS,
+    SourceCoverage,
+    SourceReadView,
+    worker_exportable_local_capabilities,
+)
 from app.config import (
     MCP_TLS_CA_OAUTH_ENDPOINTS,
     ProductionSettings,
@@ -271,9 +277,11 @@ from app.ports.user_profile import UserProfilePort
 from app.ports.workflow_store import McpRecoveryPolicyPort
 from app.runtime.document_qa import DocumentQAService
 from app.runtime.runtime import RuntimeImpl
+from app.semantics.registry import DEFAULT_REGISTRY, SemanticRegistry
 from app.sheet_workbench.service import SheetWorkbench, fill_kind
 from app.system_entry.service import SystemEntryService
 from app.turn_datasets import RedisSheetFillDatasetStore
+from app.user_skills.proposal import schema_at
 from app.user_skills.runner import UserSkillRunner
 from app.user_skills.service import UserSkillService
 from app.work_dispatch.attachments import WorkObjectAttachmentService
@@ -926,6 +934,34 @@ def _install_legacy_browser_handoff(
     )
 
 
+def reconcile_semantic_packs(registry: SemanticRegistry = DEFAULT_REGISTRY) -> dict[str, int]:
+    """Check local declarations only. Never list tenant capabilities or execute a read."""
+    registry.validate_against_capabilities(LOCAL_READS.keys())
+    counts: dict[str, int] = {}
+    for pack in registry.packs:
+        expected = {key for key in LOCAL_READS if key.startswith(pack.domain + ".")}
+        missing = expected - registry.capabilities.keys()
+        if missing:
+            raise ValueError(f"missing_semantic_capabilities: {sorted(missing)}")
+        for spec in pack.capabilities:
+            key = spec.capability_id
+            parameters = LOCAL_READS[key].spec.input_schema["properties"]
+            mismatch = set(spec.parameters) ^ parameters.keys()
+            if mismatch:
+                raise ValueError(f"semantic_parameters_mismatch: {key} {sorted(mismatch)}")
+            schema = LOCAL_READ_OUTPUT_SCHEMAS[key]
+            for output in spec.output_fields:
+                path: list[str | int] = [] if output.startswith("scope.") else ["data"]
+                for part in output.split("."):
+                    path.append(part.removesuffix("[]"))
+                    if part.endswith("[]"):
+                        path.append(0)
+                if not schema_at(schema, path):
+                    raise ValueError(f"unknown_semantic_field: {key} {output}")
+        counts[pack.domain] = len(pack.capabilities)
+    return counts
+
+
 def build_production_components(
     settings: ProductionSettings,
     *,
@@ -946,6 +982,8 @@ def build_production_components(
 ) -> ProductionComponents:
     """Build the real database/auth/runtime composition with explicit test seams."""
 
+    counts = reconcile_semantic_packs()
+    logging.getLogger(__name__).info("semantic_packs_validated counts=%s", counts)
     if adapters is None:
         _require_safe_mock_oa_configuration(settings)
     if settings.oa_read_adapter_mode == "live" and (

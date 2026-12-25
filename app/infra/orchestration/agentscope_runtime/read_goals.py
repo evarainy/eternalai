@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from typing import Literal
 
 from app.chat_sources import (
@@ -14,7 +14,9 @@ from app.chat_sources import (
     DeskChatContext,
     asks_private_messages,
 )
-from app.ports.desk_zhzx import zhzx_today
+from app.semantics.clock_time import DATE_PATTERN as _DATE
+from app.semantics.clock_time import RELATIVE_SPAN as _RELATIVE_SPAN
+from app.semantics.clock_time import TurnClock, parse_days
 
 _FIXED_MATERIAL_TERMS = ("固定文档", "固定资料", "规章制度", "制度", "规范", "手册", "条款")
 _MATERIAL_SELECTOR = r"这份|这本|该份|该|上述|前述|所选|本"
@@ -159,8 +161,6 @@ _NO_IDENTIFIER = re.compile(
     r"一下|请|帮我|麻烦|我想|要|一个|单个|某个|本人|的|信息|情况|详情|资料|状态|监区|"
     r"监内|在押|在册|今天|今日|现在|目前|当前|(?:预计)?释放|吗|呢|了|有|无|是|为|：|:)++"
 )
-_DATE = re.compile(r"(?:(\d{4})[-年/.])?(\d{1,2})[-月/.](\d{1,2})[日号]?")
-_RELATIVE_SPAN = re.compile(r"(?:最近|近|过去)(\d+|七|三)天")
 _GATES = re.compile(r"门岗|门禁.*(?:应用|设备|点位)")
 _UNIT = re.compile(r"第?[一二三四五六七八九十百零〇\d]+(?:分)?监区")
 _UNIT_KIND = r"(?:单位|分?监区|监舍)"
@@ -242,49 +242,7 @@ class ReadGoals:
 
 
 def _days(text: str, card: DeskChatContext | None, today: date) -> tuple[str, ...]:
-    """Comparable dates only. An unresolved time must never default to a current snapshot."""
-    try:
-        dates = [
-            date(int(year) if year else today.year, int(month), int(day))
-            for year, month, day in _DATE.findall(text)
-        ]
-        if len(dates) == 1 and (
-            end := re.search(r"月\d{1,2}[日号]?[至到~～](\d{1,2})[日号]", text)
-        ):
-            dates.append(dates[0].replace(day=int(end[1])))
-        if not dates:
-            dates = [
-                today - timedelta(days=offset) for offset, pattern in enumerate(
-                    ("今天|今日|当前|目前|现在|实时", "昨天|昨日", "前天|前日")
-                ) if re.search(pattern, text)
-            ]
-        anchor = dates[-1] if dates else (
-            date.fromisoformat(card.date) if card and card.date else today
-        )
-        span = _RELATIVE_SPAN.search(text)
-        if span:
-            count = int(span[1].replace("七", "7").replace("三", "3"))
-        elif re.search(r"近一周|这一周|过去一周|最近一周", text):
-            count = 7
-        elif "本周" in text:
-            count = anchor.weekday() + 1
-        elif len(dates) == 2 and re.search(r"至|到|[~～]", text):
-            count = (dates[1] - dates[0]).days + 1
-        elif len(dates) < 2 and re.search(
-            r"历史|过去|近期|上周|上月|去年|明天|逐日|趋势|走势", text
-        ):
-            return ()
-        elif dates:
-            return tuple(sorted({day.isoformat() for day in dates}))
-        elif re.search(r"本月|\d+[号日天]", text):
-            return ()
-        else:
-            count = 1
-        if 1 <= count <= 31:
-            return tuple((anchor - timedelta(days=i)).isoformat() for i in reversed(range(count)))
-    except (ValueError, OverflowError):
-        pass
-    return ()
+    return parse_days(text, card.date if card else None, today)
 
 
 def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals | None:
@@ -359,7 +317,7 @@ def read_goals(message: str, card: DeskChatContext | None = None) -> ReadGoals |
         _EXCLUDE_ZHYW.search(text) or re.search(r"(?:只|仅)(?:用|查|看)指挥中心", text)
     )
     facts = _EXCLUDE_ZHYW.sub("", facts)
-    today = zhzx_today()
+    today = TurnClock().today
     days = _days(facts, card, today)
     relative_span = bool(
         days and days[-1] == today.isoformat() and _RELATIVE_SPAN.search(facts)
