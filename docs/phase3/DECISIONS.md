@@ -51,3 +51,11 @@
 
 1. **采用 FALLBACK 路线（零 Docker、零 pandas、零 DB 迁移）**：5 表 15 问真内网 `glm-4.7` Spike 实测显示，模型直接生成 Python 填表代码通过率为 `0/15`（对照 `0/5`），而以 3 个扁平 JSON 工具（`fill_table` 含 `group_by+$count`、`lookup_fill`、`pivot_fill`）驱动同一 `sheet_kit` 纯内核 + 宿主 `python -I` 隔离子进程 + 独立 `verify_child` 核验器，首轮通过率达 `15/15`（`100%`，中位耗时 `2.30s`）。按 `gpt-6.3-astra (xhigh)` 架构咨询定案采用 FALLBACK 路线，零 Docker、零 pandas、零 DB 迁移；Phase A 原始含 Docker 沙箱分支（`phase3/P3-SHEET-REFACTOR-A-001`）保留不删。
 2. **默认口径落地与旧路径无删解耦**：数据源与样表口径不一致时，默认先产出新版本副本，并在结果卡片与 `kit.note` 中双标注提醒；旧 `propose_sheet_fill` 生产入口已断开，共享数据集能力抽离至 `app/turn_datasets.py` 保护无样表 `export_dataset_xlsx` 零回归。严守删除红线未物理删除任何旧文件，待退役 3 个旧文件的物理删除清单登记于 [PLAN 第 4 节](PHASE3_PLAN.md#4-p3-新增欠债) 留待雨爷审批。
+
+## 2026-12-26 — 裁决：语义化问答默认启用、跳过可选阶段 6 与现役运行时预算同步
+
+**来源**：`P3-CHAT-SEMANTIC-QA-001` / `P3-SQA-*` 全系列 7 棒落地（PR #386～#392）与 `5173` 真实 `qwen3.8-27b` 验收实测。本条第 2 项更新替代 [2026-12-03 裁决](#2026-12-03--裁决agentscope-运行时固定采样与输出预算例外及单次工具调用提示) 第 1 项中的旧运行时上限参数（其余固定采样 `temperature=0.0`、`top_p=1.0` 及仅 env 覆盖 URL/model 边界不变）。
+
+1. **生产默认启用语义化问答（保留 `off` 快速回退）**：`P3-SQA-CUTOVER-006`（PR #392）完成 `tijian`/`erp`/`zhzx`/`zhyw`/`menjin`/`work`/`oa`/`u8` 8 域 39 能力全域收编与 15 个核心文件零改动新系统接入演练，经 4 轮 `on/off × agentscope/legacy` Golden 门禁（0 失败 / 0 跳过）及 `5173` 生产默认 `on` 真机复测 16/16 全绿后，将 `ETERNALAI_SEMANTIC_QA` 默认值切换为 `"on"`（`app/config.py`、`app/composition.py`），并保留 `"off"` 快速回退路径；28 项冻结 Golden 能力天然旁路。待审批物理删除清单（含 `menjin_goals.py` 与未来 `off` 退役旧回退函数）登记于 [PLAN 第 4 节](PHASE3_PLAN.md#4-p3-新增欠债)。
+2. **现役运行时上限预算同步**：沿用代码拥有、不透传 env 覆写的边界，同步现役 `app/infra/llm/agentscope_chat.py` 中 `MAX_OUTPUT_TOKENS` 与 `M1_TURN_LIMITS` 参数口径为：单次最大输出 token `4096`、单次模型调用超时 `120s`、整轮超时 `300s`、整轮最多 `20` 次模型调用 / `40` 次工具执行（单次模型响应最多 `6` 次工具调用）。
+3. **裁决跳过可选阶段 6**：确定性紧凑事实视图与同轮 FRA 渲染验证（`app/semantics/render.py`，PR #391）已在 `5173` 真机 `qwen3.8-27b` 36 题核心全集（排除 3 题外部 U8 验证码阻塞的有效业务日 33 题）达成 `32/33 = 96.97%`（较阶段 0 基线 `36.4%` 跃升，PR #392 修复唯一残余 `B06` 后核心有效 33 题闭环）、`10/10` 零容忍红线清零且工具字节压降 `-85.94%`，当前已满足线上闭环，暂不引入可选阶段 6 额外复杂度。
