@@ -382,6 +382,7 @@ def source_projection(
     )
     complete = question is None and all(
         branch.status == "completed"
+        and not is_partial_coverage(branch)
         and not (
             branch.capability_id == "menjin.search_access"
             and branch.data is not None and branch.data.get("partial") is True

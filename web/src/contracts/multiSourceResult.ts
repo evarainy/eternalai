@@ -305,6 +305,20 @@ export function isTemporaryMultiSource(result: MultiSourceResultView | undefined
   );
 }
 
+function isPartialBranchCoverage(branch: SourceBranchView): boolean {
+  if (branch.capabilityId === 'menjin.search_access' && branch.data?.partial === true) {
+    return true;
+  }
+  const coverage = branch.coverage;
+  if (coverage == null) return false;
+  // Daily totals span the entire query; only raw rows are paginated (matches backend is_partial_coverage).
+  const aggregated =
+    branch.capabilityId === 'zhzx.list_daily_reports' &&
+    Array.isArray(branch.data?.daily_totals) &&
+    branch.data.daily_totals.length > 0;
+  return coverage.truncated === true || (coverage.hasMore === true && !aggregated);
+}
+
 /**
  * Merge a single-branch continuation response (`source_action_ref`) into the existing
  * multi-source card in-place, preserving every other branch and the original order.
@@ -318,12 +332,22 @@ export function mergeContinuationBranch(
   if (replacement === undefined) return null;
   const index = existing.branches.findIndex((branch) => branch.id === targetBranchId);
   if (index === -1) return null;
+  const replacedBranch = existing.branches[index]!;
   const updatedBranches = existing.branches.map((branch, idx) =>
     idx === index ? { ...replacement, id: branch.id } : branch,
   );
   // A page read uses the original scope, so a pending clarification still needs an answer.
+  // Only replacing a previously uncompleted branch (e.g. u8_verify) may lift an incomplete
+  // result to `complete`; paginating an already-completed branch replaces the prior page in-place.
+  const canPromoteCompletion =
+    existing.completion === 'complete' || replacedBranch.status !== 'completed';
   const complete =
-    existing.clarification === undefined && updatedBranches.every((branch) => branch.status === 'completed');
+    existing.clarification === undefined &&
+    incoming.completion === 'complete' &&
+    canPromoteCompletion &&
+    updatedBranches.every(
+      (branch) => branch.status === 'completed' && !isPartialBranchCoverage(branch),
+    );
   const usable = updatedBranches.some(
     (branch) => branch.status === 'completed' || branch.status === 'stale',
   );
@@ -383,7 +407,12 @@ export function sanitizeMultiSourceForPersistence(
     (branch) => branch.status === 'completed' || branch.status === 'stale',
   );
   const hadTemporary = isTemporaryMultiSource(result);
-  const complete = !hadTemporary && normalBranches.every((branch) => branch.status === 'completed');
+  const complete =
+    result.completion === 'complete' &&
+    !hadTemporary &&
+    normalBranches.every(
+      (branch) => branch.status === 'completed' && !isPartialBranchCoverage(branch),
+    );
   const safeSheetFillResult =
     !hadTemporary && result.sheetFillResult?.status === 'published'
       ? result.sheetFillResult

@@ -1599,7 +1599,9 @@ _LOCAL_READ_DATA_SCHEMAS = {
         ("totals", "institutions", "departments", "gender", "age_groups",
                   "daily", "breakdown"),
         tijian_kind=_STRING, event=_nullable_schema(_TIJIAN_EVENT),
-        totals=_object_schema(**_model_schema(TijianTotals)["properties"], rate_pct=_NUMBER),
+        totals=_object_schema(
+            **_model_schema(TijianTotals)["properties"], rate_pct=_nullable_schema(_NUMBER),
+        ),
         institutions=_array_schema(_model_schema(TijianStatsInstitutionItem)),
         departments=_array_schema(_model_schema(TijianDepartmentCount)),
         gender=_nullable_schema(_model_schema(TijianGenderStats)),
