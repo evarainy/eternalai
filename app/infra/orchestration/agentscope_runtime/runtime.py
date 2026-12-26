@@ -128,7 +128,6 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     LedgerExecution,
     Proposal,
     ReportJobSettled,
-    SheetFillProposed,
     TurnLedger,
     Unsupported,
     UserSkillExposure,
@@ -381,12 +380,6 @@ _REPORT_REFUSALS: dict[str, tuple[str, ErrorCode]] = {
     "background_job_accept_failed": ("报表任务提交失败，请重试。", "internal_error"),
 }
 _REPORT_REFUSED_DEFAULT = "报表任务暂时无法提交，请稍后重试。"
-# Fixed reply of the sheet fill proposal; the card shows the plan, never model text.
-SHEET_FILL_PROPOSED_MESSAGE = "请确认填表内容，确认后在后台开始填写。"
-SHEET_FILL_PROPOSED_WITH_OBJECTS_MESSAGE = (
-    "请确认填表内容，确认后在后台开始填写"
-    "（原表含图片、图形、图表等对象，生成文件时这些对象可能丢失或发生变化，请下载后核对）。"
-)
 USER_SKILL_MESSAGES = {
     "proposal": "请确认要保存的功能内容，试运行成功后再保存。",
     "needs_input": "请补充查询需要填写的内容。",
@@ -2362,20 +2355,6 @@ class AgentScopeRuntime:
                 self._close(turn, None, "failed", code) if terminal.failed
                 else self._close(turn, None, "completed", None),
             )
-        if isinstance(terminal, SheetFillProposed):
-            # Fixed reply plus the validated plan; no job until the user confirms the card.
-            builder = self._deps.response_builder
-            reply_text = (
-                SHEET_FILL_PROPOSED_WITH_OBJECTS_MESSAGE
-                if terminal.has_non_cell_objects
-                else SHEET_FILL_PROPOSED_MESSAGE
-            )
-            envelope = builder.build_message(
-                turn.response_id, turn.task_id, turn.scope.session_id,
-                reply_text, reply_text, turn.trace_id,
-                status="completed", data={"sheet_fill_plan": terminal.plan},
-            )
-            return _Outcome("sheet_fill_proposed", envelope, self._close_with_read(turn, ledger))
         if ledger.staged is not None:
             # Staged but never published (CAS lost, timeout, failed post-check):
             # abandoned; the waiting marks may already exist.
@@ -2426,17 +2405,6 @@ class AgentScopeRuntime:
                     if not verified:
                         source_text = (source_text or self._source_text(sources)) + "\n" + notice
                     coverage_only = False
-            if (
-                turn.attachments
-                and terminal is None
-                and ledger.sheet_fill_rejected_reason is not None
-            ):
-                reason = ledger.sheet_fill_rejected_reason.splitlines()[0]
-                notice = (
-                    f"已查到业务数据，但自动填表未能生成方案（{reason}）。"
-                    "请补充说明或重新上传后再试。"
-                )
-                source_text = f"{source_text}\n\n{notice}" if source_text else notice
             return self._source_outcome(
                 turn, sources, text=source_text, coverage_only=coverage_only,
                 verified=bool(verified),
@@ -2739,8 +2707,6 @@ class AgentScopeRuntime:
                 turn, "failed" if outcome.envelope.status == "failed" else "ok",
                 {"result": "valid", "match": "sheet_fill", **stats},
             )
-        elif rule == "sheet_fill_proposed" and not ledger.turn_task_claimed:
-            await self._intent(turn, "ok", {"result": "valid", "match": "sheet_fill", **stats})
         elif (
             rule in {"report_job_unconfirmed", "report_job_refused"}
             and not ledger.turn_task_claimed

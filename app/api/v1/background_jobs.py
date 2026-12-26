@@ -45,24 +45,7 @@ _ERRORS: dict[str, tuple[int, str]] = {
     "report_session_required": (422, "OA 待办报表需要在 AI 助手对话中发起。"),
     "oa_unavailable": (503, "OA 暂不可用，请稍后重试。"),
     "oa_session_expired": (409, "OA 登录已失效，请重新授权 OA 后再导出。"),
-    # Admission refusals of the sheet fill kind (shared with the chat proposal tool).
-    "sheet_fill_source_changed": (
-        409,
-        "上传的表格已变化或不属于本次对话，请重新上传后再填表。",
-    ),
-    "sheet_fill_document_forbidden": (403, "当前账号不能使用固定文档问答填表。"),
-    "sheet_fill_sheet_size_unknown": (
-        422,
-        "表格的行列数无法确定，请另存后重新上传。",
-    ),
-    "sheet_fill_fidelity_unsupported": (
-        422,
-        "表格含图表、图片等对象，首版暂不支持，请另存为仅含数据的表格后重试",
-    ),
-    "sheet_fill_too_many_rows": (
-        422,
-        "填写的数据行超过上限（OA 待办每表 2000 行，文档问答合计 30 个问题）。",
-    ),
+    # Admission refusals shared with dataset export.
     "sheet_fill_dataset_expired": (409, "查询数据已失效，请重新查询并生成填表方案。"),
     "sheet_fill_dataset_unavailable": (503, "查询数据暂时不可用，请稍后重试。"),
     "sheet_fill_dataset_too_large": (422, "查询数据超过大小限制，请减少查询行数或填写字段。"),

@@ -123,7 +123,6 @@ if TYPE_CHECKING:
     from app.background_jobs import BackgroundJobService
     from app.dataset_export import DatasetExportAdmission
     from app.infra.orchestration.agentscope_runtime.personal_memory import PersonalMemory
-    from app.sheet_fill import SheetFillAdmission
     from app.sheet_workbench.service import SheetWorkbench
     from app.user_skills.service import UserSkillService
 
@@ -188,8 +187,6 @@ class AgentScopeRuntimeDependencies:
     mcp_authorization_hint: Callable[[str, str, RequestOrgContext], bool] | None = None
     # Accepts the fixed OA pending report job; None hides the report tool.
     report_jobs: BackgroundJobService | None = None
-    # Checks sheet fill proposals over this turn's attachment; None hides the fill tool.
-    sheet_fill: SheetFillAdmission | None = None
     sheet_workbench: SheetWorkbench | None = None
     # Prepares verified query-result Excel export jobs; None hides export_dataset_xlsx.
     dataset_export: DatasetExportAdmission | None = None

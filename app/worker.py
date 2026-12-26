@@ -7,8 +7,8 @@ When personal agents are enabled it loads the published-material and live-query 
 its dedicated readers. When an OA read mode is
 configured it registers the OA pending-workflow report kind over a minimal read-only OA
 Gateway and one shared keeper for verified-expiry recovery of eligible active bindings.
-With file artifacts it registers sheet filling from query snapshots and configured legacy
-sources. The workbook is parsed only in an isolated child. The loop is psycopg + Selector.
+With file artifacts it registers workbook filling and dataset export. The workbook is
+parsed only in an isolated child. The loop is psycopg + Selector.
 """
 
 from __future__ import annotations
@@ -252,7 +252,6 @@ async def run_worker(settings: WorkerSettings) -> None:
             kinds[export.name] = export
         if file_artifacts is not None:
             from app.infra.jobs.dataset_export import build_worker_dataset_export_kind
-            from app.infra.jobs.sheet_fill import build_worker_sheet_fill_kind
             from app.turn_datasets import RedisSheetFillDatasetStore
 
             assert settings.file_artifacts is not None
@@ -260,13 +259,6 @@ async def run_worker(settings: WorkerSettings) -> None:
                 make_entry_redis(settings.redis_url), settings.file_artifacts.mac_key,
             )
             resources.push_async_callback(sheet_fill_dataset_store.aclose)
-            sheet_fill = build_worker_sheet_fill_kind(
-                file_artifacts, sessions,
-                oa_report=settings.oa_report, document_qa=settings.document_qa,
-                oa_session_keeper=oa_session_keeper,
-                dataset_store=sheet_fill_dataset_store,
-            )
-            kinds[sheet_fill.name] = sheet_fill
             workbench_redis = make_entry_redis(settings.redis_url)
             resources.push_async_callback(workbench_redis.aclose)
             workbench = SheetWorkbench(

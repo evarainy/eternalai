@@ -175,17 +175,6 @@ class ReportJobSettled:
 
 
 @dataclass(frozen=True, slots=True)
-class SheetFillProposed:
-    """The fixed sheet fill tool accepted a proposal; the turn ends on a confirmation card.
-
-    ``plan`` is the validated plan v1 (JSON form); no job exists until the user confirms.
-    """
-
-    plan: dict[str, Any] = field(repr=False)
-    has_non_cell_objects: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class UserSkillSettled:
     """A personal flow decided the turn: proposal, input form, choice or result.
 
@@ -277,12 +266,11 @@ class TurnLedger:
     failures: list[LedgerFailure] = field(default_factory=list)
     terminal: (
         BindingCard | Proposal | Unsupported | Clarify | BrowserSettled
-        | AuthorizationRequired | ReportJobSettled | SheetFillProposed | UserSkillSettled
+        | AuthorizationRequired | ReportJobSettled | UserSkillSettled
         | SheetFillResultPayload
         | None
     ) = None
     model_error: str | None = None
-    sheet_fill_rejected_reason: str | None = None
     workbook: WorkbookTurn | None = field(default=None, repr=False)
     sheet_outcome: SheetFillResultPayload | None = field(default=None, repr=False)
     sheet_attempts: int = 0
@@ -745,7 +733,6 @@ __all__ = (
     "PreExecReason",
     "Proposal",
     "ReportJobSettled",
-    "SheetFillProposed",
     "TurnLedger",
     "UserSkillExposure",
     "UserSkillSettled",
