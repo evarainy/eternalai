@@ -201,7 +201,7 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 
 | 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
 |---|---|---|---|---|---|
-| 第 2 档企业级完整表格整理引擎 | 第 1 档覆盖单个数据集的分组汇总、透视和排序 | 无 | 企业级表格整理引擎后续批次（待立项） | 实测多源 Join、占比或差值等派生计算列及复杂条件筛选，确认卡可查看整理规则和前几行预览 | [填表提案与整理实现](../../app/sheet_fill.py) |
+| 第 2 档企业级完整表格整理引擎 | 第 1 档覆盖单个数据集的分组汇总、透视和排序 | 无 | 企业级表格整理引擎后续批次（待立项） | 实测多源 Join、占比或差值等派生计算列及复杂条件筛选，确认卡可查看整理规则和前几行预览 | [数据集分组、透视与排序实现](../../app/turn_datasets.py) |
 
 ### 组织功能广场（一期） `P3-USER-SKILL-PLAZA-001`（2026-12-12）
 
@@ -227,13 +227,13 @@ P2 转入的任务保留原编号；详细边界见 P2 PLAN 原行（[现役 DAG
 
 | 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
 |---|---|---|---|---|---|
-| 3 项退役旧文件物理删除清单（`app/infra/jobs/sheet_fill.py`、`app/infra/spreadsheets/fill_child.py`、`app/sheet_fill.py`） | Phase C 已抽离共享数据集至 `app/turn_datasets.py` 并断开旧 `propose_sheet_fill` 生产入口，严守删除红线未物理删除旧文件；`app/worker.py` 仍保留历史 `sheet.fill_xlsx` 消费及类型声明/`.dockerignore` 残留引用 | 雨爷文件物理删除专项审批 | 获雨爷批准并确认存量 `sheet.fill_xlsx` 作业清零后的退役清理批次 | 确认存量 `sheet.fill_xlsx` 作业清零并同步解除 `app/worker.py`、类型声明与 `.dockerignore` 残留引用后，经雨爷审批物理删除上述 3 个旧文件并通过 CI 与 `export_dataset_xlsx` 零回归验收 | PR #383 验证结果；[turn_datasets.py](../../app/turn_datasets.py)、[jobs/sheet_fill.py](../../app/infra/jobs/sheet_fill.py)、[fill_child.py](../../app/infra/spreadsheets/fill_child.py)、[app/sheet_fill.py](../../app/sheet_fill.py) |
+| 3 项退役旧文件物理删除清单（已关闭，`P3-LEGACY-CLEANUP-001`） | Phase C 已抽离共享数据集并断开旧填表提案入口 | 无 | `P3-LEGACY-CLEANUP-001` | 经专项批准删除 `app/infra/jobs/sheet_fill.py`、`app/infra/spreadsheets/fill_child.py`、`app/sheet_fill.py`，移除旧作业注册、提案工具及镜像放行项，保留历史已完成卡片与现役填表、导出接线 | [Worker](../../app/worker.py)、[共享数据集](../../app/turn_datasets.py)、[历史卡片](../../app/infra/persistence/chat_history.py) |
 
 ### 语义化问答重构与生产默认切换 `P3-CHAT-SEMANTIC-QA-001` / `P3-SQA-CUTOVER-006`（2026-12-26，PR #386～#392）
 
 | 项目 | reason | blocked_by_task_id | activation_task_id | expiry_condition | evidence |
 |---|---|---|---|---|---|
-| 零引用门禁旧文件物理删除（`app/infra/orchestration/agentscope_runtime/menjin_goals.py` 及 `.dockerignore` 放行行） | 门禁语义逻辑已完整迁入 `app/semantics/packs/menjin.py`，`menjin_goals.py` 全仓零代码引用（仅 `Dockerfile.production.dockerignore` 留有放行行），严守删除红线 0 文件物理删除（与 `P3-SHEET-REFACTOR-C-001` 登记的 3 项表格旧文件同属待雨爷专项审批物理删除清单） | 雨爷文件物理删除专项审批 | 获雨爷批准后的独立退役清理批次 | 经雨爷专项批准物理删除 `menjin_goals.py` 并同步移除 `Dockerfile.production.dockerignore` 对应放行行，CI 与架构边界守卫全绿 | PR #392 验证结果；仓库外 `P3-SQA-EXEC/stage5/deletion_inventory.md`；[menjin_goals.py](../../app/infra/orchestration/agentscope_runtime/menjin_goals.py)、[Dockerfile.production.dockerignore](../../infra/docker/browser-runtime/Dockerfile.production.dockerignore) |
+| 零引用门禁旧文件物理删除（已关闭，`P3-LEGACY-CLEANUP-001`） | 门禁语义逻辑已迁入语义包 | 无 | `P3-LEGACY-CLEANUP-001` | 经专项批准删除 `app/infra/orchestration/agentscope_runtime/menjin_goals.py` 及镜像放行项，保留 `off` 回退函数 | [门禁语义包](../../app/semantics/packs/menjin.py)、[Dockerfile.production.dockerignore](../../infra/docker/browser-runtime/Dockerfile.production.dockerignore) |
 | 未来 `ETERNALAI_SEMANTIC_QA=off` 退役后的旧意图/旧分析回退函数清理 | 当前保留 `ETERNALAI_SEMANTIC_QA="off"` 快速回退链，未删除 `read_goals.py`、`fact_analysis.py`、`source_results.py` 对应旧回退函数；未来确认退役 `off` 开关后再逐函数复核清理，并须保留 `is_partial_coverage`、隐私守卫、来源投影等现役共享逻辑 | 雨爷确认退役 `ETERNALAI_SEMANTIC_QA=off` 回退链与清理审批 | `ETERNALAI_SEMANTIC_QA=off` 退役清理批次（待立项） | 确认退役 `off` 回退链并获批后，清理旧意图/旧分析回退函数同时完整保留现役共享逻辑，通过 CI 与 Golden 门禁 | PR #392 验证结果；仓库外 `P3-SQA-EXEC/stage5/deletion_inventory.md`；[read_goals.py](../../app/infra/orchestration/agentscope_runtime/read_goals.py)、[fact_analysis.py](../../app/infra/orchestration/agentscope_runtime/fact_analysis.py)、[source_results.py](../../app/infra/orchestration/agentscope_runtime/source_results.py) |
 | U8 线上会话刷新后补测实时活明细 | 线上 U8 会话处于 `stale_captcha_required`，严禁绕过验证码红线；`5173` 核心 36 题中 3 题受此外部阻塞，PR #392 已实测验证线上诚实返回 `blocked/none` 且离线对账与合成验证通过，待人工刷新登录态后补测实时活明细 | 雨爷人工完成 U8 验证码登录刷新 | 后续 U8 实时活会话常规复测窗口 | U8 线上登录态恢复有效后，在 `5173` 实测通过 U8 实时活明细问答（含元/万元换算、执行率与负结余超支口径） | PR #391、PR #392 验证结果；[u8.py](../../app/semantics/packs/u8.py) |
 | `5173` 生产库 `capabilities` 表补 seed `erp.list_depts`（可选） | 全系列严格遵守零写库原则，暂未向 `5173` 生产库 `capabilities` 表写入 `erp.list_depts`；当前已通过授权只读通道正常运行并经真机 13 家分公司实测通过 | 生产库数据变更审批（可选，非阻塞） | 后续生产库能力目录同步批次（可选） | 如获批按变更审批在目标库补 seed `erp.list_depts` 并核对 `reconcile_semantic_packs()` 漂移为 0，或正式裁定继续维持只读通道运行 | PR #390、PR #392 验证结果；[erp.py](../../app/semantics/packs/erp.py) |

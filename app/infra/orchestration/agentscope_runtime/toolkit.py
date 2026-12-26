@@ -14,8 +14,7 @@ after construction and checked (uv.lock pins the version; re-check on upgrade).
 When the turn has a trusted client request id and the job service is configured, a
 fixed ``export_oa_pending_report`` control tool accepts the requester's OA pending report
 as a background job on the verified bound session; the model sees only fixed text.
-Workbook turns use the workbench tools. The legacy proposal tool requires an
-explicit sheet-fill admission and is absent from production composition.
+Workbook turns use the workbench tools.
 
 An MCP authorization placeholder never invokes the provider. A single selection
 keeps the original authorization card. An admitted compound read records only
@@ -30,7 +29,7 @@ import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, uuid5
 
 from agentscope.message import (
     Msg,
@@ -109,7 +108,6 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     CallSnapshot,
     Clarify,
     ReportJobSettled,
-    SheetFillProposed,
     TurnLedger,
     Unsupported,
     current_tool_call_id,
@@ -133,14 +131,13 @@ from app.knowledge.bounded import KNOWLEDGE_SYSTEM_PROMPT
 from app.knowledge.capability_selection import canonical_json
 from app.ports.auth import authenticated_session
 from app.ports.background_jobs import BackgroundJobError
-from app.ports.runtime import chat_attachment_context, chat_client_request_id
+from app.ports.runtime import chat_client_request_id
 from app.semantics.registry import DEFAULT_REGISTRY, exposure_for, is_capability_semantic_eligible
 from app.semantics.render import (
     descriptive_rows,
     render_compact_tool_facts,
     render_trailing_facts_message,
 )
-from app.sheet_fill import PROPOSAL_INPUT_SCHEMA, SheetFillAdmission, SheetFillProposal
 from app.sheet_workbench.schemas import FILL_TOOLS
 from app.turn_datasets import SheetFillRejected, extract_turn_datasets
 from app.version_binding import prompt_version_binding
@@ -154,14 +151,12 @@ REPORT_UNSUPPORTED = "report_unsupported"
 ASK_USER = "ask_user"
 EXPORT_OA_PENDING_REPORT = "export_oa_pending_report"
 EXPORT_DATASET_XLSX = "export_dataset_xlsx"
-PROPOSE_SHEET_FILL = "propose_sheet_fill"
 CONTROL_TOOLS = frozenset(
     {
         REPORT_UNSUPPORTED,
         ASK_USER,
         EXPORT_OA_PENDING_REPORT,
         EXPORT_DATASET_XLSX,
-        PROPOSE_SHEET_FILL,
         *WORKBOOK_TOOLS,
         PROPOSE_USER_SKILL,
     }
@@ -190,8 +185,6 @@ DISCOVERY_CODES = frozenset(
         "control_call_conflict",
         "duplicate_success_call",
         "write_proposal_conflict",
-        # A rejected sheet fill or dataset export proposal: the model may correct and call again.
-        "sheet_fill_proposal_rejected",
         *RETRY_CODES,
         "dataset_export_rejected",
         "user_skill_proposal_rejected",
@@ -308,7 +301,6 @@ async def build_turn_toolkit(
         )
     controls: list[ToolBase] = [ReportUnsupported(ledger), AskUser(ledger)]
     client_request_id = chat_client_request_id.get()
-    attachments = chat_attachment_context.get()
     ledger.read_labels = {
         tool.capability_id: tool.description.split("：", 1)[0]
         for tool in catalog.tools if tool.kind == "read"
@@ -333,28 +325,8 @@ async def build_turn_toolkit(
                     capability_names=read_capability_names,
                 )
             )
-    if attachments:
-        # Exposure facts only: counts and flags, never names or headers.
-        _REPORT_LOGGER.info(
-            "sheet_fill_tool_exposure configured=%s im_source=%s request_id=%s attachments=%d",
-            deps.sheet_fill is not None, scope.im_source is not None,
-            client_request_id is not None, len(attachments),
-        )
     if ledger.workbook is not None and deps.report_jobs is not None:
         controls.extend(WorkbookTool(ledger, scope, deps, spec) for spec in WORKBOOK_TOOLS.values())
-    elif (
-        deps.sheet_fill is not None
-        and scope.im_source is None
-        and client_request_id is not None
-        and attachments
-    ):
-        controls.append(
-            ProposeSheetFill(
-                ledger, scope, deps.sheet_fill,
-                frozenset(attachment.artifact_id for attachment in attachments),
-                capability_names=read_capability_names,
-            )
-        )
     if user_skill_turn is not None and user_skill_turn.takeover is not None:
         # Takeover turns may only read and ask; no export, fill or save tools.
         controls = [AskUser(ledger)]
@@ -981,127 +953,7 @@ class ExportDatasetReport(_ControlTool):
 
 
 _PROPOSAL_FORMAT_TEXT = "提案参数格式不正确，请按工具 schema 重新提交。"
-_ATTACHMENT_TEXT = "attachment_id 不是本轮附件，请使用 attachments 里的 attachment_id。"
 _SESSION_TEXT = "登录状态已变化，本轮不能提交填表提案。"
-
-
-class ProposeSheetFill(_ControlTool):
-    """Fixed tool: propose mapping this turn's xlsx attachment onto approved fields.
-
-    A valid proposal becomes the plan of a confirmation card and ends the turn; the model
-    never supplies cell values, and nothing is queued until the user confirms the card.
-    """
-
-    name: str = PROPOSE_SHEET_FILL
-    description: str = (
-        "用户要求把本轮上传的 Excel 表格填好、补全或回填时调用，提交“列 → 字段”的映射提案。"
-        "attachments 给出 attachment_id、工作表名、行数、表头（列字母 → 列名）、"
-        "表头末行 header_row_end 和表内行内容 rows。"
-        "可用来源：oa_pending（本人 OA 待办，key_column 为待办标题所在列；可填 status 状态、"
-        "received_at 接收时间、created_at 创建时间、workflow_type_id 流程类型编号、"
-        "todo_id 待办编号）；"
-        "document（固定文档问答，key_column 为问题所在列；可填 quote 文档原文）；"
-        "dataset（本轮可导出的只读查询结果，先调用相关查询工具，再单独调用本工具）。"
-        "dataset 用 mode=append 按行填入，省略 key_column 和 key_field。"
-        "用 mode=lookup 按已有索引列回填，指定 key_column 和结果中的 key_field。"
-        "填写字段用实际结果字段名。结果有多个数据集或多次查询时，用 capability_id、dataset_path、"
-        "call_index 指定来源。"
-        "若明细需整理后再填，用 transform 的 group_by + aggregations 分组求和、计数或取极值。"
-        "pivot 将字段值转成列，可同时用 aggregations 生成合计列。sort_by 按字段排序，可单独使用。"
-        "fills 和 key_field 引用整理后的字段，透视列用实际列名。由系统计算，模型不得心算。"
-        "若表头同时含多个维度列，应选用同时包含这些维度字段的交叉明细数据集"
-        "并用 group_by + aggregations 合并多余维度，不要为同一工作表拆成多个映射。"
-        "逐个处理表头非空且行数大于 header_row_end 的工作表，缺少可用来源、没有可填列"
-        "或用户明确说不填的列入 skipped_sheets。"
-        "每个工作表最多一个映射，fills 的列必须是表头非空的空白待填列。"
-        "first_row 默认 header_row_end + 1。非 append 的 last_row 默认工作表末行。"
-        "指定的目标行范围全为空白时可以用 append，省略 last_row 则按整理后的数据行数自动对齐。"
-        "表头后有示例行或预置序号行需替换重填时，传 replace_existing=true（默认 false），"
-        "first_row 设为示例行号；表头有“序号”列时传 seq_column（如 A）自动填 1..N"
-        "（不要把序号列放进 fills）；"
-        "若 rows 显示底部已有合计/总计行（如第 6 行含“合计”），传 footer_row=该行号，"
-        "系统会自动把合计行整体下移并计算各数值列总计。"
-        "按已有姓名/科室/单号等索引键回填时，用 lookup 并提供 key_column 和 key_field。"
-        "系统校验通过后会给用户一张确认卡，用户确认后才在后台按方案填写"
-        "（默认只填空白格，replace_existing=true 时替换示例/预置行）；"
-        "不需要先查询 OA 待办或文档，取数由系统在确认后完成；"
-        "不要和其他工具同时调用；校验未通过会返回原因，可修正后重试。"
-    )
-    input_schema: dict[str, Any] = PROPOSAL_INPUT_SCHEMA
-
-    def __init__(
-        self,
-        ledger: TurnLedger,
-        scope: ReadToolScope,
-        admission: SheetFillAdmission,
-        attachment_ids: frozenset[UUID],
-        *,
-        capability_names: Mapping[str, str],
-    ) -> None:
-        super().__init__(ledger)
-        self._scope = scope
-        self._admission = admission
-        self._attachment_ids = attachment_ids
-        self._capability_names = capability_names
-        self._attempts = 0
-
-    async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
-        ledger = self._ledger
-        # Earlier read-only executions in this turn do not block a proposal: it executes
-        # nothing and only ends the turn with a card. Siblings in the same response still do.
-        if _control_conflict(ledger, self.name):
-            return _error("填表提案要单独调用，不能和其他工具一起用。", "control_call_conflict")
-        self._attempts += 1
-        if self._attempts > SHEET_FILL_MAX_ATTEMPTS:
-            return _error("本轮填表提案次数已用完，请让用户补充说明后重试。",
-                          "sheet_fill_attempts_exhausted")
-        session = authenticated_session.get()
-        if session is None or not session_matches(self._scope):
-            return _error(_SESSION_TEXT, "session_invalid")
-        try:
-            proposal = SheetFillProposal.model_validate(kwargs)
-        except ValidationError:
-            return self._rejected("sheet_fill_proposal_invalid", _PROPOSAL_FORMAT_TEXT)
-        if proposal.attachment_id not in self._attachment_ids:
-            return self._rejected("sheet_fill_proposal_invalid", _ATTACHMENT_TEXT)
-        try:
-            if any(mapping.source == "dataset" for mapping in proposal.mappings):
-                temporary, eligible = _collect_turn_datasets(ledger, self._capability_names)
-                plan, has_objects = await self._admission.propose_checked(
-                    session.principal, self._scope.session_id, proposal,
-                    datasets=extract_turn_datasets(eligible), blocked_temporary=temporary,
-                    dataset_calls={index: capability for index, capability, *_ in eligible},
-                )
-            else:
-                plan, has_objects = await self._admission.propose_checked(
-                    session.principal, self._scope.session_id, proposal,
-                )
-        except SheetFillRejected as rejected:
-            return self._rejected(rejected.code, rejected.message)
-        _REPORT_LOGGER.info(
-            "sheet_fill stage=proposed job=- rows=%s filled=- marked=- elapsed_ms=- code=ok"
-            " sheets=%s skipped=%s transformed=%s",
-            sum(mapping.last_row - mapping.first_row + 1 for mapping in plan.mappings),
-            len(plan.mappings),
-            len(plan.skipped_sheets),
-            sum(mapping.transform is not None for mapping in proposal.mappings),
-        )
-        ledger.terminal = SheetFillProposed(
-            plan.model_dump(mode="json"), has_non_cell_objects=has_objects
-        )
-        halt_tool_use(_agent_state, "turn_terminal")
-        return ToolChunk(
-            content=[TextBlock(text="填表提案已生成确认卡，本轮结束。")],
-            state=ToolResultState.SUCCESS,
-        )
-
-    def _rejected(self, code: str, message: str) -> ToolChunk:
-        self._ledger.sheet_fill_rejected_reason = message
-        _REPORT_LOGGER.info(
-            "sheet_fill stage=rejected job=- rows=- filled=- marked=- elapsed_ms=- code=%s",
-            code,
-        )
-        return _error(message, "sheet_fill_proposal_rejected")
 
 
 def _compact_results(ledger: TurnLedger, messages: Sequence[Msg]) -> list[Msg]:
@@ -1271,7 +1123,7 @@ class M1Middleware(MiddlewareBase):
                 for key, value in requested.items()
             )
         if (
-            names in ([ASK_USER], [PROPOSE_SHEET_FILL], [EXPORT_DATASET_XLSX])
+            names in ([ASK_USER], [EXPORT_DATASET_XLSX])
             and ledger.compound_read
             and ledger.executions
         ):
@@ -1450,7 +1302,6 @@ class M1Middleware(MiddlewareBase):
                     name in {
                         EXPORT_OA_PENDING_REPORT,
                         EXPORT_DATASET_XLSX,
-                        PROPOSE_SHEET_FILL,
                         *FILL_TOOLS,
                         PROPOSE_USER_SKILL,
                     }
@@ -1612,7 +1463,6 @@ __all__ = (
     "DISCOVERY_CODES",
     "EXPORT_DATASET_XLSX",
     "EXPORT_OA_PENDING_REPORT",
-    "PROPOSE_SHEET_FILL",
     "M1_TEMPLATE",
     "REPORT_UNSUPPORTED",
     "RESET_TOOLS",
@@ -1624,7 +1474,6 @@ __all__ = (
     "ExportDatasetReport",
     "ExportOAPendingReport",
     "M1ResetTools",
-    "ProposeSheetFill",
     "ProposeWrite",
     "ReportUnsupported",
     "TurnToolkit",
