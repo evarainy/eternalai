@@ -161,25 +161,23 @@ def discover_manifests(repo_root: Path) -> list[Path]:
     while pending:
         children = []
         for directory in pending.pop():
-            try:
-                entries = os.scandir(directory)
-            except OSError:
-                continue
             subdirectories = []
-            with entries:
-                for entry in entries:
-                    if entry.name in EXCLUDED_DIRS:
-                        continue
-                    for pattern, paths in candidates:
-                        if pattern.match(entry.name):
-                            paths.append(directory / entry.name)
-                            break
-                    try:
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if is_dir:
-                        subdirectories.append(directory / entry.name)
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.name in EXCLUDED_DIRS:
+                            continue
+                        for pattern, paths in candidates:
+                            if pattern.match(entry.name):
+                                paths.append(directory / entry.name)
+                                break
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirectories.append(directory / entry.name)
+            except OSError as exc:
+                raise DependencyCheckError(
+                    f"Cannot scan manifest directory {directory.relative_to(repo_root).as_posix()!r} "
+                    f"({type(exc).__name__})"
+                ) from None
             children.append(subdirectories)
         pending.extend(reversed(children))
 
@@ -340,11 +338,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = REPO_ROOT
-    discovered = discover_manifests(repo_root)
-    extra_manifests = [path.resolve() for path in args.manifest]
-    manifests = discovered + [path for path in extra_manifests if path not in discovered]
-
     try:
+        discovered = discover_manifests(repo_root)
+        extra_manifests = [path.resolve() for path in args.manifest]
+        manifests = discovered + [path for path in extra_manifests if path not in discovered]
         return run_check(args.policy.resolve(), manifests, repo_root)
     except (DependencyCheckError, OSError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
         print("Dependency check failed.", file=sys.stderr)
