@@ -175,7 +175,7 @@ def discover_manifests(repo_root: Path) -> list[Path]:
                             subdirectories.append(directory / entry.name)
             except OSError as exc:
                 raise DependencyCheckError(
-                    f"Cannot scan manifest directory {directory.relative_to(repo_root).as_posix()!r} "
+                    f"Cannot scan directory {directory.relative_to(repo_root).as_posix()!r} "
                     f"({type(exc).__name__})"
                 ) from None
             children.append(subdirectories)
