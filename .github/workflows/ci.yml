@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [phase0/main]
 
+# A push or a manual re-run of an older commit must not cancel the current PR checks.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number &&
+      format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
