@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import zlib
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,68 @@ def migrated_database_url() -> str:
     config.set_main_option("script_location", str(repo_root / "alembic"))
     command.upgrade(config, "head")
     return database_url
+
+
+def _parse_ci_shard(value: str) -> tuple[int, int]:
+    index, total = map(int, value.split("/"))
+    if total < 2 or not 0 <= index < total:
+        raise pytest.UsageError(f"Invalid CI shard: {value}")
+    return index, total
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--ci-shard", type=_parse_ci_shard, help="CI job index / total (zero-based)")
+
+
+def _ci_file_owner(path: str, total: int) -> int | None:
+    # Split time-consuming suites by node ID. Route smaller files before import
+    # so each worker only pays their collection cost on one runner.
+    if path.startswith("tests/infra/browser/"):
+        return 0
+    if path.startswith(
+        ("tests/api/", "tests/workflow/", "tests/db/", "tests/infra/persistence/work_object/")
+    ):
+        return None
+    return 1 + zlib.crc32(path.encode()) % (total - 1)
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    shard = config.getoption("--ci-shard")
+    if shard is None or collection_path.suffix != ".py":
+        return None
+
+    from tests.architecture.runtime_schema_observer import INTEGRATION_SENTINEL_NODEID
+
+    path = collection_path.relative_to(config.rootpath).as_posix()
+    if path == INTEGRATION_SENTINEL_NODEID.partition("::")[0]:
+        return None
+    index, total = shard
+    owner = _ci_file_owner(path, total)
+    if owner != index and (owner is not None or index == 0):
+        return True
+    return None
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    shard = config.getoption("--ci-shard")
+    if shard is None:
+        return
+
+    from tests.architecture.runtime_schema_observer import INTEGRATION_SENTINEL_NODEID
+
+    index, total = shard
+    selected, deselected = [], []
+    for item in items:
+        owner = _ci_file_owner(item.nodeid.partition("::")[0], total)
+        if owner is None:
+            owner = 1 + zlib.crc32(item.nodeid.encode()) % (total - 1)
+        # Each session needs an authoritative Runtime schema observation.
+        if owner == index or item.nodeid == INTEGRATION_SENTINEL_NODEID:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = selected
 
 
 def pytest_configure(config: pytest.Config) -> None:
