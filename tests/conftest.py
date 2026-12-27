@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import zlib
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,37 @@ def migrated_database_url() -> str:
     config.set_main_option("script_location", str(repo_root / "alembic"))
     command.upgrade(config, "head")
     return database_url
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--ci-shard", help="Zero-based CI job index / total, including browser")
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    shard = config.getoption("--ci-shard")
+    if shard is None:
+        return
+
+    from tests.architecture.runtime_schema_observer import INTEGRATION_SENTINEL_NODEID
+
+    index, total = map(int, shard.split("/"))
+    if total < 2 or not 0 <= index < total:
+        raise pytest.UsageError(f"Invalid CI shard: {shard}")
+
+    # Only job zero installs Chromium. Stable node IDs split even large parametrized
+    # files across runners, independently of collection order and Python's hash seed.
+    selected, deselected = [], []
+    for item in items:
+        owner = 0 if item.nodeid.startswith("tests/infra/browser/") else (
+            1 + zlib.crc32(item.nodeid.encode()) % (total - 1)
+        )
+        # Each session needs an authoritative Runtime schema observation.
+        if owner == index or item.nodeid == INTEGRATION_SENTINEL_NODEID:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = selected
 
 
 def pytest_configure(config: pytest.Config) -> None:

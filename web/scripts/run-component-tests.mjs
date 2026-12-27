@@ -16,7 +16,14 @@ function findComponentTests(directory) {
   });
 }
 
-const componentTests = findComponentTests(sourceRoot).sort();
+const [shard, total] = (process.argv[2] ?? '1/1').split('/').map(Number);
+if (!Number.isInteger(shard) || !Number.isInteger(total) || shard < 1 || shard > total) {
+  throw new Error('Expected component test shard i/n with 1 <= i <= n.');
+}
+
+const componentTests = findComponentTests(sourceRoot)
+  .sort()
+  .filter((_, index) => index % total === shard - 1);
 if (componentTests.length === 0) {
   throw new Error('No React component tests were found under src.');
 }
