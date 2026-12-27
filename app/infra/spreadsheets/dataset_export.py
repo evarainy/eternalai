@@ -200,14 +200,15 @@ def verify_dataset_export_xlsx(
         expected_headers = (["序号"] if plan.include_seq else []) + [
             col.label for col in plan.columns
         ]
-        all_rows = list(sheet.iter_rows(values_only=True))
-        expected_len = 2 + len(rows) + (1 if plan.include_total_row else 0)
-        if len(all_rows) != expected_len:
-            return False
-        if list(all_rows[1][: len(expected_headers)]) != expected_headers:
+        sheet_rows = sheet.iter_rows(values_only=True)
+        next(sheet_rows, None)  # Title
+        headers = next(sheet_rows, ())
+        if list(headers[: len(expected_headers)]) != expected_headers:
             return False
         for idx, data_row in enumerate(rows):
-            actual = all_rows[2 + idx]
+            actual = next(sheet_rows, ())
+            if len(actual) < len(expected_headers):
+                return False
             if plan.include_seq and actual[0] != idx + 1:
                 return False
             for col_idx, col in enumerate(plan.columns):
@@ -221,8 +222,10 @@ def verify_dataset_export_xlsx(
                 if actual_val != expected:
                     return False
         if plan.include_total_row:
+            actual_footer = next(sheet_rows, ())
+            if len(actual_footer) < len(expected_headers):
+                return False
             totals = _column_totals(plan, rows)
-            actual_footer = all_rows[-1]
             if plan.include_seq and actual_footer[0] != "合计":
                 return False
             for col_idx, total_text in enumerate(totals):
@@ -241,7 +244,7 @@ def verify_dataset_export_xlsx(
                         expected_total = total_text
                     if actual_val != expected_total:
                         return False
-        return True
+        return next(sheet_rows, None) is None
     finally:
         workbook.close()
 
