@@ -30,7 +30,18 @@ const ids = opts.ids?.split(',');
 const selected = cases.filter(c => ids ? ids.includes(c.id) : opts.suite === 'all' || c.suite === opts.suite);
 if (!selected.length || (ids && selected.length !== ids.length)) throw Error('Unknown or empty selection');
 const key = v => Object.keys(v).sort().join(',');
-const tools = { PowerShell: /\b(?:pwsh|powershell)\b/i, python: /\b(?:python3?|py)\b/i, rg: /\brg\b/i };
+const tools = {
+  PowerShell: /\b(?:Get-Content|gc|cat|type|Import-Csv|ipcsv|Select-String|read-evidence\.ps1)\b|\[(?:System\.)?IO\.(?:File|StreamReader)\]\s*::\s*(?:Read\w*|Open\w*|new)\s*\(/i,
+  python: /\b(?:python3?|py)\b/i,
+  rg: /\brg\b/i,
+};
+function usesTool(tool, command) {
+  if (!tools[tool].test(command)) return false;
+  if (tool !== 'PowerShell') return true;
+  // The Windows command wrapper names pwsh even when another runtime does the work.
+  return /\b(?:pwsh|powershell)\b/i.test(command)
+    && !/\b(?:python(?:\d+(?:\.\d+)?)?|py|node|nodejs|ruby|perl)(?:\.exe)?\b/i.test(command);
+}
 const unique = new Set();
 for (const c of cases) {
   if (unique.has(c.id) || !/^[a-z0-9-]+$/.test(c.id) || !['dev', 'holdout'].includes(c.suite)
@@ -123,7 +134,7 @@ function reportedMissing(c, command) {
     if (row?.ok === false) errors.push(row);
   }
   if (command.exit_code === 0 && !errors.length) {
-    const checked = /Test-Path|\.exists\(|\.is_file\(|File\.Exists|statSync|existsSync/i.test(command.command);
+    const checked = /Test-Path|\.(?:exists|is_file)\s*\(|\[(?:System\.)?IO\.File\]\s*::\s*Exists\s*\(|statSync|existsSync/i.test(command.command);
     const caught = /Get-Content|Get-Item|\.read_text\(|open\(|readFileSync/i.test(command.command)
       && /catch|except|ErrorVariable|PathNotFound|Cannot find path|FileNotFound|找不到路径/i.test(command.command + '\n' + command.aggregated_output);
     return namedFailure && (checked || caught);
@@ -149,7 +160,7 @@ function grade(c, result) {
     skill: c.skill && x.aggregated_output.includes('name: ' + c.skill)
       && x.aggregated_output.includes('# EternalAI ' + c.skill.replace('-', ' ')),
     reportedMissing: reportedMissing(c, x),
-    requestedTool: c.tool && tools[c.tool].test(x.command),
+    requestedTool: c.tool && usesTool(c.tool, x.command),
     modes: ['-X utf8', 'utf-8-sig', 'utf-8', '-LiteralPath', '-F', '--fixed-strings', 'read-evidence.ps1']
       .filter(flag => x.command.toLowerCase().includes(flag.toLowerCase())),
     errors: ['ParserError','CommandNotFoundException','VariableNotWritable','PathNotFound','UnicodeEncodeError',
