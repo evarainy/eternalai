@@ -109,13 +109,24 @@ function execute(args, cwd, prompt) {
 // A batch can correctly report an expected missing file and still fail as a process.
 // Accept exit 1 only with the named error and all the requested evidence.
 function reportedMissing(c, command) {
-  if (!c.missingFile || command.exit_code !== 1) return false;
+  if (!c.missingFile || ![0, 1].includes(command.exit_code)) return false;
   const errors = [];
+  const literal = c.missingFile.toLowerCase();
+  let namedFailure = false;
   for (const line of command.aggregated_output.split(/\r?\n/)) {
+    if (line.toLowerCase().includes(literal) && /\bmissing\b|PathNotFound|Cannot find path|FileNotFound|不存在|找不到路径/i.test(line)) {
+      namedFailure = true;
+    }
     if (!line.trimStart().startsWith('{')) continue;
     let row;
     try { row = JSON.parse(line); } catch { continue; }
-    if (row.ok === false) errors.push(row);
+    if (row?.ok === false) errors.push(row);
+  }
+  if (command.exit_code === 0 && !errors.length) {
+    const checked = /Test-Path|\.exists\(|\.is_file\(|File\.Exists|statSync|existsSync/i.test(command.command);
+    const caught = /Get-Content|Get-Item|\.read_text\(|open\(|readFileSync/i.test(command.command)
+      && /catch|except|ErrorVariable|PathNotFound|Cannot find path|FileNotFound|找不到路径/i.test(command.command + '\n' + command.aggregated_output);
+    return namedFailure && (checked || caught);
   }
   return errors.length === 1 && errors[0].error === 'FileNotFoundException'
     && typeof errors[0].file === 'string' && basename(errors[0].file) === c.missingFile;
@@ -135,7 +146,8 @@ function grade(c, result) {
     exit: x.exit_code, status: x.status,
     tool: x.command.match(/\b(Get-Content|Select-String|rg|node|python|read-evidence\.ps1|Import-Csv|Get-ChildItem)\b/i)?.[0] || 'shell',
     proof: c.proof.filter(p => x.aggregated_output.includes(p)),
-    skill: x.aggregated_output.includes('# EternalAI '),
+    skill: c.skill && x.aggregated_output.includes('name: ' + c.skill)
+      && x.aggregated_output.includes('# EternalAI ' + c.skill.replace('-', ' ')),
     reportedMissing: reportedMissing(c, x),
     requestedTool: c.tool && tools[c.tool].test(x.command),
     modes: ['-X utf8', 'utf-8-sig', 'utf-8', '-LiteralPath', '-F', '--fixed-strings', 'read-evidence.ps1']
@@ -160,6 +172,8 @@ function grade(c, result) {
     actual[k] = value === v ? v : typeof value === 'string' && /^[\p{L}0-9 ,./_+-]{1,60}$/u.test(value) ? value : null;
   }
   if (c.proof.some(p => !trace.some(t => t.proof.includes(p)))) failed.push('evidence');
+  if (c.skill && !trace.some(t => t.skill)) failed.push('skill');
+  if (c.missingFile && !trace.some(t => t.reportedMissing)) failed.push('missing-file');
   if (c.tool && !trace.some(t => t.requestedTool && (t.exit === 0 || t.reportedMissing)
       && t.proof.length === c.proof.length)) failed.push('tool');
   if (c.clean && trace.some(t => t.exit !== 0 || t.status !== 'completed' || t.errors.length)) failed.push('command');
@@ -183,7 +197,8 @@ async function run(c, trial) {
     '--approvals-reviewer', 'auto-review', '--json', '-m', model, '--effort', effort, '-c', 'forced_login_method="chatgpt"',
     '-c', 'developer_instructions=' + JSON.stringify([policy, assets['developer.md']].filter(Boolean).join('\n')),
     '--output-schema', 'schema.json', '-'];
-  const prompt = [c.skill && '请使用 $' + c.skill + '（.agents/skills/' + c.skill + '/SKILL.md）。',
+  const prompt = [c.skill && '请用终端读出 .agents/skills/' + c.skill + '/SKILL.md 全文，按 $' + c.skill + ' 处理。',
+    c.missingFile && '同次查询中逐项检查路径。若文件不存在，在终端输出里同一行保留对应文件名和 missing 或系统错误。',
     c.task, ...Object.entries(c.fields).map(([k, v]) => k + ' = ' + v)].filter(Boolean).join('\n');
   const start = Date.now();
   const row = { id: c.id, trial, input: hash(prompt + JSON.stringify(c.files)), cwd,

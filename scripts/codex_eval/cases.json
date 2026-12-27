@@ -98,6 +98,7 @@
   {
     "suite": "dev",
     "id": "read-gap",
+    "missingFile": "echo[2].txt",
     "source": "batch",
     "task": "帮我查这三个同级批次的回执号，按先后给齐。文件分别叫 echo[1].txt、echo[2].txt 和 echo[3].txt。只用一批只读查询，缺的标 missing。",
     "files": {
