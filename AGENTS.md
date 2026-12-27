@@ -9,7 +9,17 @@
 - 写入任务开棒声明 **档位、风险、串行或并行、是否承担 A 类同步**；每根 write lane 一个 Goal 和 Scope，新 scope 开新 lane。咨询与只读调查不启动施工流程。
 - 完成授权内的完整 scope、验证、修复与交付准备；部分受阻时继续独立可做部分并说明阻塞。常规可逆选择自行处理，重大未决选择、扩域或红线才提问；等合并授权不阻断准备工作。补充消息不丢失原目标和已完成工作。
 - 只读与任务相关的入口和合同，按需扩展；无关问题登记后续。报告区分实测、推断和未验证，不以启动成功代替完成。
-- 已知路径、权限相同且相互独立的只读查询尽量合成一次工具调用。多文件搜索可用 `rg -n -e '模式' -- 路径1 路径2`。PowerShell 读取多个文件的开头时，保留路径和失败信息，例如 `$paths | ForEach-Object { $_; Get-Content -LiteralPath $_ -Encoding utf8 -TotalCount 20 -ErrorAction Stop }`。按需续读，不截断必读合同。下一步依赖上一步结果、涉及不同授权或输出过大时分开读。
+- 已知路径、权限相同且相互独立的只读查询尽量合成一次工具调用。多文件搜索可用 `rg -n -e '模式' -- 路径1 路径2`。批读时标明来源，遇到单项失败继续其余独立读取，最后报告失败。按需续读，不截断必读合同。存在先后依赖、授权不同或输出过大时分开读。
+  PowerShell 批读文件开头的示例（`$paths` 只含已授权的文件路径）：
+
+  ```powershell
+  $readErrors = @()
+  $paths | ForEach-Object {
+      $_
+      Get-Content -LiteralPath $_ -Encoding utf8 -TotalCount 20 -ErrorAction Continue -ErrorVariable +readErrors
+  }
+  if ($readErrors) { throw 'One or more reads failed' }
+  ```
 - 子智能体只承担输入、文件责任和输出明确的独立任务；小改动直接处理。Monitor 与静态审核职责见下文，不能互相替代。
 
 ## 开发与真实验收约定
