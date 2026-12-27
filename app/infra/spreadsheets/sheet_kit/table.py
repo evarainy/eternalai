@@ -205,6 +205,11 @@ class Table:
             raise ValueError("invalid_missing")
         rows = list(data)
         names = {str(i): _unit(row.get(key_field)) for i, row in enumerate(rows)}
+        # Keep every exact hit so duplicate units remain ambiguous.
+        exact: dict[str, list[str]] = {}
+        for index, name in names.items():
+            if name:
+                exact.setdefault(name, []).append(index)
         written = []
         matched = 0
         for row in range(self.first, self._end()):
@@ -213,7 +218,7 @@ class Table:
             if not unit:
                 continue
             written.append(row)
-            hits = candidates(unit, names, fuzzy=False)
+            hits = exact.get(unit) or candidates(unit, names, fuzzy=False)
             if len(hits) != 1:
                 unmatched.append(dict(sheet=self.ws.title, row=row, name=key, matches=len(hits)))
                 for col in values:
