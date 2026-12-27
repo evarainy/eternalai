@@ -231,9 +231,13 @@ jobs:
           done
 
       - name: Run pytest
-        run: >-
-          uv run pytest tests -v -n 4 --dist loadfile --max-worker-restart=0
-          --ci-shard=${{ strategy.job-index }}/${{ strategy.job-total }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          uv run pytest tests -v -n 4 --dist loadfile --max-worker-restart=0 \
+            --ci-shard=${{ strategy.job-index }}/${{ strategy.job-total }} | tee "$RUNNER_TEMP/pytest.log"
+          # Targeted pytest sessions may exit zero with NOT-RUN. No CI shard may do so.
+          grep -F 'P4_RUNTIME_SCHEMA_OBSERVER mode=authoritative status=PASS ' "$RUNNER_TEMP/pytest.log"
 
   frontend-checks:
     name: Frontend (${{ matrix.task }})
