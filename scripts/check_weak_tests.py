@@ -929,31 +929,33 @@ def _is_tautological_assert(node: ast.Assert) -> bool:
     return False
 
 
-def _has_pytest_raises(node: ast.AST) -> bool:
-    """Check if the AST subtree contains a ``pytest.raises`` context manager."""
-    for child in ast.walk(node):
-        if isinstance(child, ast.With):
-            for item in child.items:
-                ctx = item.context_expr
-                # pytest.raises(...)
-                if isinstance(ctx, ast.Call):
-                    func = ctx.func
-                    if isinstance(func, ast.Attribute) and func.attr == "raises":
-                        return True
-                    if isinstance(func, ast.Name) and func.id == "raises":
-                        return True
+def _has_pytest_raises(node: ast.With) -> bool:
+    """Nested with statements are visited separately by the function walk."""
+    for item in node.items:
+        ctx = item.context_expr
+        if isinstance(ctx, ast.Call):
+            func = ctx.func
+            if isinstance(func, ast.Attribute) and func.attr == "raises":
+                return True
+            if isinstance(func, ast.Name) and func.id == "raises":
+                return True
     return False
 
 
-def _count_real_assertions(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
-    """Count non-tautological assert statements and pytest.raises blocks."""
-    count = 0
+def _python_assertion_summary(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool]:
+    """Check for real and tautological assertions in one traversal."""
+    has_real = has_tautological = False
     for child in ast.walk(node):
-        if isinstance(child, ast.Assert) and not _is_tautological_assert(child):
-            count += 1
-        elif isinstance(child, ast.With) and _has_pytest_raises(child):
-            count += 1
-    return count
+        if isinstance(child, ast.Assert):
+            if _is_tautological_assert(child):
+                has_tautological = True
+            else:
+                has_real = True
+        elif not has_real and isinstance(child, ast.With) and _has_pytest_raises(child):
+            has_real = True
+        if has_real and has_tautological:
+            break
+    return has_real, has_tautological
 
 
 def _is_pass_only(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -1003,53 +1005,26 @@ def _check_python_source(path: Path) -> list[WeakTestFinding]:
             ))
             continue
 
-        # Count real assertions (includes pytest.raises)
-        real_assertions = _count_real_assertions(node)
-
-        if real_assertions == 0:
-            # Check if there are any tautological asserts
-            has_tautological = False
-            for child in ast.walk(node):
-                if isinstance(child, ast.Assert) and _is_tautological_assert(child):
-                    has_tautological = True
-                    break
-
-            if has_tautological:
-                findings.append(WeakTestFinding(
-                    file=path,
-                    function_name=node.name,
-                    line=node.lineno,
-                    kind="tautology",
-                    description=(
-                        f"tautology or assert True in: {node.name}"
-                    ),
-                ))
-            else:
-                findings.append(WeakTestFinding(
-                    file=path,
-                    function_name=node.name,
-                    line=node.lineno,
-                    kind="no_assertion",
-                    description=f"no assertion in test function: {node.name}",
-                ))
-        else:
-            # Has real assertions — but also check for tautological ones
-            has_tautological = False
-            for child in ast.walk(node):
-                if isinstance(child, ast.Assert) and _is_tautological_assert(child):
-                    has_tautological = True
-                    break
-            if has_tautological:
-                findings.append(WeakTestFinding(
-                    file=path,
-                    function_name=node.name,
-                    line=node.lineno,
-                    kind="tautology",
-                    description=(
-                        f"tautology alongside real assertions in: "
-                        f"{node.name}"
-                    ),
-                ))
+        has_real, has_tautological = _python_assertion_summary(node)
+        if has_tautological:
+            findings.append(WeakTestFinding(
+                file=path,
+                function_name=node.name,
+                line=node.lineno,
+                kind="tautology",
+                description=(
+                    f"tautology alongside real assertions in: {node.name}"
+                    if has_real else f"tautology or assert True in: {node.name}"
+                ),
+            ))
+        elif not has_real:
+            findings.append(WeakTestFinding(
+                file=path,
+                function_name=node.name,
+                line=node.lineno,
+                kind="no_assertion",
+                description=f"no assertion in test function: {node.name}",
+            ))
 
     return findings
 
