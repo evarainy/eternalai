@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
+import os
 import re
 import sys
 import tomllib
@@ -147,18 +149,43 @@ def parse_allowlist(policy_path: Path) -> dict[tuple[str, str], AllowlistEntry]:
     return entries
 
 
-def path_is_excluded(path: Path) -> bool:
-    return any(part in EXCLUDED_DIRS for part in path.parts)
-
-
 def discover_manifests(repo_root: Path) -> list[Path]:
     patterns = ("pyproject.toml", "requirements*.txt", "package.json")
+    flags = re.IGNORECASE if os.name == "nt" else re.NOFLAG
+    candidates: list[tuple[re.Pattern[str], list[Path]]] = [
+        (re.compile(fnmatch.translate(pattern), flags), []) for pattern in patterns
+    ]
+
+    # Python 3.12 rglob matches all immediate siblings before descending into them.
+    pending = [[repo_root]]
+    while pending:
+        children = []
+        for directory in pending.pop():
+            subdirectories = []
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if entry.name in EXCLUDED_DIRS:
+                            continue
+                        for pattern, paths in candidates:
+                            if pattern.match(entry.name):
+                                paths.append(directory / entry.name)
+                                break
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirectories.append(directory / entry.name)
+            except OSError as exc:
+                raise DependencyCheckError(
+                    f"Cannot scan directory {directory.relative_to(repo_root).as_posix()!r} "
+                    f"({type(exc).__name__})"
+                ) from None
+            children.append(subdirectories)
+        pending.extend(reversed(children))
+
+    # Pattern priority determines which spelling wins when symlinks resolve alike.
     manifests: list[Path] = []
     seen: set[Path] = set()
-    for pattern in patterns:
-        for path in repo_root.rglob(pattern):
-            if path_is_excluded(path.relative_to(repo_root)):
-                continue
+    for _, paths in candidates:
+        for path in paths:
             resolved = path.resolve()
             if resolved not in seen:
                 manifests.append(path)
@@ -311,11 +338,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = REPO_ROOT
-    discovered = discover_manifests(repo_root)
-    extra_manifests = [path.resolve() for path in args.manifest]
-    manifests = discovered + [path for path in extra_manifests if path not in discovered]
-
     try:
+        discovered = discover_manifests(repo_root)
+        extra_manifests = [path.resolve() for path in args.manifest]
+        manifests = discovered + [path for path in extra_manifests if path not in discovered]
         return run_check(args.policy.resolve(), manifests, repo_root)
     except (DependencyCheckError, OSError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
         print("Dependency check failed.", file=sys.stderr)
