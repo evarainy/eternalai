@@ -202,12 +202,12 @@ def verify_dataset_export_xlsx(
         ]
         sheet_rows = sheet.iter_rows(values_only=True)
         next(sheet_rows, None)  # Title
-        headers = next(sheet_rows, ())
-        if list(headers[: len(expected_headers)]) != expected_headers:
+        headers = next(sheet_rows, None)
+        if headers is None or list(headers[: len(expected_headers)]) != expected_headers:
             return False
         for idx, data_row in enumerate(rows):
-            actual = next(sheet_rows, ())
-            if len(actual) < len(expected_headers):
+            actual = next(sheet_rows, None)
+            if actual is None or len(actual) < len(expected_headers):
                 return False
             if plan.include_seq and actual[0] != idx + 1:
                 return False
@@ -222,8 +222,8 @@ def verify_dataset_export_xlsx(
                 if actual_val != expected:
                     return False
         if plan.include_total_row:
-            actual_footer = next(sheet_rows, ())
-            if len(actual_footer) < len(expected_headers):
+            actual_footer = next(sheet_rows, None)
+            if actual_footer is None or len(actual_footer) < len(expected_headers):
                 return False
             totals = _column_totals(plan, rows)
             if plan.include_seq and actual_footer[0] != "合计":
