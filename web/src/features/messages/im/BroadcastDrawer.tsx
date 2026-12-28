@@ -11,13 +11,16 @@ import { Avatar } from './Avatar';
 import {
   BroadcastStopError,
   MAX_BROADCAST_RECIPIENTS,
+  OLD_LOCK_GENERATION_CHANGED_REASON,
   buildBroadcastCandidates,
   emptyLockedTargets,
   executeBroadcastPlan,
   failedPreflightResult,
   filterBroadcastCandidates,
+  isOldLockGenerationChanged,
   isTargetLocked,
   mergeLockedTargets,
+  normalizeZulipBroadcastText,
   runBroadcastPreflight,
   summarizeDeliveryRecords,
   zulipBroadcastLength,
@@ -137,6 +140,8 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   }, [draftSession, initialHandoff.matched]);
 
   const [step, setStep] = useState<Step>('compose');
+  const stepRef = useRef<Step>(step);
+  stepRef.current = step;
   const [text, setText] = useState(initialHandoff.text);
   const [artifacts, setArtifacts] = useState<BroadcastDraftArtifact[]>(initialHandoff.artifacts);
   const [localFiles, setLocalFiles] = useState<LocalFileEntry[]>([]);
@@ -160,24 +165,29 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   const switchingTerminatedRef = useRef(false);
   const identityWaitersRef = useRef<Set<() => void>>(new Set());
 
-  const absorbLockedRecords = useCallback((records: readonly RecipientDeliveryRecord[]) => {
-    const merged = mergeLockedTargets(lockedTargetsRef.current, records);
+  const absorbLockedRecords = useCallback((
+    records: readonly RecipientDeliveryRecord[],
+    fallbackOldGeneration: string | null = useEMobile.getState().status.generation,
+  ) => {
+    const merged = mergeLockedTargets(lockedTargetsRef.current, records, fallbackOldGeneration);
     if (merged !== lockedTargetsRef.current) {
       lockedTargetsRef.current = merged;
       setLockedTargets(merged);
     }
   }, []);
 
-  // switching 立即中止在途预检与执行并锁存本轮终止标记；rechecking 通过 waiter 等待恢复。
+  // switching 立即中止在途预检与执行、锁存本轮终止标记，并同步作废已生成的待确认预检计划。
   useEffect(() => {
     if (identityPending === 'switching') {
       switchingTerminatedRef.current = true;
       if (preflightAbortRef.current !== null) {
         preflightAbortRef.current.abort();
         preflightAbortRef.current = null;
-        setPreflightLoading(false);
-        setPreflight(failedPreflightResult({ abortedReason: '检测到另一标签页正在切换账号，已终止预检。' }));
       }
+      setPreflightLoading(false);
+      setPreflight((prev) => (prev !== null || stepRef.current === 'preflight'
+        ? failedPreflightResult({ abortedReason: '检测到另一标签页正在切换账号，预检清单已作废，请等待确认后重新核对。' })
+        : null));
       runAbortRef.current?.abort();
     }
     for (const notify of identityWaitersRef.current) notify();
@@ -311,6 +321,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   const hasLockedTargets = lockedTargets.zulipUserIds.size > 0
     || lockedTargets.peerKeys.size > 0
     || lockedTargets.oldTargetIds.size > 0;
+  const oldLockGenerationChanged = isOldLockGenerationChanged(lockedTargets, oldGeneration);
 
   const invalidatePreflight = () => {
     preflightAbortRef.current?.abort();
@@ -325,7 +336,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   };
 
   const toggleCandidate = (candidate: BroadcastCandidate) => {
-    if (isTargetLocked(candidate, lockedTargetsRef.current)) return;
+    if (oldLockGenerationChanged || isTargetLocked(candidate, lockedTargetsRef.current)) return;
     invalidatePreflight();
     setSelectedMap((current) => {
       if (candidate.id in current) return withoutKey(current, candidate.id);
@@ -479,7 +490,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   }), []);
 
   const startExecute = () => {
-    if (!preflight?.plan || currentIdentityPending() !== null) return;
+    if (!preflight?.plan || currentIdentityPending() !== null || oldLockGenerationChanged) return;
     const plan = preflight.plan;
     runAbortRef.current?.abort();
     switchingTerminatedRef.current = false;
@@ -499,13 +510,12 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
       gates,
       onProgress: (progress) => {
         if (runTokenRef.current !== token) return;
-        absorbLockedRecords(progress.records);
+        absorbLockedRecords(progress.records, plan.snapshot.old.scope.generation);
         setExecution(progress);
       },
     }).then((finalProgress) => {
       if (runTokenRef.current !== token) return;
       if (runAbortRef.current === controller) runAbortRef.current = null;
-      absorbLockedRecords(finalProgress.records);
       const eligible: Record<string, boolean> = {};
       for (const rec of finalProgress.records) {
         if (rec.status === 'pending' || rec.status === 'failed') {
@@ -526,7 +536,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
     && execution.phase !== 'stopped';
 
   const startResumePreflight = () => {
-    if (!execution || isRunning) return;
+    if (!execution || isRunning || oldLockGenerationChanged) return;
     const chosen: BroadcastCandidate[] = [];
     const nextMap: Record<string, BroadcastCandidate> = {};
     for (const rec of execution.records) {
@@ -572,7 +582,12 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
           <Space>
             <Button onClick={handleClose}>取消</Button>
             <Button
-              disabled={selectedCount === 0 || selectedCount > MAX_BROADCAST_RECIPIENTS || !hasPayload}
+              disabled={
+                oldLockGenerationChanged
+                || selectedCount === 0
+                || selectedCount > MAX_BROADCAST_RECIPIENTS
+                || !hasPayload
+              }
               onClick={() => void runPreflightFor(selectedList)}
               type="primary"
             >
@@ -601,10 +616,12 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
           </Button>
           <Space>
             {!preflightLoading ? (
-              <Button onClick={() => void runPreflightFor(selectedList)}>重新核对</Button>
+              <Button disabled={oldLockGenerationChanged} onClick={() => void runPreflightFor(selectedList)}>
+                重新核对
+              </Button>
             ) : null}
             <Button
-              disabled={preflightLoading || !preflight?.plan || identityPending !== null}
+              disabled={preflightLoading || oldLockGenerationChanged || !preflight?.plan || identityPending !== null}
               onClick={startExecute}
               type="primary"
             >
@@ -626,7 +643,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
           <Space>
             {!isRunning && executionStats && executionStats.totalResumable > 0 ? (
               <Button
-                disabled={executionStats.eligibleResumeCount === 0}
+                disabled={oldLockGenerationChanged || executionStats.eligibleResumeCount === 0}
                 onClick={startResumePreflight}
                 type="primary"
               >
@@ -640,6 +657,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   );
 
   const imSnapshotForAvatar = useImStore.getState();
+  const previewText = normalizeZulipBroadcastText(text);
 
   return (
     <Drawer
@@ -668,6 +686,10 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
             <span>逐人发送与结果</span>
           </div>
         </div>
+
+        {oldLockGenerationChanged ? (
+          <Alert showIcon title={OLD_LOCK_GENERATION_CHANGED_REASON} type="error" />
+        ) : null}
 
         {step === 'compose' ? (
           <>
@@ -855,7 +877,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
                     {displayedCandidates.map((candidate) => {
                       const locked = isTargetLocked(candidate, lockedTargets);
                       const checked = !locked && Boolean(selectedMap[candidate.id]);
-                      const disabled = locked || (!checked && selectedCount >= MAX_BROADCAST_RECIPIENTS);
+                      const disabled = oldLockGenerationChanged || locked || (!checked && selectedCount >= MAX_BROADCAST_RECIPIENTS);
                       const avatar = candidate.zulipUserId !== undefined
                         ? personAvatar(imSnapshotForAvatar, candidate.zulipUserId)
                         : oldAvatar(candidate.name, false);
@@ -967,8 +989,8 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
                     <section className={styles.section} aria-label="将发送的内容预览">
                       <h3 className={styles.sectionTitle}>发送内容预览</h3>
                       <div className={styles.previewBox}>
-                        {text.trim() ? (
-                          <p className={styles.previewText}>{text.trim()}</p>
+                        {previewText ? (
+                          <p className={styles.previewText}>{previewText}</p>
                         ) : (
                           <p className={styles.meta}>（无正文，仅发送附件）</p>
                         )}

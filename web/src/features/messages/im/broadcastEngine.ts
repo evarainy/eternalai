@@ -74,6 +74,8 @@ export interface LockedBroadcastTargets {
   readonly zulipUserIds: ReadonlySet<number>;
   readonly peerKeys: ReadonlySet<string>;
   readonly oldTargetIds: ReadonlySet<string>;
+  /** 曾有旧端目标进入 sent 或 unconfirmed 时的旧端连接代次；代次变化时禁止本批旧端续发/重编。 */
+  readonly oldGeneration: string | null;
 }
 
 export interface FrozenImSnapshot {
@@ -196,12 +198,25 @@ class BroadcastPrepareError extends Error {
 
 /* ---------- 锁定集合、统计与格式化纯函数 ---------- */
 
+export const OLD_LOCK_GENERATION_CHANGED_REASON =
+  '旧端连接已重建，为避免同一联系人重复发送，请先核对旧端发送记录后关闭抽屉重新发起。';
+
 export function emptyLockedTargets(): LockedBroadcastTargets {
   return {
     zulipUserIds: new Set<number>(),
     peerKeys: new Set<string>(),
     oldTargetIds: new Set<string>(),
+    oldGeneration: null,
   };
+}
+
+export function isOldLockGenerationChanged(
+  locked: LockedBroadcastTargets | undefined,
+  currentOldGeneration: string | null,
+): boolean {
+  return locked !== undefined
+    && locked.oldGeneration !== null
+    && currentOldGeneration !== locked.oldGeneration;
 }
 
 export function isTargetLocked(
@@ -218,14 +233,16 @@ export function isTargetLocked(
 export function mergeLockedTargets(
   base: LockedBroadcastTargets,
   records: readonly RecipientDeliveryRecord[],
+  fallbackOldGeneration: string | null = null,
 ): LockedBroadcastTargets {
   let changed = false;
   const zulipUserIds = new Set(base.zulipUserIds);
   const peerKeys = new Set(base.peerKeys);
   const oldTargetIds = new Set(base.oldTargetIds);
+  let oldGeneration = base.oldGeneration;
   for (const rec of records) {
     if (rec.status !== 'sent' && rec.status !== 'unconfirmed') continue;
-    const { zulipUserId, peerKey, oldTarget } = rec.recipient;
+    const { zulipUserId, peerKey, oldTarget, channel } = rec.recipient;
     if (zulipUserId !== undefined && !zulipUserIds.has(zulipUserId)) {
       zulipUserIds.add(zulipUserId);
       changed = true;
@@ -238,8 +255,15 @@ export function mergeLockedTargets(
       oldTargetIds.add(oldTarget.targetId);
       changed = true;
     }
+    if (oldGeneration === null && (channel === 'old' || oldTarget !== undefined || peerKey !== undefined)) {
+      const generation = oldTarget?.peerKeyGeneration ?? fallbackOldGeneration;
+      if (generation !== null) {
+        oldGeneration = generation;
+        changed = true;
+      }
+    }
   }
-  return changed ? { zulipUserIds, peerKeys, oldTargetIds } : base;
+  return changed ? { zulipUserIds, peerKeys, oldTargetIds, oldGeneration } : base;
 }
 
 export function failedPreflightResult(options: {
@@ -298,12 +322,12 @@ export function sanitizeZulipLinkName(name: string): string {
 }
 
 /** 对齐 Zulip 服务端 `rstrip().lstrip("\n")` 规则，保留前导空格。 */
-function normalizeZulipText(raw: string): string {
+export function normalizeZulipBroadcastText(raw: string): string {
   return raw.replace(/^\n+/, '').replace(/\s+$/u, '');
 }
 
 export function zulipBroadcastLength(content: string): number {
-  return Array.from(normalizeZulipText(content)).length;
+  return Array.from(normalizeZulipBroadcastText(content)).length;
 }
 
 function closeUnclosedCodeFence(text: string): string {
@@ -339,7 +363,7 @@ export function composeZulipBroadcastContent(
   uploadedLinks: readonly { readonly filename: string; readonly url: string }[],
 ): string {
   const links = uploadedLinks.map(({ filename, url }) => `[${sanitizeZulipLinkName(filename)}](${url})`);
-  const normalized = normalizeZulipText(rawText);
+  const normalized = normalizeZulipBroadcastText(rawText);
   if (!normalized) return links.join('\n');
   if (links.length === 0) return normalized;
   return `${closeUnclosedCodeFence(normalized)}\n${links.join('\n')}`;
@@ -707,6 +731,9 @@ export async function runBroadcastPreflight(
   }
 
   const startSnapshot = captureFrozenSnapshot();
+  if (isOldLockGenerationChanged(locked, startSnapshot.old.scope.generation)) {
+    return failedPreflightResult({ abortedReason: OLD_LOCK_GENERATION_CHANGED_REASON });
+  }
   const hasPersonCandidates = uniqueCandidates.some((item) => item.kind === 'person');
   const imState = useImStore.getState();
 
@@ -935,6 +962,9 @@ export async function runBroadcastPreflight(
   }
 
   const endSnapshot = captureFrozenSnapshot();
+  if (isOldLockGenerationChanged(locked, endSnapshot.old.scope.generation)) {
+    return failedPreflightResult({ abortedReason: OLD_LOCK_GENERATION_CHANGED_REASON });
+  }
   const endPendingIdentity = currentIdentityPending();
   if (
     useAuthStore.getState().status !== 'authenticated'
@@ -1873,8 +1903,11 @@ export async function executeBroadcastPlan(
         await sendOldMediaDirect(target, plan.text.trim(), allFiles, {
           precomputed: oldPrecomputed,
           signal,
-          beforeStep: async () => {
+          beforeStep: async (step) => {
             await assertCanProceed();
+            if (step === 'submitMediaText' || step === 'upload') {
+              assertRecipientStillEligible(recipient, plan.snapshot);
+            }
           },
           onStepStarted: (step) => {
             if (step === 'submitMediaText' || step === 'upload') deliveryStepStarted = true;

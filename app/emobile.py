@@ -172,29 +172,37 @@ class EMobileService:
         })
         if not keys:
             return
-        candidates: dict[str, int] | None = None
         try:
             lease = await zulip.acquire(principal)
             candidates = await self._peer_ids(keys)
-
-            allowed = await asyncio.gather(*(
-                self._peer_visible(zulip, lease, im_id) for im_id in candidates.values()
-            ))
-            ids = {key: candidates[key] for key, ok in zip(candidates, allowed, strict=True) if ok}
         except IMClientError:
             for item in items:
-                key = item.get("personKey")
-                if (
-                    not item["isGroup"] and not item.get("isNotification") and key
-                    and (candidates is None or key in candidates)
-                ):
+                if not item["isGroup"] and not item.get("isNotification") and item.get("personKey"):
                     item["zulipMappingPending"] = True
             return  # The independent legacy list remains usable during a new-channel outage.
+        allowed = await asyncio.gather(
+            *(self._peer_visible(zulip, lease, im_id) for im_id in candidates.values()),
+            return_exceptions=True,
+        )
+        ids: dict[str, int] = {}
+        pending_keys: set[str] = set()
+        for (key, im_id), result in zip(candidates.items(), allowed, strict=True):
+            if result is True:
+                ids[key] = im_id
+            elif isinstance(result, IMClientError):
+                pending_keys.add(key)
+            elif isinstance(result, BaseException):
+                raise result
         for item in items:
             if not item["isGroup"] and item.get("personKey") in ids:
                 item["zulipUserId"] = ids[item["personKey"]]
             if item.get("senderKey") in ids:
                 item["senderZulipId"] = ids[item["senderKey"]]
+            if (
+                not item["isGroup"] and not item.get("isNotification")
+                and item.get("personKey") in pending_keys
+            ):
+                item["zulipMappingPending"] = True
 
     @staticmethod
     async def _empty_body() -> AsyncIterator[bytes]:
@@ -244,7 +252,7 @@ class EMobileService:
         except IMClientError as error:
             if error.code in {
                 "EMOBILE_CONNECTION_CHANGED", "EMOBILE_NOT_CONNECTED", "EMOBILE_BINDING_CHANGED",
-                "EMOBILE_TARGET_ROUTE_CHANGED",
+                "EMOBILE_TARGET_ROUTE_CHANGED", "im_mapping_required", "authentication_required",
             } or error.http_status == 429:
                 raise
             _log.info(
