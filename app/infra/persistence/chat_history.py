@@ -72,6 +72,7 @@ def _display_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
     if data is not None:
         # The collection reference carries task_id and version for resuming the form.
         data.pop("d_form_collection", None)
+        data.pop("im_broadcast_proposal", None)
     return data
 
 

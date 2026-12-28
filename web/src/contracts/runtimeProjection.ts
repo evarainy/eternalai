@@ -9,6 +9,10 @@ import {
 } from './userActionOutcome';
 import { parseSheetFillPlan, type SheetFillPlan } from './sheetFillPlan';
 import { parseSheetFillResult, type SheetFillResultView } from './sheetFillResult';
+import {
+  parseImBroadcastProposal,
+  type ImBroadcastProposal,
+} from './imBroadcastProposal';
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
 import {
   isDeterministicMultiSourceText,
@@ -146,6 +150,8 @@ export interface ProjectedResponse {
   sheetFillPlan?: SheetFillPlan;
   /** Published or failed sheet workbench v2 result (`sheet_fill_result`). */
   sheetFillResult?: SheetFillResultView;
+  /** In-place IM broadcast proposal awaiting explicit user confirmation (`data.im_broadcast_proposal`). */
+  imBroadcastProposal?: ImBroadcastProposal;
   /** True when a clarification reply asks a follow-up for the current turn's attachments. */
   retainAttachments?: true;
   /** A personal saved flow card or result (`data.user_skill`). */
@@ -669,6 +675,15 @@ const MCP_AUTHORIZATION_REASON = 'mcp_authorization_required';
 export const MCP_CONNECTIONS_ANCHOR = 'mcp-connections';
 const MCP_AUTHORIZATION_PATH = `/settings/bindings#${MCP_CONNECTIONS_ANCHOR}`;
 
+const ORDINARY_TEMPORARY_FLAG_KEYS = new Set(['retain_attachments', 'temporary_turn']);
+
+function temporaryTurnFlag(data: unknown): { temporaryTurn?: true } {
+  if (!isRecord(data) || data.temporary_turn !== true) return {};
+  return Object.keys(data).every((key) => ORDINARY_TEMPORARY_FLAG_KEYS.has(key))
+    ? { temporaryTurn: true as const }
+    : {};
+}
+
 export function isTemporaryChatReply(reply: ProjectedResponse): boolean {
   return (
     reply.temporaryTurn === true ||
@@ -887,6 +902,25 @@ export function projectResponse(
     };
   }
 
+  if (isRecord(value.data) && Object.prototype.hasOwnProperty.call(value.data, 'im_broadcast_proposal')) {
+    const proposal = parseImBroadcastProposal(value.data.im_broadcast_proposal);
+    if (
+      proposal === null
+      || Object.keys(value.data).length !== 1
+      || status !== 'completed'
+      || (action !== 'none' && action !== null)
+      || value.ui.component_type !== 'none'
+    ) {
+      return incompatibleResponse();
+    }
+    return {
+      ...base,
+      records: null,
+      presentationKind: 'completed',
+      imBroadcastProposal: proposal,
+    };
+  }
+
   if (isRecord(value.data) && value.data.kind === 'multi_source_result') {
     const multiSource = parseMultiSourceResult(value.data);
     if (multiSource === null) return incompatibleResponse();
@@ -967,10 +1001,17 @@ export function projectResponse(
       ...base,
       presentationKind: 'completed',
       ...(retainAttachments ? { retainAttachments: true as const } : {}),
+      ...temporaryTurnFlag(value.data),
     };
   }
   if (status === 'blocked' && action === 'clarify_scope') {
-    return { ...base, presentationKind: 'clarification' };
+    const retainAttachments = isRecord(value.data) && value.data.retain_attachments === true;
+    return {
+      ...base,
+      presentationKind: 'clarification',
+      ...(retainAttachments ? { retainAttachments: true as const } : {}),
+      ...temporaryTurnFlag(value.data),
+    };
   }
   if (status === 'waiting_user' && action === 'confirm') {
     return {
@@ -993,16 +1034,16 @@ export function projectResponse(
     };
   }
   if (status === 'blocked' && (action === 'none' || action === null)) {
-    return { ...base, presentationKind: 'denied' };
+    return { ...base, presentationKind: 'denied', ...temporaryTurnFlag(value.data) };
   }
   if (
     status === 'no_capability_found' &&
     (action === 'none' || action === null)
   ) {
-    return { ...base, presentationKind: 'unavailable' };
+    return { ...base, presentationKind: 'unavailable', ...temporaryTurnFlag(value.data) };
   }
   if (status === 'failed' && (action === 'none' || action === null)) {
-    return { ...base, presentationKind: 'failed' };
+    return { ...base, presentationKind: 'failed', ...temporaryTurnFlag(value.data) };
   }
   return incompatibleResponse();
 }
@@ -1031,6 +1072,9 @@ function historyDataSummary(data: Record<string, unknown>): string | undefined {
   }
   if ('user_skill' in data) return '当时展示了「我的功能」卡片，这里只能查看。';
   if ('sheet_fill_plan' in data) return '当时给出了表格填写方案，这里只能查看。';
+  if ('im_broadcast_summary' in data || 'im_broadcast_proposal' in data) {
+    return '当时生成了 IM 群发确认卡，历史记录中不可重新发送。';
+  }
   if (data.kind === 'd_form_collection') return '当时在追问报修信息，这里不能继续填写。';
   if (data.kind === 'multi_source_result') return undefined;
   return undefined;

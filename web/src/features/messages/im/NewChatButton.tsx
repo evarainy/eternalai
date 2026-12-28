@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { App as AntApp, Dropdown, Form, Input, Modal, Select } from 'antd';
+import { useNavigate } from 'react-router-dom';
 import { Icon } from '../../../shared/ui/Icon';
+import { imBroadcastHref } from '../../../stores/imBroadcastHandoff';
 import { createGroup, useImStore } from '../zulip/imStore';
 import { userDept } from './viewModel';
 import { chatWith } from './viewStore';
@@ -13,6 +15,7 @@ type Dialog = 'direct' | 'group' | null;
  */
 export function NewChatButton({ className, directOnly = false }: { className: string; directOnly?: boolean }) {
   const { message: toast } = AntApp.useApp();
+  const navigate = useNavigate();
   const state = useImStore();
   const [dialog, setDialog] = useState<Dialog>(null);
   const [person, setPerson] = useState<number | null>(null);
@@ -55,12 +58,22 @@ export function NewChatButton({ className, directOnly = false }: { className: st
       ) : (
       <Dropdown
         menu={{
-          items: [{ key: 'direct', label: '发起单聊' }, { key: 'group', label: '新建群' }],
-          onClick: ({ key }) => setDialog(key as Dialog),
+          items: [
+            { key: 'direct', label: '发起单聊' },
+            { key: 'group', label: '新建群' },
+            { key: 'broadcast', label: '群发消息' },
+          ],
+          onClick: ({ key }) => {
+            if (key === 'broadcast') {
+              navigate(imBroadcastHref());
+              return;
+            }
+            setDialog(key as Dialog);
+          },
         }}
         trigger={['click']}
       >
-        <button aria-label="发起单聊或新建群" className={className} title="发起单聊、新建群" type="button">
+        <button aria-label="发起单聊、新建群或群发消息" className={className} title="发起单聊、新建群、群发消息" type="button">
           <Icon name="plus" size={17} />
         </button>
       </Dropdown>

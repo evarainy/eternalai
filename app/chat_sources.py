@@ -88,7 +88,8 @@ def gate_name_key(value: str) -> str:
 
 
 _IM_CONTENT_REQUEST = re.compile(
-    r"(?:群|频道|私聊|Zulip|E[- ]?Mobile).{0,36}(?:消息|会话历史|聊天记录)",
+    r"(?:群(?!发(?!(?:布|出|送|的|过|来)))|频道|私聊|Zulip|E[- ]?Mobile)"
+    r".{0,36}(?:消息|会话历史|聊天记录)",
     re.IGNORECASE,
 )
 _PERSONAL_NUMBER = re.compile(
@@ -109,6 +110,24 @@ _ID_CHECK_DIGITS = "10X98765432"
 
 def asks_private_messages(message: str) -> bool:
     return _IM_CONTENT_REQUEST.search(message) is not None
+
+
+def parse_im_broadcast_capabilities(
+    client_capabilities: dict[str, Any],
+) -> tuple[bool, tuple[str, ...]]:
+    enabled = client_capabilities.get("im_broadcast_card_v1", False)
+    files = client_capabilities.get("im_broadcast_local_files", [])
+    if not isinstance(enabled, bool) or not isinstance(files, list) or len(files) > 10:
+        raise ValueError("adapter_payload_invalid")
+    filenames = []
+    for name in files:
+        if (
+            not isinstance(name, str) or not 1 <= len(name.strip()) <= 120
+            or re.search(r"[\x00-\x1f\x7f]", name)
+        ):
+            raise ValueError("adapter_payload_invalid")
+        filenames.append(name.strip())
+    return enabled, tuple(filenames)
 
 
 SourceBranchStatus = Literal[
@@ -789,10 +808,15 @@ def history_projection(
             "trace_summary": None,
             "ui": UIComponent(component_type="none"),
         })
+    if result.data and "im_broadcast_proposal" in result.data:
+        recipients = result.data["im_broadcast_proposal"]["recipients"]
+        data = {"im_broadcast_summary": {"recipient_count": len(recipients)}}
+    elif projected is None:
+        data = result.data
     return _HISTORY_NUMBER.sub(_redact_history_number, message), result.model_copy(update={
         "message": _redact_history_value(result.message),
         "fallback_text": _redact_history_value(result.fallback_text),
-        "data": _redact_history_value(data if projected is not None else result.data),
+        "data": _redact_history_value(data),
     })
 
 

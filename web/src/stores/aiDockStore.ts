@@ -149,6 +149,8 @@ export type TranscriptEntry =
       temporaryTurn?: true;
       /** Whole turn came from an ephemeral private source and must never enter reauth storage. */
       ephemeralTurn?: true;
+      /** Restored from saved conversation history. */
+      readonly readOnly?: true;
     }
   | ProjectedResponse;
 

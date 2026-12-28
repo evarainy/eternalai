@@ -293,6 +293,15 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
   }
   if (entry.dFormCollection !== undefined) return entry;
   if (!SETTLED_LEGACY_NORMAL_KINDS.has(entry.presentationKind)) return null;
+  if (entry.imBroadcastProposal !== undefined) {
+    const rest: ProjectedResponse = { ...entry };
+    delete rest.imBroadcastProposal;
+    return {
+      ...rest,
+      readOnly: true,
+      cardSummary: '当时生成了 IM 群发确认卡，页面刷新或重登录后不可重新发送。',
+    };
+  }
   return entry;
 }
 

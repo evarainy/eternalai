@@ -175,29 +175,50 @@ class EMobileService:
         try:
             lease = await zulip.acquire(principal)
             candidates = await self._peer_ids(keys)
-
-            allowed = await asyncio.gather(*(
-                self._peer_visible(zulip, lease, im_id) for im_id in candidates.values()
-            ))
-            ids = {key: candidates[key] for key, ok in zip(candidates, allowed, strict=True) if ok}
         except IMClientError:
+            for item in items:
+                if not item["isGroup"] and not item.get("isNotification") and item.get("personKey"):
+                    item["zulipMappingPending"] = True
             return  # The independent legacy list remains usable during a new-channel outage.
+        allowed = await asyncio.gather(
+            *(self._peer_visible(zulip, lease, im_id) for im_id in candidates.values()),
+            return_exceptions=True,
+        )
+        ids: dict[str, int] = {}
+        pending_keys: set[str] = set()
+        for (key, im_id), result in zip(candidates.items(), allowed, strict=True):
+            if result is True:
+                ids[key] = im_id
+            elif isinstance(result, IMClientError):
+                pending_keys.add(key)
+            elif isinstance(result, BaseException):
+                raise result
         for item in items:
             if not item["isGroup"] and item.get("personKey") in ids:
                 item["zulipUserId"] = ids[item["personKey"]]
             if item.get("senderKey") in ids:
                 item["senderZulipId"] = ids[item["senderKey"]]
+            if (
+                not item["isGroup"] and not item.get("isNotification")
+                and item.get("personKey") in pending_keys
+            ):
+                item["zulipMappingPending"] = True
 
     @staticmethod
     async def _empty_body() -> AsyncIterator[bytes]:
         yield b""
 
     async def _peer_visible(self, zulip: IMClientService, lease: _RequestLease, im_id: int) -> bool:
-        async with zulip.request(lease, IMClientRequest(
-            kind="api", method="GET", path=f"/users/{im_id}", query=b"", headers={},
-            body=self._empty_body(), session_scope=lease.scope,
-        )) as response:
-            return response.status == 200
+        try:
+            async with zulip.request(lease, IMClientRequest(
+                kind="api", method="GET", path=f"/users/{im_id}", query=b"", headers={},
+                body=self._empty_body(), session_scope=lease.scope,
+            )) as response:
+                return response.status == 200
+        except IMClientError as error:
+            if error.http_status in {403, 404}:
+                return False
+            raise
 
     async def _peer_route(
         self, principal: Principal, lease: Lease, *, connection: str, zulipUserId: int,
@@ -229,7 +250,10 @@ class EMobileService:
             if await self._newer_zulip_incoming(zulip, new_lease, zulipUserId, old):
                 result["channel"] = "new"
         except IMClientError as error:
-            if error.code == "EMOBILE_CONNECTION_CHANGED":
+            if error.code in {
+                "EMOBILE_CONNECTION_CHANGED", "EMOBILE_NOT_CONNECTED", "EMOBILE_BINDING_CHANGED",
+                "EMOBILE_TARGET_ROUTE_CHANGED", "im_mapping_required", "authentication_required",
+            } or error.http_status == 429:
                 raise
             _log.info(
                 "im stage=peer_route source=emobile result=history_unavailable code=%s", error.code,

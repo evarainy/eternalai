@@ -7,7 +7,12 @@ import type { ZulipUploadResult } from './types';
  * mutator 相同的 `ApiError`。由调用方的 AbortSignal 纳入 generation 生命周期；身份变化后的迟到
  * 结果按 mutator 的口径丢弃。
  */
-export function uploadFile(file: File, onProgress: (ratio: number) => void, signal: AbortSignal): Promise<ZulipUploadResult> {
+export function uploadFile(
+  file: File,
+  onProgress: (ratio: number) => void,
+  signal: AbortSignal,
+  expectedImUserId?: string,
+): Promise<ZulipUploadResult> {
   const authGeneration = useAuthStore.getState().generation;
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -20,6 +25,9 @@ export function uploadFile(file: File, onProgress: (ratio: number) => void, sign
     const done = () => signal.removeEventListener('abort', abort);
     xhr.open('POST', '/api/v1/im-client/zulip/user_uploads');
     xhr.setRequestHeader('X-EternalAI-CSRF', '1');
+    if (expectedImUserId !== undefined) {
+      xhr.setRequestHeader('X-EternalAI-Expected-IM-User', expectedImUserId);
+    }
     xhr.responseType = 'json';
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) onProgress(event.loaded / event.total);

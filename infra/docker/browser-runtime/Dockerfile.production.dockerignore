@@ -329,6 +329,7 @@ services/decision/*
 !app/infra/orchestration/agentscope_runtime/browser_handoff.py
 !app/infra/orchestration/agentscope_runtime/catalog.py
 !app/infra/orchestration/agentscope_runtime/document_route.py
+!app/infra/orchestration/agentscope_runtime/im_broadcast_tool.py
 !app/infra/orchestration/agentscope_runtime/ledger.py
 !app/infra/orchestration/agentscope_runtime/personal_memory.py
 !app/infra/orchestration/agentscope_runtime/proposal.py

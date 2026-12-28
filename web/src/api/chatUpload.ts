@@ -136,6 +136,41 @@ function parseContentDispositionFilename(header: string | null): string | null {
   return raw.length > 0 && raw.length <= 255 ? raw : null;
 }
 
+const ERROR_PAGE_MIME_TYPES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'application/json',
+  'application/problem+json',
+]);
+
+/**
+ * Downloads a file artifact under the current authenticated session and wraps it as a `File`.
+ * Reuses `requestWithResponse<Blob>` for 401 logout handling and `authGeneration` checks.
+ */
+export async function downloadFileArtifactAsFile(
+  artifactId: string,
+  fallbackFilename: string,
+  signal?: AbortSignal,
+): Promise<File> {
+  const { data: blob, headers } = await requestWithResponse<Blob>({
+    url: attachmentDownloadUrl(artifactId),
+    method: 'GET',
+    responseType: 'blob',
+    signal,
+  });
+  const headerMime = (headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  const blobMime = (blob.type ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (ERROR_PAGE_MIME_TYPES.has(headerMime) || ERROR_PAGE_MIME_TYPES.has(blobMime)) {
+    throw new ApiError(502, 'file_artifact_invalid', '下载到的内容不是有效文件，请重新获取。');
+  }
+  if (blob.size <= 0) {
+    throw new ApiError(422, 'file_artifact_empty', '文件内容为空，无法群发。');
+  }
+  const resolvedName = parseContentDispositionFilename(headers.get('content-disposition'))
+    ?? (fallbackFilename.trim() || `${artifactId}.xlsx`);
+  return new File([blob], resolvedName, { type: blob.type || XLSX_MIME });
+}
+
 /**
  * Re-verify with the live backend that the current authenticated principal still owns (or holds
  * an active grant for) the file artifact and that it has not expired or been revoked.

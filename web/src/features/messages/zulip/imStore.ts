@@ -582,7 +582,12 @@ const CONFIRM_WAIT_MS = 8000;
  * 结果不明确时不重发（合同 §3.2）：在事件流里等这次 local_id 回显的 message 事件，等到即算发出；
  * 等不到抛 UnconfirmedResult，由使用者看消息记录后自行决定。
  */
-export async function sendMessage(key: ConversationKey, content: string, topic = ''): Promise<void> {
+export async function sendMessage(
+  key: ConversationKey,
+  content: string,
+  topic = '',
+  options?: { expectedImUserId?: string; signal?: AbortSignal },
+): Promise<void> {
   const state = useImStore.getState();
   const conversation = state.conversations[key];
   if (!conversation || !state.queueId) throw new ApiError(409, 'im_not_ready', '消息还没有准备好。');
@@ -595,10 +600,29 @@ export async function sendMessage(key: ConversationKey, content: string, topic =
     });
   });
   try {
-    await requireTransport().send({ target: conversationTarget(conversation, topic), content, queueId: state.queueId, localId });
+    await requireTransport().send(
+      { target: conversationTarget(conversation, topic), content, queueId: state.queueId, localId },
+      options,
+    );
   } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
     if (definitiveFailure(error) || !isCurrent(state.session)) throw error;
-    if (!echoed) await Promise.race([echo, new Promise((resolve) => window.setTimeout(resolve, CONFIRM_WAIT_MS))]);
+    if (!echoed) {
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, CONFIRM_WAIT_MS);
+        const onDone = () => {
+          window.clearTimeout(timer);
+          options?.signal?.removeEventListener('abort', onDone);
+          resolve();
+        };
+        void echo.then(onDone);
+        if (options?.signal?.aborted) onDone();
+        else options?.signal?.addEventListener('abort', onDone, { once: true });
+      });
+    }
+    if (options?.signal?.aborted && !echoed) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
     if (!echoed) throw new UnconfirmedResult();
   } finally {
     localWaiters.delete(localId);
@@ -827,8 +851,13 @@ export async function readStreamFiles(conversation: Conversation): Promise<Zulip
   return result.messages.reverse();
 }
 
-export function uploadAttachment(file: File, onProgress: (ratio: number) => void, signal: AbortSignal) {
-  return requireTransport().upload(file, onProgress, signal);
+export function uploadAttachment(
+  file: File,
+  onProgress: (ratio: number) => void,
+  signal: AbortSignal,
+  expectedImUserId?: string,
+) {
+  return requireTransport().upload(file, onProgress, signal, expectedImUserId);
 }
 
 /* ---------- 草稿（/drafts） ---------- */

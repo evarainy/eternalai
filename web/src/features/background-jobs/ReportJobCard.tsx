@@ -12,6 +12,11 @@ import {
 } from '../../contracts/sheetFillResult';
 import type { BackgroundJobResponse } from '../../generated/background-jobs/background-jobs.schemas';
 import { randomUuid } from '../../shared/lib/randomUuid';
+import {
+  imBroadcastHref,
+  pendingImBroadcast,
+  type PendingImBroadcast,
+} from '../../stores/imBroadcastHandoff';
 import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
 import { useDraftSession } from '../../stores/sessionDraftStore';
 import { cancelJob, isActive, readJob } from './selfCheckApi';
@@ -67,7 +72,7 @@ const SHEET_FILL_TABLE_KIND = 'sheet.fill_table';
 
 function sheetWorkbenchJobResult(
   job: BackgroundJobResponse,
-): { artifactId: string; text: string } | null {
+): { artifactId: string; text: string; filename?: string } | null {
   const summary = job.result_summary;
   if (
     job.status !== 'succeeded'
@@ -92,7 +97,11 @@ function sheetWorkbenchJobResult(
     : parsed?.summary?.cellsChanged ?? null;
   const parts = [filename !== null ? `已生成「${filename}」` : '表格副本已生成'];
   if (cellsChanged !== null) parts.push(`变更 ${cellsChanged} 格`);
-  return { artifactId, text: `${parts.join('，')}。` };
+  return {
+    artifactId,
+    text: `${parts.join('，')}。`,
+    ...(filename !== null ? { filename } : {}),
+  };
 }
 
 const KINDS = new Set([
@@ -109,7 +118,7 @@ interface KindView {
   activeText: string;
   cancelText: string;
   resultUnavailableText: string;
-  result: (job: BackgroundJobResponse) => { artifactId: string; text: string } | null;
+  result: (job: BackgroundJobResponse) => { artifactId: string; text: string; filename?: string } | null;
   failureText: (code: string | null) => string;
 }
 
@@ -183,6 +192,10 @@ interface ReportJobCardProps {
   onStatusChange?: (jobId: string, terminal: boolean) => void;
   /** History view: shows status and Excel download only; hides cancel, dismiss and handoff actions. */
   readOnly?: boolean;
+  /** Explicitly enables IM broadcast handoff when the enclosing turn is non-temporary and non-readOnly. */
+  allowBroadcast?: boolean;
+  /** Opens IM broadcast inline (e.g. from /chat without leaving the page). */
+  onOpenBroadcast?: (payload: Omit<PendingImBroadcast, 'id'>) => void;
 }
 
 export function ReportJobCard({
@@ -190,6 +203,8 @@ export function ReportJobCard({
   onDismiss,
   onStatusChange,
   readOnly = false,
+  allowBroadcast = false,
+  onOpenBroadcast,
 }: ReportJobCardProps) {
   const navigate = useNavigate();
   const draftSession = useDraftSession();
@@ -290,6 +305,26 @@ export function ReportJobCard({
     console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'report_job' });
     navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
   };
+  const toBroadcast = () => {
+    if (result === null) return;
+    const payload: Omit<PendingImBroadcast, 'id'> = {
+      text: `${title}：${result.text}`,
+      artifacts: [{
+        artifactId: result.artifactId,
+        ...(result.filename !== undefined ? { filename: result.filename } : {}),
+        jobId,
+      }],
+      defaultSelectedArtifacts: true,
+    };
+    if (onOpenBroadcast !== undefined) {
+      onOpenBroadcast(payload);
+      return;
+    }
+    if (draftSession === null) return;
+    const broadcastDraftId = randomUuid();
+    if (!pendingImBroadcast.save(draftSession, { id: broadcastDraftId, ...payload })) return;
+    navigate(imBroadcastHref(broadcastDraftId));
+  };
 
   return (
     <Card aria-label={title} size="small">
@@ -324,6 +359,20 @@ export function ReportJobCard({
               <Button size="small" type="link" style={{ paddingInline: 0 }} disabled={draftSession === null} onClick={toDispatch}>
                 转为交办
               </Button>
+              {allowBroadcast ? (
+                <>
+                  {' '}
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ paddingInline: 0 }}
+                    disabled={onOpenBroadcast === undefined && draftSession === null}
+                    onClick={toBroadcast}
+                  >
+                    IM 群发
+                  </Button>
+                </>
+              ) : null}
             </>
           )}
         </p>
