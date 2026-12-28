@@ -3,9 +3,8 @@ import { Alert, Button, Checkbox, Input, Progress, Space, Tag } from 'antd';
 import { ApiError } from '../../../api/mutator';
 import type { ImBroadcastProposal } from '../../../contracts/imBroadcastProposal';
 import { Icon } from '../../../shared/ui/Icon';
-import { isUploadedInAuthGeneration } from '../../chat-upload/useChatAttachments';
 import { refreshOldOnEntry, searchOld, startOldOnce, useEMobile } from '../emobile/store';
-import { useImStore } from '../zulip/imStore';
+import { retryIm, useImStore } from '../zulip/imStore';
 import { Avatar } from './Avatar';
 import { DeliveryStatusTag } from './BroadcastDrawer';
 import {
@@ -53,6 +52,7 @@ export interface ChatBroadcastCardProps {
   readonly sessionId: string | null;
   readonly conversationGeneration: number;
   readonly restrictedArtifactIds: ReadonlySet<string>;
+  readonly isArtifactUploaded: (authGeneration: number, artifactId: string) => boolean;
 }
 
 interface OldLookupState {
@@ -87,11 +87,13 @@ function LiveChatBroadcastCard({
   proposal,
   authGeneration,
   restrictedArtifactIds,
+  isArtifactUploaded,
 }: {
   readonly batch: LiveBroadcastBatchEntry;
   readonly proposal: ImBroadcastProposal;
   readonly authGeneration: number;
   readonly restrictedArtifactIds: ReadonlySet<string>;
+  readonly isArtifactUploaded: (authGeneration: number, artifactId: string) => boolean;
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -101,7 +103,7 @@ function LiveChatBroadcastCard({
     let dropped = 0;
     for (const item of proposal.attachments) {
       if (
-        isUploadedInAuthGeneration(authGeneration, item.artifactId)
+        isArtifactUploaded(authGeneration, item.artifactId)
         && !restrictedArtifactIds.has(item.artifactId)
       ) {
         eligible.push({
@@ -114,7 +116,7 @@ function LiveChatBroadcastCard({
       }
     }
     return { initialArtifacts: eligible, droppedAttachmentCount: dropped };
-  }, [proposal.attachments, authGeneration, restrictedArtifactIds]);
+  }, [proposal.attachments, authGeneration, restrictedArtifactIds, isArtifactUploaded]);
 
   const restoredEditor = batch.editorState;
   const sessionBinding = useMemo(() => ({
@@ -203,7 +205,7 @@ function LiveChatBroadcastCard({
     || ctrl.oldPhase === 'reconnecting';
   const oldReady = ctrl.oldProbed && ctrl.oldPhase === 'ready' && ctrl.oldGeneration !== null;
   const oldOff = ctrl.oldProbed && (ctrl.oldPhase === 'disabled' || ctrl.oldPhase === 'unbound');
-  const oldFailed = oldInitialProbeFailed || (!oldLoading && !oldReady && !oldOff);
+  const oldFailed = !oldLoading && !oldReady && !oldOff;
 
   // 旧端就绪时按并发 ≤ 3 查找提案收件人姓名，并严格校验连接代次未漂移。
   useEffect(() => {
@@ -488,7 +490,7 @@ function LiveChatBroadcastCard({
       ...ctrl.lockedTargets.oldTargetIds,
       ctrl.lockedTargets.oldGeneration ?? '',
     ].join('|');
-    return `${selectedIds}::${ctrl.text}::${artifactIds}::${localUids}::${ctrl.imPhase}::${String(ctrl.imOffline)}::${ctrl.oldPhase}::${ctrl.oldGeneration ?? ''}::${lockedKey}`;
+    return `${selectedIds}::${ctrl.text}::${artifactIds}::${localUids}::${ctrl.imPhase}::${String(ctrl.imOffline)}::${String(ctrl.oldProbed)}::${ctrl.oldPhase}::${ctrl.oldGeneration ?? ''}::${lockedKey}`;
   }, [
     ctrl.selectedList,
     ctrl.text,
@@ -496,6 +498,7 @@ function LiveChatBroadcastCard({
     ctrl.localFiles,
     ctrl.imPhase,
     ctrl.imOffline,
+    ctrl.oldProbed,
     ctrl.oldPhase,
     ctrl.oldGeneration,
     ctrl.lockedTargets,
@@ -834,6 +837,7 @@ function LiveChatBroadcastCard({
                 <Button
                   htmlType="button"
                   onClick={() => {
+                    if (imFailed) retryIm();
                     refreshOldOnEntry();
                     startOldOnce();
                     setLookupRevision((r) => r + 1);
@@ -955,6 +959,21 @@ function LiveChatBroadcastCard({
             <div className={styles.blockHead}>
               <h4 className={styles.blockTitle}>单聊收件人（{ctrl.selectedCount} / {MAX_BROADCAST_RECIPIENTS}）</h4>
               <Space size={8}>
+                {blockingResolutions.length === 0 && (oldInitialProbeFailed || imFailed) ? (
+                  <Button
+                    htmlType="button"
+                    onClick={() => {
+                      if (imFailed) retryIm();
+                      if (oldInitialProbeFailed) {
+                        refreshOldOnEntry();
+                        startOldOnce();
+                      }
+                    }}
+                    size="small"
+                  >
+                    重试通道
+                  </Button>
+                ) : null}
                 <Button
                   htmlType="button"
                   onClick={() => setSearchOpen((v) => !v)}
@@ -1158,7 +1177,10 @@ function LiveChatBroadcastCard({
                 <Button
                   disabled={ctrl.preflightLoading || ctrl.oldLockGenerationChanged}
                   htmlType="button"
-                  onClick={() => void ctrl.runPreflightFor(ctrl.selectedList)}
+                  onClick={() => {
+                    if (oldInitialProbeFailed) refreshOldOnEntry();
+                    void ctrl.runPreflightFor(ctrl.selectedList);
+                  }}
                   size="small"
                 >
                   重新核对
@@ -1277,6 +1299,7 @@ export function ChatBroadcastCard({
   sessionId,
   conversationGeneration,
   restrictedArtifactIds,
+  isArtifactUploaded,
 }: ChatBroadcastCardProps) {
   const liveBatch = getLiveBroadcastBatch(proposal.proposalId, {
     authGeneration,
@@ -1305,6 +1328,7 @@ export function ChatBroadcastCard({
     <LiveChatBroadcastCard
       authGeneration={authGeneration}
       batch={liveBatch}
+      isArtifactUploaded={isArtifactUploaded}
       proposal={proposal}
       restrictedArtifactIds={restrictedArtifactIds}
     />

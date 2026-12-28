@@ -2313,6 +2313,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           <ChatBroadcastCard
                             authGeneration={authGeneration}
                             conversationGeneration={conversationGeneration}
+                            isArtifactUploaded={isUploadedInAuthGeneration}
                             proposal={entry.imBroadcastProposal}
                             restrictedArtifactIds={turnTempInfo.restrictedArtifactIds}
                             sessionId={currentSessionId}
