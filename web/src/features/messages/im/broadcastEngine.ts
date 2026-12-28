@@ -438,6 +438,21 @@ function bestOldAlias(targets: readonly OldTarget[]): OldTarget {
   return chosen;
 }
 
+function appendOldTitleSubtitle(
+  name: string,
+  subtitle: string | undefined,
+  oldTitle: string | undefined,
+): string | undefined {
+  const trimmedOld = oldTitle?.trim();
+  if (!trimmedOld || trimmedOld === name.trim()) return subtitle;
+  const tag = `旧端：${trimmedOld}`;
+  if (subtitle) {
+    if (subtitle.split(' · ').includes(tag)) return subtitle;
+    return `${subtitle} · ${tag}`;
+  }
+  return tag;
+}
+
 /**
  * 统一的单聊候选人资格投影：
  * - 硬性排除：所有群聊/多人 DM、通知、unresolved、本人、Bot、非活跃用户；
@@ -547,9 +562,11 @@ export function buildBroadcastCandidates(
       const personId = `person:${uid}`;
       const existing = selectableById.get(personId);
       if (existing) {
+        const mergedOldTarget = preferOldAlias(existing.oldTarget, chosen);
         selectableById.set(personId, {
           ...existing,
-          oldTarget: preferOldAlias(existing.oldTarget, chosen),
+          subtitle: appendOldTitleSubtitle(existing.name, existing.subtitle, mergedOldTarget.title),
+          oldTarget: mergedOldTarget,
           peerKey: group.peerKey,
         });
       } else if (imState.phase !== 'ready' || !imState.users[uid]) {
@@ -916,12 +933,13 @@ export async function runBroadcastPreflight(
       const localOldGroup = uniqueLocalPeerKey ? liveOldAfterPeers.byPeerKey.get(uniqueLocalPeerKey) : undefined;
       const knownOldTarget = resolved?.target ?? (localOldGroup ? bestOldAlias(localOldGroup.targets) : undefined);
       const knownPeerKey = resolved?.target?.peerKey ?? uniqueLocalPeerKey;
+      const subtitle = appendOldTitleSubtitle(item.name, item.subtitle, knownOldTarget?.title);
 
       if (resolved?.channel === 'new') {
         resolvedMap.set(item.id, {
           id: item.id,
           name: item.name,
-          subtitle: item.subtitle,
+          subtitle,
           status: 'ready',
           channel: 'new',
           zulipUserId: uid,
@@ -936,7 +954,7 @@ export async function runBroadcastPreflight(
         resolvedMap.set(item.id, {
           id: item.id,
           name: item.name,
-          subtitle: item.subtitle,
+          subtitle,
           status: 'ready',
           channel: 'old',
           zulipUserId: uid,
@@ -947,7 +965,7 @@ export async function runBroadcastPreflight(
         resolvedMap.set(item.id, {
           id: item.id,
           name: item.name,
-          subtitle: item.subtitle,
+          subtitle,
           status: 'blocked',
           zulipUserId: uid,
           ...(knownPeerKey !== undefined ? { peerKey: knownPeerKey } : {}),
