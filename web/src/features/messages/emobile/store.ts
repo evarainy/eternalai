@@ -994,9 +994,14 @@ export async function resolveOldPeerStrict(
   }
 }
 
-export async function searchOld(query: string, signal: AbortSignal) {
+export async function searchOld(query: string, signal: AbortSignal, strictGeneration = false) {
   const result = await call<{ items: OldTarget[]; generation: string }>({ op: 'search', query }, signal);
-  if (useEMobile.getState().status.generation !== result.generation) return [];
+  if (useEMobile.getState().status.generation !== result.generation) {
+    if (strictGeneration) {
+      throw new ApiError(409, 'EMOBILE_CONNECTION_CHANGED', '旧端连接代次已变化');
+    }
+    return [];
+  }
   remember(result.items, false);
   return result.items;
 }

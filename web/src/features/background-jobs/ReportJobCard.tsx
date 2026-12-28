@@ -12,7 +12,11 @@ import {
 } from '../../contracts/sheetFillResult';
 import type { BackgroundJobResponse } from '../../generated/background-jobs/background-jobs.schemas';
 import { randomUuid } from '../../shared/lib/randomUuid';
-import { imBroadcastHref, pendingImBroadcast } from '../../stores/imBroadcastHandoff';
+import {
+  imBroadcastHref,
+  pendingImBroadcast,
+  type PendingImBroadcast,
+} from '../../stores/imBroadcastHandoff';
 import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
 import { useDraftSession } from '../../stores/sessionDraftStore';
 import { cancelJob, isActive, readJob } from './selfCheckApi';
@@ -190,6 +194,8 @@ interface ReportJobCardProps {
   readOnly?: boolean;
   /** Explicitly enables IM broadcast handoff when the enclosing turn is non-temporary and non-readOnly. */
   allowBroadcast?: boolean;
+  /** Opens IM broadcast inline (e.g. from /chat without leaving the page). */
+  onOpenBroadcast?: (payload: Omit<PendingImBroadcast, 'id'>) => void;
 }
 
 export function ReportJobCard({
@@ -198,6 +204,7 @@ export function ReportJobCard({
   onStatusChange,
   readOnly = false,
   allowBroadcast = false,
+  onOpenBroadcast,
 }: ReportJobCardProps) {
   const navigate = useNavigate();
   const draftSession = useDraftSession();
@@ -299,10 +306,8 @@ export function ReportJobCard({
     navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
   };
   const toBroadcast = () => {
-    if (result === null || draftSession === null) return;
-    const broadcastDraftId = randomUuid();
-    if (!pendingImBroadcast.save(draftSession, {
-      id: broadcastDraftId,
+    if (result === null) return;
+    const payload: Omit<PendingImBroadcast, 'id'> = {
       text: `${title}：${result.text}`,
       artifacts: [{
         artifactId: result.artifactId,
@@ -310,7 +315,14 @@ export function ReportJobCard({
         jobId,
       }],
       defaultSelectedArtifacts: true,
-    })) return;
+    };
+    if (onOpenBroadcast !== undefined) {
+      onOpenBroadcast(payload);
+      return;
+    }
+    if (draftSession === null) return;
+    const broadcastDraftId = randomUuid();
+    if (!pendingImBroadcast.save(draftSession, { id: broadcastDraftId, ...payload })) return;
     navigate(imBroadcastHref(broadcastDraftId));
   };
 
@@ -354,7 +366,7 @@ export function ReportJobCard({
                     size="small"
                     type="link"
                     style={{ paddingInline: 0 }}
-                    disabled={draftSession === null}
+                    disabled={onOpenBroadcast === undefined && draftSession === null}
                     onClick={toBroadcast}
                   >
                     IM 群发

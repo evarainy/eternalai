@@ -18,6 +18,16 @@ import { MemoCard } from '../features/desk/DeskMemoCard';
 import type { OldNotificationItem, OldNotificationsSnapshot } from '../features/desk/deskData';
 import { useHomeLayoutStore } from '../features/desk/homeLayout';
 import { DeliveryComposerButton } from '../features/messages/DeliveryComposer';
+import { BroadcastDrawer } from '../features/messages/im/BroadcastDrawer';
+import { ChatBroadcastCard } from '../features/messages/im/ChatBroadcastCard';
+import { OLD_MAX_FILES, OLD_MAX_FILE_BYTES } from '../features/messages/im/broadcastEngine';
+import {
+  createLocalFileEntry,
+  formatBytes,
+  registerLiveBroadcastBatch,
+  type LiveBroadcastBatchScope,
+  type LocalFileEntry,
+} from '../features/messages/im/useBroadcastController';
 import { safeNotificationLink, targetKey, useEMobile } from '../features/messages/emobile/store';
 import { randomUuid } from '../shared/lib/randomUuid';
 import { Icon } from '../shared/ui/Icon';
@@ -118,10 +128,7 @@ import {
   VIEW_ONLY_NOTICE,
 } from '../stores/aiDockStore';
 import { useAuthStore } from '../stores/authStore';
-import {
-  imBroadcastHref,
-  pendingImBroadcast,
-} from '../stores/imBroadcastHandoff';
+import type { PendingImBroadcast } from '../stores/imBroadcastHandoff';
 import {
   chatReplyDispatchText,
   NEW_DISPATCH_HREF,
@@ -174,6 +181,17 @@ const PRE_ACCEPTANCE_503_CODES = new Set([
 ]);
 
 const EMPTY_REPORT_JOB_IDS: readonly string[] = [];
+const MAX_LOCAL_IM_FILENAME_CHARS = 120;
+
+function validLocalImFilename(name: string): string | null {
+  const trimmed = name.trim();
+  if (!trimmed || Array.from(trimmed).length > MAX_LOCAL_IM_FILENAME_CHARS) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return null;
+  }
+  return trimmed;
+}
 
 interface ChatPageProps {
   /** A trusted server configuration must supply the one published skill ID. */
@@ -192,6 +210,8 @@ interface BrowserTarget {
 interface ChatSubmission {
   /** Frozen when the message is sent; retries never read the attachment bar again. */
   readonly attachments: readonly ChatAttachment[];
+  /** Frozen local IM files staged for this ordinary turn (never uploaded to AI). */
+  readonly localBroadcastFiles: readonly LocalFileEntry[];
   readonly collection: DFormCollectionReference | null;
   readonly boundSessionId: string | null;
   readonly requestId: string;
@@ -209,10 +229,24 @@ interface ChatSubmission {
   readonly restrictedDraft: boolean;
   /** Whether this ordinary turn declares `client_capabilities.chat_progress_v1 = true`. */
   readonly enableChatProgress: boolean;
+  /** Whether this ordinary turn allows in-place IM broadcast proposal cards. */
+  readonly enableImBroadcastCard: boolean;
   readonly browser: null | {
     readonly skillId: string;
     readonly requestId: string;
     readonly owner: BrowserOwnerScope;
+  };
+}
+
+function buildBroadcastClientCapabilities(submission: ChatSubmission): Record<string, unknown> {
+  if (!submission.enableImBroadcastCard) return {};
+  const localNames = submission.localBroadcastFiles
+    .map((entry) => validLocalImFilename(entry.file.name))
+    .filter((name): name is string => name !== null)
+    .slice(0, OLD_MAX_FILES);
+  return {
+    im_broadcast_card_v1: true,
+    ...(localNames.length > 0 ? { im_broadcast_local_files: localNames } : {}),
   };
 }
 
@@ -783,9 +817,29 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const memoEntry = useMemo(() => isRecord(memoEntryState)
     ? parseDeskMemoEntry(memoEntryState.operation, memoEntryState.memoId)
     : null, [memoEntryState]);
-  const closeMemoEntry = () => navigate(
+  const closeMemoEntry = useCallback(() => navigate(
     { pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true },
-  );
+  ), [navigate, location.pathname, location.search, location.hash]);
+  const [inlineBroadcast, setInlineBroadcast] = useState<{
+    readonly draft: PendingImBroadcast;
+    readonly scope: LiveBroadcastBatchScope;
+  } | null>(null);
+  const openInlineBroadcast = useCallback((payload: Omit<PendingImBroadcast, 'id'>) => {
+    if (memoEntryState !== undefined) closeMemoEntry();
+    const auth = useAuthStore.getState();
+    const dock = useAIDockStore.getState();
+    setInlineBroadcast({
+      draft: { id: randomUuid(), ...payload },
+      scope: {
+        authGeneration: auth.generation,
+        sessionId: dock.sessionId,
+        conversationGeneration: dock.conversationGeneration,
+      },
+    });
+  }, [memoEntryState, closeMemoEntry]);
+  useEffect(() => {
+    if (memoEntryState !== undefined) setInlineBroadcast(null);
+  }, [memoEntryState]);
   const draft = useAIDockStore((state) => state.draft);
   const draftRestricted = useAIDockStore((state) => state.draftRestricted);
   const imSource = useAIDockStore((state) => state.imSource);
@@ -832,6 +886,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const [browserOptIn, setBrowserOptIn] = useState(false);
   const chatAttachments = useChatAttachments();
   const [attachmentsToggled, setAttachmentsToggled] = useState(false);
+  const [localBroadcastFiles, setLocalBroadcastFiles] = useState<LocalFileEntry[]>([]);
+  const localBroadcastFilesRef = useRef<LocalFileEntry[]>(localBroadcastFiles);
+  localBroadcastFilesRef.current = localBroadcastFiles;
+  const [localBroadcastFileNotice, setLocalBroadcastFileNotice] = useState<string | null>(null);
+  const localBroadcastFileInputRef = useRef<HTMLInputElement>(null);
   const turnTempInfo = useMemo(() => {
     const temporaryEntryIndices = new Set<number>();
     const restrictedArtifactIds = new Set<string>();
@@ -873,10 +932,10 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     return { temporaryEntryIndices, restrictedArtifactIds };
   }, [transcript]);
   const broadcastAttachments = useMemo(() => {
-    if (viewingSaved || viewOnly) return [];
+    if (viewOnly) return [];
     const candidates: ChatAttachment[] = [];
     for (const entry of transcript) {
-      if (entry.role !== 'user' || !entry.attachments?.length) continue;
+      if (entry.role !== 'user' || entry.readOnly === true || !entry.attachments?.length) continue;
       candidates.push(...entry.attachments);
     }
     if (!draftRestricted && imSource === null) {
@@ -894,7 +953,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     }
     return allowed;
   }, [
-    viewingSaved,
     viewOnly,
     transcript,
     draftRestricted,
@@ -970,13 +1028,13 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   useEffect(() => { mentionRef.current.voidCheck(); }, [browserOptIn]);
   // Non-ordinary modes cannot combine with desk_context; safe uploaded attachments keep ordinary draft restore.
   useEffect(() => {
-    if (browserOptIn || draftAttachments.length > 0 || mention.binding !== null) {
+    if (browserOptIn || draftAttachments.length > 0 || localBroadcastFiles.length > 0 || mention.binding !== null) {
       if (pendingDeskContext !== null) setPendingDeskContext(null);
     }
     if (browserOptIn || mention.binding !== null) {
       useAIDockStore.getState().invalidateDraftClassification();
     }
-  }, [pendingDeskContext, browserOptIn, draftAttachments.length, mention.binding, setPendingDeskContext]);
+  }, [pendingDeskContext, browserOptIn, draftAttachments.length, localBroadcastFiles.length, mention.binding, setPendingDeskContext]);
   const [browserTarget, setBrowserTarget] = useState<BrowserTarget | null>(null);
   const [browserTerminal, setBrowserTerminal] = useState(false);
   // Sealed handoff (§8.4): releases ordinary chat only; reset wherever browserTerminal resets.
@@ -1218,6 +1276,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           submission.deskContext,
           null,
           enableChatProgress,
+          buildBroadcastClientCapabilities(submission),
         )
         : await submitBrowserMessage(
           submission.message, submission.sessionId, browser.skillId, browser.requestId,
@@ -1231,6 +1290,17 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         browserSubmitContext.current = null;
       }
     }
+  };
+
+  const restoreLocalBroadcastFilesIfUnused = (submission: ChatSubmission) => {
+    if (submission.localBroadcastFiles.length === 0) return;
+    if (!submissionIsCurrent(submission)) return;
+    if (localBroadcastFilesRef.current.length > 0) return;
+    const dock = useAIDockStore.getState();
+    if (dock.draftRestricted || dock.imSource !== null || isSensitiveDeskContext(dock.pendingDeskContext)) {
+      return;
+    }
+    setLocalBroadcastFiles([...submission.localBroadcastFiles]);
   };
 
   const refreshConversations = useRefreshConversations();
@@ -1247,12 +1317,16 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       const firstAttempt = freshSubmissions.current.delete(submission);
       // Retries reuse client_request_id to inspect an unconfirmed outcome and must not re-claim chat progress.
       const enableChatProgress = firstAttempt && submission.enableChatProgress;
+      const broadcastCapabilities = buildBroadcastClientCapabilities(submission);
       const reference = /^(?:确认|confirm)\s+(\S+)$/i.exec(message)?.[1] ?? null;
       try {
         const response = submission.owner === null
           ? await handleApiV1RuntimeHandlePost({
             channel: 'web', session_id: sessionId, message, client_request_id: submission.requestId,
-            client_capabilities: enableChatProgress ? { chat_progress_v1: true } : {},
+            client_capabilities: {
+              ...broadcastCapabilities,
+              ...(enableChatProgress ? { chat_progress_v1: true } : {}),
+            },
             ...(submission.collection === null ? {} : { d_form_collection: submission.collection }),
             ...(submission.deskContext === null ? {} : { desk_context: submission.deskContext }),
             ...(submission.userSkill === null ? {} : {
@@ -1326,19 +1400,20 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         const unconfirmedSuccess = uncertain
           || (submission.owner !== null && projected.presentationKind === 'incompatible');
         const responseView = unconfirmedSuccess ? unconfirmedSubmission() : projected;
-        const result: ProjectedResponse = isSensitiveDeskContext(submission.deskContext)
-          ? { ...responseView, temporaryTurn: true }
-          : responseView;
+        const result: ProjectedResponse =
+          isSensitiveDeskContext(submission.deskContext) || submission.restrictedDraft
+            ? { ...responseView, temporaryTurn: true }
+            : responseView;
         if (result.dFormCollection !== undefined
             && !/^sid_v1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/.test(boundSessionId)) {
           throw new Error('collection_session_mismatch');
         }
-        if (submission.owner !== null && submissionIsCurrent(submission)) {
-          setPendingSubmission(null);
-          setRetrySubmission(unconfirmedSuccess ? submission : null);
-        }
         if (!submissionIsCurrent(submission)) return null;
+        if (submission.owner !== null) {
+          setPendingSubmission(null);
+        }
         if (!unconfirmedSuccess && result.presentationKind !== 'unconfirmed') {
+          setRetrySubmission(null);
           setCollection(result.dFormCollection === undefined ? null : {
             reference: result.dFormCollection, sessionId,
             serverSessionId: boundSessionId,
@@ -1346,6 +1421,29 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           });
         } else {
           setRetrySubmission(submission);
+        }
+        const turnIsTemporary = isTemporaryChatReply(result);
+        if (
+          !unconfirmedSuccess
+          && result.presentationKind !== 'unconfirmed'
+          && result.imBroadcastProposal !== undefined
+          && !turnIsTemporary
+        ) {
+          registerLiveBroadcastBatch({
+            batchId: result.imBroadcastProposal.proposalId,
+            authGeneration: submission.authGeneration,
+            sessionId,
+            conversationGeneration: submission.conversationGeneration,
+            requestId: submission.requestId,
+            claimedLocalFiles: submission.localBroadcastFiles,
+          });
+        } else if (
+          !unconfirmedSuccess
+          && result.presentationKind !== 'unconfirmed'
+          && result.imBroadcastProposal === undefined
+          && !turnIsTemporary
+        ) {
+          restoreLocalBroadcastFilesIfUnused(submission);
         }
         useAIDockStore.getState().applyConfirmationResult(sessionId, reference, result);
         if (result.sheetFillResult?.status === 'published') {
@@ -1415,11 +1513,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         if (error instanceof ApiError && error.status === 404 && error.code === 'session_not_found') {
           // Refused before any work: the conversation was deleted (here or in another tab),
           // so the text goes back to the box of a new one.
-          if (submission.owner !== null && submissionIsCurrent(submission)) {
-            setPendingSubmission(null);
-            setRetrySubmission(null);
-          }
           if (!submissionIsCurrent(submission)) return null;
+          setPendingSubmission(null);
+          setRetrySubmission(null);
           refreshConversations();
           const typedSince = useAIDockStore.getState().draft;
           startFreshSession();
@@ -1433,24 +1529,21 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           && error.code === 'chat_history_unavailable';
         if (isChatAttachmentRejection(error)) {
           // Refused before any work: the text goes back; the attachments are what was refused.
-          if (submission.owner !== null && submissionIsCurrent(submission)) {
-            setPendingSubmission(null);
-            setRetrySubmission(null);
-          }
           if (!submissionIsCurrent(submission)) return null;
+          setPendingSubmission(null);
+          setRetrySubmission(null);
           const store = useAIDockStore.getState();
           returnDraftToComposer(store, store.draft.length > 0 ? [message, store.draft].join('\n') : message);
+          if (!sensitiveSubmission) restoreLocalBroadcastFilesIfUnused(submission);
           const notice = projectTextResponse(chatUploadMessage(error), 'validation');
           store.applyConfirmationResult(sessionId, reference, notice);
           return notice;
         }
         if (isRuntimeSessionBusy(error) || historyUnavailable) {
           // Refused before any work: nothing was sent, so the input goes back to the box.
-          if (submission.owner !== null && submissionIsCurrent(submission)) {
-            setPendingSubmission(null);
-            setRetrySubmission(null);
-          }
           if (!submissionIsCurrent(submission)) return null;
+          setPendingSubmission(null);
+          setRetrySubmission(null);
           const store = useAIDockStore.getState();
           const restored = store.draft.length > 0 ? [message, store.draft].join('\n') : message;
           returnDraftToComposer(store, restored);
@@ -1460,6 +1553,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               [...submission.attachments, ...store.draftAttachments].slice(0, CHAT_ATTACHMENT_LIMIT),
             );
           }
+          if (!sensitiveSubmission) restoreLocalBroadcastFilesIfUnused(submission);
           const notice = historyUnavailable
             ? projectTextResponse(HISTORY_UNAVAILABLE_NOTICE, 'service')
             : projectTextResponse(SESSION_BUSY_NOTICE, 'request_error');
@@ -1469,15 +1563,14 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         if (error instanceof ApiError && error.status === 422
             && error.code === USER_SKILL_REF_NOT_ALLOWED) {
           // Refused before any work: the text and the chosen flow go back; nothing to retry.
-          if (submission.owner !== null && submissionIsCurrent(submission)) {
-            setPendingSubmission(null);
-            setRetrySubmission(null);
-          }
           if (!submissionIsCurrent(submission)) return null;
+          setPendingSubmission(null);
+          setRetrySubmission(null);
           const store = useAIDockStore.getState();
           const restored = store.draft.length > 0 ? [message, store.draft].join('\n') : message;
           returnDraftToComposer(store, restored);
           mentionRef.current.restore(restored, submission.userSkill);
+          if (!sensitiveSubmission) restoreLocalBroadcastFilesIfUnused(submission);
           const notice = projectTextResponse(error.message, 'validation');
           store.applyConfirmationResult(sessionId, reference, notice);
           return notice;
@@ -1486,11 +1579,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             && isDFormCollectionError(error.status, error.code)) {
           // The backend refused the reference itself (gone/expired or a newer version):
           // stop continuing it; never resend the reply as a new request.
-          if (submission.owner !== null && submissionIsCurrent(submission)) {
-            setPendingSubmission(null);
-            setRetrySubmission(null);
-          }
           if (!submissionIsCurrent(submission)) return null;
+          setPendingSubmission(null);
+          setRetrySubmission(null);
           setCollection(null);
           const notice = projectTextResponse(
             error.status === 404 ? COLLECTION_LOST_NOTICE : COLLECTION_UPDATED_NOTICE, 'session',
@@ -1510,14 +1601,21 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             || (error.status === 422 && PRE_ACCEPTANCE_422_CODES.has(error.code))
             || (error.status === 503 && PRE_ACCEPTANCE_503_CODES.has(error.code))
           );
+        const directClientRejected = submission.owner === null
+          && error instanceof ApiError
+          && error.status >= 400
+          && error.status < 500;
         const result = submission.owner !== null && !rejectedBeforeAcceptance
           ? unconfirmedSubmission()
           : projectedError ?? projectResponse(null);
-        if (submission.owner !== null && submissionIsCurrent(submission)) {
-          setPendingSubmission(null);
-          setRetrySubmission(rejectedBeforeAcceptance ? null : submission);
-        }
         if (!submissionIsCurrent(submission)) return null;
+        setPendingSubmission(null);
+        if (rejectedBeforeAcceptance || directClientRejected) {
+          setRetrySubmission(null);
+          if (!sensitiveSubmission) restoreLocalBroadcastFilesIfUnused(submission);
+        } else {
+          setRetrySubmission(submission);
+        }
         useAIDockStore.getState().applyConfirmationResult(sessionId, reference, result);
         return result;
       } finally {
@@ -1598,15 +1696,26 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       } : null);
     const currentAttachments = useAIDockStore.getState().draftAttachments;
     const ordinaryWeb = browser === null && userSkill === null && currentCollection === null;
-    const deskContext = retry === undefined && ordinaryWeb && currentAttachments.length === 0
+    const deskContext = retry === undefined && ordinaryWeb
+      && currentAttachments.length === 0 && localBroadcastFilesRef.current.length === 0
       ? useAIDockStore.getState().pendingDeskContext : null;
     const restrictedDraft = retry === undefined && useAIDockStore.getState().draftRestricted;
+    const currentImSource = useAIDockStore.getState().imSource;
+    const enableImBroadcastCard = ordinaryWeb
+      && !restrictedDraft
+      && !isSensitiveDeskContext(deskContext)
+      && currentImSource === null;
+    const frozenLocalBroadcastFiles = retry === undefined && enableImBroadcastCard
+      ? [...localBroadcastFilesRef.current]
+      : [];
     const submission: ChatSubmission = retry ?? {
       attachments: currentAttachments,
+      localBroadcastFiles: frozenLocalBroadcastFiles,
       message, sessionId, authGeneration: useAuthStore.getState().generation, browser, userSkill,
       deskContext,
       restrictedDraft,
       enableChatProgress: ordinaryWeb,
+      enableImBroadcastCard,
       conversationGeneration: useAIDockStore.getState().conversationGeneration,
       requestId: browser?.requestId ?? randomUuid(),
       owner: browserAvailable ? browserOwner : null,
@@ -1640,6 +1749,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       setDraft('');
       setPendingDeskContext(null);
       useAIDockStore.getState().setDraftAttachments([]);
+      setLocalBroadcastFiles([]);
+      setLocalBroadcastFileNotice(null);
       setAttachmentsToggled(false);
       mention.reset();
       setMentionNotice('');
@@ -1696,6 +1807,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     setBrowserStorageError(false);
     setBrowserOptIn(false);
     setPendingDeskContext(null);
+    setLocalBroadcastFiles([]);
+    setLocalBroadcastFileNotice(null);
+    setInlineBroadcast(null);
     setAttachmentsToggled(false);
     mention.reset();
     setMentionNotice('');
@@ -1739,7 +1853,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       item.client_session_id,
       conversation.messages.map((message) =>
         message.role === 'user'
-          ? { role: 'user' as const, text: message.text }
+          ? { role: 'user' as const, text: message.text, readOnly: true as const }
           : projectHistoryReply(message.text, message.envelope)),
       conversation.report_job_ids,
     );
@@ -1758,8 +1872,80 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
 
   // Browser-skill sends and collection replies cannot carry attachments (the backend answers 422).
   const attachmentsAllowed = !browserOptIn && currentCollection === null && !viewOnly;
+  const localImFilesAllowed = attachmentsAllowed
+    && !draftRestricted
+    && !isSensitiveDeskContext(pendingDeskContext)
+    && imSource === null
+    && mention.binding === null;
   const attachmentsOpen = (attachmentsToggled && attachmentsAllowed)
-    || chatAttachments.attachments.length > 0 || chatAttachments.uploads.length > 0;
+    || chatAttachments.attachments.length > 0
+    || chatAttachments.uploads.length > 0
+    || localBroadcastFiles.length > 0;
+
+  const localFilesScopeRef = useRef({
+    authGeneration,
+    authStatus,
+    sessionId: currentSessionId,
+    conversationGeneration,
+  });
+
+  useEffect(() => {
+    const prev = localFilesScopeRef.current;
+    const sessionSwitched = prev.sessionId !== null && prev.sessionId !== currentSessionId;
+    const resetNeeded = prev.authGeneration !== authGeneration
+      || prev.authStatus !== authStatus
+      || prev.conversationGeneration !== conversationGeneration
+      || sessionSwitched;
+    localFilesScopeRef.current = {
+      authGeneration,
+      authStatus,
+      sessionId: currentSessionId,
+      conversationGeneration,
+    };
+    if (resetNeeded) {
+      setLocalBroadcastFiles([]);
+      setLocalBroadcastFileNotice(null);
+    }
+  }, [authGeneration, authStatus, currentSessionId, conversationGeneration]);
+
+  useEffect(() => {
+    if (!localImFilesAllowed && localBroadcastFiles.length > 0) {
+      setLocalBroadcastFiles([]);
+      setLocalBroadcastFileNotice(null);
+    }
+  }, [localImFilesAllowed, localBroadcastFiles.length]);
+
+  const addStagedLocalBroadcastFiles = (files: FileList | null) => {
+    if (!files || files.length === 0 || !localImFilesAllowed) return;
+    const accepted: LocalFileEntry[] = [];
+    const rejected: string[] = [];
+    let remaining = Math.max(0, OLD_MAX_FILES - localBroadcastFilesRef.current.length);
+    for (const file of Array.from(files)) {
+      if (remaining <= 0) {
+        rejected.push(`最多暂存 ${OLD_MAX_FILES} 个本地 IM 文件`);
+        break;
+      }
+      if (file.size <= 0) {
+        rejected.push(`「${file.name}」为空文件`);
+        continue;
+      }
+      if (file.size > OLD_MAX_FILE_BYTES) {
+        rejected.push(`「${file.name}」超过 20 MB`);
+        continue;
+      }
+      if (validLocalImFilename(file.name) === null) {
+        rejected.push(`「${file.name}」文件名不合法（1~120 字且不含控制字符）`);
+        continue;
+      }
+      accepted.push(createLocalFileEntry(file));
+      remaining -= 1;
+    }
+    setLocalBroadcastFileNotice(rejected.length > 0 ? `部分文件未添加：${rejected.join('；')}` : null);
+    if (accepted.length > 0) {
+      useAIDockStore.getState().ensureSession();
+      setLocalBroadcastFiles((current) => [...current, ...accepted]);
+    }
+  };
   const turnBusy = requestPending || progress.active;
   const canSend = Boolean(draft.trim()) && !turnBusy && !sessionWorkbook.removing
     && !viewOnly && !identitySwitching
@@ -1804,6 +1990,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   useEffect(() => {
     pendingInputFocus.current = false;
     setBlankSheetOpen(false);
+    setInlineBroadcast(null);
   }, [authGeneration, authStatus]);
 
   useEffect(() => {
@@ -1857,9 +2044,9 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     }
   };
 
-  // Esc 收起对话层。焦点在别的浮层（设置、搜索）里时不管，那些浮层自己处理 Esc。
+  // Esc 收起对话层。焦点在别的浮层（设置、搜索、群发/备忘抽屉）里时不管，那些浮层自己处理 Esc。
   useEffect(() => {
-    if (!sheetShown) return undefined;
+    if (!sheetShown || inlineBroadcast !== null || memoEntryState !== undefined) return undefined;
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat) return;
       const target = event.target;
@@ -1870,7 +2057,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     };
     document.addEventListener('keydown', closeOnEscape);
     return () => document.removeEventListener('keydown', closeOnEscape);
-  }, [sheetShown, closeSheet]);
+  }, [sheetShown, inlineBroadcast, memoEntryState, closeSheet]);
 
   useEffect(() => {
     const pageEl = pageRef.current;
@@ -1967,6 +2154,17 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         </Drawer>
       ) : null}
 
+      {inlineBroadcast !== null ? (
+        <BroadcastDrawer
+          draftId={null}
+          inlineDraft={inlineBroadcast.draft}
+          key={`${authGeneration}/${draftSession?.revision ?? 0}/${inlineBroadcast.draft.id}`}
+          onClose={() => setInlineBroadcast(null)}
+          open
+          sessionBinding={inlineBroadcast.scope}
+        />
+      ) : null}
+
       {/* 首页一直在；对话纸摊开时它退到后面。 */}
       <div
         className={styles.scroll}
@@ -2044,15 +2242,18 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                   {transcript.map((entry, index) => {
                     const assistantText = entry.role === 'assistant' ? visibleAssistantText(entry) : null;
                     const allowEntryBroadcast = entry.role === 'assistant'
-                      && !viewingSaved
+                      && !viewOnly
                       && entry.readOnly !== true
                       && !turnTempInfo.temporaryEntryIndices.has(index);
+                    const itemKey = entry.role === 'assistant' && entry.imBroadcastProposal !== undefined
+                      ? `broadcast-${entry.imBroadcastProposal.proposalId}`
+                      : `${conversationGeneration}-${entry.role}-${index}`;
                     return (
                     <li
                       className={`${styles.messageRow} ${
                         entry.role === 'user' ? styles.userRow : styles.assistantRow
                       }`}
-                      key={`${conversationGeneration}-${entry.role}-${index}`}
+                      key={itemKey}
                     >
                       <article
                         className={`${styles.message} ${
@@ -2093,6 +2294,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                         {entry.role === 'assistant' && entry.sheetFillResult !== undefined ? (
                           <SheetFillResultCard
                             allowBroadcast={allowEntryBroadcast}
+                            onOpenBroadcast={openInlineBroadcast}
                             readOnly={entry.readOnly === true}
                             result={entry.sheetFillResult}
                           />
@@ -2101,7 +2303,19 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           <ReportJobCard
                             allowBroadcast={allowEntryBroadcast}
                             jobId={entry.reportJobId}
+                            onOpenBroadcast={openInlineBroadcast}
                             onStatusChange={handleReportJobStatus}
+                          />
+                        ) : null}
+                        {entry.role === 'assistant'
+                          && entry.imBroadcastProposal !== undefined
+                          && allowEntryBroadcast ? (
+                          <ChatBroadcastCard
+                            authGeneration={authGeneration}
+                            conversationGeneration={conversationGeneration}
+                            proposal={entry.imBroadcastProposal}
+                            restrictedArtifactIds={turnTempInfo.restrictedArtifactIds}
+                            sessionId={currentSessionId}
                           />
                         ) : null}
                         {entry.role === 'assistant' && entry.sheetFillPlan !== undefined
@@ -2174,7 +2388,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           />
                         ) : null}
                         {(() => {
-                          if (entry.role !== 'assistant') return null;
+                          if (entry.role !== 'assistant' || entry.imBroadcastProposal !== undefined) return null;
                           const hasText = Boolean(entry.text.trim());
                           const canSaveSkill = entry.presentationKind === 'completed'
                             && entry.readOnly === undefined
@@ -2223,17 +2437,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                               {broadcastText !== null ? (
                                 <button
                                   className={styles.actionBtn}
-                                  disabled={draftSession === null}
-                                  onClick={() => {
-                                    const broadcastDraftId = randomUuid();
-                                    if (!pendingImBroadcast.save(draftSession, {
-                                      id: broadcastDraftId,
-                                      text: broadcastText,
-                                      artifacts: [],
-                                      defaultSelectedArtifacts: false,
-                                    })) return;
-                                    navigate(imBroadcastHref(broadcastDraftId));
-                                  }}
+                                  onClick={() => openInlineBroadcast({
+                                    text: broadcastText,
+                                    artifacts: [],
+                                    defaultSelectedArtifacts: false,
+                                  })}
                                   type="button"
                                 >
                                   <Icon name="users" size={13} strokeWidth={1.9} />
@@ -2463,6 +2671,58 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           {attachmentsOpen ? (
             <div className={styles.attachments}>
               <ChatAttachmentBar controller={chatAttachments} allowed={attachmentsAllowed} />
+              <div className={styles.localImFiles}>
+                <div className={styles.localImFileRow}>
+                  <Button
+                    disabled={!localImFilesAllowed || turnBusy || localBroadcastFiles.length >= OLD_MAX_FILES}
+                    htmlType="button"
+                    icon={<Icon name="paperclip" size={13} />}
+                    onClick={() => localBroadcastFileInputRef.current?.click()}
+                    size="small"
+                  >
+                    添加本地 IM 文件（支持 .docx/.pdf/图片，仅向 AI 提供文件名，不上传文件内容）
+                  </Button>
+                  <input
+                    hidden
+                    multiple
+                    onChange={(event) => {
+                      addStagedLocalBroadcastFiles(event.target.files);
+                      event.target.value = '';
+                    }}
+                    ref={localBroadcastFileInputRef}
+                    type="file"
+                  />
+                  {localBroadcastFiles.length > 0 ? (
+                    <Text type="secondary">已暂存 {localBroadcastFiles.length} / {OLD_MAX_FILES} 个本地 IM 文件</Text>
+                  ) : null}
+                </div>
+                {localBroadcastFileNotice ? (
+                  <Text type="warning" role="status">{localBroadcastFileNotice}</Text>
+                ) : null}
+                {localBroadcastFiles.length > 0 ? (
+                  <ul aria-label="本地 IM 文件" className={styles.localImFileList}>
+                    {localBroadcastFiles.map((entry) => (
+                      <li className={styles.localImFileChip} key={entry.uid}>
+                        <span className={styles.localImFileName} title={entry.file.name}>
+                          {entry.file.name}
+                        </span>
+                        <Text type="secondary">{formatBytes(entry.file.size)}</Text>
+                        <button
+                          aria-label={`移除本地 IM 文件 ${entry.file.name}`}
+                          className={styles.localImFileRemove}
+                          onClick={() => {
+                            setLocalBroadcastFiles((current) => current.filter((item) => item.uid !== entry.uid));
+                            setLocalBroadcastFileNotice(null);
+                          }}
+                          type="button"
+                        >
+                          <Icon name="close" size={12} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
               {deliveryAttachments.length > 0 || broadcastAttachments.length > 0 ? (
                 <Space size={8} wrap>
                   {deliveryAttachments.length > 0 ? <DeliveryComposerButton
@@ -2470,20 +2730,15 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                     text="" attachments={deliveryAttachments} /> : null}
                   {broadcastAttachments.length > 0 ? (
                     <Button
-                      disabled={draftSession === null}
-                      onClick={() => {
-                        const broadcastDraftId = randomUuid();
-                        if (!pendingImBroadcast.save(draftSession, {
-                          id: broadcastDraftId,
-                          text: '',
-                          artifacts: broadcastAttachments.map((item) => ({
-                            artifactId: item.artifact_id,
-                            filename: item.filename,
-                          })),
-                          defaultSelectedArtifacts: broadcastAttachments.length === 1,
-                        })) return;
-                        navigate(imBroadcastHref(broadcastDraftId));
-                      }}
+                      htmlType="button"
+                      onClick={() => openInlineBroadcast({
+                        text: '',
+                        artifacts: broadcastAttachments.map((item) => ({
+                          artifactId: item.artifact_id,
+                          filename: item.filename,
+                        })),
+                        defaultSelectedArtifacts: broadcastAttachments.length === 1,
+                      })}
                     >
                       IM 群发
                     </Button>

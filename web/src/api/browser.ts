@@ -363,13 +363,18 @@ export async function submitOrdinaryBrowserCapableMessage(
   deskContext: DeskChatContext | null = null,
   sourceActionRef: string | null = null,
   enableChatProgress = false,
+  extraClientCapabilities?: Record<string, unknown>,
 ): Promise<unknown> {
   if (!isClientConversationId(sessionId) || !isClientConversationId(clientRequestId)
       || (!message.trim() && sourceActionRef === null)) throw new Error('browser_request_invalid');
+  const clientCapabilities: Record<string, unknown> = {
+    ...(extraClientCapabilities ?? {}),
+    ...(enableChatProgress ? { chat_progress_v1: true } : {}),
+  };
   return customInstance<unknown>({
     url: '/api/v1/runtime/handle', method: 'POST', signal,
     data: { channel: 'web', session_id: sessionId, message, client_request_id: clientRequestId,
-      client_capabilities: enableChatProgress ? { chat_progress_v1: true } : {},
+      client_capabilities: clientCapabilities,
       ...(collection == null ? {} : { d_form_collection: collection }),
       ...(attachmentIds.length === 0 ? {} : { attachment_ids: [...attachmentIds] }),
       ...(userSkillRef === null ? {} : { user_skill_ref: userSkillRef }),

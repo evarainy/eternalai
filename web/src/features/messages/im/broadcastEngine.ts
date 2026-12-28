@@ -42,6 +42,8 @@ export interface BroadcastCandidate {
   readonly subtitle?: string;
   readonly zulipUserId?: number;
   readonly oldTarget?: OldTarget;
+  /** 当前代次归并到该候选人的全部旧端去重规范姓名，仅供精确姓名匹配。 */
+  readonly oldTitles?: readonly string[];
   readonly peerKey?: string;
   readonly recentRank: number;
 }
@@ -49,6 +51,7 @@ export interface BroadcastCandidate {
 export interface PendingIdentityItem {
   readonly key: string;
   readonly title: string;
+  readonly titles: readonly string[];
   readonly reason: string;
 }
 
@@ -438,6 +441,31 @@ function bestOldAlias(targets: readonly OldTarget[]): OldTarget {
   return chosen;
 }
 
+function collectUniqueTitles(
+  targets: readonly OldTarget[],
+  existing?: readonly string[],
+): readonly string[] {
+  const seen = new Set<string>();
+  const titles: string[] = [];
+  if (existing) {
+    for (const item of existing) {
+      const trimmed = item.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        titles.push(trimmed);
+      }
+    }
+  }
+  for (const target of targets) {
+    const trimmed = target.title.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      titles.push(trimmed);
+    }
+  }
+  return titles;
+}
+
 function appendOldTitleSubtitle(
   name: string,
   subtitle: string | undefined,
@@ -514,6 +542,16 @@ export function buildBroadcastCandidates(
   const indexed = indexCurrentOldPeerGroups(oldState.targets, currentGeneration);
 
   for (const { key, target } of indexed.ungroupedPersonal) {
+    const titles = collectUniqueTitles([target]);
+    if (target.zulipMappingPending === true) {
+      pendingByKey.set(key, {
+        key,
+        title: target.title,
+        titles,
+        reason: '身份映射未就绪，暂不可选',
+      });
+      continue;
+    }
     if (target.zulipUserId !== undefined) {
       if (selectableById.has(`person:${target.zulipUserId}`)) continue;
       if (imState.phase === 'ready' && imState.users[target.zulipUserId]) continue;
@@ -521,23 +559,17 @@ export function buildBroadcastCandidates(
         pendingByKey.set(key, {
           key,
           title: target.title,
+          titles,
           reason: '新版 IM 用户信息尚未就绪，暂不可选',
         });
       }
-      continue;
-    }
-    if (target.zulipMappingPending === true) {
-      pendingByKey.set(key, {
-        key,
-        title: target.title,
-        reason: '身份映射未就绪，暂不可选',
-      });
       continue;
     }
     if (target.listed) {
       pendingByKey.set(key, {
         key,
         title: target.title,
+        titles,
         reason: oldState.status.phase === 'ready'
           ? '旧端连接代次已更新，正在重新确认身份'
           : '旧端未就绪，暂不可选',
@@ -547,12 +579,24 @@ export function buildBroadcastCandidates(
 
   for (const group of indexed.byPeerKey.values()) {
     const chosen = bestOldAlias(group.targets);
+    const groupTitles = collectUniqueTitles(group.targets);
 
     if (group.zulipUserIds.size > 1) {
       pendingByKey.set(`conflict:${group.peerKey}`, {
         key: `conflict:${group.peerKey}`,
         title: chosen.title,
+        titles: groupTitles,
         reason: '同一旧端联系人存在多个冲突的新版身份映射，暂不可选',
+      });
+      continue;
+    }
+
+    if (group.hasMappingPending) {
+      pendingByKey.set(`pending:${group.peerKey}`, {
+        key: `pending:${group.peerKey}`,
+        title: chosen.title,
+        titles: groupTitles,
+        reason: '身份映射未就绪，暂不可选',
       });
       continue;
     }
@@ -567,24 +611,17 @@ export function buildBroadcastCandidates(
           ...existing,
           subtitle: appendOldTitleSubtitle(existing.name, existing.subtitle, mergedOldTarget.title),
           oldTarget: mergedOldTarget,
+          oldTitles: collectUniqueTitles(group.targets, existing.oldTitles),
           peerKey: group.peerKey,
         });
       } else if (imState.phase !== 'ready' || !imState.users[uid]) {
         pendingByKey.set(`peer:${group.peerKey}`, {
           key: `peer:${group.peerKey}`,
           title: chosen.title,
+          titles: groupTitles,
           reason: '新版 IM 用户信息尚未就绪，暂不可选',
         });
       }
-      continue;
-    }
-
-    if (group.hasMappingPending) {
-      pendingByKey.set(`pending:${group.peerKey}`, {
-        key: `pending:${group.peerKey}`,
-        title: chosen.title,
-        reason: '身份映射未就绪，暂不可选',
-      });
       continue;
     }
 
@@ -593,8 +630,9 @@ export function buildBroadcastCandidates(
       id,
       kind: 'old_only',
       name: chosen.title,
-      subtitle: '仅旧版 IM',
+      subtitle: `仅旧版 IM · #${group.peerKey.slice(-4)}`,
       oldTarget: chosen,
+      oldTitles: groupTitles,
       peerKey: group.peerKey,
       recentRank: recentByPeerKey.get(group.peerKey) ?? Infinity,
     });
@@ -611,6 +649,25 @@ export function buildBroadcastCandidates(
   };
 }
 
+export interface CanonicalRecipientNameMatch {
+  readonly matches: readonly BroadcastCandidate[];
+  readonly hasPendingMatch: boolean;
+}
+
+/** 仅按规范姓名精确比对候选人与待确认身份项，不依赖部门/职务等副标题文本。 */
+export function matchCanonicalRecipientName(
+  pool: CandidatePool,
+  requestedName: string,
+): CanonicalRecipientNameMatch {
+  const q = requestedName.trim();
+  if (!q) return { matches: [], hasPendingMatch: false };
+  const matches = pool.selectable.filter(
+    (candidate) => candidate.name.trim() === q || candidate.oldTitles?.includes(q) === true,
+  );
+  const hasPendingMatch = pool.pendingIdentity.some((item) => item.titles.includes(q));
+  return { matches, hasPendingMatch };
+}
+
 export function filterBroadcastCandidates(
   candidates: readonly BroadcastCandidate[],
   query: string,
@@ -618,7 +675,7 @@ export function filterBroadcastCandidates(
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return candidates;
   return candidates.filter((candidate) => {
-    const haystack = `${candidate.name} ${candidate.subtitle ?? ''}`.toLowerCase();
+    const haystack = `${candidate.name} ${candidate.subtitle ?? ''} ${(candidate.oldTitles ?? []).join(' ')}`.toLowerCase();
     return words.every((word) => haystack.includes(word));
   });
 }

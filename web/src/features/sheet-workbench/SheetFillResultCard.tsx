@@ -10,7 +10,11 @@ import {
 } from '../../contracts/sheetFillResult';
 import { randomUuid } from '../../shared/lib/randomUuid';
 import { Icon } from '../../shared/ui/Icon';
-import { imBroadcastHref, pendingImBroadcast } from '../../stores/imBroadcastHandoff';
+import {
+  imBroadcastHref,
+  pendingImBroadcast,
+  type PendingImBroadcast,
+} from '../../stores/imBroadcastHandoff';
 import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
 import { useDraftSession } from '../../stores/sessionDraftStore';
 import styles from './SheetFillResultCard.module.css';
@@ -20,6 +24,7 @@ export interface SheetFillResultCardProps {
   readonly readOnly?: boolean;
   readonly compact?: boolean;
   readonly allowBroadcast?: boolean;
+  readonly onOpenBroadcast?: (payload: Omit<PendingImBroadcast, 'id'>) => void;
 }
 
 const UNMATCHED_KIND_LABELS: Record<SheetUnmatchedKind, string> = {
@@ -43,12 +48,14 @@ function SheetFillHandoffActions({
   filename,
   summaryText,
   allowBroadcast,
+  onOpenBroadcast,
 }: {
   readonly artifactId: string;
   readonly jobId: string | null;
   readonly filename: string;
   readonly summaryText: string | null;
   readonly allowBroadcast: boolean;
+  readonly onOpenBroadcast?: (payload: Omit<PendingImBroadcast, 'id'>) => void;
 }) {
   const navigate = useNavigate();
   const draftSession = useDraftSession();
@@ -74,10 +81,7 @@ function SheetFillHandoffActions({
   };
 
   const toBroadcast = () => {
-    if (draftSession === null) return;
-    const broadcastDraftId = randomUuid();
-    if (!pendingImBroadcast.save(draftSession, {
-      id: broadcastDraftId,
+    const payload: Omit<PendingImBroadcast, 'id'> = {
       text: buildSummaryMessage(),
       artifacts: [{
         artifactId,
@@ -85,7 +89,14 @@ function SheetFillHandoffActions({
         ...(jobId !== null ? { jobId } : {}),
       }],
       defaultSelectedArtifacts: true,
-    })) {
+    };
+    if (onOpenBroadcast !== undefined) {
+      onOpenBroadcast(payload);
+      return;
+    }
+    if (draftSession === null) return;
+    const broadcastDraftId = randomUuid();
+    if (!pendingImBroadcast.save(draftSession, { id: broadcastDraftId, ...payload })) {
       return;
     }
     navigate(imBroadcastHref(broadcastDraftId));
@@ -111,7 +122,7 @@ function SheetFillHandoffActions({
       {allowBroadcast ? (
         <button
           className={styles.secondaryAction}
-          disabled={draftSession === null}
+          disabled={onOpenBroadcast === undefined && draftSession === null}
           onClick={toBroadcast}
           type="button"
         >
@@ -128,6 +139,7 @@ export function SheetFillResultCard({
   readOnly = false,
   compact = false,
   allowBroadcast = false,
+  onOpenBroadcast,
 }: SheetFillResultCardProps) {
   const isPublished = result.status === 'published' && result.artifactId !== null;
   const summaryText = result.summary !== null ? sheetFillResultSummaryText(result.summary) : null;
@@ -174,6 +186,7 @@ export function SheetFillResultCard({
               artifactId={result.artifactId}
               filename={result.filename}
               jobId={result.jobId}
+              onOpenBroadcast={onOpenBroadcast}
               summaryText={summaryText}
             />
           ) : null}

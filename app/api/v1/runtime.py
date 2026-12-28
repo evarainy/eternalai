@@ -32,6 +32,7 @@ from app.chat_sources import (
     chat_read_request,
     continuation_source,
     history_projection,
+    parse_im_broadcast_capabilities,
 )
 from app.contracts.sdui.models import UserAction
 from app.file_artifacts import FileArtifactService
@@ -427,6 +428,10 @@ def make_router(
         response: Response,
         principal: Principal = Depends(require_principal),
     ) -> ResponseEnvelope:
+        try:
+            parse_im_broadcast_capabilities(body.client_capabilities)
+        except ValueError:
+            raise HTTPException(422, {"code": "adapter_payload_invalid"}) from None
         if body.user_skill_ref is not None and (
             body.channel != "web" or body.source_refs or body.attachment_ids
             or body.d_form_collection is not None

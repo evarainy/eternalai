@@ -175,6 +175,25 @@ class ReportJobSettled:
 
 
 @dataclass(frozen=True, slots=True)
+class IMBroadcastAttachment:
+    artifact_id: str
+    filename: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class IMBroadcastProposal:
+    proposal_id: str
+    recipients: tuple[str, ...] = field(repr=False)
+    text: str = field(repr=False)
+    attachments: tuple[IMBroadcastAttachment, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class IMBroadcastProposed:
+    proposal: IMBroadcastProposal
+
+
+@dataclass(frozen=True, slots=True)
 class UserSkillSettled:
     """A personal flow decided the turn: proposal, input form, choice or result.
 
@@ -267,13 +286,14 @@ class TurnLedger:
     terminal: (
         BindingCard | Proposal | Unsupported | Clarify | BrowserSettled
         | AuthorizationRequired | ReportJobSettled | UserSkillSettled
-        | SheetFillResultPayload
+        | SheetFillResultPayload | IMBroadcastProposed
         | None
     ) = None
     model_error: str | None = None
     workbook: WorkbookTurn | None = field(default=None, repr=False)
     sheet_outcome: SheetFillResultPayload | None = field(default=None, repr=False)
     sheet_attempts: int = 0
+    im_broadcast_attempts: int = 0
     read_labels: dict[str, str] = field(default_factory=dict)
     calls: dict[int, CallSnapshot] = field(default_factory=dict)
     call_of: dict[str, int] = field(default_factory=dict)
@@ -728,6 +748,9 @@ __all__ = (
     "Clarify",
     "ClosingTask",
     "ExecutionMode",
+    "IMBroadcastAttachment",
+    "IMBroadcastProposal",
+    "IMBroadcastProposed",
     "LedgerExecution",
     "LedgerFailure",
     "PreExecReason",
