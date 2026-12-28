@@ -2073,20 +2073,72 @@ export async function executeBroadcastPlan(
     || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
   );
 
-  // 紧贴实际提交前的组织旧端复核：若 directoryPeer 期间触发后台隐藏或身份复核等待，恢复后重新复核一次，确保不用陈旧结果提交。
+  // 紧贴实际提交前的组织旧端复核：在 directoryPeer 在途期间监听页面隐藏/焦点切回与身份复核通知，
+  // 一旦在途发生中断（即便返回瞬间已恢复可见或复核结束），强制重新等待门禁并再次复核。
   const assertOrgOldReadyToSubmit = async (recipient: PreflightRecipient) => {
     const MAX_REVERIFY_ATTEMPTS = 3;
     for (let attempt = 0; attempt < MAX_REVERIFY_ATTEMPTS; attempt += 1) {
       await assertCanProceed();
       assertRecipientStillEligible(recipient, plan.snapshot);
-      await assertOrgOldDirectoryPeerValid(recipient, plan.snapshot.old.scope.generation, signal);
+
+      let interrupted = false;
+      const checkPendingOrHidden = () => {
+        if (
+          currentIdentityPending() !== null
+          || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+        ) {
+          interrupted = true;
+        }
+      };
+      const onVisibility = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          interrupted = true;
+        } else {
+          checkPendingOrHidden();
+        }
+      };
+      const onFocus = () => {
+        interrupted = true;
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibility);
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('focus', onFocus);
+      }
+      let authChannel: BroadcastChannel | null = null;
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          authChannel = new BroadcastChannel('eternalai-auth');
+          authChannel.onmessage = () => {
+            interrupted = true;
+          };
+        }
+      } catch {
+        authChannel = null;
+      }
+
+      try {
+        checkPendingOrHidden();
+        await assertOrgOldDirectoryPeerValid(recipient, plan.snapshot.old.scope.generation, signal);
+        checkPendingOrHidden();
+      } finally {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibility);
+        }
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('focus', onFocus);
+        }
+        authChannel?.close();
+      }
+
       assertNotSwitching();
       if (!isRunAlive() || signal.aborted) {
         throw new BroadcastStopError('cancelled', '已停止剩余发送。');
       }
       assertBatchChannels();
       assertRecipientStillEligible(recipient, plan.snapshot);
-      if (!needsAsyncGateWait()) return;
+      if (!interrupted && !needsAsyncGateWait()) return;
     }
     throw new BroadcastStopError(
       'org_directory_peer_interrupted',

@@ -866,22 +866,61 @@ function LiveChatBroadcastCard({
     ctrl.pool,
   ]);
 
+  const verifiedZulipLeaderIdsRef = useRef<Set<string>>(new Set());
+  const verifiedOldLeaderCacheRef = useRef<{
+    generation: string | null;
+    ids: Set<string>;
+    peerKeys: Set<string>;
+  }>({
+    generation: null,
+    ids: new Set<string>(),
+    peerKeys: new Set<string>(),
+  });
+
   const { unitLeaderCandidateIds, unitLeaderPeerKeys } = useMemo(() => {
-    const ids = new Set<string>();
-    const peerKeys = new Set<string>();
+    if (verifiedOldLeaderCacheRef.current.generation !== ctrl.oldGeneration) {
+      verifiedOldLeaderCacheRef.current = {
+        generation: ctrl.oldGeneration,
+        ids: new Set<string>(),
+        peerKeys: new Set<string>(),
+      };
+    }
+    const zulipCache = verifiedZulipLeaderIdsRef.current;
+    const oldCache = verifiedOldLeaderCacheRef.current;
+
     for (const entry of resolvedRecipients) {
-      if (entry.isUnitLeader && entry.identityStatus === 'zulip_verified' && entry.zulipUserId !== undefined) {
-        ids.add(`person:${entry.zulipUserId}`);
+      if (!entry.isUnitLeader) continue;
+      if (entry.identityStatus === 'zulip_verified' && entry.zulipUserId !== undefined) {
+        zulipCache.add(`person:${entry.zulipUserId}`);
+      } else if (
+        entry.identityStatus === 'old_directory_ref'
+        && ctrl.oldGeneration !== null
+        && orgOldLookup.generation === ctrl.oldGeneration
+      ) {
+        const outcome = orgOldLookup.outcomes.get(entry.key);
+        if (outcome?.kind === 'resolved') {
+          oldCache.ids.add(`old-peer:${outcome.peerKey}`);
+          oldCache.peerKeys.add(outcome.peerKey);
+        }
       }
     }
     for (const item of resolutions) {
-      if (item.isUnitLeader && item.state === 'resolved') {
-        ids.add(item.candidate.id);
-        if (item.candidate.peerKey !== undefined) peerKeys.add(item.candidate.peerKey);
+      if (!item.isUnitLeader || item.state !== 'resolved') continue;
+      if (item.candidate.kind === 'person') {
+        zulipCache.add(item.candidate.id);
+      } else if (ctrl.oldGeneration !== null) {
+        oldCache.ids.add(item.candidate.id);
+      }
+      if (ctrl.oldGeneration !== null && item.candidate.peerKey !== undefined) {
+        oldCache.peerKeys.add(item.candidate.peerKey);
       }
     }
+
+    const ids = new Set<string>(zulipCache);
+    for (const id of oldCache.ids) ids.add(id);
+    const peerKeys = new Set<string>(oldCache.peerKeys);
     return { unitLeaderCandidateIds: ids, unitLeaderPeerKeys: peerKeys };
-  }, [resolvedRecipients, resolutions]);
+  }, [resolvedRecipients, resolutions, ctrl.oldGeneration, orgOldLookup.generation, orgOldLookup.outcomes]);
 
   // 自动勾选非单位领导的唯一精确命中（并禁止任何显式别名自动勾选已落入单位领导名册的候选人）；
   // 若目录刷新或领导条目解析完成导致原自动勾选不再合规，立即撤销自动勾选并作废预检。
