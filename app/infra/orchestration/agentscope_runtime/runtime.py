@@ -1003,9 +1003,6 @@ class AgentScopeRuntime:
                 except (Exception, asyncio.CancelledError):
                     self._sessions.release(key)
                     raise
-            if request is not None and turn.im_broadcast_intent and scope.im_source is None:
-                request.im_broadcast_turn = True
-                request.record_blocked = True
             result = await self._run_turn(turn, key, state, message)
             request = chat_read_request.get()
             if (
@@ -1018,7 +1015,6 @@ class AgentScopeRuntime:
                 })
             if (
                 memory is not None and turn.memory_owner is not None
-                and turn.im_broadcast_context is None and not turn.im_broadcast_intent
                 and not (result.data and "im_broadcast_proposal" in result.data)
                 and result.status == "completed"
                 and (request is None or not request.temporary and await request.active())
@@ -1080,9 +1076,7 @@ class AgentScopeRuntime:
             request = chat_read_request.get()
             if request is not None and not await request.active():
                 raise ChatReadCancelled("chat_session_invalid")
-            rollback = rollback or turn.im_broadcast_intent or (
-                request is not None and request.temporary
-            )
+            rollback = rollback or (request is not None and request.temporary)
             envelope = outcome.envelope
             close = outcome.close
             if close is None:
@@ -1122,6 +1116,8 @@ class AgentScopeRuntime:
                         turn, *_intent_failure_message("schema_invalid")
                     )
                 rule = "turn_unclosed"
+            if turn.im_broadcast_context is not None and envelope.status in {"failed", "blocked"}:
+                rollback = True
             if (
                 ledger.person_lookup and not ledger.executions
                 and rule in {
@@ -2064,6 +2060,9 @@ class AgentScopeRuntime:
                 org_audience=deps.org_audience if turn.org_audience_enabled else None,
             )
             turn.im_broadcast_context = im_broadcast_context
+            request.im_broadcast_turn = True
+            request.record_blocked = True
+            turn.memory_owner = None
             ledger.goals = ledger.generation = None
             ledger.stream_muted = ledger.replace_warm_history = False
         if (

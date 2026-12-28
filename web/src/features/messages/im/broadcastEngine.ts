@@ -2068,6 +2068,32 @@ export async function executeBroadcastPlan(
     assertBatchChannels();
   };
 
+  const needsAsyncGateWait = (): boolean => (
+    currentIdentityPending() === 'rechecking'
+    || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+  );
+
+  // 紧贴实际提交前的组织旧端复核：若 directoryPeer 期间触发后台隐藏或身份复核等待，恢复后重新复核一次，确保不用陈旧结果提交。
+  const assertOrgOldReadyToSubmit = async (recipient: PreflightRecipient) => {
+    const MAX_REVERIFY_ATTEMPTS = 3;
+    for (let attempt = 0; attempt < MAX_REVERIFY_ATTEMPTS; attempt += 1) {
+      await assertCanProceed();
+      assertRecipientStillEligible(recipient, plan.snapshot);
+      await assertOrgOldDirectoryPeerValid(recipient, plan.snapshot.old.scope.generation, signal);
+      assertNotSwitching();
+      if (!isRunAlive() || signal.aborted) {
+        throw new BroadcastStopError('cancelled', '已停止剩余发送。');
+      }
+      assertBatchChannels();
+      assertRecipientStillEligible(recipient, plan.snapshot);
+      if (!needsAsyncGateWait()) return;
+    }
+    throw new BroadcastStopError(
+      'org_directory_peer_interrupted',
+      `提交前复核组织收件人「${recipient.name}」期间页面切至后台或触发身份复核，已停止剩余发送，请保持页面在前台后重试。`,
+    );
+  };
+
   // ---------- 阶段 A：核验并下载用户已勾选的 Chat 产物 ----------
   const downloadedFiles: File[] = [];
   try {
@@ -2184,10 +2210,9 @@ export async function executeBroadcastPlan(
       }
 
       try {
-        await assertCanProceed();
-        assertRecipientStillEligible(recipient, plan.snapshot);
         if (recipient.channel === 'old' && recipient.orgSource && allFiles.length === 0) {
-          await assertOrgOldDirectoryPeerValid(recipient, plan.snapshot.old.scope.generation, signal);
+          await assertOrgOldReadyToSubmit(recipient);
+        } else {
           await assertCanProceed();
           assertRecipientStillEligible(recipient, plan.snapshot);
         }
@@ -2264,14 +2289,13 @@ export async function executeBroadcastPlan(
           precomputed: oldPrecomputed,
           signal,
           beforeStep: async (step) => {
+            if ((step === 'submitMediaText' || step === 'upload') && recipient.orgSource) {
+              await assertOrgOldReadyToSubmit(recipient);
+              return;
+            }
             await assertCanProceed();
             if (step === 'submitMediaText' || step === 'upload') {
               assertRecipientStillEligible(recipient, plan.snapshot);
-              if (recipient.orgSource) {
-                await assertOrgOldDirectoryPeerValid(recipient, plan.snapshot.old.scope.generation, signal);
-                await assertCanProceed();
-                assertRecipientStillEligible(recipient, plan.snapshot);
-              }
             }
           },
           onStepStarted: (step) => {

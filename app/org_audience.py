@@ -138,10 +138,7 @@ class OrgAudienceService:
     ) -> str:
         try:
             raw = base64.b64decode(token, altchars=b"-_", validate=True)
-            if (
-                not _valid(principal, auth_session)
-                or base64.urlsafe_b64encode(raw).decode() != token
-            ):
+            if not _valid(principal, auth_session):
                 raise ValueError
             data = json.loads(self._cipher.decrypt(
                 raw[:12], raw[12:], _aad(principal, auth_session),
@@ -196,10 +193,18 @@ class OrgAudienceService:
                 lease = await client.acquire(principal)
             except IMClientError:
                 return projected
+            slots = asyncio.Semaphore(6)
+
+            async def check_visible(im_id: int) -> bool:
+                async with slots:
+                    return await peer_visible(client, lease, im_id)
+
             visible = await asyncio.gather(
-                *(peer_visible(client, lease, im_id) for _, im_id in bound), return_exceptions=True,
+                *(check_visible(im_id) for _, im_id in bound), return_exceptions=True,
             )
             for (item, im_id), allowed in zip(bound, visible, strict=True):
                 if allowed is True:
                     item.update(identity_status="zulip_verified", zulip_user_id=im_id)
+                elif isinstance(allowed, BaseException) and not isinstance(allowed, IMClientError):
+                    raise allowed
         return projected

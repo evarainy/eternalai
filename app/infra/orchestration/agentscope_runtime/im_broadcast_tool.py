@@ -19,7 +19,7 @@ from agentscope.state import AgentState
 from agentscope.tool import ToolBase, ToolChunk
 from pydantic import ValidationError
 
-from app.chat_sources import chat_read_request, parse_im_broadcast_capabilities
+from app.chat_sources import ChatReadRequest, chat_read_request, parse_im_broadcast_capabilities
 from app.infra.llm.agentscope_chat import halt_tool_use
 from app.infra.orchestration.agentscope_read_tools import ReadToolScope, session_matches
 from app.infra.orchestration.agentscope_runtime.ledger import (
@@ -146,7 +146,7 @@ class _BroadcastControl(ToolBase):
     ) -> PermissionDecision:
         return PermissionDecision(behavior=PermissionBehavior.ALLOW, message="proposal only")
 
-    async def _guard(self) -> ToolChunk | None:
+    async def _guard(self) -> ChatReadRequest | ToolChunk:
         ledger = self._ledger
         if not session_matches(self._scope):
             return _error("当前登录会话无效。", "session_invalid")
@@ -159,7 +159,7 @@ class _BroadcastControl(ToolBase):
             return _error("受限轮次不能发起群发。", "im_broadcast_temporary_blocked")
         if ledger.executions:
             return _error("群发提案必须单独调用。", "control_call_conflict")
-        return None
+        return request
 
 
 class ListOrgStructure(_BroadcastControl):
@@ -170,12 +170,11 @@ class ListOrgStructure(_BroadcastControl):
     }
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
-        error = await self._guard()
-        if error is not None:
-            return error
-        request = chat_read_request.get()
+        request = await self._guard()
+        if isinstance(request, ToolChunk):
+            return request
         service = self._context.org_audience
-        if request is None or service is None:
+        if service is None:
             return _json_chunk({"status": "denied"})
         catalog = await service.catalog(request.login.principal)
         return _json_chunk({
@@ -195,13 +194,12 @@ class ResolveOrgRecipients(_BroadcastControl):
     input_schema: dict[str, Any] = OrgAudienceQuery.model_json_schema()
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
-        error = await self._guard()
-        if error is not None:
-            return error
+        request = await self._guard()
+        if isinstance(request, ToolChunk):
+            return request
         ledger = self._ledger
-        request = chat_read_request.get()
         service = self._context.org_audience
-        if ledger.org_resolution_attempts >= 8 or request is None or service is None:
+        if ledger.org_resolution_attempts >= 8 or service is None:
             return _json_chunk({"status": "denied"})
         ledger.org_resolution_attempts += 1
         try:
@@ -245,9 +243,9 @@ class ProposeIMBroadcast(_BroadcastControl):
             }
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
-        error = await self._guard()
-        if error is not None:
-            return error
+        request = await self._guard()
+        if isinstance(request, ToolChunk):
+            return request
         ledger, context = self._ledger, self._context
         refs = kwargs.get("audience_refs", [])
         if (
@@ -290,8 +288,7 @@ class ProposeIMBroadcast(_BroadcastControl):
         meta = None
         if refs:
             service = context.org_audience
-            request = chat_read_request.get()
-            if service is None or request is None:
+            if service is None:
                 return _json_chunk({"status": "denied"})
             login = request.login
             result = await service.resolve(
@@ -306,7 +303,8 @@ class ProposeIMBroadcast(_BroadcastControl):
             if not await request.active():
                 return _error("当前登录会话无效。", "session_invalid")
             meta = {
-                "summary": result.summary, "total_matched": result.total_matched,
+                "summary": result.summary, "original_scope": result.original_scope,
+                "total_matched": result.total_matched,
                 "included_count": len(resolved) + len(explicit),
                 "excluded_self": result.excluded_self, "directory_stale": result.directory_stale,
                 "directory_synced_at": result.directory_synced_at.isoformat(),

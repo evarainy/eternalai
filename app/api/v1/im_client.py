@@ -178,7 +178,7 @@ class _EMobileDirectoryPeer(BaseModel):
     model_config = ConfigDict(extra="forbid")
     op: Literal["directoryPeer"]
     connection: str = Field(min_length=1, max_length=64)
-    directoryRef: str = Field(repr=False)
+    directoryRef: str = Field(min_length=1, max_length=512, repr=False)
 
 
 _EMOBILE_INPUT: TypeAdapter[

@@ -1,5 +1,6 @@
 """Resolve a union of queries against one authorized view and one active roster."""
 
+import json
 from collections import Counter, defaultdict
 from dataclasses import replace
 
@@ -29,6 +30,40 @@ _GROUPS = {
     "unit_leaders": "单位领导（需单独确认）",
 }
 _DEPARTMENT = EntityDimension("department", "display_name")
+
+
+def _terms(values: tuple[str, ...]) -> str:
+    return "、".join(json.dumps(value, ensure_ascii=False) for value in values)
+
+
+def _describe_selector(selector: OrgSelector) -> str:
+    parts = ["部门" + _terms(selector.departments) if selector.departments else "全部部门"]
+    if selector.include_subdepartments:
+        parts.append("含下级部门")
+    elif selector.departments:
+        parts.append("不含下级部门")
+    if selector.department_category != "any":
+        parts.append("仅监区" if selector.department_category == "prison_area" else "仅机关科室")
+    if selector.role_group != "any":
+        parts.append(_GROUPS[selector.role_group])
+    if selector.job_titles:
+        parts.append("岗位" + _terms(selector.job_titles))
+    if selector.person_names:
+        parts.append("点名" + _terms(selector.person_names))
+    return "（" + "，".join(parts) + "）"
+
+
+def _original_scope(queries: tuple[OrgAudienceQuery, ...], recipients: tuple[str, ...]) -> str:
+    scopes = []
+    for query in queries:
+        label = f"标签{json.dumps(query.label, ensure_ascii=False)}，" if query.label else ""
+        scope = label + "包括" + "或".join(map(_describe_selector, query.include))
+        if query.exclude:
+            scope += "，排除" + "或".join(map(_describe_selector, query.exclude))
+        scopes.append(scope)
+    if recipients:
+        scopes.append("另点名" + _terms(recipients))
+    return "；".join(scopes)
 
 
 def build_org_catalog(
@@ -122,6 +157,9 @@ def resolve_org_audience(
     for query in queries:
         included: list[tuple[OrganizationUserMembership, str]] = []
         excluded: set[str] = set()
+        query_heads: set[str] = set()
+        query_filled: set[str] = set()
+        query_deputies: set[tuple[str, str]] = set()
         for index, selector in enumerate((*query.include, *query.exclude)):
             negative = index >= len(query.include)
             scope = _departments(view, selector, rules)
@@ -130,7 +168,12 @@ def resolve_org_audience(
             group: str = selector.role_group
             heads = group == "department_heads" and not negative
             if heads:
-                head_scope.update(scope)
+                query_heads.update(scope)
+            elif (
+                negative and not selector.person_names and not selector.job_titles
+                and group in {"any", "department_heads", "department_leadership"}
+            ):
+                query_heads.difference_update(scope)
             wanted = {"".join(t.split()) for t in selector.job_titles}
             matched_names: dict[str, list[OrganizationUserMembership]] = defaultdict(list)
             for row, title in parsed.items():
@@ -142,11 +185,11 @@ def resolve_org_audience(
                     notes.update(title.notes)
                 if heads:
                     if title.role == "principal":
-                        filled.add(row.department_id)
+                        query_filled.add(row.department_id)
                     elif title.role == "deputy" and (
                         row.user_id != exclude_user_id and row.user_id not in active_leader_ids
                     ):
-                        deputies.add(row.user_id)
+                        query_deputies.add((row.department_id, row.user_id))
                 if (
                     (group == "department_heads" and title.role != "principal")
                     or (group == "department_deputies" and title.role != "deputy")
@@ -170,6 +213,13 @@ def resolve_org_audience(
                     return _ambiguity(rows, departments)
             if any(name not in matched_names for name in selector.person_names):
                 return OrgAudienceResolution("empty", notes=("指定范围内未找到点名人员。",))
+        # Each exclusion applies only to this query, before unioning the references.
+        head_scope.update(query_heads)
+        filled.update(query_filled & query_heads)
+        deputies.update(
+            uid for department, uid in query_deputies
+            if department in query_heads and uid not in excluded
+        )
         for row, group in included:
             if row.user_id not in excluded:
                 matches[row.user_id].append((row, group))
@@ -204,14 +254,16 @@ def resolve_org_audience(
     for name in dict.fromkeys(recipients):
         rows = by_name.get(name, [])
         ids = {r.user_id for r in rows}
-        if ids.intersection(matches):
-            if len(ids) > 1:
-                return _ambiguity(rows, departments)
+        matched = not ids.isdisjoint(matches)
+        leader = not ids.isdisjoint(active_leader_ids)
+        if len(ids) > 1 and (matched or exclude_user_id in ids or leader):
+            return _ambiguity(rows, departments)
+        if matched:
             continue
         if exclude_user_id in ids:
             excluded_self = True
             continue
-        if ids.intersection(active_leader_ids):
+        if leader:
             notes.add("已排除未通过单位领导群体明确纳入的名册成员。")
             continue
         remaining.append(name)
@@ -239,4 +291,5 @@ def resolve_org_audience(
         department_breakdown=breakdown, role_breakdown=tuple(sorted(roles.items())),
         notes=tuple(sorted(notes)),
         summary="、".join(dict.fromkeys(_GROUPS[s.role_group] for q in queries for s in q.include)),
+        original_scope=_original_scope(queries, recipients),
     )

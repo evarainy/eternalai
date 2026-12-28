@@ -84,15 +84,14 @@ function formatSyncedAt(raw: string | null): string {
 
 function buildIncludeDeputiesPrompt(originalScope: string, currentText: string): string {
   const scope = originalScope.trim();
-  const text = currentText.trim();
-  const scopedPhrase = !scope
-    ? '各部门负责人（含副职）'
-    : /^(?:群发|发给|通知)/.test(scope)
+  const header = !scope
+    ? '请发给各部门负责人（含副职）'
+    : /^(?:请?群?发给)/.test(scope)
       ? `${scope}（含副职）`
       : scope.startsWith('给')
-        ? `群发${scope}（含副职）`
-        : `群发给${scope}（含副职）`;
-  return text ? `${scopedPhrase}：${text}` : scopedPhrase;
+        ? `请发${scope}（含副职）`
+        : `请发给${scope}（含副职）`;
+  return currentText.length > 0 ? `${header}，正文：\n${currentText}` : header;
 }
 
 export interface ChatBroadcastCardProps {
@@ -117,7 +116,6 @@ type OrgOldPeerLookupOutcome =
   | { readonly kind: 'resolved'; readonly peerKey: string }
   | { readonly kind: 'new_only' }
   | { readonly kind: 'unmatched' }
-  | { readonly kind: 'expired'; readonly reason: string }
   | { readonly kind: 'incomplete'; readonly reason: string };
 
 interface OrgOldPeerLookupState {
@@ -419,9 +417,10 @@ function LiveChatBroadcastCard({
     const expectedGen = ctrl.oldGeneration;
     const outcomes = new Map<string, OrgOldPeerLookupOutcome>();
     const pendingEntries: ImBroadcastResolvedRecipient[] = [];
+    let expiredCount = 0;
     for (const entry of oldDirRefEntries) {
       if (expiredOrgKeysRef.current.has(entry.key)) {
-        outcomes.set(entry.key, { kind: 'expired', reason: EXPIRED_DIRECTORY_REF_REASON });
+        expiredCount += 1;
       } else {
         pendingEntries.push(entry);
       }
@@ -490,7 +489,7 @@ function LiveChatBroadcastCard({
           if (error instanceof ApiError) {
             if (error.code === 'EMOBILE_DIRECTORY_REF_EXPIRED') {
               expiredOrgKeysRef.current.add(entry.key);
-              outcomes.set(entry.key, { kind: 'expired', reason: EXPIRED_DIRECTORY_REF_REASON });
+              expiredCount += 1;
               continue;
             }
             if (error.status === 429) {
@@ -542,7 +541,7 @@ function LiveChatBroadcastCard({
     ).then(() => {
       if (rateLimited) {
         for (const entry of pendingEntries) {
-          if (!outcomes.has(entry.key)) {
+          if (!expiredOrgKeysRef.current.has(entry.key) && !outcomes.has(entry.key)) {
             outcomes.set(entry.key, {
               kind: 'incomplete',
               reason: '旧端目录核验触发频率限制（429），请稍后重试查找',
@@ -558,13 +557,11 @@ function LiveChatBroadcastCard({
       let resolvedCount = 0;
       let newOnlyCount = 0;
       let unmatchedCount = 0;
-      let expiredCount = 0;
       let incompleteCount = 0;
       for (const item of outcomes.values()) {
         if (item.kind === 'resolved') resolvedCount += 1;
         else if (item.kind === 'new_only') newOnlyCount += 1;
         else if (item.kind === 'unmatched') unmatchedCount += 1;
-        else if (item.kind === 'expired') expiredCount += 1;
         else incompleteCount += 1;
       }
       console.info('[im-broadcast]', {
@@ -606,7 +603,7 @@ function LiveChatBroadcastCard({
       || orgOldLookup.generation !== ctrl.oldGeneration
       || orgOldLookup.revision !== lookupRevision
     );
-    const waitingExplicitChannels = imLoading || oldLoading || oldLookupPending;
+    const waitingExplicitChannels = imLoading || oldLoading || oldLookupPending || orgOldLookupPending;
 
     const orgList: RecipientResolution[] = resolvedRecipients.map((entry): RecipientResolution => {
       const base: ResolutionBase = {
@@ -711,15 +708,6 @@ function LiveChatBroadcastCard({
           state: 'incomplete',
           reason: '旧端目录核验未完成，请重试查找',
           retryable: true,
-          matches: [],
-        };
-      }
-      if (outcome.kind === 'expired') {
-        return {
-          ...base,
-          state: 'incomplete',
-          reason: outcome.reason,
-          retryable: false,
           matches: [],
         };
       }
@@ -878,10 +866,32 @@ function LiveChatBroadcastCard({
     ctrl.pool,
   ]);
 
-  // 自动勾选非单位领导的唯一精确命中；若目录刷新导致降级为 ambiguous/incomplete/unmatched，立即撤销自动勾选并作废预检。
+  const { unitLeaderCandidateIds, unitLeaderPeerKeys } = useMemo(() => {
+    const ids = new Set<string>();
+    const peerKeys = new Set<string>();
+    for (const entry of resolvedRecipients) {
+      if (entry.isUnitLeader && entry.identityStatus === 'zulip_verified' && entry.zulipUserId !== undefined) {
+        ids.add(`person:${entry.zulipUserId}`);
+      }
+    }
+    for (const item of resolutions) {
+      if (item.isUnitLeader && item.state === 'resolved') {
+        ids.add(item.candidate.id);
+        if (item.candidate.peerKey !== undefined) peerKeys.add(item.candidate.peerKey);
+      }
+    }
+    return { unitLeaderCandidateIds: ids, unitLeaderPeerKeys: peerKeys };
+  }, [resolvedRecipients, resolutions]);
+
+  // 自动勾选非单位领导的唯一精确命中（并禁止任何显式别名自动勾选已落入单位领导名册的候选人）；
+  // 若目录刷新或领导条目解析完成导致原自动勾选不再合规，立即撤销自动勾选并作废预检。
   const { setSelectedMap, lockedTargetsRef } = ctrl;
   useEffect(() => {
     if (ctrl.execution !== null || ctrl.oldLockGenerationChanged) return;
+
+    const isProtectedUnitLeader = (candidate: BroadcastCandidate): boolean =>
+      unitLeaderCandidateIds.has(candidate.id)
+      || (candidate.peerKey !== undefined && unitLeaderPeerKeys.has(candidate.peerKey));
 
     const resByKey = new Map<string, RecipientResolution>();
     for (const item of resolutions) resByKey.set(item.stateKey, item);
@@ -894,7 +904,13 @@ function LiveChatBroadcastCard({
     for (const stateKey of Object.keys(autoSelectedByKey)) {
       const prevId = autoSelectedByKey[stateKey]!;
       const res = resByKey.get(stateKey);
-      if (!res || res.isUnitLeader || res.state !== 'resolved') {
+      if (
+        !res
+        || res.isUnitLeader
+        || res.state !== 'resolved'
+        || unitLeaderCandidateIds.has(prevId)
+        || isProtectedUnitLeader(res.candidate)
+      ) {
         delete nextAuto[stateKey];
         autoChanged = true;
         candidateIdsToCheckRevoke.add(prevId);
@@ -914,6 +930,7 @@ function LiveChatBroadcastCard({
       if (item.isUnitLeader) continue;
       if (
         item.state === 'resolved'
+        && !isProtectedUnitLeader(item.candidate)
         && !autoDismissedSet.has(item.stateKey)
         && !hasOwn(nextAuto, item.stateKey)
         && !isTargetLocked(item.candidate, lockedTargetsRef.current)
@@ -960,6 +977,8 @@ function LiveChatBroadcastCard({
     }
   }, [
     resolutions,
+    unitLeaderCandidateIds,
+    unitLeaderPeerKeys,
     autoSelectedByKey,
     manualSelectedIds,
     autoDismissedSet,
@@ -1143,13 +1162,6 @@ function LiveChatBroadcastCard({
       || ctrl.selectedCount >= MAX_BROADCAST_RECIPIENTS
     ) {
       return;
-    }
-    if (candidate.kind === 'old_only' && candidate.orgSource && candidate.directoryRef) {
-      ctrl.registerOrgOldPeerRef(candidate.id, {
-        directoryRef: candidate.directoryRef,
-        ...(candidate.orgDepartment !== undefined ? { department: candidate.orgDepartment } : {}),
-        ...(candidate.orgJobTitle !== undefined ? { jobTitle: candidate.orgJobTitle } : {}),
-      });
     }
     setManualSelectedIds((current) => (current.includes(candidate.id) ? current : [...current, candidate.id]));
     ctrl.selectCandidate(candidate);

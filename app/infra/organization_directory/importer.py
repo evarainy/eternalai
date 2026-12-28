@@ -145,6 +145,10 @@ class _JobTitleParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
 
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style"}:
+            raise InvalidDirectorySnapshot("invalid organization directory row")
+
     def handle_data(self, data: str) -> None:
         self.parts.append(data)
 
@@ -162,7 +166,7 @@ def _optional_job_title_name(row: Mapping[str, Any]) -> str | None:
     except (ValueError, AssertionError, OverflowError):
         raise InvalidDirectorySnapshot("invalid organization directory row") from None
     text = "".join(parser.parts)
-    if any(unicodedata.category(char).startswith("C") for char in text):
+    if any(char not in "\t\n\r" and unicodedata.category(char).startswith("C") for char in text):
         raise InvalidDirectorySnapshot("invalid organization directory row")
     normalized = " ".join(text.split()) or None
     validate_job_title_name(normalized)

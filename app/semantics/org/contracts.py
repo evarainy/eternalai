@@ -83,6 +83,7 @@ class OrgAudienceResolution:
     role_breakdown: tuple[tuple[str, int], ...] = ()
     notes: tuple[str, ...] = ()
     summary: str = ""
+    original_scope: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)

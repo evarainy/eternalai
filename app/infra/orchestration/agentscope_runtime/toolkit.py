@@ -1430,7 +1430,10 @@ class M1Middleware(MiddlewareBase):
             return ledger.rejected_details[tool_call_id]
         if code == "duplicate_success_limit":
             return "discovery"
-        if name == PROPOSE_IM_BROADCAST and code in {None, "im_broadcast_rejected"}:
+        if (
+            name == PROPOSE_IM_BROADCAST and code in {None, "im_broadcast_rejected"}
+            or name in {LIST_ORG_STRUCTURE, RESOLVE_ORG_RECIPIENTS} and code is None
+        ):
             ledger.im_broadcast_attempts += 1
             if ledger.im_broadcast_attempts < 2:
                 return "discovery"

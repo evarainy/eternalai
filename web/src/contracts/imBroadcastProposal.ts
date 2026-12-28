@@ -1,6 +1,7 @@
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_RECIPIENTS = 80;
 const MAX_RECIPIENT_NAME_CHARS = 64;
+const MAX_RESOLVED_RECIPIENT_NAME_CHARS = 200;
 const MAX_TEXT_CHARS = 10_000;
 const MAX_ATTACHMENTS = 5;
 const MAX_FILENAME_CHARS = 255;
@@ -60,7 +61,7 @@ export interface ImBroadcastResolvedRecipient {
   readonly identityStatus: ImBroadcastIdentityStatus;
   readonly zulipUserId?: number;
   readonly directoryRef?: string;
-  readonly isUnitLeader?: boolean;
+  readonly isUnitLeader: boolean;
 }
 
 export interface ImBroadcastAudienceMeta {
@@ -131,7 +132,7 @@ function parseResolvedRecipients(value: unknown): readonly ImBroadcastResolvedRe
     if (seenKeys.has(item.key)) return null;
     seenKeys.add(item.key);
 
-    const name = parseSingleLineNonEmpty(item.name, MAX_RECIPIENT_NAME_CHARS);
+    const name = parseSingleLineNonEmpty(item.name, MAX_RESOLVED_RECIPIENT_NAME_CHARS);
     const department = parseSingleLineNonEmpty(item.department);
     const matchedBy = parseSingleLineNonEmpty(item.matched_by);
     if (name === null || department === null || matchedBy === null) return null;
@@ -175,10 +176,8 @@ function parseResolvedRecipients(value: unknown): readonly ImBroadcastResolvedRe
       return null;
     }
 
-    let isUnitLeader: boolean | undefined;
-    if ('is_unit_leader' in item && item.is_unit_leader !== undefined) {
-      if (typeof item.is_unit_leader !== 'boolean') return null;
-      isUnitLeader = item.is_unit_leader;
+    if (!('is_unit_leader' in item) || typeof item.is_unit_leader !== 'boolean') {
+      return null;
     }
 
     out.push({
@@ -190,7 +189,7 @@ function parseResolvedRecipients(value: unknown): readonly ImBroadcastResolvedRe
       identityStatus,
       ...(zulipUserId !== undefined ? { zulipUserId } : {}),
       ...(directoryRef !== undefined ? { directoryRef } : {}),
-      ...(isUnitLeader !== undefined ? { isUnitLeader } : {}),
+      isUnitLeader: item.is_unit_leader,
     });
   }
   return out;
@@ -294,22 +293,24 @@ export function parseImBroadcastProposal(value: unknown): ImBroadcastProposal | 
     }
   }
 
+  const hasResolvedKey = 'resolved_recipients' in value;
+  const hasAudienceMetaKey = 'audience_meta' in value;
+  if (hasResolvedKey !== hasAudienceMetaKey) {
+    return null;
+  }
+
   let resolvedRecipients: readonly ImBroadcastResolvedRecipient[] | undefined;
-  if ('resolved_recipients' in value && value.resolved_recipients !== undefined) {
-    const parsed = parseResolvedRecipients(value.resolved_recipients);
-    if (parsed === null) return null;
-    resolvedRecipients = parsed;
+  let audienceMeta: ImBroadcastAudienceMeta | undefined;
+  if (hasResolvedKey && hasAudienceMetaKey) {
+    const parsedResolved = parseResolvedRecipients(value.resolved_recipients);
+    const parsedMeta = parseAudienceMeta(value.audience_meta);
+    if (parsedResolved === null || parsedMeta === null) return null;
+    resolvedRecipients = parsedResolved;
+    audienceMeta = parsedMeta;
   }
 
   if (recipients.length + (resolvedRecipients?.length ?? 0) > MAX_RECIPIENTS) {
     return null;
-  }
-
-  let audienceMeta: ImBroadcastAudienceMeta | undefined;
-  if ('audience_meta' in value && value.audience_meta !== undefined) {
-    const parsed = parseAudienceMeta(value.audience_meta);
-    if (parsed === null) return null;
-    audienceMeta = parsed;
   }
 
   if (typeof value.text !== 'string' || Array.from(value.text).length > MAX_TEXT_CHARS) {

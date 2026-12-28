@@ -215,10 +215,9 @@ class EMobileService:
     async def _directory_peer_route(
         self, principal: Principal, lease: Lease, *, connection: str, directoryRef: str,
     ) -> dict[str, Any]:
-        session = authenticated_session.get()
-        if self._verify_directory_ref is None or session is None or session != lease.session:
+        if self._verify_directory_ref is None:
             raise IMClientError("EMOBILE_TARGET_UNVERIFIED", 409, "Legacy recipient is unverified.")
-        key = self._verify_directory_ref(principal, session, directoryRef)
+        key = self._verify_directory_ref(principal, lease.session, directoryRef)
         if self._peer_ids is None:
             raise IMClientError("im_mapping_unavailable", 503, "IM mapping is unavailable.")
         try:

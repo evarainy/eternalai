@@ -143,7 +143,7 @@ datas: list[object]
 
 ### 修订范围与硬约束
 
-1. **单字段白名单采集与纯文本清洗**：仅允许 `oa_source.py` 在 OA 通讯录采集阶段白名单读取 `jobtitlespan` 字段，并由 `importer.py` 经受限 `HTMLParser` 剥离全部 HTML 标签与格式，仅将清洗后的纯文本岗位名称写入本地目录镜像的非授权展示/语义字段 `job_title_name`。
+1. **单字段白名单采集与纯文本清洗**：仅允许 `oa_source.py` 在 OA 通讯录采集阶段白名单读取 `jobtitlespan` 字段，并由 `importer.py` 经受限 `HTMLParser` 剥离全部 HTML 标签与格式，仅将清洗后的纯文本岗位名称写入本地目录镜像的非授权展示/语义字段 `job_title_name`。受限 `HTMLParser` 对 `<script>`/`<style>` 等非展示标签直接 fail-closed 拒绝，且在空白折叠前允许 HTML 常规换行/制表符并在折叠后统一校验。
 2. **原始渲染值禁入边界**：`jobtitlespan` 原始 HTML 渲染值永不进入领域模型、持久化存储、API 响应、Trace、ResponseEnvelope 或运行日志。
 3. **其余 `*span` 规则不变**：除上述经纯文本剥离后的 `jobtitlespan` 外，所有其余 `<字段>span` 变体仍按原裁决全量排除，不得采集或持久化。
 4. **原有字段与授权边界不变**：原始 `job_title`（数字 ID）语义保持不变；`job_title_name` 仅用于身份展示与组织语义收件人选择，不构成任何审批权、可见性或任务派发授权判据，任务派发与组织目录只读边界维持原裁决不变。

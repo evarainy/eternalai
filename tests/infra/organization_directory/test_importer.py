@@ -9,6 +9,7 @@ from app.infra.organization_directory.importer import (
     build_directory_page,
     build_directory_snapshot,
 )
+from app.infra.organization_directory.validation import InvalidDirectorySnapshot
 from app.ports.organization_directory import (
     OrganizationDepartment,
     OrganizationDirectoryError,
@@ -81,6 +82,11 @@ def test_projects_raw_jobtitle_without_rendered_label(job_title: str | int | Non
     assert "jobtitlespan" not in page.model_dump_json()
     assert page.memberships[0].job_title_name == "manager"
     assert "<span>" not in page.model_dump_json()
+    multiline = _page(user_rows=[_user(jobtitlespan="<a>\n科长\r\n\t</a>")])
+    assert multiline.memberships[0].job_title_name == "科长"
+    for invalid in ("<ScRiPt>科长</ScRiPt>", "科<STYLE>长</STYLE>", "科长\x0b"):
+        with pytest.raises(InvalidDirectorySnapshot, match="invalid organization directory row"):
+            _page(user_rows=[_user(jobtitlespan=invalid)])
 
 
 @pytest.mark.parametrize("job_title", [True, False, 75.0, [], {}, -1])
