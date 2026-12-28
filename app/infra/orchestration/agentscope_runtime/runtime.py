@@ -55,6 +55,7 @@ from app.chat_sources import (
     SourceContinuationUnavailable,
     chat_read_request,
     has_personal_number,
+    is_im_broadcast_history_placeholder,
     mcp_paging_service,
     source_branch_text,
 )
@@ -2308,6 +2309,9 @@ class AgentScopeRuntime:
                 _HISTORY_LOG.warning("chat_history.restore result=error code=%s", error)
             else:
                 for (role, question), (reply_role, answer) in zip(messages[::2], messages[1::2]):
+                    # Replaying display notices can teach the model to claim a card without tools.
+                    if is_im_broadcast_history_placeholder(question, answer):
+                        continue
                     if role == "user" and reply_role == "assistant" and not abnormal_history_pair(
                         question, answer, semantic=ledger.semantic_turn is not None,
                     ):

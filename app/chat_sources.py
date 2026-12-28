@@ -746,6 +746,17 @@ def _redact_history_value(
     return value
 
 
+_IM_BROADCAST_REQUEST = "IM 群发请求"
+_IM_BROADCAST_PENDING = "IM 群发待补充确认"
+_IM_BROADCAST_PROPOSED = "已生成 IM 群发确认卡，请在原页面核对。"
+
+
+def is_im_broadcast_history_placeholder(question: str, answer: str) -> bool:
+    return question == _IM_BROADCAST_REQUEST and answer in (
+        _IM_BROADCAST_PENDING, _IM_BROADCAST_PROPOSED,
+    )
+
+
 def history_projection(
     message: str,
     result: ResponseEnvelope,
@@ -757,14 +768,14 @@ def history_projection(
     proposal = (result.data or {}).get("im_broadcast_proposal")
     if proposal is not None or im_broadcast_turn:
         stored = None
-        notice = "IM 群发待补充确认"
+        notice = _IM_BROADCAST_PENDING
         if proposal is not None:
             count = len(proposal.get("recipients", [])) + len(
                 proposal.get("resolved_recipients", [])
             )
             stored = {"im_broadcast_summary": {"recipient_count": count}}
-            notice = "已生成 IM 群发确认卡，请在原页面核对。"
-        return "IM 群发请求", result.model_copy(update={
+            notice = _IM_BROADCAST_PROPOSED
+        return _IM_BROADCAST_REQUEST, result.model_copy(update={
             "message": notice, "fallback_text": notice, "data": stored, "trace_summary": None,
             "ui": UIComponent(component_type="none"),
         })
