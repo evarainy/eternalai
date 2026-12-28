@@ -1,26 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Checkbox, Drawer, Input, Progress, Space, Tag } from 'antd';
-import { useIdentityPending } from '../../../app/identity';
+import { ApiError } from '../../../api/mutator';
+import { currentIdentityPending, useIdentityPending } from '../../../app/identity';
 import { Icon } from '../../../shared/ui/Icon';
 import { pendingImBroadcast } from '../../../stores/imBroadcastHandoff';
 import { useDraftSession } from '../../../stores/sessionDraftStore';
 import { searchOld, useEMobile } from '../emobile/store';
-import type { OldTarget } from '../emobile/store';
 import { useImStore } from '../zulip/imStore';
 import { Avatar } from './Avatar';
 import {
   BroadcastStopError,
   MAX_BROADCAST_RECIPIENTS,
   buildBroadcastCandidates,
+  emptyLockedTargets,
   executeBroadcastPlan,
+  failedPreflightResult,
   filterBroadcastCandidates,
+  isTargetLocked,
+  mergeLockedTargets,
   runBroadcastPreflight,
+  summarizeDeliveryRecords,
+  zulipBroadcastLength,
 } from './broadcastEngine';
 import type {
   BroadcastCandidate,
   BroadcastDraftArtifact,
   BroadcastExecutionProgress,
   ExecutionGateHooks,
+  LockedBroadcastTargets,
   PreflightResult,
   RecipientDeliveryRecord,
 } from './broadcastEngine';
@@ -42,12 +49,20 @@ export interface BroadcastDrawerProps {
 }
 
 const SEARCH_DEBOUNCE_MS = 300;
+const CANDIDATE_PAGE_SIZE = 60;
 let localFileCounter = 0;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
 }
 
 function deliveryStatusTag(record: RecipientDeliveryRecord) {
@@ -71,8 +86,22 @@ function deliveryStatusTag(record: RecipientDeliveryRecord) {
 
 export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps) {
   const draftSession = useDraftSession();
-  const imState = useImStore();
-  const oldState = useEMobile();
+  const draftSessionRef = useRef(draftSession);
+  draftSessionRef.current = draftSession;
+
+  // 窄粒度订阅：仅订阅候选投影和搜索所需的字段，避免无关消息窗口/在线心跳触发整表重渲。
+  const imPhase = useImStore((s) => s.phase);
+  const imSelfId = useImStore((s) => s.selfId);
+  const imUsers = useImStore((s) => s.users);
+  const imDeptFieldId = useImStore((s) => s.deptFieldId);
+  const imTitleFieldId = useImStore((s) => s.titleFieldId);
+  const imConversations = useImStore((s) => s.conversations);
+  const imOrder = useImStore((s) => s.order);
+
+  const oldPhase = useEMobile((s) => s.status.phase);
+  const oldGeneration = useEMobile((s) => s.status.generation);
+  const oldTargets = useEMobile((s) => s.targets);
+
   const ownAgents = useOwnAgentBots();
   const identityPending = useIdentityPending();
 
@@ -112,8 +141,12 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   const [artifacts, setArtifacts] = useState<BroadcastDraftArtifact[]>(initialHandoff.artifacts);
   const [localFiles, setLocalFiles] = useState<LocalFileEntry[]>([]);
   const [query, setQuery] = useState('');
-  const [remoteOldHits, setRemoteOldHits] = useState<{ generation: string; items: OldTarget[] } | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState(CANDIDATE_PAGE_SIZE);
+  const [oldSearchError, setOldSearchError] = useState<string | null>(null);
   const [selectedMap, setSelectedMap] = useState<Record<string, BroadcastCandidate>>({});
+  const [lockedTargets, setLockedTargets] = useState<LockedBroadcastTargets>(() => emptyLockedTargets());
+  const lockedTargetsRef = useRef(lockedTargets);
+  lockedTargetsRef.current = lockedTargets;
 
   const [preflightLoading, setPreflightLoading] = useState(false);
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
@@ -124,12 +157,29 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   const preflightAbortRef = useRef<AbortController | null>(null);
   const runAbortRef = useRef<AbortController | null>(null);
   const runTokenRef = useRef(0);
-
-  // 通过现有公开的 useIdentityPending() 驱动门禁等待，不引入全局框架或私有导入。
-  const identityPendingRef = useRef(identityPending);
+  const switchingTerminatedRef = useRef(false);
   const identityWaitersRef = useRef<Set<() => void>>(new Set());
+
+  const absorbLockedRecords = useCallback((records: readonly RecipientDeliveryRecord[]) => {
+    const merged = mergeLockedTargets(lockedTargetsRef.current, records);
+    if (merged !== lockedTargetsRef.current) {
+      lockedTargetsRef.current = merged;
+      setLockedTargets(merged);
+    }
+  }, []);
+
+  // switching 立即中止在途预检与执行并锁存本轮终止标记；rechecking 通过 waiter 等待恢复。
   useEffect(() => {
-    identityPendingRef.current = identityPending;
+    if (identityPending === 'switching') {
+      switchingTerminatedRef.current = true;
+      if (preflightAbortRef.current !== null) {
+        preflightAbortRef.current.abort();
+        preflightAbortRef.current = null;
+        setPreflightLoading(false);
+        setPreflight(failedPreflightResult({ abortedReason: '检测到另一标签页正在切换账号，已终止预检。' }));
+      }
+      runAbortRef.current?.abort();
+    }
     for (const notify of identityWaitersRef.current) notify();
   }, [identityPending]);
 
@@ -142,51 +192,108 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   }, []);
 
   useEffect(() => {
-    const onPageHide = () => abortActiveTasks();
+    const onPageHide = () => {
+      pendingImBroadcast.clear(draftSessionRef.current);
+      abortActiveTasks();
+      setPreflightLoading(false);
+      setExecution((prev) => {
+        if (!prev || prev.phase === 'completed' || prev.phase === 'stopped') return prev;
+        const finalized = prev.records.map((rec) => (
+          rec.status === 'sending'
+            ? {
+                ...rec,
+                status: 'unconfirmed' as const,
+                detail: '页面离开，在途发送结果待确认（已锁定不可重发）',
+                errorCode: 'pagehide',
+              }
+            : rec
+        ));
+        absorbLockedRecords(finalized);
+        return {
+          ...prev,
+          phase: 'stopped',
+          statusText: '群发已停止。',
+          stopReason: '页面已离开或挂起，群发已停止，返回后不会自动续发。',
+          records: finalized,
+        };
+      });
+    };
     window.addEventListener('pagehide', onPageHide);
     return () => {
       window.removeEventListener('pagehide', onPageHide);
       abortActiveTasks();
     };
-  }, [abortActiveTasks]);
+  }, [abortActiveTasks, absorbLockedRecords]);
 
-  // 搜索旧端联系人（防抖）
+  useEffect(() => {
+    setVisibleLimit(CANDIDATE_PAGE_SIZE);
+  }, [query]);
+
+  // 搜索旧端联系人（防抖）；searchOld 内部会写入 store，直接由 oldTargets 响应式消费。
   useEffect(() => {
     const trimmed = query.trim();
-    const generation = oldState.status.generation;
-    if (!trimmed || oldState.status.phase !== 'ready' || !generation) {
-      setRemoteOldHits(null);
+    if (!trimmed || oldPhase !== 'ready' || !oldGeneration) {
+      setOldSearchError(null);
       return;
     }
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      void searchOld(trimmed, controller.signal).then((items) => {
-        if (!controller.signal.aborted) setRemoteOldHits({ generation, items });
-      }, () => undefined);
+      setOldSearchError(null);
+      void searchOld(trimmed, controller.signal).then(
+        () => {
+          if (!controller.signal.aborted) setOldSearchError(null);
+        },
+        (error: unknown) => {
+          if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return;
+          setOldSearchError(
+            error instanceof ApiError && error.status === 429
+              ? '旧端联系人搜索触发频率限制（429），请稍后再试。'
+              : '旧端联系人搜索失败，当前仅显示已加载联系人。',
+          );
+        },
+      );
     }, SEARCH_DEBOUNCE_MS);
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query, oldState.status.phase, oldState.status.generation]);
+  }, [query, oldPhase, oldGeneration]);
 
-  const extraOldTargets = useMemo(() => (
-    oldState.status.phase === 'ready' && remoteOldHits?.generation === oldState.status.generation
-      ? remoteOldHits.items
-      : []
-  ), [oldState.status.phase, oldState.status.generation, remoteOldHits]);
-
-  const pool = useMemo(
-    () => buildBroadcastCandidates(imState, oldState, extraOldTargets, ownAgents.bots),
-    [imState, oldState, extraOldTargets, ownAgents.bots],
-  );
+  const pool = useMemo(() => {
+    void imPhase;
+    void imSelfId;
+    void imUsers;
+    void imDeptFieldId;
+    void imTitleFieldId;
+    void imConversations;
+    void imOrder;
+    void oldPhase;
+    void oldGeneration;
+    void oldTargets;
+    return buildBroadcastCandidates(useImStore.getState(), useEMobile.getState(), ownAgents.bots);
+  }, [
+    imPhase,
+    imSelfId,
+    imUsers,
+    imDeptFieldId,
+    imTitleFieldId,
+    imConversations,
+    imOrder,
+    oldPhase,
+    oldGeneration,
+    oldTargets,
+    ownAgents.bots,
+  ]);
 
   const visibleCandidates = useMemo(
-    () => filterBroadcastCandidates(pool.selectable, query, imState),
-    [pool.selectable, query, imState],
+    () => filterBroadcastCandidates(pool.selectable, query),
+    [pool.selectable, query],
+  );
+  const displayedCandidates = useMemo(
+    () => visibleCandidates.slice(0, visibleLimit),
+    [visibleCandidates, visibleLimit],
   );
 
-  // 保持已选联系人的展示信息与最新 pool 同步
   const candidateById = useMemo(() => {
     const map = new Map<string, BroadcastCandidate>();
     for (const item of pool.selectable) map.set(item.id, item);
@@ -201,6 +308,9 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   const selectedArtifactCount = artifacts.filter((a) => a.selected).length;
   const totalAttachments = selectedArtifactCount + localFiles.length;
   const hasPayload = Boolean(text.trim()) || totalAttachments > 0;
+  const hasLockedTargets = lockedTargets.zulipUserIds.size > 0
+    || lockedTargets.peerKeys.size > 0
+    || lockedTargets.oldTargetIds.size > 0;
 
   const invalidatePreflight = () => {
     preflightAbortRef.current?.abort();
@@ -209,26 +319,18 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
     setPreflight(null);
   };
 
-  const toggleCandidate = (candidate: BroadcastCandidate) => {
-    invalidatePreflight();
-    setSelectedMap((current) => {
-      if (current[candidate.id]) {
-        const next = { ...current };
-        delete next[candidate.id];
-        return next;
-      }
-      if (Object.keys(current).length >= MAX_BROADCAST_RECIPIENTS) return current;
-      return { ...current, [candidate.id]: candidate };
-    });
-  };
-
   const removeSelected = (id: string) => {
     invalidatePreflight();
+    setSelectedMap((current) => withoutKey(current, id));
+  };
+
+  const toggleCandidate = (candidate: BroadcastCandidate) => {
+    if (isTargetLocked(candidate, lockedTargetsRef.current)) return;
+    invalidatePreflight();
     setSelectedMap((current) => {
-      if (!current[id]) return current;
-      const next = { ...current };
-      delete next[id];
-      return next;
+      if (candidate.id in current) return withoutKey(current, candidate.id);
+      if (Object.keys(current).length >= MAX_BROADCAST_RECIPIENTS) return current;
+      return { ...current, [candidate.id]: candidate };
     });
   };
 
@@ -244,6 +346,13 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
 
   const runPreflightFor = useCallback(async (targets: readonly BroadcastCandidate[]) => {
     preflightAbortRef.current?.abort();
+    if (currentIdentityPending() === 'switching') {
+      setStep('preflight');
+      setPreflightLoading(false);
+      setPreflight(failedPreflightResult({ abortedReason: '检测到另一标签页正在切换账号，已终止预检。' }));
+      return;
+    }
+    switchingTerminatedRef.current = false;
     const controller = new AbortController();
     preflightAbortRef.current = controller;
     setStep('preflight');
@@ -258,23 +367,14 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
           localFiles: localFiles.map((entry) => entry.file),
         },
         controller.signal,
+        lockedTargetsRef.current,
       );
       if (preflightAbortRef.current !== controller || controller.signal.aborted) return;
       setPreflight(result);
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
       if (preflightAbortRef.current === controller) {
-        setPreflight({
-          recipients: [],
-          readyRecipients: [],
-          blockedRecipients: [],
-          newCount: 0,
-          oldCount: 0,
-          payloadErrors: [],
-          warnings: [],
-          abortedReason: '预检核对失败，请重试。',
-          plan: null,
-        });
+        setPreflight(failedPreflightResult({ abortedReason: '预检核对失败，请重试。' }));
       }
     } finally {
       if (preflightAbortRef.current === controller) {
@@ -304,12 +404,13 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   };
 
   const gates = useMemo<ExecutionGateHooks>(() => ({
-    waitIfIdentityPending(signal, onPauseChange) {
-      const current = identityPendingRef.current;
-      if (current === null) return Promise.resolve();
-      if (current === 'switching') {
+    wasSwitchingTerminated: () => switchingTerminatedRef.current,
+    waitIfRechecking(signal, onPauseChange) {
+      const current = currentIdentityPending();
+      if (switchingTerminatedRef.current || current === 'switching') {
         return Promise.reject(new BroadcastStopError('identity_switching', '检测到另一标签页正在切换账号，已终止群发。'));
       }
+      if (current === null) return Promise.resolve();
       onPauseChange(true);
       return new Promise<void>((resolve, reject) => {
         const cleanup = () => {
@@ -319,16 +420,19 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
         };
         const onAbort = () => {
           cleanup();
-          reject(new BroadcastStopError('cancelled', '已停止剩余发送。'));
+          reject(new BroadcastStopError(
+            switchingTerminatedRef.current ? 'identity_switching' : 'cancelled',
+            switchingTerminatedRef.current ? '检测到另一标签页正在切换账号，已终止群发。' : '已停止剩余发送。',
+          ));
         };
         const check = () => {
-          const state = identityPendingRef.current;
-          if (state === null) {
-            cleanup();
-            resolve();
-          } else if (state === 'switching') {
+          const state = currentIdentityPending();
+          if (switchingTerminatedRef.current || state === 'switching') {
             cleanup();
             reject(new BroadcastStopError('identity_switching', '检测到另一标签页正在切换账号，已终止群发。'));
+          } else if (state === null) {
+            cleanup();
+            resolve();
           }
         };
         if (signal.aborted) {
@@ -353,7 +457,10 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
         };
         const onAbort = () => {
           cleanup();
-          reject(new BroadcastStopError('cancelled', '已停止剩余发送。'));
+          reject(new BroadcastStopError(
+            switchingTerminatedRef.current ? 'identity_switching' : 'cancelled',
+            switchingTerminatedRef.current ? '检测到另一标签页正在切换账号，已终止群发。' : '已停止剩余发送。',
+          ));
         };
         const onVisible = () => {
           if (document.visibilityState !== 'hidden') {
@@ -372,9 +479,10 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
   }), []);
 
   const startExecute = () => {
-    if (!preflight?.plan || identityPending !== null) return;
+    if (!preflight?.plan || currentIdentityPending() !== null) return;
     const plan = preflight.plan;
     runAbortRef.current?.abort();
+    switchingTerminatedRef.current = false;
     const controller = new AbortController();
     runAbortRef.current = controller;
     const token = ++runTokenRef.current;
@@ -384,7 +492,6 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
       phase: 'preparing_artifacts',
       statusText: '正在准备发送内容…',
       records: plan.recipients.map((recipient) => ({ recipient, status: 'pending' })),
-      currentIndex: null,
     });
     void executeBroadcastPlan(plan, {
       signal: controller.signal,
@@ -392,11 +499,13 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
       gates,
       onProgress: (progress) => {
         if (runTokenRef.current !== token) return;
+        absorbLockedRecords(progress.records);
         setExecution(progress);
       },
     }).then((finalProgress) => {
       if (runTokenRef.current !== token) return;
       if (runAbortRef.current === controller) runAbortRef.current = null;
+      absorbLockedRecords(finalProgress.records);
       const eligible: Record<string, boolean> = {};
       for (const rec of finalProgress.records) {
         if (rec.status === 'pending' || rec.status === 'failed') {
@@ -421,11 +530,10 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
     const chosen: BroadcastCandidate[] = [];
     const nextMap: Record<string, BroadcastCandidate> = {};
     for (const rec of execution.records) {
-      // sent 与 unconfirmed 永久锁定不可续发
       if (rec.status !== 'pending' && rec.status !== 'failed') continue;
       if (!resumeIds[rec.recipient.id]) continue;
       const candidate = candidateById.get(rec.recipient.id) ?? selectedMap[rec.recipient.id];
-      if (!candidate) continue;
+      if (!candidate || isTargetLocked(candidate, lockedTargetsRef.current)) continue;
       nextMap[candidate.id] = candidate;
       chosen.push(candidate);
     }
@@ -437,25 +545,9 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
 
   const executionStats = useMemo(() => {
     if (!execution) return null;
-    let sent = 0;
-    let failed = 0;
-    let unconfirmed = 0;
-    let pending = 0;
-    let hasOldSent = false;
-    for (const rec of execution.records) {
-      if (rec.status === 'sent') {
-        sent += 1;
-        if (rec.recipient.channel === 'old') hasOldSent = true;
-      } else if (rec.status === 'failed') {
-        failed += 1;
-      } else if (rec.status === 'unconfirmed') {
-        unconfirmed += 1;
-      } else {
-        pending += 1;
-      }
-    }
+    const counts = summarizeDeliveryRecords(execution.records);
     const total = execution.records.length;
-    const processed = sent + failed + unconfirmed;
+    const processed = counts.sent + counts.failed + counts.unconfirmed;
     const percent = total > 0 ? Math.round((processed / total) * 100) : 0;
     const eligibleResumeCount = execution.records.filter(
       (rec) => (rec.status === 'pending' || rec.status === 'failed') && resumeIds[rec.recipient.id],
@@ -463,7 +555,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
     const totalResumable = execution.records.filter(
       (rec) => rec.status === 'pending' || rec.status === 'failed',
     ).length;
-    return { sent, failed, unconfirmed, pending, total, percent, hasOldSent, eligibleResumeCount, totalResumable };
+    return { ...counts, total, percent, eligibleResumeCount, totalResumable };
   }, [execution, resumeIds]);
 
   const handleClose = () => {
@@ -495,6 +587,13 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
           <Button
             onClick={() => {
               invalidatePreflight();
+              setSelectedMap((current) => {
+                const next: Record<string, BroadcastCandidate> = {};
+                for (const [id, candidate] of Object.entries(current)) {
+                  if (!isTargetLocked(candidate, lockedTargetsRef.current)) next[id] = candidate;
+                }
+                return next;
+              });
               setStep('compose');
             }}
           >
@@ -540,6 +639,8 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
     </div>
   );
 
+  const imSnapshotForAvatar = useImStore.getState();
+
   return (
     <Drawer
       closable={!isRunning}
@@ -582,11 +683,18 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
                 type="warning"
               />
             ) : null}
+            {hasLockedTargets ? (
+              <Alert
+                showIcon
+                title="本批次中已发送或结果待确认的联系人已永久锁定，不可再次勾选；如需发起全新群发，请关闭后重新打开。"
+                type="info"
+              />
+            ) : null}
 
             <section className={styles.section} aria-label="发送内容">
               <div className={styles.sectionHead}>
                 <h3 className={styles.sectionTitle}>发送内容</h3>
-                <span className={styles.meta}>正文 {Array.from(text.trim()).length} 字</span>
+                <span className={styles.meta}>正文 {zulipBroadcastLength(text)} 字</span>
               </div>
               <Input.TextArea
                 aria-label="群发文字内容"
@@ -731,40 +839,59 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
                 value={query}
               />
 
+              {oldSearchError ? (
+                <Alert showIcon title={oldSearchError} type="warning" />
+              ) : null}
+
               <ul aria-label="可选单聊联系人" className={styles.candidateList}>
-                {visibleCandidates.length === 0 ? (
+                {displayedCandidates.length === 0 ? (
                   <li className={styles.candidateRow}>
                     <span className={styles.meta}>
                       {query.trim() ? '未找到匹配的单聊联系人。' : '当前没有可选的单聊联系人。'}
                     </span>
                   </li>
                 ) : (
-                  visibleCandidates.map((candidate) => {
-                    const checked = Boolean(selectedMap[candidate.id]);
-                    const disabled = !checked && selectedCount >= MAX_BROADCAST_RECIPIENTS;
-                    const avatar = candidate.zulipUserId !== undefined
-                      ? personAvatar(imState, candidate.zulipUserId)
-                      : oldAvatar(candidate.name, false);
-                    return (
-                      <li className={styles.candidateRow} key={candidate.id}>
-                        <Checkbox
-                          checked={checked}
-                          disabled={disabled}
-                          onChange={() => toggleCandidate(candidate)}
-                        >
-                          <span className={styles.candidateLabel}>
-                            <Avatar avatar={avatar} legacy={candidate.oldTarget} size={28} />
-                            <span className={styles.candidateText}>
-                              <span className={styles.candidateName}>{candidate.name}</span>
-                              {candidate.subtitle ? (
-                                <span className={styles.candidateSub}>{candidate.subtitle}</span>
-                              ) : null}
+                  <>
+                    {displayedCandidates.map((candidate) => {
+                      const locked = isTargetLocked(candidate, lockedTargets);
+                      const checked = !locked && Boolean(selectedMap[candidate.id]);
+                      const disabled = locked || (!checked && selectedCount >= MAX_BROADCAST_RECIPIENTS);
+                      const avatar = candidate.zulipUserId !== undefined
+                        ? personAvatar(imSnapshotForAvatar, candidate.zulipUserId)
+                        : oldAvatar(candidate.name, false);
+                      return (
+                        <li className={styles.candidateRow} key={candidate.id}>
+                          <Checkbox
+                            checked={checked}
+                            disabled={disabled}
+                            onChange={() => toggleCandidate(candidate)}
+                          >
+                            <span className={styles.candidateLabel}>
+                              <Avatar avatar={avatar} legacy={candidate.oldTarget} size={28} />
+                              <span className={styles.candidateText}>
+                                <span className={styles.candidateName}>{candidate.name}</span>
+                                {candidate.subtitle ? (
+                                  <span className={styles.candidateSub}>{candidate.subtitle}</span>
+                                ) : null}
+                              </span>
+                              {locked ? <Tag>本批已锁定</Tag> : null}
                             </span>
-                          </span>
-                        </Checkbox>
+                          </Checkbox>
+                        </li>
+                      );
+                    })}
+                    {visibleCandidates.length > visibleLimit ? (
+                      <li className={styles.loadMoreRow}>
+                        <Button
+                          onClick={() => setVisibleLimit((n) => n + CANDIDATE_PAGE_SIZE)}
+                          size="small"
+                          type="link"
+                        >
+                          显示更多（还有 {visibleCandidates.length - visibleLimit} 人）
+                        </Button>
                       </li>
-                    );
-                  })
+                    ) : null}
+                  </>
                 )}
               </ul>
 
@@ -832,7 +959,7 @@ export function BroadcastDrawer({ open, draftId, onClose }: BroadcastDrawerProps
                           </Button>
                         }
                         showIcon
-                        title={`有 ${preflight.blockedRecipients.length} 位联系人当前无法确认发送通道，移除或解决后方可确认群发。`}
+                        title={`有 ${preflight.blockedRecipients.length} 位联系人当前无法确认发送通道或已锁定，移除或解决后方可确认群发。`}
                         type="warning"
                       />
                     ) : null}

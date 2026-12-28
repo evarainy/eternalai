@@ -835,7 +835,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const turnTempInfo = useMemo(() => {
     const temporaryEntryIndices = new Set<number>();
     const restrictedArtifactIds = new Set<string>();
-    const restrictedJobIds = new Set<string>();
 
     let turnUserIndex: number | null = null;
     let turnAssistantIndices: number[] = [];
@@ -853,15 +852,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
       }
       for (const assistantIdx of turnAssistantIndices) {
         temporaryEntryIndices.add(assistantIdx);
-        const assistantEntry = transcript[assistantIdx];
-        if (assistantEntry?.role === 'assistant') {
-          if (assistantEntry.reportJobId !== undefined) {
-            restrictedJobIds.add(assistantEntry.reportJobId);
-          }
-          if (assistantEntry.sheetFillResult?.jobId != null) {
-            restrictedJobIds.add(assistantEntry.sheetFillResult.jobId);
-          }
-        }
       }
     };
 
@@ -880,14 +870,13 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     });
     flushTurn();
 
-    return { temporaryEntryIndices, restrictedArtifactIds, restrictedJobIds };
+    return { temporaryEntryIndices, restrictedArtifactIds };
   }, [transcript]);
   const broadcastAttachments = useMemo(() => {
     if (viewingSaved || viewOnly) return [];
     const candidates: ChatAttachment[] = [];
     for (const entry of transcript) {
       if (entry.role !== 'user' || !entry.attachments?.length) continue;
-      if (entry.temporaryTurn === true || entry.ephemeralTurn === true) continue;
       candidates.push(...entry.attachments);
     }
     if (!draftRestricted && imSource === null) {
@@ -2054,6 +2043,10 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                 <ol className={styles.messageList}>
                   {transcript.map((entry, index) => {
                     const assistantText = entry.role === 'assistant' ? visibleAssistantText(entry) : null;
+                    const allowEntryBroadcast = entry.role === 'assistant'
+                      && !viewingSaved
+                      && entry.readOnly !== true
+                      && !turnTempInfo.temporaryEntryIndices.has(index);
                     return (
                     <li
                       className={`${styles.messageRow} ${
@@ -2099,24 +2092,14 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           : <p className={styles.messageText}>{entry.text}</p>}
                         {entry.role === 'assistant' && entry.sheetFillResult !== undefined ? (
                           <SheetFillResultCard
-                            allowBroadcast={
-                              !viewingSaved
-                              && entry.readOnly !== true
-                              && !isTemporaryChatReply(entry)
-                              && !turnTempInfo.temporaryEntryIndices.has(index)
-                            }
+                            allowBroadcast={allowEntryBroadcast}
                             readOnly={entry.readOnly === true}
                             result={entry.sheetFillResult}
                           />
                         ) : null}
                         {entry.role === 'assistant' && entry.reportJobId !== undefined ? (
                           <ReportJobCard
-                            allowBroadcast={
-                              !viewingSaved
-                              && entry.readOnly !== true
-                              && !isTemporaryChatReply(entry)
-                              && !turnTempInfo.temporaryEntryIndices.has(index)
-                            }
+                            allowBroadcast={allowEntryBroadcast}
                             jobId={entry.reportJobId}
                             onStatusChange={handleReportJobStatus}
                           />
@@ -2213,11 +2196,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             && entry.userSkill === undefined
                             && hasText;
                           const dispatchText = chatReplyDispatchText(entry);
-                          const broadcastText = canDeliver
-                            && !viewingSaved
-                            && !turnTempInfo.temporaryEntryIndices.has(index)
-                            ? assistantText
-                            : null;
+                          const broadcastText = canDeliver && allowEntryBroadcast ? assistantText : null;
                           if (!hasText && dispatchText === null) return null;
                           return (
                             <div aria-label="回复操作" className={styles.messageActions} role="toolbar">
@@ -2292,7 +2271,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               ))}
               {recoveredReportJobIds.filter((jobId) => !transcriptReportJobs.has(jobId)).map((jobId) => (
                 <ReportJobCard
-                  allowBroadcast={!viewingSaved && !turnTempInfo.restrictedJobIds.has(jobId)}
                   key={jobId}
                   jobId={jobId}
                   onStatusChange={handleReportJobStatus}

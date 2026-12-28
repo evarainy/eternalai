@@ -5,6 +5,7 @@ import { ApiError } from '../../api/mutator';
 import { isRecord } from '../../contracts/runtimeProjection';
 import { PlaceholderPage } from '../../shared/ui/PlaceholderPage';
 import { useAuthStore } from '../../stores/authStore';
+import { useDraftSession } from '../../stores/sessionDraftStore';
 import { readJob } from '../../api/selfCheck';
 import { checkFileArtifactAccess } from '../../api/chatUpload';
 import { DeliveryComposer, type LockedDeliveryAttachment } from './DeliveryComposer';
@@ -209,6 +210,7 @@ function DeliveryPrepareWorkspace() {
 export default function MessagesPage() {
   const status = useAuthStore((state) => state.status);
   const generation = useAuthStore((state) => state.generation);
+  const draftSession = useDraftSession();
   const [params, setParams] = useSearchParams();
 
   if (status !== 'authenticated') {
@@ -235,7 +237,7 @@ export default function MessagesPage() {
       {broadcastOpen ? (
         <BroadcastDrawer
           draftId={broadcastParam || null}
-          key={`${generation}/${broadcastParam}`}
+          key={`${generation}/${draftSession?.revision ?? 0}/${broadcastParam}`}
           onClose={() => setParams((current) => {
             const next = new URLSearchParams(current);
             next.delete('broadcast');

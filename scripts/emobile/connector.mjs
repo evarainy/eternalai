@@ -1341,6 +1341,12 @@ class Connection {
     return peer;
   }
 
+  sweepExpiredMediaSends() {
+    for (const [id, pending] of this.mediaSends) {
+      if (pending.expiresAt <= Date.now()) this.mediaSends.delete(id);
+    }
+  }
+
   async prepareMedia(request, signal) {
     const { targetId, isGroup, generation, replyKey, text, files } = request;
     if (files.some(file => file.contentType.startsWith('image/')
@@ -1356,9 +1362,7 @@ class Connection {
       files: files.map(file => ({ phase: 'ready', file })),
     };
     await this.mediaRecipients(action, files, signal);
-    for (const [id, pending] of this.mediaSends) {
-      if (pending.expiresAt <= Date.now()) this.mediaSends.delete(id);
-    }
+    this.sweepExpiredMediaSends();
     if (this.mediaSends.size >= MEDIA_SEND_LIMIT) throw new InteropError('EMOBILE_MEDIA_ACTION_LIMIT');
     const actionId = randomUUID();
     this.mediaSends.set(actionId, action);
@@ -1512,6 +1516,7 @@ class Connection {
     const generation = this.generation;
     let result;
     if (op === 'events') {
+      this.sweepExpiredMediaSends();
       const gap = () => request.generation !== this.generation
         || request.sequence > this.sequence
         || request.sequence < this.sequence - this.events.length;
@@ -1667,7 +1672,7 @@ class Connection {
         result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
         if (target.isNotification && op !== 'history') throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
-        const historyTargetId = (op === 'history' || op === 'routeHistory') && !isGroup
+        const historyTargetId = !isGroup
           ? target.isNotification ? this.notificationSourceId(targetId) : this.directPeerId(targetId) : targetId;
         if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
         const requireHistoryRoute = () => {

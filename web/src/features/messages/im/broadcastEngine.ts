@@ -1,22 +1,22 @@
 import { downloadFileArtifactAsFile } from '../../../api/chatUpload';
-import { ApiError } from '../../../api/mutator';
-import { readJob } from '../../../api/selfCheck';
+import { ApiError, requestWithResponse } from '../../../api/mutator';
 import { currentIdentityPending } from '../../../app/identity';
 import { isRecord } from '../../../contracts/runtimeProjection';
 import { parseSheetFillResult } from '../../../contracts/sheetFillResult';
+import type { BackgroundJobResponse } from '../../../generated/background-jobs/background-jobs.schemas';
 import { randomUuid } from '../../../shared/lib/randomUuid';
 import { useAuthStore } from '../../../stores/authStore';
 import type { BroadcastArtifactRef } from '../../../stores/imBroadcastHandoff';
 import {
   precomputeOldMedia,
   resolveOldPeerStrict,
+  sameSession,
   sendOldDirect,
   sendOldMediaDirect,
   targetKey,
   useEMobile,
 } from '../emobile/store';
 import type { Channel, OldSessionScope, OldTarget, PrecomputedOldMedia } from '../emobile/store';
-import { messageLength } from '../zulip/forward';
 import {
   UnconfirmedResult,
   ensureDirect,
@@ -33,8 +33,6 @@ export const OLD_MAX_FILES = 10;
 export const OLD_MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const OLD_MAX_TEXT_LENGTH = 10_000;
 const PREFLIGHT_CONCURRENCY = 3;
-
-export type CandidateCategory = 'paired' | 'old_only' | 'pending_identity' | 'excluded';
 
 export interface BroadcastCandidate {
   /** 规范唯一键：`person:<zulipUserId>` 或 `old-peer:<peerKey>`。 */
@@ -70,6 +68,12 @@ export interface BroadcastPayloadDraft {
   readonly text: string;
   readonly artifacts: readonly BroadcastDraftArtifact[];
   readonly localFiles: readonly File[];
+}
+
+export interface LockedBroadcastTargets {
+  readonly zulipUserIds: ReadonlySet<number>;
+  readonly peerKeys: ReadonlySet<string>;
+  readonly oldTargetIds: ReadonlySet<string>;
 }
 
 export interface FrozenImSnapshot {
@@ -156,11 +160,11 @@ export interface BroadcastExecutionProgress {
   readonly statusText: string;
   readonly stopReason?: string;
   readonly records: readonly RecipientDeliveryRecord[];
-  readonly currentIndex: number | null;
 }
 
 export interface ExecutionGateHooks {
-  readonly waitIfIdentityPending: (
+  readonly wasSwitchingTerminated: () => boolean;
+  readonly waitIfRechecking: (
     signal: AbortSignal,
     onPauseChange: (paused: boolean) => void,
   ) => Promise<void>;
@@ -190,7 +194,91 @@ class BroadcastPrepareError extends Error {
   }
 }
 
-/* ---------- 校验与格式化纯函数 ---------- */
+/* ---------- 锁定集合、统计与格式化纯函数 ---------- */
+
+export function emptyLockedTargets(): LockedBroadcastTargets {
+  return {
+    zulipUserIds: new Set<number>(),
+    peerKeys: new Set<string>(),
+    oldTargetIds: new Set<string>(),
+  };
+}
+
+export function isTargetLocked(
+  target: { readonly zulipUserId?: number; readonly peerKey?: string; readonly oldTarget?: OldTarget },
+  locked?: LockedBroadcastTargets,
+): boolean {
+  if (!locked) return false;
+  if (target.zulipUserId !== undefined && locked.zulipUserIds.has(target.zulipUserId)) return true;
+  if (target.peerKey !== undefined && locked.peerKeys.has(target.peerKey)) return true;
+  if (target.oldTarget !== undefined && locked.oldTargetIds.has(target.oldTarget.targetId)) return true;
+  return false;
+}
+
+export function mergeLockedTargets(
+  base: LockedBroadcastTargets,
+  records: readonly RecipientDeliveryRecord[],
+): LockedBroadcastTargets {
+  let changed = false;
+  const zulipUserIds = new Set(base.zulipUserIds);
+  const peerKeys = new Set(base.peerKeys);
+  const oldTargetIds = new Set(base.oldTargetIds);
+  for (const rec of records) {
+    if (rec.status !== 'sent' && rec.status !== 'unconfirmed') continue;
+    const { zulipUserId, peerKey, oldTarget } = rec.recipient;
+    if (zulipUserId !== undefined && !zulipUserIds.has(zulipUserId)) {
+      zulipUserIds.add(zulipUserId);
+      changed = true;
+    }
+    if (peerKey !== undefined && !peerKeys.has(peerKey)) {
+      peerKeys.add(peerKey);
+      changed = true;
+    }
+    if (oldTarget !== undefined && !oldTargetIds.has(oldTarget.targetId)) {
+      oldTargetIds.add(oldTarget.targetId);
+      changed = true;
+    }
+  }
+  return changed ? { zulipUserIds, peerKeys, oldTargetIds } : base;
+}
+
+export function failedPreflightResult(options: {
+  readonly payloadErrors?: readonly string[];
+  readonly abortedReason?: string;
+}): PreflightResult {
+  return {
+    recipients: [],
+    readyRecipients: [],
+    blockedRecipients: [],
+    newCount: 0,
+    oldCount: 0,
+    payloadErrors: options.payloadErrors ?? [],
+    warnings: [],
+    ...(options.abortedReason !== undefined ? { abortedReason: options.abortedReason } : {}),
+    plan: null,
+  };
+}
+
+export function summarizeDeliveryRecords(records: readonly RecipientDeliveryRecord[]) {
+  let sent = 0;
+  let failed = 0;
+  let unconfirmed = 0;
+  let pending = 0;
+  let hasOldSent = false;
+  for (const rec of records) {
+    if (rec.status === 'sent') {
+      sent += 1;
+      if (rec.recipient.channel === 'old') hasOldSent = true;
+    } else if (rec.status === 'failed') {
+      failed += 1;
+    } else if (rec.status === 'unconfirmed') {
+      unconfirmed += 1;
+    } else {
+      pending += 1;
+    }
+  }
+  return { sent, failed, unconfirmed, pending, hasOldSent };
+}
 
 export function isValidOldFilename(name: string): boolean {
   if (name.length < 1 || name.length > 255) return false;
@@ -209,8 +297,13 @@ export function sanitizeZulipLinkName(name: string): string {
   return cleaned || '附件';
 }
 
+/** 对齐 Zulip 服务端 `rstrip().lstrip("\n")` 规则，保留前导空格。 */
 function normalizeZulipText(raw: string): string {
-  return raw.replace(/^\n+/, '').replace(/\s+$/, '');
+  return raw.replace(/^\n+/, '').replace(/\s+$/u, '');
+}
+
+export function zulipBroadcastLength(content: string): number {
+  return Array.from(normalizeZulipText(content)).length;
 }
 
 function closeUnclosedCodeFence(text: string): string {
@@ -252,7 +345,7 @@ export function composeZulipBroadcastContent(
   return `${closeUnclosedCodeFence(normalized)}\n${links.join('\n')}`;
 }
 
-/* ---------- 单聊候选人资格投影与去重 ---------- */
+/* ---------- 单聊候选人资格投影、多别名归并与冲突检测 ---------- */
 
 function preferOldAlias(current: OldTarget | undefined, incoming: OldTarget): OldTarget {
   if (!current) return incoming;
@@ -262,17 +355,75 @@ function preferOldAlias(current: OldTarget | undefined, incoming: OldTarget): Ol
   return (incoming.timestamp ?? 0) >= (current.timestamp ?? 0) ? incoming : current;
 }
 
+interface CurrentPeerGroup {
+  readonly peerKey: string;
+  readonly zulipUserIds: Set<number>;
+  readonly targets: OldTarget[];
+  hasMappingPending: boolean;
+}
+
+function indexCurrentOldPeerGroups(
+  targets: Record<string, OldTarget>,
+  generation: string | null,
+): {
+  readonly byPeerKey: Map<string, CurrentPeerGroup>;
+  readonly byZulipUserId: Map<number, Set<string>>;
+  readonly ungroupedPersonal: { readonly key: string; readonly target: OldTarget }[];
+} {
+  const byPeerKey = new Map<string, CurrentPeerGroup>();
+  const byZulipUserId = new Map<number, Set<string>>();
+  const ungroupedPersonal: { readonly key: string; readonly target: OldTarget }[] = [];
+
+  for (const [key, target] of Object.entries(targets)) {
+    if (target.isGroup || target.isNotification || target.unresolved || target.isSelf) continue;
+    if (generation !== null && target.peerKeyGeneration === generation && target.peerKey) {
+      let group = byPeerKey.get(target.peerKey);
+      if (!group) {
+        group = {
+          peerKey: target.peerKey,
+          zulipUserIds: new Set<number>(),
+          targets: [],
+          hasMappingPending: false,
+        };
+        byPeerKey.set(target.peerKey, group);
+      }
+      group.targets.push(target);
+      if (target.zulipUserId !== undefined) {
+        group.zulipUserIds.add(target.zulipUserId);
+        let keys = byZulipUserId.get(target.zulipUserId);
+        if (!keys) {
+          keys = new Set<string>();
+          byZulipUserId.set(target.zulipUserId, keys);
+        }
+        keys.add(target.peerKey);
+      }
+      if (target.zulipMappingPending === true) group.hasMappingPending = true;
+    } else {
+      ungroupedPersonal.push({ key, target });
+    }
+  }
+
+  return { byPeerKey, byZulipUserId, ungroupedPersonal };
+}
+
+function bestOldAlias(targets: readonly OldTarget[]): OldTarget {
+  let chosen = targets[0]!;
+  for (let i = 1; i < targets.length; i += 1) {
+    chosen = preferOldAlias(chosen, targets[i]!);
+  }
+  return chosen;
+}
+
 /**
  * 统一的单聊候选人资格投影：
  * - 硬性排除：所有群聊/多人 DM、通知、unresolved、本人、Bot、非活跃用户；
- * - 带 `zulipUserId` 的旧端目标绝不降级为 `old_only`；
- * - 旧端目标须命中当前 `status.generation` 且 `peerKey` 非空且 `!zulipMappingPending`；
+ * - 建立当前代次 `peerKey -> zulipUserId` 归并表，共享 `peerKey` 的多别名合并为 1 条且已映射身份优先；
+ * - 同一 `peerKey` 存在冲突映射、或带 `zulipUserId` 但 Zulip 未就绪/用户缺失、或 `zulipMappingPending`、或旧代次目标均不得入池或降级为 `old_only`；
  * - `workspaceRows` 仅用于提供近期单聊排序，不作身份权威。
  */
 export function buildBroadcastCandidates(
   imState: ImState,
   oldState: ReturnType<typeof useEMobile.getState>,
-  extraOldTargets: readonly OldTarget[] = [],
   ownAgentBots?: ReadonlySet<number>,
 ): CandidatePool {
   const recentByZulipId = new Map<number, number>();
@@ -320,85 +471,91 @@ export function buildBroadcastCandidates(
     }
   }
 
-  const oldMap = new Map<string, OldTarget>();
-  for (const item of extraOldTargets) {
-    const k = targetKey(item);
-    oldMap.set(k, oldState.targets[k] ?? item);
-  }
-  for (const [k, item] of Object.entries(oldState.targets)) {
-    oldMap.set(k, item);
-  }
-
   const currentGeneration = oldState.status.phase === 'ready' ? oldState.status.generation : null;
-  for (const [k, target] of oldMap) {
-    if (target.isGroup || target.isNotification || target.unresolved || target.isSelf) continue;
+  const indexed = indexCurrentOldPeerGroups(oldState.targets, currentGeneration);
 
+  for (const { key, target } of indexed.ungroupedPersonal) {
     if (target.zulipUserId !== undefined) {
-      if (imState.phase !== 'ready' || !imState.users[target.zulipUserId]) {
-        if (target.listed || extraOldTargets.some((item) => targetKey(item) === k)) {
-          pendingByKey.set(k, {
-            key: k,
-            title: target.title,
-            reason: '新版 IM 用户信息尚未就绪，暂不可选',
-          });
-        }
-        continue;
-      }
-      const user = imState.users[target.zulipUserId]!;
-      if (user.user_id === imState.selfId || user.is_bot || !user.is_active) continue;
-      const id = `person:${user.user_id}`;
-      const existing = selectableById.get(id);
-      if (existing) {
-        const validCurrentOld = currentGeneration !== null
-          && target.peerKeyGeneration === currentGeneration
-          && Boolean(target.peerKey);
-        selectableById.set(id, {
-          ...existing,
-          oldTarget: validCurrentOld ? preferOldAlias(existing.oldTarget, target) : existing.oldTarget,
-          peerKey: validCurrentOld ? (target.peerKey ?? existing.peerKey) : existing.peerKey,
-          recentRank: Math.min(existing.recentRank, recentByZulipId.get(user.user_id) ?? Infinity),
+      if (selectableById.has(`person:${target.zulipUserId}`)) continue;
+      if (imState.phase === 'ready' && imState.users[target.zulipUserId]) continue;
+      if (target.listed) {
+        pendingByKey.set(key, {
+          key,
+          title: target.title,
+          reason: '新版 IM 用户信息尚未就绪，暂不可选',
         });
       }
       continue;
     }
-
     if (target.zulipMappingPending === true) {
-      pendingByKey.set(k, {
-        key: k,
+      pendingByKey.set(key, {
+        key,
         title: target.title,
         reason: '身份映射未就绪，暂不可选',
       });
       continue;
     }
+    if (target.listed) {
+      pendingByKey.set(key, {
+        key,
+        title: target.title,
+        reason: oldState.status.phase === 'ready'
+          ? '旧端连接代次已更新，正在重新确认身份'
+          : '旧端未就绪，暂不可选',
+      });
+    }
+  }
 
-    if (
-      currentGeneration === null
-      || target.peerKeyGeneration !== currentGeneration
-      || !target.peerKey
-    ) {
-      if (target.listed || extraOldTargets.some((item) => targetKey(item) === k)) {
-        pendingByKey.set(k, {
-          key: k,
-          title: target.title,
-          reason: oldState.status.phase === 'ready'
-            ? '旧端连接代次已更新，正在重新确认身份'
-            : '旧端未就绪，暂不可选',
+  for (const group of indexed.byPeerKey.values()) {
+    const chosen = bestOldAlias(group.targets);
+
+    if (group.zulipUserIds.size > 1) {
+      pendingByKey.set(`conflict:${group.peerKey}`, {
+        key: `conflict:${group.peerKey}`,
+        title: chosen.title,
+        reason: '同一旧端联系人存在多个冲突的新版身份映射，暂不可选',
+      });
+      continue;
+    }
+
+    if (group.zulipUserIds.size === 1) {
+      const uid = [...group.zulipUserIds][0]!;
+      const personId = `person:${uid}`;
+      const existing = selectableById.get(personId);
+      if (existing) {
+        selectableById.set(personId, {
+          ...existing,
+          oldTarget: preferOldAlias(existing.oldTarget, chosen),
+          peerKey: group.peerKey,
+        });
+      } else if (imState.phase !== 'ready' || !imState.users[uid]) {
+        pendingByKey.set(`peer:${group.peerKey}`, {
+          key: `peer:${group.peerKey}`,
+          title: chosen.title,
+          reason: '新版 IM 用户信息尚未就绪，暂不可选',
         });
       }
       continue;
     }
 
-    const id = `old-peer:${target.peerKey}`;
-    const existing = selectableById.get(id);
-    const chosen = preferOldAlias(existing?.oldTarget, target);
+    if (group.hasMappingPending) {
+      pendingByKey.set(`pending:${group.peerKey}`, {
+        key: `pending:${group.peerKey}`,
+        title: chosen.title,
+        reason: '身份映射未就绪，暂不可选',
+      });
+      continue;
+    }
+
+    const id = `old-peer:${group.peerKey}`;
     selectableById.set(id, {
       id,
       kind: 'old_only',
       name: chosen.title,
       subtitle: '仅旧版 IM',
       oldTarget: chosen,
-      peerKey: target.peerKey,
-      recentRank: Math.min(existing?.recentRank ?? Infinity, recentByPeerKey.get(target.peerKey) ?? Infinity),
+      peerKey: group.peerKey,
+      recentRank: recentByPeerKey.get(group.peerKey) ?? Infinity,
     });
   }
 
@@ -416,27 +573,16 @@ export function buildBroadcastCandidates(
 export function filterBroadcastCandidates(
   candidates: readonly BroadcastCandidate[],
   query: string,
-  imState: ImState,
 ): readonly BroadcastCandidate[] {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return candidates;
   return candidates.filter((candidate) => {
-    const parts = [candidate.name, candidate.subtitle ?? ''];
-    if (candidate.zulipUserId !== undefined) {
-      parts.push(userDept(imState, candidate.zulipUserId) ?? '', userTitle(imState, candidate.zulipUserId) ?? '');
-    }
-    const haystack = parts.join(' ').toLowerCase();
+    const haystack = `${candidate.name} ${candidate.subtitle ?? ''}`.toLowerCase();
     return words.every((word) => haystack.includes(word));
   });
 }
 
 /* ---------- 快照冻结与预检 ---------- */
-
-function sameOldScope(left: OldSessionScope, right: OldSessionScope): boolean {
-  return left.bindingEpoch === right.bindingEpoch
-    && left.connection === right.connection
-    && left.generation === right.generation;
-}
 
 export function captureFrozenSnapshot(): FrozenBatchSnapshot {
   const auth = useAuthStore.getState();
@@ -471,7 +617,7 @@ function preflightSnapshotDrifted(
   if (
     before.old.probed !== after.old.probed
     || before.old.phase !== after.old.phase
-    || !sameOldScope(before.old.scope, after.old.scope)
+    || !sameSession(before.old.scope, after.old.scope)
   ) {
     return true;
   }
@@ -504,10 +650,10 @@ function preflightFatalReason(error: unknown): string {
 }
 
 function resolveCurrentOldOnlyTarget(
-  candidate: BroadcastCandidate,
+  candidate: { readonly oldTarget?: OldTarget; readonly peerKey?: string },
+  targets: Record<string, OldTarget>,
   generation: string,
 ): OldTarget | null {
-  const targets = useEMobile.getState().targets;
   const fromStore = candidate.oldTarget ? targets[targetKey(candidate.oldTarget)] : undefined;
   const target = fromStore ?? candidate.oldTarget;
   if (
@@ -528,12 +674,14 @@ function resolveCurrentOldOnlyTarget(
 }
 
 /**
- * 新鲜只读预检：无跨轮缓存，并发度 3，支持取消，预检起止冻结并核对快照。
+ * 新鲜只读预检：无跨轮缓存，并发度 3，支持取消，预检起止冻结并核对快照；
+ * 全部异步路由完成后基于最新 store 统一归并 `zulipUserId` 与 `peerKey`、拦截冲突映射与已锁定对象。
  */
 export async function runBroadcastPreflight(
   candidates: readonly BroadcastCandidate[],
   payload: BroadcastPayloadDraft,
   signal: AbortSignal,
+  locked?: LockedBroadcastTargets,
 ): Promise<PreflightResult> {
   const uniqueCandidates: BroadcastCandidate[] = [];
   const seenIds = new Set<string>();
@@ -544,41 +692,18 @@ export async function runBroadcastPreflight(
   }
 
   if (uniqueCandidates.length === 0) {
-    return {
-      recipients: [],
-      readyRecipients: [],
-      blockedRecipients: [],
-      newCount: 0,
-      oldCount: 0,
-      payloadErrors: ['请至少选择 1 位单聊联系人。'],
-      warnings: [],
-      plan: null,
-    };
+    return failedPreflightResult({ payloadErrors: ['请至少选择 1 位单聊联系人。'] });
   }
   if (uniqueCandidates.length > MAX_BROADCAST_RECIPIENTS) {
-    return {
-      recipients: [],
-      readyRecipients: [],
-      blockedRecipients: [],
-      newCount: 0,
-      oldCount: 0,
-      payloadErrors: [`单次群发最多选择 ${MAX_BROADCAST_RECIPIENTS} 位联系人。`],
-      warnings: [],
-      plan: null,
-    };
+    return failedPreflightResult({ payloadErrors: [`单次群发最多选择 ${MAX_BROADCAST_RECIPIENTS} 位联系人。`] });
   }
-  if (useAuthStore.getState().status !== 'authenticated' || currentIdentityPending() !== null) {
-    return {
-      recipients: [],
-      readyRecipients: [],
-      blockedRecipients: [],
-      newCount: 0,
-      oldCount: 0,
-      payloadErrors: [],
-      warnings: [],
-      abortedReason: '当前正在核对登录身份，请等待完成后重新核对群发清单。',
-      plan: null,
-    };
+  const pendingIdentity = currentIdentityPending();
+  if (useAuthStore.getState().status !== 'authenticated' || pendingIdentity !== null) {
+    return failedPreflightResult({
+      abortedReason: pendingIdentity === 'switching'
+        ? '检测到另一标签页正在切换账号，已终止预检。'
+        : '当前正在核对登录身份，请等待完成后重新核对群发清单。',
+    });
   }
 
   const startSnapshot = captureFrozenSnapshot();
@@ -589,6 +714,20 @@ export async function runBroadcastPreflight(
   const toResolveViaOld: BroadcastCandidate[] = [];
 
   for (const candidate of uniqueCandidates) {
+    if (isTargetLocked(candidate, locked)) {
+      resolvedMap.set(candidate.id, {
+        id: candidate.id,
+        name: candidate.name,
+        subtitle: candidate.subtitle,
+        status: 'blocked',
+        zulipUserId: candidate.zulipUserId,
+        oldTarget: candidate.oldTarget,
+        peerKey: candidate.peerKey,
+        reason: '本批次已发送或结果待确认（已永久锁定，不可重复发送）',
+      });
+      continue;
+    }
+
     if (candidate.kind === 'old_only') {
       if (!startSnapshot.old.probed) {
         resolvedMap.set(candidate.id, {
@@ -596,6 +735,7 @@ export async function runBroadcastPreflight(
           name: candidate.name,
           subtitle: candidate.subtitle,
           status: 'blocked',
+          peerKey: candidate.peerKey,
           reason: '旧端状态探测中，请稍候重检',
         });
       } else if (startSnapshot.old.phase === 'disabled' || startSnapshot.old.phase === 'unbound') {
@@ -604,6 +744,7 @@ export async function runBroadcastPreflight(
           name: candidate.name,
           subtitle: candidate.subtitle,
           status: 'blocked',
+          peerKey: candidate.peerKey,
           reason: '旧端未启用或未绑定，无法发送给仅旧端联系人',
         });
       } else if (startSnapshot.old.phase !== 'ready' || !startSnapshot.old.scope.generation) {
@@ -612,16 +753,22 @@ export async function runBroadcastPreflight(
           name: candidate.name,
           subtitle: candidate.subtitle,
           status: 'blocked',
+          peerKey: candidate.peerKey,
           reason: '旧端未就绪，暂时无法确认去向',
         });
       } else {
-        const validTarget = resolveCurrentOldOnlyTarget(candidate, startSnapshot.old.scope.generation);
+        const validTarget = resolveCurrentOldOnlyTarget(
+          candidate,
+          useEMobile.getState().targets,
+          startSnapshot.old.scope.generation,
+        );
         if (!validTarget) {
           resolvedMap.set(candidate.id, {
             id: candidate.id,
             name: candidate.name,
             subtitle: candidate.subtitle,
             status: 'blocked',
+            peerKey: candidate.peerKey,
             reason: '旧端联系人身份或连接代次已变化，暂不可发送',
           });
         } else {
@@ -728,23 +875,21 @@ export async function runBroadcastPreflight(
       throw new DOMException('Cancelled', 'AbortError');
     }
     if (fatalError !== null) {
-      return {
-        recipients: [],
-        readyRecipients: [],
-        blockedRecipients: [],
-        newCount: 0,
-        oldCount: 0,
-        payloadErrors: [],
-        warnings: [],
-        abortedReason: preflightFatalReason(fatalError),
-        plan: null,
-      };
+      return failedPreflightResult({ abortedReason: preflightFatalReason(fatalError) });
     }
 
     const expectedGen = startSnapshot.old.scope.generation;
+    const liveOldAfterPeers = indexCurrentOldPeerGroups(useEMobile.getState().targets, expectedGen);
     for (const item of toResolveViaOld) {
       const uid = item.zulipUserId!;
       const resolved = peerResults.get(item.id);
+      // 保留该人的当前代次 peerKey（即便最终路由走新版，亦用于终态去重与批次锁定）
+      const localPeerKeys = liveOldAfterPeers.byZulipUserId.get(uid);
+      const uniqueLocalPeerKey = localPeerKeys && localPeerKeys.size === 1 ? [...localPeerKeys][0] : undefined;
+      const localOldGroup = uniqueLocalPeerKey ? liveOldAfterPeers.byPeerKey.get(uniqueLocalPeerKey) : undefined;
+      const knownOldTarget = resolved?.target ?? (localOldGroup ? bestOldAlias(localOldGroup.targets) : undefined);
+      const knownPeerKey = resolved?.target?.peerKey ?? uniqueLocalPeerKey;
+
       if (resolved?.channel === 'new') {
         resolvedMap.set(item.id, {
           id: item.id,
@@ -753,15 +898,12 @@ export async function runBroadcastPreflight(
           status: 'ready',
           channel: 'new',
           zulipUserId: uid,
+          ...(knownPeerKey !== undefined ? { peerKey: knownPeerKey } : {}),
+          ...(knownOldTarget !== undefined ? { oldTarget: knownOldTarget } : {}),
         });
       } else if (
         resolved?.channel === 'old'
         && resolved.target
-        && !resolved.target.isGroup
-        && !resolved.target.isNotification
-        && !resolved.target.unresolved
-        && !resolved.target.isSelf
-        && resolved.target.peerKey
         && resolved.target.peerKeyGeneration === expectedGen
       ) {
         resolvedMap.set(item.id, {
@@ -781,6 +923,7 @@ export async function runBroadcastPreflight(
           subtitle: item.subtitle,
           status: 'blocked',
           zulipUserId: uid,
+          ...(knownPeerKey !== undefined ? { peerKey: knownPeerKey } : {}),
           reason: '暂时无法确认消息去向',
         });
       }
@@ -792,31 +935,109 @@ export async function runBroadcastPreflight(
   }
 
   const endSnapshot = captureFrozenSnapshot();
+  const endPendingIdentity = currentIdentityPending();
   if (
     useAuthStore.getState().status !== 'authenticated'
-    || currentIdentityPending() !== null
+    || endPendingIdentity !== null
     || preflightSnapshotDrifted(startSnapshot, endSnapshot, hasPersonCandidates)
   ) {
-    return {
-      recipients: [],
-      readyRecipients: [],
-      blockedRecipients: [],
-      newCount: 0,
-      oldCount: 0,
-      payloadErrors: [],
-      warnings: [],
-      abortedReason: '预检期间登录身份或 IM 连接状态已变化，本次结果已作废，请重新核对。',
-      plan: null,
-    };
+    return failedPreflightResult({
+      abortedReason: endPendingIdentity === 'switching'
+        ? '检测到另一标签页正在切换账号，已终止预检。'
+        : '预检期间登录身份或 IM 连接状态已变化，本次结果已作废，请重新核对。',
+    });
   }
 
-  // 终态按 zulipUserId 与 old peerKey 二次去重
+  // ---------- 终态全量归并去重、冲突检查与批次锁定校验 ----------
+  const latestOldTargets = useEMobile.getState().targets;
+  const activeOldGen = endSnapshot.old.phase === 'ready' ? endSnapshot.old.scope.generation : null;
+  const latestOldIndex = indexCurrentOldPeerGroups(latestOldTargets, activeOldGen);
+
+  const peerKeyToZulipIds = new Map<string, Set<number>>();
+  for (const [pk, group] of latestOldIndex.byPeerKey) {
+    peerKeyToZulipIds.set(pk, new Set(group.zulipUserIds));
+  }
+  const claimedPeerKeysByPerson = new Set<string>();
+  for (const entry of resolvedMap.values()) {
+    if (entry.zulipUserId !== undefined && entry.peerKey !== undefined) {
+      claimedPeerKeysByPerson.add(entry.peerKey);
+      let set = peerKeyToZulipIds.get(entry.peerKey);
+      if (!set) {
+        set = new Set<number>();
+        peerKeyToZulipIds.set(entry.peerKey, set);
+      }
+      set.add(entry.zulipUserId);
+    }
+  }
+
+  const conflictedPeerKeys = new Set<string>();
+  const conflictedZulipIds = new Set<number>();
+  for (const [pk, uids] of peerKeyToZulipIds) {
+    if (uids.size > 1) {
+      conflictedPeerKeys.add(pk);
+      for (const uid of uids) conflictedZulipIds.add(uid);
+    }
+  }
+
   const recipients: PreflightRecipient[] = [];
   const seenZulip = new Set<number>();
   const seenPeerKey = new Set<string>();
+
   for (const candidate of uniqueCandidates) {
-    const entry = resolvedMap.get(candidate.id);
+    let entry = resolvedMap.get(candidate.id);
     if (!entry) continue;
+
+    // 若本轮 person:* 已认领该旧端 peerKey 且无冲突，直接合并去重，不保留重复 old-peer 项
+    if (
+      candidate.kind === 'old_only'
+      && entry.peerKey !== undefined
+      && claimedPeerKeysByPerson.has(entry.peerKey)
+      && !conflictedPeerKeys.has(entry.peerKey)
+    ) {
+      continue;
+    }
+
+    if (
+      (entry.peerKey !== undefined && conflictedPeerKeys.has(entry.peerKey))
+      || (entry.zulipUserId !== undefined && conflictedZulipIds.has(entry.zulipUserId))
+    ) {
+      entry = {
+        ...entry,
+        status: 'blocked',
+        channel: undefined,
+        reason: '同一旧端标识存在冲突的新版账号映射，已禁止发送',
+      };
+    } else if (candidate.kind === 'old_only' && entry.status === 'ready') {
+      const mappedUids = entry.peerKey !== undefined ? peerKeyToZulipIds.get(entry.peerKey) : undefined;
+      if (mappedUids && mappedUids.size > 0) {
+        entry = {
+          ...entry,
+          status: 'blocked',
+          channel: undefined,
+          reason: '该旧端联系人已关联新版账号，请重新选人并核对通道',
+        };
+      } else if (
+        activeOldGen === null
+        || !resolveCurrentOldOnlyTarget(entry, latestOldTargets, activeOldGen)
+      ) {
+        entry = {
+          ...entry,
+          status: 'blocked',
+          channel: undefined,
+          reason: '旧端联系人状态已变化，暂不可发送',
+        };
+      }
+    }
+
+    if (entry.status === 'ready' && isTargetLocked(entry, locked)) {
+      entry = {
+        ...entry,
+        status: 'blocked',
+        channel: undefined,
+        reason: '本批次已发送或结果待确认（已永久锁定，不可重复发送）',
+      };
+    }
+
     if (entry.zulipUserId !== undefined && seenZulip.has(entry.zulipUserId)) continue;
     if (entry.peerKey !== undefined && seenPeerKey.has(entry.peerKey)) continue;
     if (entry.zulipUserId !== undefined) seenZulip.add(entry.zulipUserId);
@@ -857,7 +1078,7 @@ export async function runBroadcastPreflight(
           payloadErrors.push(`文件「${file.name}」超过新版 IM 单文件上限（${liveIm.maxUploadMib} MB）。`);
         }
       }
-      if (trimmedText && messageLength(payload.text) > liveIm.maxMessageLength) {
+      if (trimmedText && zulipBroadcastLength(payload.text) > liveIm.maxMessageLength) {
         payloadErrors.push(`正文超过新版 IM 单条消息上限（${liveIm.maxMessageLength} 字）。`);
       }
     }
@@ -978,14 +1199,14 @@ function classifyZulipSendError(error: unknown): ClassifiedError {
         stopReason: '新版 IM 发件身份与当前登录账号不匹配，已停止剩余发送。',
       };
     }
-    if (error.code === 'im_not_ready' || error.code === 'im_mapping_required') {
+    if (error.code === 'im_not_ready') {
       return {
         status: 'failed',
-        detail: error.message || '新版 IM 不可用',
+        detail: error.message || '新版 IM 未就绪',
         errorCode: error.code,
         stopAll: true,
         stopOld: false,
-        stopReason: error.message || '新版 IM 当前不可用，已停止剩余发送。',
+        stopReason: error.message || '新版 IM 当前未就绪，已停止剩余发送。',
       };
     }
     if (error.status === 429 || error.code === 'im_upstream:RATE_LIMIT_HIT') {
@@ -998,15 +1219,15 @@ function classifyZulipSendError(error: unknown): ClassifiedError {
         stopReason: '触发新版 IM 频率限制（429），已停止剩余发送，请稍后手动续发。',
       };
     }
-    // 提交后返回的 401/409 可能已在 revalidate 前提交上游，按保守策略归为 unconfirmed
+    // 提交后返回的 401/409（含 im_mapping_required 等 revalidate 失败）可能已提交上游，保守归为 unconfirmed
     if (error.status === 401 || error.status === 409) {
       return {
         status: 'unconfirmed',
-        detail: '提交后认证或身份状态变化，结果待确认（已锁定不可重发）',
+        detail: '提交后认证或映射状态变化，结果待确认（已锁定不可重发）',
         errorCode: error.code,
         stopAll: true,
         stopOld: false,
-        stopReason: '认证或连接状态变化，结果待确认，已停止剩余发送。',
+        stopReason: '认证、映射或连接状态变化，结果待确认，已停止剩余发送。',
       };
     }
     if (error.status >= 400 && error.status < 500) {
@@ -1142,7 +1363,6 @@ function classifyOldMediaSendError(
       : error instanceof DOMException && error.name === 'AbortError' ? 'aborted'
         : 'EMOBILE_MEDIA_UNCONFIRMED';
 
-  // 一旦已有部分排队，后续任何错误一律锁定为 unconfirmed 并停止整批
   if (anyCommitted) {
     return {
       status: 'unconfirmed',
@@ -1156,7 +1376,6 @@ function classifyOldMediaSendError(
     };
   }
 
-  // 在尚未发起任何消息/上传提交前被门禁中止：零提交，保持 pending
   if (!progress.deliveryStepStarted && error instanceof BroadcastStopError) {
     return {
       status: 'pending',
@@ -1210,7 +1429,6 @@ function classifyOldMediaSendError(
       };
     }
     if (!progress.deliveryStepStarted) {
-      // prepareMedia 尚未产生任何对端消息，属于零提交失败
       const globalStop = error.status === 401
         || error.status === 409
         || error.status >= 500
@@ -1226,7 +1444,6 @@ function classifyOldMediaSendError(
         stopReason: globalStop ? (error.message || '旧端连接状态异常，已停止剩余发送。') : undefined,
       };
     }
-    // 已发起首条提交后收到 401/409/5xx/PART_UNCONFIRMED/UPLOADED_UNCONFIRMED 一律归 unconfirmed
     return {
       status: 'unconfirmed',
       detail: '提交结果待确认（已锁定不可重发）',
@@ -1247,25 +1464,97 @@ function classifyOldMediaSendError(
   };
 }
 
-function summarizeCounts(records: readonly RecipientDeliveryRecord[]) {
-  let sent = 0;
-  let failed = 0;
-  let unconfirmed = 0;
-  let pending = 0;
-  for (const r of records) {
-    if (r.status === 'sent') sent += 1;
-    else if (r.status === 'failed') failed += 1;
-    else if (r.status === 'unconfirmed') unconfirmed += 1;
-    else pending += 1;
+/** 每人首次提交前基于最新 store 复核收件资格与已冻结身份关系，发现漂移立即停止并要求重新预检。 */
+function assertRecipientStillEligible(
+  recipient: PreflightRecipient,
+  snapshot: FrozenBatchSnapshot,
+): void {
+  const im = useImStore.getState();
+  const old = useEMobile.getState();
+
+  if (recipient.channel === 'new') {
+    const uid = recipient.zulipUserId;
+    const user = uid !== undefined ? im.users[uid] : undefined;
+    if (uid === undefined || !user || !user.is_active || user.is_bot || user.user_id === im.selfId) {
+      throw new BroadcastStopError(
+        'recipient_eligibility_drifted',
+        `联系人「${recipient.name}」的新版账号状态已变化，已停止剩余发送，请重新核对。`,
+      );
+    }
+    if (recipient.peerKey !== undefined && snapshot.old.phase === 'ready' && snapshot.old.scope.generation) {
+      const group = indexCurrentOldPeerGroups(old.targets, snapshot.old.scope.generation).byPeerKey.get(recipient.peerKey);
+      if (group && group.zulipUserIds.size > 0 && (group.zulipUserIds.size > 1 || !group.zulipUserIds.has(uid))) {
+        throw new BroadcastStopError(
+          'recipient_eligibility_drifted',
+          `联系人「${recipient.name}」的身份映射已变化，已停止剩余发送，请重新核对。`,
+        );
+      }
+    }
+    return;
   }
-  return { sent, failed, unconfirmed, pending };
+
+  const target = recipient.oldTarget;
+  const expectedGen = snapshot.old.scope.generation;
+  if (!target || !expectedGen) {
+    throw new BroadcastStopError(
+      'recipient_eligibility_drifted',
+      `联系人「${recipient.name}」的旧端目标不可用，已停止剩余发送，请重新核对。`,
+    );
+  }
+  const live = old.targets[targetKey(target)];
+  if (
+    !live
+    || live.isGroup
+    || live.isNotification
+    || live.unresolved
+    || live.isSelf
+    || live.zulipMappingPending === true
+    || live.peerKeyGeneration !== expectedGen
+    || live.peerKey !== recipient.peerKey
+  ) {
+    throw new BroadcastStopError(
+      'recipient_eligibility_drifted',
+      `联系人「${recipient.name}」的旧端会话状态已变化，已停止剩余发送，请重新核对。`,
+    );
+  }
+
+  const group = recipient.peerKey
+    ? indexCurrentOldPeerGroups(old.targets, expectedGen).byPeerKey.get(recipient.peerKey)
+    : undefined;
+  if (group?.hasMappingPending) {
+    throw new BroadcastStopError(
+      'recipient_eligibility_drifted',
+      `联系人「${recipient.name}」的身份映射未就绪，已停止剩余发送，请重新核对。`,
+    );
+  }
+
+  if (recipient.zulipUserId === undefined) {
+    if (live.zulipUserId !== undefined || (group && group.zulipUserIds.size > 0)) {
+      throw new BroadcastStopError(
+        'recipient_eligibility_drifted',
+        `联系人「${recipient.name}」已关联新版账号，已停止剩余发送，请重新核对。`,
+      );
+    }
+  } else {
+    const user = im.users[recipient.zulipUserId];
+    if (
+      live.zulipUserId !== recipient.zulipUserId
+      || (group && (group.zulipUserIds.size > 1 || !group.zulipUserIds.has(recipient.zulipUserId)))
+      || (im.phase === 'ready' && (!user || !user.is_active || user.is_bot || user.user_id === im.selfId))
+    ) {
+      throw new BroadcastStopError(
+        'recipient_eligibility_drifted',
+        `联系人「${recipient.name}」的账号状态或身份映射已变化，已停止剩余发送，请重新核对。`,
+      );
+    }
+  }
 }
 
 /**
  * 串行群发执行器：
- * - 阶段 A：核验并下载已勾选的 Chat 产物；
+ * - 阶段 A：可取消读取任务状态并下载已勾选的 Chat 产物；
  * - 阶段 B：独立准备新版 Zulip 附件（仅上传 1 次）与旧版 E-Mobile 媒体摘要/缩略图；
- * - 阶段 C：严格串行逐人单聊提交，每步前走统一身份/可见性/通道快照门禁。
+ * - 阶段 C：严格串行逐人单聊提交，每步前走统一身份/可见性/通道快照门禁，每人首次提交前复核收件资格。
  */
 export async function executeBroadcastPlan(
   plan: BroadcastExecutionPlan,
@@ -1284,7 +1573,6 @@ export async function executeBroadcastPlan(
 
   let currentPhase: ExecutionPhase = 'preparing_artifacts';
   let currentStatusText = '正在准备发送内容…';
-  let currentIndex: number | null = null;
 
   const emit = (
     phase: ExecutionPhase,
@@ -1298,7 +1586,6 @@ export async function executeBroadcastPlan(
       statusText,
       ...(stopReason !== undefined ? { stopReason } : {}),
       records: [...records],
-      currentIndex,
     };
     if (isRunAlive()) onProgress(snapshot);
     return snapshot;
@@ -1339,19 +1626,26 @@ export async function executeBroadcastPlan(
       if (
         old.probed !== plan.snapshot.old.probed
         || old.status.phase !== plan.snapshot.old.phase
-        || !sameOldScope(old.status, plan.snapshot.old.scope)
+        || !sameSession(old.status, plan.snapshot.old.scope)
       ) {
         throw new BroadcastStopError('old_route_premise_drifted', '旧端状态变化影响了路由前提，已停止剩余发送。');
       }
     }
     if (plan.oldCount > 0) {
-      if (old.status.phase !== 'ready' || !sameOldScope(old.status, plan.snapshot.old.scope)) {
+      if (old.status.phase !== 'ready' || !sameSession(old.status, plan.snapshot.old.scope)) {
         throw new BroadcastStopError('old_snapshot_drifted', '旧版 IM 连接状态已变化，已停止剩余发送。');
       }
     }
   };
 
+  const assertNotSwitching = () => {
+    if (gates.wasSwitchingTerminated() || currentIdentityPending() === 'switching') {
+      throw new BroadcastStopError('identity_switching', '检测到另一标签页正在切换账号，已终止群发。');
+    }
+  };
+
   const assertCanProceed = async () => {
+    assertNotSwitching();
     if (!isRunAlive() || signal.aborted) {
       throw new BroadcastStopError('cancelled', '已停止剩余发送。');
     }
@@ -1360,22 +1654,29 @@ export async function executeBroadcastPlan(
     const resumePhase = currentPhase;
     const resumeText = currentStatusText;
 
-    await gates.waitIfIdentityPending(signal, (paused) => {
-      if (paused) emit('paused_identity', '正在核对当前登录身份，确认后自动继续…');
-      else emit(resumePhase, resumeText);
-    });
+    if (currentIdentityPending() === 'rechecking') {
+      await gates.waitIfRechecking(signal, (paused) => {
+        if (paused) emit('paused_identity', '正在核对当前登录身份，确认后自动继续…');
+        else emit(resumePhase, resumeText);
+      });
+    }
+    assertNotSwitching();
 
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       await gates.waitUntilVisible(signal, (paused) => {
         if (paused) emit('paused_hidden', '页面已切至后台，切回前台核对身份后继续…');
         else emit(resumePhase, resumeText);
       });
-      await gates.waitIfIdentityPending(signal, (paused) => {
-        if (paused) emit('paused_identity', '切回前台正在复核身份，确认后自动继续…');
-        else emit(resumePhase, resumeText);
-      });
+      assertNotSwitching();
+      if (currentIdentityPending() === 'rechecking') {
+        await gates.waitIfRechecking(signal, (paused) => {
+          if (paused) emit('paused_identity', '切回前台正在复核身份，确认后自动继续…');
+          else emit(resumePhase, resumeText);
+        });
+      }
     }
 
+    assertNotSwitching();
     if (!isRunAlive() || signal.aborted) {
       throw new BroadcastStopError('cancelled', '已停止剩余发送。');
     }
@@ -1390,7 +1691,12 @@ export async function executeBroadcastPlan(
       for (const ref of plan.selectedArtifacts) {
         await assertCanProceed();
         if (ref.jobId !== undefined) {
-          const job = await readJob(ref.jobId);
+          const { data: job } = await requestWithResponse<BackgroundJobResponse>({
+            url: `/api/v1/background-jobs/${encodeURIComponent(ref.jobId)}`,
+            method: 'GET',
+            signal,
+          });
+          assertNotSwitching();
           if (!isRunAlive() || signal.aborted) {
             throw new BroadcastStopError('cancelled', '已取消发送（未发出任何消息）。');
           }
@@ -1460,7 +1766,7 @@ export async function executeBroadcastPlan(
         throw new BroadcastPrepareError('empty_content', '发送内容为空，未发出任何消息。');
       }
       const maxLen = useImStore.getState().maxMessageLength;
-      if (messageLength(zulipFinalContent) > maxLen) {
+      if (zulipBroadcastLength(zulipFinalContent) > maxLen) {
         throw new BroadcastPrepareError(
           'zulip_message_too_long',
           `拼入附件链接后正文超过新版 IM 上限（${maxLen} 字），未发出任何消息，请缩短正文或减少附件后重试。`,
@@ -1494,22 +1800,18 @@ export async function executeBroadcastPlan(
 
       try {
         await assertCanProceed();
+        assertRecipientStillEligible(recipient, plan.snapshot);
       } catch (gateError) {
         stopReason = gateError instanceof BroadcastStopError ? gateError.message : '已停止剩余发送。';
         stopCode = gateError instanceof BroadcastStopError ? gateError.code : 'stopped';
         break;
       }
 
-      currentIndex = i;
       records[i] = { recipient, status: 'sending', detail: '正在提交…' };
       emit('sending', `正在发送（${i + 1} / ${records.length}）：${recipient.name}`);
 
       if (recipient.channel === 'new') {
-        const uid = recipient.zulipUserId;
-        if (uid === undefined) {
-          records[i] = { recipient, status: 'failed', detail: '缺少新版 IM 用户标识', errorCode: 'invalid_target' };
-          continue;
-        }
+        const uid = recipient.zulipUserId!;
         try {
           const convKey = ensureDirect([uid]);
           await sendMessage(convKey, zulipFinalContent!, '', {
@@ -1536,14 +1838,7 @@ export async function executeBroadcastPlan(
         continue;
       }
 
-      // Old channel
-      const target = recipient.oldTarget;
-      if (!target || target.isGroup || target.isNotification || target.unresolved || target.isSelf) {
-        records[i] = { recipient, status: 'failed', detail: '仅支持单聊联系人', errorCode: 'EMOBILE_DIRECT_ONLY' };
-        emit('sending', `已完成（${i + 1} / ${records.length}）：${recipient.name}`);
-        continue;
-      }
-
+      const target = recipient.oldTarget!;
       if (allFiles.length === 0) {
         try {
           await sendOldDirect(target, plan.text.trim(), randomUuid().replace(/-/g, ''), signal);
@@ -1623,27 +1918,31 @@ export async function executeBroadcastPlan(
       }
     }
 
-    currentIndex = null;
-    const counts = summarizeCounts(records);
+    const { sent, failed, unconfirmed, pending } = summarizeDeliveryRecords(records);
     const finalStopReason = stopReason ?? (oldChannelHalted ? oldHaltReason : undefined);
     if (finalStopReason !== undefined) {
       console.warn('[im-broadcast]', {
         stage: 'stopped',
         reasonCode: stopCode ?? 'old_channel_halted',
-        ...counts,
+        sent,
+        failed,
+        unconfirmed,
+        pending,
       });
       return emit('stopped', '群发已停止。', finalStopReason);
     }
 
     console.info('[im-broadcast]', {
       stage: 'completed',
-      ...counts,
+      sent,
+      failed,
+      unconfirmed,
+      pending,
       newCount: plan.newCount,
       oldCount: plan.oldCount,
     });
     return emit('completed', '本批群发处理完成。');
   } catch (error) {
-    currentIndex = null;
     const code = error instanceof BroadcastStopError ? error.code
       : error instanceof BroadcastPrepareError ? error.code
         : error instanceof ApiError ? error.code

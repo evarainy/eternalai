@@ -23,9 +23,6 @@ useAuthStore.subscribe((state, previous) => {
 function recordUploadedArtifact(generation: number, artifactId: string): void {
   const auth = useAuthStore.getState();
   if (auth.status !== 'authenticated' || auth.generation !== generation) return;
-  if (uploadedInGeneration.generation !== generation) {
-    uploadedInGeneration = { generation, ids: new Set() };
-  }
   uploadedInGeneration.ids.add(artifactId);
 }
 

@@ -172,6 +172,7 @@ class EMobileService:
         })
         if not keys:
             return
+        candidates: dict[str, int] | None = None
         try:
             lease = await zulip.acquire(principal)
             candidates = await self._peer_ids(keys)
@@ -182,7 +183,11 @@ class EMobileService:
             ids = {key: candidates[key] for key, ok in zip(candidates, allowed, strict=True) if ok}
         except IMClientError:
             for item in items:
-                if not item["isGroup"] and not item.get("isNotification") and item.get("personKey"):
+                key = item.get("personKey")
+                if (
+                    not item["isGroup"] and not item.get("isNotification") and key
+                    and (candidates is None or key in candidates)
+                ):
                     item["zulipMappingPending"] = True
             return  # The independent legacy list remains usable during a new-channel outage.
         for item in items:
@@ -196,11 +201,16 @@ class EMobileService:
         yield b""
 
     async def _peer_visible(self, zulip: IMClientService, lease: _RequestLease, im_id: int) -> bool:
-        async with zulip.request(lease, IMClientRequest(
-            kind="api", method="GET", path=f"/users/{im_id}", query=b"", headers={},
-            body=self._empty_body(), session_scope=lease.scope,
-        )) as response:
-            return response.status == 200
+        try:
+            async with zulip.request(lease, IMClientRequest(
+                kind="api", method="GET", path=f"/users/{im_id}", query=b"", headers={},
+                body=self._empty_body(), session_scope=lease.scope,
+            )) as response:
+                return response.status == 200
+        except IMClientError as error:
+            if error.http_status in {403, 404}:
+                return False
+            raise
 
     async def _peer_route(
         self, principal: Principal, lease: Lease, *, connection: str, zulipUserId: int,
@@ -234,6 +244,7 @@ class EMobileService:
         except IMClientError as error:
             if error.code in {
                 "EMOBILE_CONNECTION_CHANGED", "EMOBILE_NOT_CONNECTED", "EMOBILE_BINDING_CHANGED",
+                "EMOBILE_TARGET_ROUTE_CHANGED",
             } or error.http_status == 429:
                 raise
             _log.info(

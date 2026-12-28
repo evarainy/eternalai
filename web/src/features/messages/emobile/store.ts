@@ -223,7 +223,7 @@ const RECIPIENT_READ_TOKEN_LIMIT = 10_000;
 
 export type OldSessionScope = Pick<Status, 'bindingEpoch' | 'connection' | 'generation'>;
 
-function sameSession(left: OldSessionScope, right: OldSessionScope): boolean {
+export function sameSession(left: OldSessionScope, right: OldSessionScope): boolean {
   return left.generation === right.generation && left.connection === right.connection && left.bindingEpoch === right.bindingEpoch;
 }
 
@@ -1095,7 +1095,6 @@ export interface OldMediaManifestItem {
 }
 
 export interface PrecomputedOldMedia {
-  readonly files: readonly File[];
   readonly manifest: readonly OldMediaManifestItem[];
   readonly thumbnails: readonly (Blob | null)[];
 }
@@ -1158,14 +1157,13 @@ export async function precomputeOldMedia(
       ...(inlineThumbnail ? { inlineThumbnail } : {}),
     });
   }
-  return { files: [...files], manifest, thumbnails };
+  return { manifest, thumbnails };
 }
 
 type OldMediaStep = 'prepareMedia' | 'submitMediaText' | 'upload';
 
 interface ExecuteOldMediaParams {
   readonly target: OldTarget;
-  readonly isGroup: boolean;
   readonly connection: string;
   readonly generation: string;
   readonly replyKey?: string;
@@ -1193,12 +1191,11 @@ interface ExecuteOldMediaParams {
 
 async function executeOldMediaSend(params: ExecuteOldMediaParams): Promise<void> {
   const {
-    target, isGroup, connection, generation, replyKey, text, files, active,
+    target, connection, generation, replyKey, text, files, active,
     stopOnPartUnconfirmed, precomputed, ensureCurrent, beforeStep, onStepStarted,
     onPrepared, onTextCommitted, onTextUnconfirmed, onFileCommitted, onFileStepDone,
     onFinishedWithUnconfirmed,
   } = params;
-  const effectiveTarget = target.isGroup === isGroup ? target : { ...target, isGroup };
   const partIsUnconfirmed = (error: unknown) =>
     error instanceof ApiError && error.code === 'EMOBILE_MEDIA_PART_UNCONFIRMED';
 
@@ -1214,7 +1211,7 @@ async function executeOldMediaSend(params: ExecuteOldMediaParams): Promise<void>
     ensureCurrent();
     onStepStarted?.('prepareMedia');
     ({ actionId } = await call<{ actionId: string }>({
-      op: 'prepareMedia', connection, generation, targetId: effectiveTarget.targetId, isGroup,
+      op: 'prepareMedia', connection, generation, targetId: target.targetId, isGroup: target.isGroup,
       replyKey, text: text || undefined, files: manifest,
     }, active));
     onPrepared?.(actionId, thumbnails);
@@ -1229,10 +1226,9 @@ async function executeOldMediaSend(params: ExecuteOldMediaParams): Promise<void>
         op: 'submitMediaText', connection, generation, actionId, text,
       }, active);
       onTextCommitted?.();
-      pendingMessage(effectiveTarget, result.messageId, result.text);
+      pendingMessage(target, result.messageId, result.text);
     } catch (error) {
-      if (!partIsUnconfirmed(error)) throw error;
-      if (stopOnPartUnconfirmed) throw error;
+      if (stopOnPartUnconfirmed || !partIsUnconfirmed(error)) throw error;
       textUnconfirmed = true;
       onTextUnconfirmed?.();
     }
@@ -1259,13 +1255,12 @@ async function executeOldMediaSend(params: ExecuteOldMediaParams): Promise<void>
         throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '附件发送结果待确认。');
       }
       const isImage = (manifest?.[index]?.contentType ?? normalizeOldContentType(file.type)).startsWith('image/');
-      pendingMessage(effectiveTarget, data.messageId, isImage
+      pendingMessage(target, data.messageId, isImage
         ? { kind: 'image', hasOriginal: false, hasThumbnail: false }
         : { kind: 'file', name: file.name, size: file.size });
       onFileCommitted?.(index);
     } catch (error) {
-      if (!partIsUnconfirmed(error)) throw error;
-      if (stopOnPartUnconfirmed) throw error;
+      if (stopOnPartUnconfirmed || !partIsUnconfirmed(error)) throw error;
       unconfirmedFiles += 1;
     }
     onFileStepDone?.(index + 1, unconfirmedFiles);
@@ -1310,7 +1305,6 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
   };
   await executeOldMediaSend({
     target,
-    isGroup: target.isGroup,
     connection,
     generation,
     replyKey,
@@ -1343,7 +1337,7 @@ export interface DirectOldMediaOptions {
 
 /**
  * 群发专用旧端单聊媒体提交：复用底层 `executeOldMediaSend`，但绝不读写 `draftSends`，
- * 固定 `isGroup: false`，并开启 `stopOnPartUnconfirmed: true` 遇不确定立即停止剩余文件。
+ * 拒绝非单聊目标（固定 `isGroup: false`），并开启 `stopOnPartUnconfirmed: true` 遇不确定立即停止剩余文件。
  */
 export async function sendOldMediaDirect(
   target: OldTarget,
@@ -1370,8 +1364,7 @@ export async function sendOldMediaDirect(
   };
   try {
     await executeOldMediaSend({
-      target,
-      isGroup: false,
+      target: { ...target, isGroup: false },
       connection,
       generation,
       text: text.trim(),
