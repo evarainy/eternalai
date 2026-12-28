@@ -627,6 +627,7 @@ class _Turn:
     # Verified chat attachment metadata, read once when the turn is accepted.
     attachments: tuple[ChatAttachmentDescriptor, ...] = ()
     im_broadcast_card: bool = False
+    org_audience_enabled: bool = False
     im_broadcast_intent: bool = False
     local_im_files: tuple[str, ...] = ()
     im_broadcast_context: IMBroadcastTurnContext | None = None
@@ -832,7 +833,7 @@ class AgentScopeRuntime:
         owner: ConfirmationOwner,
         message: str,
         reference: DFormCollectionReference | None,
-        im_capabilities: tuple[bool, tuple[str, ...]],
+        im_capabilities: tuple[bool, tuple[str, ...], bool],
         ownership: BrowserTurnOwnership,
     ) -> ResponseEnvelope:
         """Inside the shell: recheck a D reference before the busy check, then the turn."""
@@ -936,7 +937,7 @@ class AgentScopeRuntime:
         browser: _BrowserTurn | None,
         document: str | None = None,
         *,
-        im_capabilities: tuple[bool, tuple[str, ...]] = (False, ()),
+        im_capabilities: tuple[bool, tuple[str, ...], bool] = (False, (), False),
     ) -> ResponseEnvelope:
         key = self._sessions.key_for(
             tenant_id=scope.tenant_id,
@@ -962,7 +963,7 @@ class AgentScopeRuntime:
             ):
                 captured_owner = MemoryOwner(scope.tenant_id, scope.ai_user_id)
             attachments = chat_attachment_context.get()
-            im_broadcast_card, local_im_files = im_capabilities
+            im_broadcast_card, local_im_files, org_enabled = im_capabilities
             deadline = new_turn_deadline(self._limits)
             ordinary = chat_read_request.get() is not None
             reserve = min(_READ_SETTLEMENT_SECONDS, self._limits.turn_timeout_seconds / 5)
@@ -980,6 +981,7 @@ class AgentScopeRuntime:
                 document=document,
                 attachments=attachments,
                 im_broadcast_card=im_broadcast_card,
+                org_audience_enabled=org_enabled and self._deps.org_audience is not None,
                 im_broadcast_intent=im_broadcast_card and is_direct_im_broadcast_intent(message),
                 local_im_files=local_im_files,
                 memory_owner=captured_owner,
@@ -1001,6 +1003,9 @@ class AgentScopeRuntime:
                 except (Exception, asyncio.CancelledError):
                     self._sessions.release(key)
                     raise
+            if request is not None and turn.im_broadcast_intent and scope.im_source is None:
+                request.im_broadcast_turn = True
+                request.record_blocked = True
             result = await self._run_turn(turn, key, state, message)
             request = chat_read_request.get()
             if (
@@ -1013,6 +1018,8 @@ class AgentScopeRuntime:
                 })
             if (
                 memory is not None and turn.memory_owner is not None
+                and turn.im_broadcast_context is None and not turn.im_broadcast_intent
+                and not (result.data and "im_broadcast_proposal" in result.data)
                 and result.status == "completed"
                 and (request is None or not request.temporary and await request.active())
                 and (request is None or request.continuation is None)
@@ -1073,7 +1080,9 @@ class AgentScopeRuntime:
             request = chat_read_request.get()
             if request is not None and not await request.active():
                 raise ChatReadCancelled("chat_session_invalid")
-            rollback = rollback or (request is not None and request.temporary)
+            rollback = rollback or turn.im_broadcast_intent or (
+                request is not None and request.temporary
+            )
             envelope = outcome.envelope
             close = outcome.close
             if close is None:
@@ -2052,6 +2061,7 @@ class AgentScopeRuntime:
                     (str(a.artifact_id), a.filename) for a in turn.attachments
                 ),
                 local_filenames=turn.local_im_files,
+                org_audience=deps.org_audience if turn.org_audience_enabled else None,
             )
             turn.im_broadcast_context = im_broadcast_context
             ledger.goals = ledger.generation = None
@@ -2220,7 +2230,20 @@ class AgentScopeRuntime:
                 "本轮不能确认、保存、提交、办理或向 IM 发信，也不能消费原会话的待确认操作。"
                 if scope.im_source is not None else ""
             ) + (
-                "本轮只单独调用 propose_im_broadcast 生成 IM 群发确认卡，不能直接发送。"
+                (
+                    "群发工具必须逐次单独调用，不能直接发送。组织群体先按需调 list_org_structure，"
+                    "再调 resolve_org_recipients，include 取并集，exclude 排除。部门领导或负责人"
+                    "默认 department_heads，明确含副职才用 department_leadership。"
+                    "仅用户明确要求单位领导名册时才用 unit_leaders，单一分管角色请澄清。"
+                    "仅将 ready 的引用交给 propose_im_broadcast(audience_refs=...)，"
+                    "recipients 只放用户另行明确点名的人。不得猜姓名或把群体名当人名。"
+                    "目录失败、无匹配、歧义或超限时不能生成卡片。ambiguous 或 "
+                    "over_limit_requires_narrowing 时用 ask_user 展示无姓名的部门、岗位区分信息"
+                    "或按部门人数，请用户缩小至80人以内并重新提交完整指令和附件，不分批。"
+                    if turn.org_audience_enabled else
+                    "本轮仅生成 IM 群发确认卡，不能直接发送。"
+                )
+                + "单独调用 propose_im_broadcast 生成确认卡。"
                 "recipients 保留收件人原名，text 完整保留用户指定的正文原文。"
                 "未指定时分别用空数组或空串。"
                 "attachment_ids 仅用本轮 attachments 的 artifact_id。文件名和 "
@@ -2466,10 +2489,15 @@ class AgentScopeRuntime:
                         {"artifact_id": item.artifact_id, "filename": item.filename}
                         for item in proposal.attachments
                     ],
+                    **({
+                        "resolved_recipients": list(proposal.resolved_recipients),
+                        "audience_meta": proposal.audience_meta,
+                    } if proposal.audience_meta is not None else {}),
                 }},
             )
             return _Outcome(
                 "im_broadcast_proposed", envelope, self._close(turn, None, "completed", None),
+                rollback=True,
             )
         if ledger.staged is not None:
             # Staged but never published (CAS lost, timeout, failed post-check):
@@ -2821,7 +2849,7 @@ class AgentScopeRuntime:
             proposal = ledger.terminal.proposal
             await self._intent(turn, "ok", {
                 "result": "valid", "match": "im_broadcast", **stats,
-                "recipient_count": len(proposal.recipients),
+                "recipient_count": len(proposal.recipients) + len(proposal.resolved_recipients),
                 "attachment_count": len(proposal.attachments),
             })
         elif rule == "im_broadcast_rejected" and not ledger.turn_task_claimed:

@@ -219,6 +219,7 @@ from app.mcp.models import ServiceConfig
 from app.mcp.oauth import OAuthConnections, PendingIdentityPolicy
 from app.mcp.operations import GovernedOperations
 from app.memory import SessionMemory
+from app.org_audience import OrgAudienceService
 from app.organization_directory_sync import (
     OrganizationDirectoryScheduler,
     OrganizationDirectorySyncService,
@@ -845,6 +846,7 @@ def _build_agentscope_runtime(
     user_skills: UserSkillService | None = None,
     chat_history: ConversationHistoryPort | None = None,
     personal_memory: PersonalMemory | None = None,
+    org_audience: OrgAudienceService | None = None,
     first_turn_reads: bool = False,
     semantic_qa: str = "on",
 ) -> tuple[RuntimePort, Callable[..., None]]:
@@ -914,6 +916,7 @@ def _build_agentscope_runtime(
             user_skills=user_skills,
             chat_history=chat_history,
             personal_memory=personal_memory,
+            org_audience=org_audience,
             first_turn_reads=first_turn_reads,
             semantic_qa=semantic_qa,
         )
@@ -1493,6 +1496,23 @@ def build_production_components(
     background_jobs = BackgroundJobService(
         PostgreSQLBackgroundJobLedger(session_factory), job_kinds
     )
+    organization_directory = PostgreSQLOrganizationDirectory(session_factory)
+    leader_roster = PostgreSQLLeaderRoster(session_factory)
+    peer_ids = (
+        binding_store.visible_peer_candidates(
+            tenant_id=settings.source_tenant_id,
+            im_instance_id=settings.zulip.im_instance_id,
+            realm_id=settings.zulip.realm_id,
+        ) if settings.zulip is not None else None
+    )
+    org_audience = OrgAudienceService(
+        directory=organization_directory,
+        directory_max_age_s=settings.organization_directory_max_age_s,
+        leader_roster=leader_roster,
+        visible_peer_candidates=peer_ids if settings.source_tenant_id == "default" else None,
+        im_client=im_client,
+        encryption_key=settings.credential_encryption_key,
+    )
     # The M1 AgentScope runtime reuses the same production instances and
     # result mappings; with the legacy engine AgentScope is never imported.
     agentscope_runtime: RuntimePort | None = None
@@ -1533,6 +1553,7 @@ def build_production_components(
             dataset_export=dataset_export,
             user_skills=user_skills,
             chat_history=chat_history,
+            org_audience=org_audience,
             first_turn_reads=settings.agentscope_first_turn_reads,
             semantic_qa=settings.semantic_qa,
             personal_memory=PersonalMemory(
@@ -1609,7 +1630,6 @@ def build_production_components(
         ),
         tenant_id=settings.source_tenant_id,
     )
-    organization_directory = PostgreSQLOrganizationDirectory(session_factory)
     directory_sync_state = PostgreSQLOrganizationDirectorySync(session_factory)
 
     async def directory_reader(
@@ -1629,7 +1649,6 @@ def build_production_components(
     )
     directory_scheduler = OrganizationDirectoryScheduler(directory_sync_service)
     work_object_store = PostgreSQLWorkObjectStore(session_factory)
-    leader_roster = PostgreSQLLeaderRoster(session_factory)
     # The shared dispatch service also serves reassign and every recurrence path.
     work_dispatch_service = WorkDispatchService(
         store=work_object_store, organization_directory=organization_directory,
@@ -1816,13 +1835,8 @@ def build_production_components(
             connector=EMobileConnector(settings.emobile_socket_path),
             bindings=credential_store, reader=credential_store, verifier=oa_entry_verifier,
             revocations=session_revocations, tenant_id=settings.source_tenant_id, zulip=im_client,
-            peer_ids=(
-                binding_store.visible_peer_candidates(
-                    tenant_id=settings.source_tenant_id,
-                    im_instance_id=settings.zulip.im_instance_id,
-                    realm_id=settings.zulip.realm_id,
-                ) if settings.zulip is not None else None
-            ),
+            peer_ids=peer_ids,
+            verify_directory_ref=org_audience.verify_directory_ref,
             directory_key=(
                 binding_store.directory_key_for_peer(
                     tenant_id=settings.source_tenant_id,

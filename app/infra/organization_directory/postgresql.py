@@ -81,7 +81,7 @@ class PostgreSQLOrganizationDirectory:
                             await session.execute(
                                 text(
                                     "SELECT user_id,department_id,organization_id,"
-                                    "subcompany_id,job_title,"
+                                    "subcompany_id,job_title,job_title_name,"
                                     "display_name FROM organization_user_memberships "
                                     "ORDER BY user_id,department_id"
                                 )
@@ -164,7 +164,7 @@ class PostgreSQLOrganizationDirectory:
                 await session.execute(
                     text(
                         "SELECT user_id, department_id, organization_id, subcompany_id, "
-                        "job_title, display_name "
+                        "job_title, job_title_name, display_name "
                         "FROM organization_user_memberships WHERE user_id = :user_id "
                         "ORDER BY department_id"
                     ),

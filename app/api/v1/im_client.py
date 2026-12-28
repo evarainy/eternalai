@@ -174,14 +174,21 @@ class _EMobilePeer(BaseModel):
     zulipUserId: int = Field(strict=True, gt=0)
 
 
+class _EMobileDirectoryPeer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["directoryPeer"]
+    connection: str = Field(min_length=1, max_length=64)
+    directoryRef: str = Field(repr=False)
+
+
 _EMOBILE_INPUT: TypeAdapter[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
     | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
-    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead
+    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead | _EMobileDirectoryPeer
 ] = TypeAdapter(Annotated[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
     | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
-    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead,
+    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead | _EMobileDirectoryPeer,
     Field(discriminator="op"),
 ])
 

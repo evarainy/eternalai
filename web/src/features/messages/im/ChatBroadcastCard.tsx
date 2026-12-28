@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Checkbox, Input, Progress, Space, Tag } from 'antd';
 import { ApiError } from '../../../api/mutator';
-import type { ImBroadcastProposal } from '../../../contracts/imBroadcastProposal';
+import type {
+  ImBroadcastProposal,
+  ImBroadcastResolvedRecipient,
+} from '../../../contracts/imBroadcastProposal';
 import { Icon } from '../../../shared/ui/Icon';
-import { refreshOldOnEntry, searchOld, startOldOnce, useEMobile } from '../emobile/store';
+import {
+  refreshOldOnEntry,
+  resolveOldDirectoryPeer,
+  searchOld,
+  startOldOnce,
+  useEMobile,
+} from '../emobile/store';
 import { retryIm, useImStore } from '../zulip/imStore';
 import { Avatar } from './Avatar';
 import { DeliveryStatusTag } from './BroadcastDrawer';
@@ -26,11 +35,15 @@ import {
   useBroadcastController,
   type LiveBroadcastBatchEntry,
 } from './useBroadcastController';
-import { oldAvatar, personAvatar } from './viewModel';
+import { oldAvatar, personAvatar, userDept, userTitle } from './viewModel';
 import styles from './ChatBroadcastCard.module.css';
 
 const OLD_LOOKUP_CONCURRENCY = 3;
 const AUTO_PREFLIGHT_DEBOUNCE_MS = 200;
+const EMPTY_RESOLVED_RECIPIENTS: readonly ImBroadcastResolvedRecipient[] = [];
+const EXPIRED_DIRECTORY_REF_REASON = '目录核验引用已过期，已停止重试，请重新在对话发起群发提案。';
+const MAPPING_UNAVAILABLE_REASON = 'IM 映射校验暂不可用，请重新在对话发起群发';
+const OTHER_DEPT_LABEL = '其他 / 未标明部门';
 
 function hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -46,6 +59,42 @@ function cloneNullRecord<T>(source?: Readonly<Record<string, T>>): Record<string
   return out;
 }
 
+function explicitNameStateKey(name: string): string {
+  return `name:${name}`;
+}
+
+function formatOrgMeta(department?: string, jobTitle?: string): string {
+  return [department?.trim(), jobTitle?.trim()].filter(Boolean).join(' · ');
+}
+
+function formatOrgDisplayName(
+  entry: Pick<ImBroadcastResolvedRecipient, 'name' | 'department' | 'jobTitle'>,
+): string {
+  const meta = formatOrgMeta(entry.department, entry.jobTitle);
+  return meta ? `${entry.name}（${meta}）` : entry.name;
+}
+
+function formatSyncedAt(raw: string | null): string {
+  if (!raw) return '未知';
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+}
+
+function buildIncludeDeputiesPrompt(originalScope: string, currentText: string): string {
+  const scope = originalScope.trim();
+  const text = currentText.trim();
+  const scopedPhrase = !scope
+    ? '各部门负责人（含副职）'
+    : /^(?:群发|发给|通知)/.test(scope)
+      ? `${scope}（含副职）`
+      : scope.startsWith('给')
+        ? `群发${scope}（含副职）`
+        : `群发给${scope}（含副职）`;
+  return text ? `${scopedPhrase}：${text}` : scopedPhrase;
+}
+
 export interface ChatBroadcastCardProps {
   readonly proposal: ImBroadcastProposal;
   readonly authGeneration: number;
@@ -53,6 +102,7 @@ export interface ChatBroadcastCardProps {
   readonly conversationGeneration: number;
   readonly restrictedArtifactIds: ReadonlySet<string>;
   readonly isArtifactUploaded: (authGeneration: number, artifactId: string) => boolean;
+  readonly onPrefillPrompt?: (prompt: string) => void;
 }
 
 interface OldLookupState {
@@ -63,14 +113,41 @@ interface OldLookupState {
   readonly generationDrifted: boolean;
 }
 
+type OrgOldPeerLookupOutcome =
+  | { readonly kind: 'resolved'; readonly peerKey: string }
+  | { readonly kind: 'new_only' }
+  | { readonly kind: 'unmatched' }
+  | { readonly kind: 'expired'; readonly reason: string }
+  | { readonly kind: 'incomplete'; readonly reason: string };
+
+interface OrgOldPeerLookupState {
+  readonly generation: string | null;
+  readonly revision: number;
+  readonly status: 'idle' | 'searching' | 'done';
+  readonly outcomes: ReadonlyMap<string, OrgOldPeerLookupOutcome>;
+  readonly generationDrifted: boolean;
+}
+
+interface ResolutionBase {
+  readonly stateKey: string;
+  readonly displayLabel: string;
+  readonly isUnitLeader: boolean;
+  readonly orgEntry?: ImBroadcastResolvedRecipient;
+}
+
 type RecipientResolution =
-  | { readonly name: string; readonly state: 'loading' }
-  | { readonly name: string; readonly state: 'ignored' }
-  | { readonly name: string; readonly state: 'disambiguated'; readonly candidateId: string }
-  | { readonly name: string; readonly state: 'resolved'; readonly candidate: BroadcastCandidate }
-  | { readonly name: string; readonly state: 'ambiguous'; readonly matches: readonly BroadcastCandidate[] }
-  | { readonly name: string; readonly state: 'incomplete'; readonly reason: string; readonly matches: readonly BroadcastCandidate[] }
-  | { readonly name: string; readonly state: 'unmatched' };
+  | (ResolutionBase & { readonly state: 'loading' })
+  | (ResolutionBase & { readonly state: 'ignored' })
+  | (ResolutionBase & { readonly state: 'disambiguated'; readonly candidateId: string })
+  | (ResolutionBase & { readonly state: 'resolved'; readonly candidate: BroadcastCandidate })
+  | (ResolutionBase & { readonly state: 'ambiguous'; readonly matches: readonly BroadcastCandidate[] })
+  | (ResolutionBase & {
+      readonly state: 'incomplete';
+      readonly reason: string;
+      readonly retryable: boolean;
+      readonly matches: readonly BroadcastCandidate[];
+    })
+  | (ResolutionBase & { readonly state: 'unmatched'; readonly reason?: string });
 
 function candidateChannelTag(candidate: BroadcastCandidate) {
   if (candidate.kind === 'old_only') {
@@ -88,14 +165,18 @@ function LiveChatBroadcastCard({
   authGeneration,
   restrictedArtifactIds,
   isArtifactUploaded,
+  onPrefillPrompt,
 }: {
   readonly batch: LiveBroadcastBatchEntry;
   readonly proposal: ImBroadcastProposal;
   readonly authGeneration: number;
   readonly restrictedArtifactIds: ReadonlySet<string>;
   readonly isArtifactUploaded: (authGeneration: number, artifactId: string) => boolean;
+  readonly onPrefillPrompt?: (prompt: string) => void;
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const resolvedRecipients = proposal.resolvedRecipients ?? EMPTY_RESOLVED_RECIPIENTS;
+  const audienceMeta = proposal.audienceMeta;
 
   // R3 P0-05：提案携带的 Chat 附件强制复用本认证代次实传与非受限二次资格过滤。
   const { initialArtifacts, droppedAttachmentCount } = useMemo(() => {
@@ -133,27 +214,31 @@ function LiveChatBroadcastCard({
     initialArtifacts: restoredEditor?.artifacts ?? initialArtifacts,
     initialLocalFiles: restoredEditor?.localFiles ?? batch.claimedLocalFiles,
     initialSelectedMap: restoredEditor?.selectedMap ?? {},
+    initialOrgOldPeerRefs: batch.orgOldPeerRefs,
     initialLockedTargets: batch.lockedTargets,
     initialExecution: batch.lastProgress,
     shouldMarkSwitchingPreflight: () => true,
   });
 
-  const [autoSelectedByName, setAutoSelectedByName] = useState<Record<string, string>>(
+  const [autoSelectedByKey, setAutoSelectedByKey] = useState<Record<string, string>>(
     () => cloneNullRecord(restoredEditor?.resolution?.autoSelectedByName),
   );
   const [manualSelectedIds, setManualSelectedIds] = useState<string[]>(
     () => [...(restoredEditor?.resolution?.manualSelectedIds ?? [])],
   );
-  const [autoDismissedNames, setAutoDismissedNames] = useState<string[]>(
+  const [autoDismissedKeys, setAutoDismissedKeys] = useState<string[]>(
     () => [...(restoredEditor?.resolution?.autoDismissedNames ?? [])],
   );
-  const [ignoredNames, setIgnoredNames] = useState<string[]>(
+  const [ignoredKeys, setIgnoredKeys] = useState<string[]>(
     () => [...(restoredEditor?.resolution?.ignoredNames ?? [])],
   );
-  const [disambiguated, setDisambiguated] = useState<Record<string, string>>(
+  const [disambiguatedByKey, setDisambiguatedByKey] = useState<Record<string, string>>(
     () => cloneNullRecord(restoredEditor?.resolution?.disambiguated),
   );
-  const [searchOpen, setSearchOpen] = useState(proposal.recipients.length === 0);
+  const [searchOpen, setSearchOpen] = useState(
+    proposal.recipients.length === 0 && resolvedRecipients.length === 0,
+  );
+  const [collapsedDepts, setCollapsedDepts] = useState<ReadonlySet<string>>(() => new Set());
   const [localFileNotice, setLocalFileNotice] = useState<string | null>(null);
   const [lookupRevision, setLookupRevision] = useState(0);
   const [oldLookup, setOldLookup] = useState<OldLookupState>(() => ({
@@ -163,6 +248,46 @@ function LiveChatBroadcastCard({
     failedNames: new Map<string, string>(),
     generationDrifted: false,
   }));
+  const [orgOldLookup, setOrgOldLookup] = useState<OrgOldPeerLookupState>(() => ({
+    generation: null,
+    revision: -1,
+    status: 'idle',
+    outcomes: new Map<string, OrgOldPeerLookupOutcome>(),
+    generationDrifted: false,
+  }));
+  const expiredOrgKeysRef = useRef<Set<string>>(new Set());
+  const registerOrgOldPeerRefRef = useRef(ctrl.registerOrgOldPeerRef);
+  registerOrgOldPeerRefRef.current = ctrl.registerOrgOldPeerRef;
+
+  const oldDirRefEntries = useMemo(
+    () => resolvedRecipients.filter((entry) => entry.identityStatus === 'old_directory_ref'),
+    [resolvedRecipients],
+  );
+
+  // 脱敏记录组织语义提案载入阶段与数量（绝不记录姓名、岗位或 directoryRef）。
+  useEffect(() => {
+    if (resolvedRecipients.length === 0) return;
+    let zulipVerified = 0;
+    let oldDirectoryRef = 0;
+    let mappingUnavailable = 0;
+    let unitLeaders = 0;
+    for (const entry of resolvedRecipients) {
+      if (entry.identityStatus === 'zulip_verified') zulipVerified += 1;
+      else if (entry.identityStatus === 'old_directory_ref') oldDirectoryRef += 1;
+      else mappingUnavailable += 1;
+      if (entry.isUnitLeader) unitLeaders += 1;
+    }
+    console.info('[im-broadcast]', {
+      stage: 'org_proposal_loaded',
+      explicitNames: proposal.recipients.length,
+      resolvedCount: resolvedRecipients.length,
+      zulipVerified,
+      oldDirectoryRef,
+      mappingUnavailable,
+      unitLeaders,
+      hasAudienceMeta: audienceMeta !== undefined,
+    });
+  }, [proposal.proposalId, proposal.recipients.length, resolvedRecipients, audienceMeta]);
 
   // 同步编辑态至批次内存注册表，保证同会话重挂载保留消歧、移除、正文与附件状态。
   useEffect(() => {
@@ -173,11 +298,11 @@ function LiveChatBroadcastCard({
         localFiles: ctrl.localFiles,
         selectedMap: ctrl.selectedMap,
         resolution: {
-          autoSelectedByName,
+          autoSelectedByName: autoSelectedByKey,
           manualSelectedIds,
-          autoDismissedNames,
-          ignoredNames,
-          disambiguated,
+          autoDismissedNames: autoDismissedKeys,
+          ignoredNames: ignoredKeys,
+          disambiguated: disambiguatedByKey,
         },
       },
     });
@@ -187,11 +312,11 @@ function LiveChatBroadcastCard({
     ctrl.artifacts,
     ctrl.localFiles,
     ctrl.selectedMap,
-    autoSelectedByName,
+    autoSelectedByKey,
     manualSelectedIds,
-    autoDismissedNames,
-    ignoredNames,
-    disambiguated,
+    autoDismissedKeys,
+    ignoredKeys,
+    disambiguatedByKey,
   ]);
 
   const imLoading = ctrl.imPhase === 'idle' || ctrl.imPhase === 'loading';
@@ -207,7 +332,7 @@ function LiveChatBroadcastCard({
   const oldOff = ctrl.oldProbed && (ctrl.oldPhase === 'disabled' || ctrl.oldPhase === 'unbound');
   const oldFailed = !oldLoading && !oldReady && !oldOff;
 
-  // 旧端就绪时按并发 ≤ 3 查找提案收件人姓名，并严格校验连接代次未漂移。
+  // 旧端就绪时按并发 ≤ 3 查找显式提案收件人姓名（zulip_verified 组织条目不走 searchOld），并严格校验连接代次未漂移。
   useEffect(() => {
     if (proposal.recipients.length === 0 || !oldReady || ctrl.oldGeneration === null) {
       return undefined;
@@ -286,138 +411,514 @@ function LiveChatBroadcastCard({
     };
   }, [proposal.recipients, oldReady, ctrl.oldGeneration, lookupRevision]);
 
-  const autoDismissedSet = useMemo(() => new Set(autoDismissedNames), [autoDismissedNames]);
-  const ignoredSet = useMemo(() => new Set(ignoredNames), [ignoredNames]);
+  // 旧端就绪时按并发 ≤ 3 调用 directoryPeer 核验组织 old_directory_ref 条目；过期条目永不重试。
+  useEffect(() => {
+    if (oldDirRefEntries.length === 0 || !oldReady || ctrl.oldGeneration === null) {
+      return undefined;
+    }
+    const expectedGen = ctrl.oldGeneration;
+    const outcomes = new Map<string, OrgOldPeerLookupOutcome>();
+    const pendingEntries: ImBroadcastResolvedRecipient[] = [];
+    for (const entry of oldDirRefEntries) {
+      if (expiredOrgKeysRef.current.has(entry.key)) {
+        outcomes.set(entry.key, { kind: 'expired', reason: EXPIRED_DIRECTORY_REF_REASON });
+      } else {
+        pendingEntries.push(entry);
+      }
+    }
+
+    if (pendingEntries.length === 0) {
+      setOrgOldLookup({
+        generation: expectedGen,
+        revision: lookupRevision,
+        status: 'done',
+        outcomes,
+        generationDrifted: false,
+      });
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    setOrgOldLookup({
+      generation: expectedGen,
+      revision: lookupRevision,
+      status: 'searching',
+      outcomes: new Map(outcomes),
+      generationDrifted: false,
+    });
+
+    let cursor = 0;
+    let drifted = false;
+    let rateLimited = false;
+
+    const worker = async () => {
+      while (cursor < pendingEntries.length && !controller.signal.aborted) {
+        const entry = pendingEntries[cursor++]!;
+        const directoryRef = entry.directoryRef!;
+        try {
+          const result = await resolveOldDirectoryPeer(directoryRef, controller.signal);
+          if (useEMobile.getState().status.generation !== expectedGen) {
+            drifted = true;
+            controller.abort();
+            return;
+          }
+          if (result.newOnly) {
+            outcomes.set(entry.key, { kind: 'new_only' });
+          } else if (
+            result.target
+            && result.target.peerKey
+            && result.target.peerKeyGeneration === expectedGen
+          ) {
+            registerOrgOldPeerRefRef.current(`old-peer:${result.target.peerKey}`, {
+              directoryRef,
+              department: entry.department,
+              ...(entry.jobTitle !== undefined ? { jobTitle: entry.jobTitle } : {}),
+            });
+            outcomes.set(entry.key, { kind: 'resolved', peerKey: result.target.peerKey });
+          } else {
+            outcomes.set(entry.key, { kind: 'unmatched' });
+          }
+        } catch (error) {
+          if (error instanceof ApiError && error.code === 'EMOBILE_CONNECTION_CHANGED') {
+            drifted = true;
+            controller.abort();
+            return;
+          }
+          if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+            return;
+          }
+          if (error instanceof ApiError) {
+            if (error.code === 'EMOBILE_DIRECTORY_REF_EXPIRED') {
+              expiredOrgKeysRef.current.add(entry.key);
+              outcomes.set(entry.key, { kind: 'expired', reason: EXPIRED_DIRECTORY_REF_REASON });
+              continue;
+            }
+            if (error.status === 429) {
+              rateLimited = true;
+              outcomes.set(entry.key, {
+                kind: 'incomplete',
+                reason: '旧端目录核验触发频率限制（429），请稍后重试查找',
+              });
+              controller.abort();
+              return;
+            }
+            if (error.code === 'EMOBILE_TARGET_ROUTE_CHANGED') {
+              outcomes.set(entry.key, {
+                kind: 'incomplete',
+                reason: '该联系人旧端路由已变化，请重试查找或重新在对话发起群发',
+              });
+              continue;
+            }
+            if (error.code === 'im_mapping_unavailable') {
+              outcomes.set(entry.key, {
+                kind: 'incomplete',
+                reason: 'IM 映射校验暂不可用，请稍后重试或重新在对话发起群发',
+              });
+              continue;
+            }
+            if (
+              error.status === 401
+              || error.code === 'authentication_required'
+              || error.code === 'identity_changed'
+            ) {
+              outcomes.set(entry.key, {
+                kind: 'incomplete',
+                reason: '登录身份已失效或变化，请重新登录后再试',
+              });
+              controller.abort();
+              return;
+            }
+          }
+          outcomes.set(entry.key, {
+            kind: 'incomplete',
+            reason: '旧端目录核验失败，请重试查找或手动搜索联系人',
+          });
+        }
+      }
+    };
+
+    void Promise.all(
+      Array.from({ length: Math.min(OLD_LOOKUP_CONCURRENCY, pendingEntries.length) }, () => worker()),
+    ).then(() => {
+      if (rateLimited) {
+        for (const entry of pendingEntries) {
+          if (!outcomes.has(entry.key)) {
+            outcomes.set(entry.key, {
+              kind: 'incomplete',
+              reason: '旧端目录核验触发频率限制（429），请稍后重试查找',
+            });
+          }
+        }
+      }
+      if (!drifted && useEMobile.getState().status.generation !== expectedGen) {
+        drifted = true;
+      }
+      if (controller.signal.aborted && !drifted && !rateLimited) return;
+
+      let resolvedCount = 0;
+      let newOnlyCount = 0;
+      let unmatchedCount = 0;
+      let expiredCount = 0;
+      let incompleteCount = 0;
+      for (const item of outcomes.values()) {
+        if (item.kind === 'resolved') resolvedCount += 1;
+        else if (item.kind === 'new_only') newOnlyCount += 1;
+        else if (item.kind === 'unmatched') unmatchedCount += 1;
+        else if (item.kind === 'expired') expiredCount += 1;
+        else incompleteCount += 1;
+      }
+      console.info('[im-broadcast]', {
+        stage: 'org_old_peer_lookup_done',
+        requested: oldDirRefEntries.length,
+        resolved: resolvedCount,
+        newOnly: newOnlyCount,
+        unmatched: unmatchedCount,
+        expired: expiredCount,
+        incomplete: incompleteCount,
+        generationDrifted: drifted,
+      });
+
+      setOrgOldLookup({
+        generation: expectedGen,
+        revision: lookupRevision,
+        status: 'done',
+        outcomes,
+        generationDrifted: drifted,
+      });
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [oldDirRefEntries, oldReady, ctrl.oldGeneration, lookupRevision]);
+
+  const autoDismissedSet = useMemo(() => new Set(autoDismissedKeys), [autoDismissedKeys]);
+  const ignoredSet = useMemo(() => new Set(ignoredKeys), [ignoredKeys]);
 
   const resolutions = useMemo<readonly RecipientResolution[]>(() => {
-    const oldLookupPending = oldReady && (
+    const oldLookupPending = oldReady && proposal.recipients.length > 0 && (
       oldLookup.status !== 'done'
       || oldLookup.generation !== ctrl.oldGeneration
       || oldLookup.revision !== lookupRevision
     );
-    const waitingChannels = imLoading || oldLoading || oldLookupPending;
+    const orgOldLookupPending = oldReady && oldDirRefEntries.length > 0 && (
+      orgOldLookup.status !== 'done'
+      || orgOldLookup.generation !== ctrl.oldGeneration
+      || orgOldLookup.revision !== lookupRevision
+    );
+    const waitingExplicitChannels = imLoading || oldLoading || oldLookupPending;
 
-    return proposal.recipients.map((name): RecipientResolution => {
-      if (ignoredSet.has(name)) return { name, state: 'ignored' };
-      if (hasOwn(disambiguated, name)) {
-        return { name, state: 'disambiguated', candidateId: disambiguated[name]! };
+    const orgList: RecipientResolution[] = resolvedRecipients.map((entry): RecipientResolution => {
+      const base: ResolutionBase = {
+        stateKey: entry.key,
+        displayLabel: formatOrgDisplayName(entry),
+        isUnitLeader: entry.isUnitLeader === true,
+        orgEntry: entry,
+      };
+      if (!base.isUnitLeader && ignoredSet.has(entry.key)) {
+        return { ...base, state: 'ignored' };
       }
-      if (waitingChannels) return { name, state: 'loading' };
+
+      if (entry.identityStatus === 'mapping_unavailable') {
+        return {
+          ...base,
+          state: 'incomplete',
+          reason: MAPPING_UNAVAILABLE_REASON,
+          retryable: false,
+          matches: [],
+        };
+      }
+
+      if (entry.identityStatus === 'zulip_verified') {
+        if (imLoading) return { ...base, state: 'loading' };
+        if (imOfflineUnavailable) {
+          return {
+            ...base,
+            state: 'incomplete',
+            reason: '新版 IM 断线重连中，暂不自动选人',
+            retryable: false,
+            matches: [],
+          };
+        }
+        if (imFailed) {
+          return {
+            ...base,
+            state: 'incomplete',
+            reason: '新版 IM 目录未就绪，暂不能自动匹配，请重试查找或手动选择',
+            retryable: true,
+            matches: [],
+          };
+        }
+        const candidate = ctrl.candidateById.get(`person:${entry.zulipUserId!}`);
+        if (candidate) {
+          return {
+            ...base,
+            state: 'resolved',
+            candidate: {
+              ...candidate,
+              orgDepartment: entry.department,
+              ...(entry.jobTitle !== undefined ? { orgJobTitle: entry.jobTitle } : {}),
+            },
+          };
+        }
+        return {
+          ...base,
+          state: 'unmatched',
+          reason: '未在当前可见的新版 IM 单聊目录中命中该联系人（可能已停用、为本人或不可见）；请手动搜索补选或点击「忽略」。',
+        };
+      }
+
+      // old_directory_ref
+      if (expiredOrgKeysRef.current.has(entry.key)) {
+        return {
+          ...base,
+          state: 'incomplete',
+          reason: EXPIRED_DIRECTORY_REF_REASON,
+          retryable: false,
+          matches: [],
+        };
+      }
+      if (oldOff) {
+        return {
+          ...base,
+          state: 'unmatched',
+          reason: '旧版 IM 未启用或未绑定，无法通过旧端投递该联系人；可手动搜索或点击「忽略」。',
+        };
+      }
+      if (oldLoading || orgOldLookupPending) return { ...base, state: 'loading' };
+      if (oldFailed) {
+        return {
+          ...base,
+          state: 'incomplete',
+          reason: '旧版 IM 未就绪，暂不能核验旧端联系人，请重试查找或手动选择',
+          retryable: true,
+          matches: [],
+        };
+      }
+      if (orgOldLookup.generationDrifted) {
+        return {
+          ...base,
+          state: 'incomplete',
+          reason: '核验期间旧端连接代次已更新，请点击「重试查找」',
+          retryable: true,
+          matches: [],
+        };
+      }
+      const outcome = orgOldLookup.outcomes.get(entry.key);
+      if (!outcome) {
+        return {
+          ...base,
+          state: 'incomplete',
+          reason: '旧端目录核验未完成，请重试查找',
+          retryable: true,
+          matches: [],
+        };
+      }
+      if (outcome.kind === 'expired') {
+        return {
+          ...base,
+          state: 'incomplete',
+          reason: outcome.reason,
+          retryable: false,
+          matches: [],
+        };
+      }
+      if (outcome.kind === 'incomplete') {
+        return {
+          ...base,
+          state: 'incomplete',
+          reason: outcome.reason,
+          retryable: true,
+          matches: [],
+        };
+      }
+      if (outcome.kind === 'new_only') {
+        return {
+          ...base,
+          state: 'unmatched',
+          reason: '该联系人已可使用新版 IM，旧端通道不再适用；请手动搜索新版联系人或点击「忽略」。',
+        };
+      }
+      if (outcome.kind === 'unmatched') {
+        return {
+          ...base,
+          state: 'unmatched',
+          reason: '未在旧版 IM 中核实到该单聊联系人；请手动搜索补选或点击「忽略」。',
+        };
+      }
+
+      const candidate = ctrl.candidateById.get(`old-peer:${outcome.peerKey}`);
+      if (candidate) {
+        return {
+          ...base,
+          state: 'resolved',
+          candidate: {
+            ...candidate,
+            orgSource: true,
+            directoryRef: entry.directoryRef,
+            orgDepartment: entry.department,
+            ...(entry.jobTitle !== undefined ? { orgJobTitle: entry.jobTitle } : {}),
+          },
+        };
+      }
+      const pendingHit = ctrl.pool.pendingIdentity.some((item) => item.key.endsWith(`:${outcome.peerKey}`));
+      if (pendingHit) {
+        return {
+          ...base,
+          state: 'incomplete',
+          reason: '该旧端联系人身份映射尚未确认或存在冲突，暂不自动勾选，请稍后重试或手动选择',
+          retryable: true,
+          matches: [],
+        };
+      }
+      return {
+        ...base,
+        state: 'unmatched',
+        reason: '未在当前可选旧端单聊目录中命中该联系人，请手动搜索补选或点击「忽略」。',
+      };
+    });
+
+    const explicitList: RecipientResolution[] = proposal.recipients.map((name): RecipientResolution => {
+      const stateKey = explicitNameStateKey(name);
+      const base: ResolutionBase = {
+        stateKey,
+        displayLabel: name,
+        isUnitLeader: false,
+      };
+      if (ignoredSet.has(stateKey)) return { ...base, state: 'ignored' };
+      if (hasOwn(disambiguatedByKey, stateKey)) {
+        return { ...base, state: 'disambiguated', candidateId: disambiguatedByKey[stateKey]! };
+      }
+      if (waitingExplicitChannels) return { ...base, state: 'loading' };
 
       const matched = matchCanonicalRecipientName(ctrl.pool, name);
       if (imOfflineUnavailable) {
         return {
-          name,
+          ...base,
           state: 'incomplete',
           reason: '新版 IM 断线重连中，暂不自动选人',
+          retryable: false,
           matches: matched.matches,
         };
       }
       if (imFailed) {
         return {
-          name,
+          ...base,
           state: 'incomplete',
           reason: '新版 IM 目录未就绪，暂不能自动匹配，请重试查找或手动选择',
+          retryable: true,
           matches: matched.matches,
         };
       }
       if (oldFailed) {
         return {
-          name,
+          ...base,
           state: 'incomplete',
           reason: '旧版 IM 未就绪，暂不能自动匹配，请重试查找或手动选择',
+          retryable: true,
           matches: matched.matches,
         };
       }
       if (oldReady && oldLookup.generationDrifted) {
         return {
-          name,
+          ...base,
           state: 'incomplete',
           reason: '查找期间旧端连接代次已更新，请点击「重试查找」',
+          retryable: true,
           matches: matched.matches,
         };
       }
       const lookupErr = oldReady ? oldLookup.failedNames.get(name) : undefined;
       if (lookupErr !== undefined) {
         return {
-          name,
+          ...base,
           state: 'incomplete',
           reason: lookupErr,
+          retryable: true,
           matches: matched.matches,
         };
       }
       if (matched.hasPendingMatch) {
         return {
-          name,
+          ...base,
           state: 'incomplete',
           reason: '存在身份映射尚未确认的同名联系人，为防误发未自动勾选，请稍后重试查找或手动选择',
+          retryable: true,
           matches: matched.matches,
         };
       }
       if (matched.matches.length === 1) {
-        return { name, state: 'resolved', candidate: matched.matches[0]! };
+        return { ...base, state: 'resolved', candidate: matched.matches[0]! };
       }
       if (matched.matches.length >= 2) {
-        return { name, state: 'ambiguous', matches: matched.matches };
+        return { ...base, state: 'ambiguous', matches: matched.matches };
       }
-      return { name, state: 'unmatched' };
+      return { ...base, state: 'unmatched' };
     });
+
+    return [...orgList, ...explicitList];
   }, [
+    resolvedRecipients,
+    oldDirRefEntries.length,
     proposal.recipients,
     ignoredSet,
-    disambiguated,
+    disambiguatedByKey,
     imLoading,
     imOfflineUnavailable,
     imFailed,
     oldLoading,
     oldReady,
+    oldOff,
     oldFailed,
     oldLookup,
+    orgOldLookup,
     ctrl.oldGeneration,
     lookupRevision,
+    ctrl.candidateById,
     ctrl.pool,
   ]);
 
-  // 自动勾选唯一精确命中；若目录刷新导致该姓名降级为 ambiguous/incomplete/unmatched，立即撤销其自动勾选并作废预检。
+  // 自动勾选非单位领导的唯一精确命中；若目录刷新导致降级为 ambiguous/incomplete/unmatched，立即撤销自动勾选并作废预检。
   const { setSelectedMap, lockedTargetsRef } = ctrl;
   useEffect(() => {
     if (ctrl.execution !== null || ctrl.oldLockGenerationChanged) return;
 
-    const resByName = new Map<string, RecipientResolution>();
-    for (const item of resolutions) resByName.set(item.name, item);
+    const resByKey = new Map<string, RecipientResolution>();
+    for (const item of resolutions) resByKey.set(item.stateKey, item);
 
-    const nextAuto = cloneNullRecord(autoSelectedByName);
+    const nextAuto = cloneNullRecord(autoSelectedByKey);
     let autoChanged = false;
     const toAdd: BroadcastCandidate[] = [];
     const candidateIdsToCheckRevoke = new Set<string>();
 
-    for (const name of Object.keys(autoSelectedByName)) {
-      const prevId = autoSelectedByName[name]!;
-      const res = resByName.get(name);
-      if (!res || res.state !== 'resolved') {
-        delete nextAuto[name];
+    for (const stateKey of Object.keys(autoSelectedByKey)) {
+      const prevId = autoSelectedByKey[stateKey]!;
+      const res = resByKey.get(stateKey);
+      if (!res || res.isUnitLeader || res.state !== 'resolved') {
+        delete nextAuto[stateKey];
         autoChanged = true;
         candidateIdsToCheckRevoke.add(prevId);
       } else if (res.candidate.id !== prevId) {
         candidateIdsToCheckRevoke.add(prevId);
         if (!isTargetLocked(res.candidate, lockedTargetsRef.current)) {
-          nextAuto[name] = res.candidate.id;
+          nextAuto[stateKey] = res.candidate.id;
           toAdd.push(res.candidate);
         } else {
-          delete nextAuto[name];
+          delete nextAuto[stateKey];
         }
         autoChanged = true;
       }
     }
 
     for (const item of resolutions) {
+      if (item.isUnitLeader) continue;
       if (
         item.state === 'resolved'
-        && !autoDismissedSet.has(item.name)
-        && !hasOwn(nextAuto, item.name)
+        && !autoDismissedSet.has(item.stateKey)
+        && !hasOwn(nextAuto, item.stateKey)
         && !isTargetLocked(item.candidate, lockedTargetsRef.current)
       ) {
-        nextAuto[item.name] = item.candidate.id;
+        nextAuto[item.stateKey] = item.candidate.id;
         toAdd.push(item.candidate);
         autoChanged = true;
       }
@@ -434,7 +935,7 @@ function LiveChatBroadcastCard({
       }
     }
 
-    setAutoSelectedByName(nextAuto);
+    setAutoSelectedByKey(nextAuto);
     if (idsToRemove.size > 0 || toAdd.length > 0) {
       setSelectedMap((current) => {
         const next: Record<string, BroadcastCandidate> = { ...current };
@@ -459,7 +960,7 @@ function LiveChatBroadcastCard({
     }
   }, [
     resolutions,
-    autoSelectedByName,
+    autoSelectedByKey,
     manualSelectedIds,
     autoDismissedSet,
     ctrl.execution,
@@ -468,20 +969,41 @@ function LiveChatBroadcastCard({
     lockedTargetsRef,
   ]);
 
+  const unitLeaderResolutions = useMemo(
+    () => resolutions.filter((item) => item.isUnitLeader),
+    [resolutions],
+  );
   const blockingResolutions = useMemo(
     () => resolutions.filter(
-      (item) => item.state === 'loading'
+      (item) => !item.isUnitLeader && (
+        item.state === 'loading'
         || item.state === 'ambiguous'
         || item.state === 'incomplete'
-        || item.state === 'unmatched',
+        || item.state === 'unmatched'
+      ),
     ),
     [resolutions],
+  );
+  const hasRetryableBlocking = useMemo(
+    () => blockingResolutions.some(
+      (item) => (item.state === 'incomplete' && item.retryable)
+        || (item.state === 'unmatched' && item.orgEntry === undefined)
+        || item.state === 'ambiguous',
+    ),
+    [blockingResolutions],
+  );
+  const hasRetryableLeader = useMemo(
+    () => unitLeaderResolutions.some((item) => item.state === 'incomplete' && item.retryable),
+    [unitLeaderResolutions],
   );
   const allRequestedResolved = blockingResolutions.length === 0;
 
   // 仅在 0 未解歧义/不完整/未匹配、Zulip 未处于断线重连、已选 1..80 人且载荷非空时自动执行新鲜预检。
   const preflightKey = useMemo(() => {
-    const selectedIds = ctrl.selectedList.map((c) => c.id).sort().join(',');
+    const selectedIds = ctrl.selectedList
+      .map((c) => `${c.id}${c.orgSource ? ':org' : ''}`)
+      .sort()
+      .join(',');
     const artifactIds = ctrl.artifacts.filter((a) => a.selected).map((a) => a.artifactId).join(',');
     const localUids = ctrl.localFiles.map((f) => f.uid).join(',');
     const lockedKey = [
@@ -542,31 +1064,31 @@ function LiveChatBroadcastCard({
     ctrl.hasPayload,
   ]);
 
-  const handleDisambiguate = (requestedName: string, candidate: BroadcastCandidate) => {
+  const handleDisambiguate = (stateKey: string, candidate: BroadcastCandidate) => {
     if (ctrl.oldLockGenerationChanged || isTargetLocked(candidate, ctrl.lockedTargetsRef.current)) return;
     if (!hasOwn(ctrl.selectedMap, candidate.id) && ctrl.selectedCount >= MAX_BROADCAST_RECIPIENTS) return;
     setManualSelectedIds((current) => (current.includes(candidate.id) ? current : [...current, candidate.id]));
-    setDisambiguated((current) => {
+    setDisambiguatedByKey((current) => {
       const next = cloneNullRecord(current);
-      next[requestedName] = candidate.id;
+      next[stateKey] = candidate.id;
       return next;
     });
     ctrl.selectCandidate(candidate);
   };
 
-  const handleIgnoreName = (requestedName: string) => {
-    setIgnoredNames((current) => (current.includes(requestedName) ? current : [...current, requestedName]));
-    setDisambiguated((current) => {
-      if (!hasOwn(current, requestedName)) return current;
+  const handleIgnoreKey = (stateKey: string) => {
+    setIgnoredKeys((current) => (current.includes(stateKey) ? current : [...current, stateKey]));
+    setDisambiguatedByKey((current) => {
+      if (!hasOwn(current, stateKey)) return current;
       const next = cloneNullRecord(current);
-      delete next[requestedName];
+      delete next[stateKey];
       return next;
     });
-    if (hasOwn(autoSelectedByName, requestedName)) {
-      const prevId = autoSelectedByName[requestedName]!;
-      const nextAuto = cloneNullRecord(autoSelectedByName);
-      delete nextAuto[requestedName];
-      setAutoSelectedByName(nextAuto);
+    if (hasOwn(autoSelectedByKey, stateKey)) {
+      const prevId = autoSelectedByKey[stateKey]!;
+      const nextAuto = cloneNullRecord(autoSelectedByKey);
+      delete nextAuto[stateKey];
+      setAutoSelectedByKey(nextAuto);
       const stillReferenced = Object.values(nextAuto).includes(prevId);
       if (!stillReferenced && !manualSelectedIds.includes(prevId)) {
         ctrl.removeSelected(prevId);
@@ -583,26 +1105,26 @@ function LiveChatBroadcastCard({
     setManualSelectedIds((current) => (
       current.includes(candidateId) ? current.filter((id) => id !== candidateId) : current
     ));
-    const dismissed = Object.keys(autoSelectedByName).filter(
-      (reqName) => autoSelectedByName[reqName] === candidateId,
+    const dismissed = Object.keys(autoSelectedByKey).filter(
+      (stateKey) => autoSelectedByKey[stateKey] === candidateId,
     );
     if (dismissed.length > 0) {
-      setAutoSelectedByName((current) => {
+      setAutoSelectedByKey((current) => {
         const next = cloneNullRecord(current);
-        for (const reqName of dismissed) delete next[reqName];
+        for (const stateKey of dismissed) delete next[stateKey];
         return next;
       });
-      setAutoDismissedNames((current) => [
+      setAutoDismissedKeys((current) => [
         ...current,
-        ...dismissed.filter((name) => !current.includes(name)),
+        ...dismissed.filter((key) => !current.includes(key)),
       ]);
     }
-    setDisambiguated((current) => {
+    setDisambiguatedByKey((current) => {
       let changed = false;
       const next = cloneNullRecord(current);
-      for (const reqName of Object.keys(next)) {
-        if (next[reqName] === candidateId) {
-          delete next[reqName];
+      for (const stateKey of Object.keys(next)) {
+        if (next[stateKey] === candidateId) {
+          delete next[stateKey];
           changed = true;
         }
       }
@@ -621,6 +1143,13 @@ function LiveChatBroadcastCard({
       || ctrl.selectedCount >= MAX_BROADCAST_RECIPIENTS
     ) {
       return;
+    }
+    if (candidate.kind === 'old_only' && candidate.orgSource && candidate.directoryRef) {
+      ctrl.registerOrgOldPeerRef(candidate.id, {
+        directoryRef: candidate.directoryRef,
+        ...(candidate.orgDepartment !== undefined ? { department: candidate.orgDepartment } : {}),
+        ...(candidate.orgJobTitle !== undefined ? { jobTitle: candidate.orgJobTitle } : {}),
+      });
     }
     setManualSelectedIds((current) => (current.includes(candidate.id) ? current : [...current, candidate.id]));
     ctrl.selectCandidate(candidate);
@@ -654,26 +1183,26 @@ function LiveChatBroadcastCard({
       return next;
     });
     setManualSelectedIds((current) => current.filter((id) => !blockedSet.has(id)));
-    const dismissed = Object.keys(autoSelectedByName).filter(
-      (reqName) => blockedSet.has(autoSelectedByName[reqName]!),
+    const dismissed = Object.keys(autoSelectedByKey).filter(
+      (stateKey) => blockedSet.has(autoSelectedByKey[stateKey]!),
     );
     if (dismissed.length > 0) {
-      setAutoSelectedByName((current) => {
+      setAutoSelectedByKey((current) => {
         const next = cloneNullRecord(current);
-        for (const reqName of dismissed) delete next[reqName];
+        for (const stateKey of dismissed) delete next[stateKey];
         return next;
       });
-      setAutoDismissedNames((current) => [
+      setAutoDismissedKeys((current) => [
         ...current,
-        ...dismissed.filter((name) => !current.includes(name)),
+        ...dismissed.filter((key) => !current.includes(key)),
       ]);
     }
-    setDisambiguated((current) => {
+    setDisambiguatedByKey((current) => {
       let changed = false;
       const next = cloneNullRecord(current);
-      for (const reqName of Object.keys(next)) {
-        if (blockedSet.has(next[reqName]!)) {
-          delete next[reqName];
+      for (const stateKey of Object.keys(next)) {
+        if (blockedSet.has(next[stateKey]!)) {
+          delete next[stateKey];
           changed = true;
         }
       }
@@ -684,26 +1213,95 @@ function LiveChatBroadcastCard({
   const startResume = () => {
     const { chosen, nextMap } = ctrl.collectResumableSelection();
     if (chosen.length === 0) return;
-    const excludedAutoNames = Object.keys(autoSelectedByName).filter(
-      (reqName) => !hasOwn(nextMap, autoSelectedByName[reqName]!),
+    const excludedAutoKeys = Object.keys(autoSelectedByKey).filter(
+      (stateKey) => !hasOwn(nextMap, autoSelectedByKey[stateKey]!),
     );
-    if (excludedAutoNames.length > 0) {
-      setAutoSelectedByName((current) => {
+    if (excludedAutoKeys.length > 0) {
+      setAutoSelectedByKey((current) => {
         const next = cloneNullRecord(current);
-        for (const reqName of excludedAutoNames) delete next[reqName];
+        for (const stateKey of excludedAutoKeys) delete next[stateKey];
         return next;
       });
-      setAutoDismissedNames((current) => [
+      setAutoDismissedKeys((current) => [
         ...current,
-        ...excludedAutoNames.filter((name) => !current.includes(name)),
+        ...excludedAutoKeys.filter((key) => !current.includes(key)),
       ]);
     }
     ctrl.setSelectedMap(nextMap);
     ctrl.setExecution(null);
   };
 
+  const retryLookups = () => {
+    if (imFailed) retryIm();
+    refreshOldOnEntry();
+    startOldOnce();
+    setLookupRevision((r) => r + 1);
+  };
+
   const imSnapshotForAvatar = useImStore.getState();
   const previewText = normalizeZulipBroadcastText(ctrl.text);
+
+  const selectedWithOrg = useMemo(
+    () => ctrl.selectedList.map((candidate) => {
+      const department = candidate.orgDepartment?.trim()
+        || (candidate.zulipUserId !== undefined ? (userDept(imSnapshotForAvatar, candidate.zulipUserId)?.trim() ?? '') : '');
+      const jobTitle = candidate.orgJobTitle?.trim()
+        || (candidate.zulipUserId !== undefined ? (userTitle(imSnapshotForAvatar, candidate.zulipUserId)?.trim() ?? '') : '');
+      return { candidate, department, jobTitle };
+    }),
+    [ctrl.selectedList, imSnapshotForAvatar],
+  );
+  const useGroupedSelectedView = ctrl.selectedCount > 10
+    && selectedWithOrg.some((item) => Boolean(item.department));
+
+  const selectedDeptGroups = useMemo(() => {
+    if (!useGroupedSelectedView) return [];
+    const byDept = new Map<string, typeof selectedWithOrg>();
+    const ungrouped: typeof selectedWithOrg = [];
+    for (const item of selectedWithOrg) {
+      if (!item.department) {
+        ungrouped.push(item);
+        continue;
+      }
+      let list = byDept.get(item.department);
+      if (!list) {
+        list = [];
+        byDept.set(item.department, list);
+      }
+      list.push(item);
+    }
+    const groups = [...byDept.entries()].map(([department, members]) => ({ department, members }));
+    if (ungrouped.length > 0) {
+      groups.push({ department: OTHER_DEPT_LABEL, members: ungrouped });
+    }
+    return groups;
+  }, [useGroupedSelectedView, selectedWithOrg]);
+
+  const allGroupsCollapsed = selectedDeptGroups.length > 0
+    && selectedDeptGroups.every((group) => collapsedDepts.has(group.department));
+
+  const toggleDeptCollapsed = (department: string) => {
+    setCollapsedDepts((current) => {
+      const next = new Set(current);
+      if (next.has(department)) next.delete(department);
+      else next.add(department);
+      return next;
+    });
+  };
+
+  const toggleAllDeptsCollapsed = () => {
+    if (allGroupsCollapsed) {
+      setCollapsedDepts(new Set());
+    } else {
+      setCollapsedDepts(new Set(selectedDeptGroups.map((group) => group.department)));
+    }
+  };
+
+  const selectedUnitLeaderCount = unitLeaderResolutions.filter(
+    (item) => item.state === 'resolved'
+      && !isTargetLocked(item.candidate, ctrl.lockedTargets)
+      && hasOwn(ctrl.selectedMap, item.candidate.id),
+  ).length;
 
   return (
     <section aria-label="IM 群发确认卡" className={styles.card}>
@@ -716,6 +1314,63 @@ function LiveChatBroadcastCard({
           已选 {ctrl.selectedCount} / {MAX_BROADCAST_RECIPIENTS} 人 · 合计附件 {ctrl.totalAttachments} 个
         </span>
       </header>
+
+      {audienceMeta ? (
+        <div aria-label="群体口径说明" className={styles.audienceBanner}>
+          <div className={styles.audienceTop}>
+            <p className={styles.audienceSummary}>{audienceMeta.summary}</p>
+            <Space size={6} wrap>
+              <Tag color="blue">
+                载入 {audienceMeta.includedCount} / 匹配 {audienceMeta.totalMatched} 人
+              </Tag>
+              {audienceMeta.unresolvedCount > 0 ? (
+                <Tag color="warning">未解析 {audienceMeta.unresolvedCount} 人</Tag>
+              ) : null}
+              {audienceMeta.excludedSelf ? <Tag>已自动排除本人</Tag> : null}
+            </Space>
+          </div>
+          <div className={styles.audienceMetaRow}>
+            <span>
+              组织目录快照 v{audienceMeta.snapshotVersion} · 同步时间：{formatSyncedAt(audienceMeta.directorySyncedAt)}
+            </span>
+          </div>
+          {audienceMeta.directoryStale ? (
+            <Alert
+              showIcon
+              title={`组织目录同步时间已较久（同步于 ${formatSyncedAt(audienceMeta.directorySyncedAt)}），人员或岗位变动可能尚未同步，请发送前仔细核对名单。`}
+              type="warning"
+            />
+          ) : null}
+          {audienceMeta.emptyHeadDepartments.length > 0 ? (
+            <Alert
+              showIcon
+              title={`以下部门未识别到负责人（${audienceMeta.emptyHeadDepartments.length} 个）：${audienceMeta.emptyHeadDepartments.join('、')}`}
+              type="warning"
+            />
+          ) : null}
+          {audienceMeta.deputyExcludedCount > 0 ? (
+            <div className={styles.audienceActionRow}>
+              <span>默认口径仅含正职，已排除 {audienceMeta.deputyExcludedCount} 位副职。</span>
+              {onPrefillPrompt ? (
+                <Button
+                  htmlType="button"
+                  onClick={() => onPrefillPrompt(buildIncludeDeputiesPrompt(audienceMeta.originalScope, ctrl.text))}
+                  size="small"
+                >
+                  改按正+副职重查
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {audienceMeta.notes.length > 0 ? (
+            <ul className={styles.audienceNotes}>
+              {audienceMeta.notes.map((note, idx) => (
+                <li key={idx}>{note}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
 
       {ctrl.oldLockGenerationChanged ? (
         <Alert showIcon title={OLD_LOCK_GENERATION_CHANGED_REASON} type="error" />
@@ -834,31 +1489,28 @@ function LiveChatBroadcastCard({
             <div className={styles.block} aria-label="收件人核对与消歧">
               <div className={styles.blockHead}>
                 <h4 className={styles.blockTitle}>收件人匹配待确认</h4>
-                <Button
-                  htmlType="button"
-                  onClick={() => {
-                    if (imFailed) retryIm();
-                    refreshOldOnEntry();
-                    startOldOnce();
-                    setLookupRevision((r) => r + 1);
-                  }}
-                  size="small"
-                >
-                  重试查找
-                </Button>
+                {hasRetryableBlocking ? (
+                  <Button
+                    htmlType="button"
+                    onClick={retryLookups}
+                    size="small"
+                  >
+                    重试查找
+                  </Button>
+                ) : null}
               </div>
               <ul className={styles.resolutionList}>
                 {blockingResolutions.map((item) => (
-                  <li className={styles.resolutionItem} key={item.name}>
+                  <li className={styles.resolutionItem} key={item.stateKey}>
                     <div className={styles.resolutionTop}>
-                      <span className={styles.resolutionName}>「{item.name}」</span>
+                      <span className={styles.resolutionName}>「{item.displayLabel}」</span>
                       {item.state === 'loading' ? <Tag color="processing">正在查找…</Tag> : null}
                       {item.state === 'ambiguous' ? (
                         <Space size={6}>
                           <Tag color="warning">找到 {item.matches.length} 位同名联系人，请手动选择</Tag>
                           <Button
                             htmlType="button"
-                            onClick={() => handleIgnoreName(item.name)}
+                            onClick={() => handleIgnoreKey(item.stateKey)}
                             size="small"
                             type="link"
                           >
@@ -868,10 +1520,12 @@ function LiveChatBroadcastCard({
                       ) : null}
                       {item.state === 'incomplete' ? (
                         <Space size={6}>
-                          <Tag color="warning">查找未完成</Tag>
+                          <Tag color="warning">
+                            {item.orgEntry?.identityStatus === 'mapping_unavailable' ? '映射校验不可用' : '查找未完成'}
+                          </Tag>
                           <Button
                             htmlType="button"
-                            onClick={() => handleIgnoreName(item.name)}
+                            onClick={() => handleIgnoreKey(item.stateKey)}
                             size="small"
                             type="link"
                           >
@@ -892,7 +1546,7 @@ function LiveChatBroadcastCard({
                           </Button>
                           <Button
                             htmlType="button"
-                            onClick={() => handleIgnoreName(item.name)}
+                            onClick={() => handleIgnoreKey(item.stateKey)}
                             size="small"
                             type="link"
                           >
@@ -928,7 +1582,7 @@ function LiveChatBroadcastCard({
                                   || (!hasOwn(ctrl.selectedMap, candidate.id) && ctrl.selectedCount >= MAX_BROADCAST_RECIPIENTS)
                                 }
                                 htmlType="button"
-                                onClick={() => handleDisambiguate(item.name, candidate)}
+                                onClick={() => handleDisambiguate(item.stateKey, candidate)}
                                 size="small"
                                 type="primary"
                               >
@@ -946,7 +1600,7 @@ function LiveChatBroadcastCard({
 
                     {item.state === 'unmatched' ? (
                       <p className={styles.resolutionHint}>
-                        单聊硬过滤已自动排除群聊、通知、本人及新版机器人（旧版目录排除群聊、通知、未解析会话与本人）；请手动搜索补选或点击「忽略」。
+                        {item.reason ?? '单聊硬过滤已自动排除群聊、通知、本人及新版机器人（旧版目录排除群聊、通知、未解析会话与本人）；请手动搜索补选或点击「忽略」。'}
                       </p>
                     ) : null}
                   </li>
@@ -955,10 +1609,85 @@ function LiveChatBroadcastCard({
             </div>
           ) : null}
 
+          {unitLeaderResolutions.length > 0 ? (
+            <div className={styles.leaderBlock} aria-label="单位领导名册">
+              <div className={styles.blockHead}>
+                <h4 className={styles.blockTitle}>
+                  单位领导名册（默认未勾选，需手动确认勾选）
+                </h4>
+                <Space size={8}>
+                  <span className={styles.meta}>
+                    已手动勾选 {selectedUnitLeaderCount} / {unitLeaderResolutions.length} 人
+                  </span>
+                  {hasRetryableLeader ? (
+                    <Button htmlType="button" onClick={retryLookups} size="small">
+                      重试核验
+                    </Button>
+                  ) : null}
+                </Space>
+              </div>
+              <ul className={styles.leaderList}>
+                {unitLeaderResolutions.map((item) => {
+                  if (item.state === 'resolved') {
+                    const locked = isTargetLocked(item.candidate, ctrl.lockedTargets);
+                    const checked = !locked && hasOwn(ctrl.selectedMap, item.candidate.id);
+                    const disabled = ctrl.oldLockGenerationChanged
+                      || locked
+                      || (!checked && ctrl.selectedCount >= MAX_BROADCAST_RECIPIENTS);
+                    const orgMeta = formatOrgMeta(item.orgEntry?.department, item.orgEntry?.jobTitle);
+                    return (
+                      <li className={styles.leaderRow} key={item.stateKey}>
+                        <Checkbox
+                          checked={checked}
+                          disabled={disabled}
+                          onChange={() => handleManualToggle(item.candidate, checked)}
+                        >
+                          <span className={styles.deptMemberInfo}>
+                            <span className={styles.candidateName}>{item.orgEntry?.name ?? item.candidate.name}</span>
+                            {orgMeta ? <span className={styles.candidateSub}>{orgMeta}</span> : null}
+                            {candidateChannelTag(item.candidate)}
+                            {locked ? <Tag>本批已锁定</Tag> : null}
+                          </span>
+                        </Checkbox>
+                      </li>
+                    );
+                  }
+                  return (
+                    <li className={styles.leaderRow} key={item.stateKey}>
+                      <div className={styles.optionText}>
+                        <span className={styles.candidateName}>{item.displayLabel}</span>
+                        {item.state === 'incomplete' || (item.state === 'unmatched' && item.reason) ? (
+                          <span className={styles.candidateSub}>{item.reason}</span>
+                        ) : null}
+                      </div>
+                      {item.state === 'loading' ? <Tag color="processing">正在核验…</Tag> : null}
+                      {item.state === 'incomplete' ? (
+                        <Tag color="warning">
+                          {item.orgEntry?.identityStatus === 'mapping_unavailable' ? '映射校验不可用' : '暂不可选'}
+                        </Tag>
+                      ) : null}
+                      {item.state === 'unmatched' ? <Tag color="error">未找到单聊联系人</Tag> : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : null}
+
           <div className={styles.block} aria-label="收件人管理">
             <div className={styles.blockHead}>
               <h4 className={styles.blockTitle}>单聊收件人（{ctrl.selectedCount} / {MAX_BROADCAST_RECIPIENTS}）</h4>
               <Space size={8}>
+                {useGroupedSelectedView ? (
+                  <Button
+                    htmlType="button"
+                    onClick={toggleAllDeptsCollapsed}
+                    size="small"
+                    type="link"
+                  >
+                    {allGroupsCollapsed ? '全部展开' : '全部收起'}
+                  </Button>
+                ) : null}
                 {blockingResolutions.length === 0 && (oldInitialProbeFailed || imFailed) ? (
                   <Button
                     htmlType="button"
@@ -986,21 +1715,73 @@ function LiveChatBroadcastCard({
             </div>
 
             {ctrl.selectedCount > 0 ? (
-              <div aria-label="已选收件人" className={styles.selectedChips}>
-                {ctrl.selectedList.map((candidate) => (
-                  <Tag
-                    closable
-                    key={candidate.id}
-                    onClose={(event) => {
-                      event.preventDefault();
-                      handleRemoveSelected(candidate.id);
-                    }}
-                  >
-                    {candidate.name}
-                    {candidate.subtitle ? `（${candidate.subtitle}）` : ''}
-                  </Tag>
-                ))}
-              </div>
+              useGroupedSelectedView ? (
+                <div aria-label="已选收件人（按部门分组）" className={styles.deptGroupList}>
+                  {selectedDeptGroups.map((group) => {
+                    const collapsed = collapsedDepts.has(group.department);
+                    return (
+                      <div className={styles.deptGroup} key={group.department}>
+                        <button
+                          aria-expanded={!collapsed}
+                          className={styles.deptHeader}
+                          onClick={() => toggleDeptCollapsed(group.department)}
+                          type="button"
+                        >
+                          <span className={styles.deptHeaderLeft}>
+                            <Icon name={collapsed ? 'right' : 'chevron'} size={13} strokeWidth={2} />
+                            <span>{group.department}</span>
+                          </span>
+                          <span className={styles.meta}>{group.members.length} 人</span>
+                        </button>
+                        {!collapsed ? (
+                          <ul className={styles.deptMemberList}>
+                            {group.members.map(({ candidate, jobTitle }) => (
+                              <li className={styles.deptMemberRow} key={candidate.id}>
+                                <span className={styles.deptMemberInfo}>
+                                  <span className={styles.candidateName}>{candidate.name}</span>
+                                  {jobTitle ? (
+                                    <span className={styles.candidateSub}>· {jobTitle}</span>
+                                  ) : null}
+                                  {candidateChannelTag(candidate)}
+                                </span>
+                                <Button
+                                  aria-label={`移除 ${candidate.name}`}
+                                  htmlType="button"
+                                  onClick={() => handleRemoveSelected(candidate.id)}
+                                  size="small"
+                                  type="link"
+                                >
+                                  移除
+                                </Button>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div aria-label="已选收件人" className={styles.selectedChips}>
+                  {selectedWithOrg.map(({ candidate, department, jobTitle }) => {
+                    const orgMeta = formatOrgMeta(department, jobTitle);
+                    const detail = orgMeta || candidate.subtitle;
+                    return (
+                      <Tag
+                        closable
+                        key={candidate.id}
+                        onClose={(event) => {
+                          event.preventDefault();
+                          handleRemoveSelected(candidate.id);
+                        }}
+                      >
+                        {candidate.name}
+                        {detail ? `（${detail}）` : ''}
+                      </Tag>
+                    );
+                  })}
+                </div>
+              )
             ) : (
               <span className={styles.meta}>尚未选择单聊收件人，可点击「添加 / 搜索联系人」选取。</span>
             )}
@@ -1300,6 +2081,7 @@ export function ChatBroadcastCard({
   conversationGeneration,
   restrictedArtifactIds,
   isArtifactUploaded,
+  onPrefillPrompt,
 }: ChatBroadcastCardProps) {
   const liveBatch = getLiveBroadcastBatch(proposal.proposalId, {
     authGeneration,
@@ -1329,6 +2111,7 @@ export function ChatBroadcastCard({
       authGeneration={authGeneration}
       batch={liveBatch}
       isArtifactUploaded={isArtifactUploaded}
+      onPrefillPrompt={onPrefillPrompt}
       proposal={proposal}
       restrictedArtifactIds={restrictedArtifactIds}
     />

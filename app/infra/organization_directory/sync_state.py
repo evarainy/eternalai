@@ -206,8 +206,10 @@ class PostgreSQLDirectorySyncLease:
                         text(
                             "INSERT INTO organization_user_memberships "
                             "(user_id,department_id,organization_id,subcompany_id,job_title,"
-                            "display_name,fetched_at) VALUES (:user_id,:department_id,"
-                            ":organization_id,:subcompany_id,:job_title,:display_name,:fetched_at)"
+                            "job_title_name,display_name,fetched_at) VALUES "
+                            "(:user_id,:department_id,"
+                            ":organization_id,:subcompany_id,:job_title,"
+                            ":job_title_name,:display_name,:fetched_at)"
                         ),
                         {**member.model_dump(), "fetched_at": snapshot.fetched_at},
                     )

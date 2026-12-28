@@ -103,9 +103,13 @@ from app.infra.orchestration.agentscope_runtime.catalog import (
     question_schema,
 )
 from app.infra.orchestration.agentscope_runtime.im_broadcast_tool import (
+    LIST_ORG_STRUCTURE,
     PROPOSE_IM_BROADCAST,
+    RESOLVE_ORG_RECIPIENTS,
     IMBroadcastTurnContext,
+    ListOrgStructure,
     ProposeIMBroadcast,
+    ResolveOrgRecipients,
 )
 from app.infra.orchestration.agentscope_runtime.ledger import (
     FIRST_TURN_READ_TOOLS,
@@ -163,6 +167,8 @@ CONTROL_TOOLS = frozenset(
         EXPORT_OA_PENDING_REPORT,
         EXPORT_DATASET_XLSX,
         *WORKBOOK_TOOLS,
+        LIST_ORG_STRUCTURE,
+        RESOLVE_ORG_RECIPIENTS,
         PROPOSE_IM_BROADCAST,
         PROPOSE_USER_SKILL,
     }
@@ -340,6 +346,11 @@ async def build_turn_toolkit(
     elif user_skill_turn is not None and user_skill_turn.summary is not None:
         controls.append(ProposeUserSkill(ledger, user_skill_turn, _control_conflict))
     if im_broadcast is not None:
+        if im_broadcast.org_audience is not None:
+            controls.extend([
+                ListOrgStructure(ledger, scope, im_broadcast, _control_conflict),
+                ResolveOrgRecipients(ledger, scope, im_broadcast, _control_conflict),
+            ])
         controls.append(ProposeIMBroadcast(ledger, scope, im_broadcast, _control_conflict))
     toolkit = Toolkit(
         tools=controls,
@@ -464,6 +475,8 @@ def _control_conflict(ledger: TurnLedger, name: str) -> bool:
     siblings = list(ledger.response_tools.get(index, ()))
     if name in siblings:
         siblings.remove(name)
+    if name in {LIST_ORG_STRUCTURE, RESOLVE_ORG_RECIPIENTS, PROPOSE_IM_BROADCAST}:
+        return bool(siblings)
     return any(item in ledger.business_tools or item in CONTROL_TOOLS for item in siblings)
 
 

@@ -9,6 +9,7 @@ import { useAuthStore } from '../../../stores/authStore';
 import type { BroadcastArtifactRef } from '../../../stores/imBroadcastHandoff';
 import {
   precomputeOldMedia,
+  resolveOldDirectoryPeer,
   resolveOldPeerStrict,
   sameSession,
   sendOldDirect,
@@ -46,6 +47,11 @@ export interface BroadcastCandidate {
   readonly oldTitles?: readonly string[];
   readonly peerKey?: string;
   readonly recentRank: number;
+  /** 仅内存态：来自组织语义解析的收件人元数据，绝不写入日志或持久存储。 */
+  readonly orgSource?: boolean;
+  readonly directoryRef?: string;
+  readonly orgDepartment?: string;
+  readonly orgJobTitle?: string;
 }
 
 export interface PendingIdentityItem {
@@ -112,6 +118,11 @@ export interface PreflightRecipient {
   readonly oldTarget?: OldTarget;
   readonly peerKey?: string;
   readonly reason?: string;
+  /** 仅内存态：来自组织语义解析的收件人元数据，绝不写入日志或持久存储。 */
+  readonly orgSource?: boolean;
+  readonly directoryRef?: string;
+  readonly orgDepartment?: string;
+  readonly orgJobTitle?: string;
 }
 
 export interface BroadcastExecutionPlan {
@@ -771,6 +782,43 @@ function resolveCurrentOldOnlyTarget(
   return target;
 }
 
+function orgMetaOf(
+  candidate: Pick<BroadcastCandidate, 'orgSource' | 'directoryRef' | 'orgDepartment' | 'orgJobTitle'>,
+): Pick<PreflightRecipient, 'orgSource' | 'directoryRef' | 'orgDepartment' | 'orgJobTitle'> {
+  return {
+    ...(candidate.orgSource ? { orgSource: true } : {}),
+    ...(candidate.directoryRef !== undefined ? { directoryRef: candidate.directoryRef } : {}),
+    ...(candidate.orgDepartment !== undefined ? { orgDepartment: candidate.orgDepartment } : {}),
+    ...(candidate.orgJobTitle !== undefined ? { orgJobTitle: candidate.orgJobTitle } : {}),
+  };
+}
+
+function isOrgPreflightFatalError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  return error.status === 429
+    || error.status === 401
+    || error.code === 'EMOBILE_NOT_CONNECTED'
+    || error.code === 'EMOBILE_BINDING_CHANGED'
+    || error.code === 'EMOBILE_CONNECTION_CHANGED'
+    || error.code === 'authentication_required'
+    || error.code === 'identity_changed';
+}
+
+function orgDirectoryPeerBlockReason(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === 'EMOBILE_DIRECTORY_REF_EXPIRED') {
+      return '组织收件人核验引用已过期，请重新在对话发起群发';
+    }
+    if (error.code === 'EMOBILE_TARGET_ROUTE_CHANGED') {
+      return '该联系人旧端路由已变化，请重新核对或重新发起群发';
+    }
+    if (error.code === 'im_mapping_unavailable') {
+      return 'IM 身份映射服务暂不可用，无法核验该旧端联系人，请稍后重试';
+    }
+  }
+  return '旧端组织收件人核验失败，暂不可发送';
+}
+
 /**
  * 新鲜只读预检：无跨轮缓存，并发度 3，支持取消，预检起止冻结并核对快照；
  * 全部异步路由完成后基于最新 store 统一归并 `zulipUserId` 与 `peerKey`、拦截冲突映射与已锁定对象。
@@ -813,6 +861,7 @@ export async function runBroadcastPreflight(
 
   const resolvedMap = new Map<string, PreflightRecipient>();
   const toResolveViaOld: BroadcastCandidate[] = [];
+  const toVerifyOrgOld: BroadcastCandidate[] = [];
 
   for (const candidate of uniqueCandidates) {
     if (isTargetLocked(candidate, locked)) {
@@ -825,12 +874,23 @@ export async function runBroadcastPreflight(
         oldTarget: candidate.oldTarget,
         peerKey: candidate.peerKey,
         reason: '本批次已发送或结果待确认（已永久锁定，不可重复发送）',
+        ...orgMetaOf(candidate),
       });
       continue;
     }
 
     if (candidate.kind === 'old_only') {
-      if (!startSnapshot.old.probed) {
+      if (candidate.orgSource && !candidate.directoryRef) {
+        resolvedMap.set(candidate.id, {
+          id: candidate.id,
+          name: candidate.name,
+          subtitle: candidate.subtitle,
+          status: 'blocked',
+          peerKey: candidate.peerKey,
+          reason: '组织收件人核验引用缺失，请重新发起群发',
+          ...orgMetaOf(candidate),
+        });
+      } else if (!startSnapshot.old.probed) {
         resolvedMap.set(candidate.id, {
           id: candidate.id,
           name: candidate.name,
@@ -838,6 +898,7 @@ export async function runBroadcastPreflight(
           status: 'blocked',
           peerKey: candidate.peerKey,
           reason: '旧端状态探测中，请稍候重检',
+          ...orgMetaOf(candidate),
         });
       } else if (startSnapshot.old.phase === 'disabled' || startSnapshot.old.phase === 'unbound') {
         resolvedMap.set(candidate.id, {
@@ -847,6 +908,7 @@ export async function runBroadcastPreflight(
           status: 'blocked',
           peerKey: candidate.peerKey,
           reason: '旧端未启用或未绑定，无法发送给仅旧端联系人',
+          ...orgMetaOf(candidate),
         });
       } else if (startSnapshot.old.phase !== 'ready' || !startSnapshot.old.scope.generation) {
         resolvedMap.set(candidate.id, {
@@ -856,7 +918,10 @@ export async function runBroadcastPreflight(
           status: 'blocked',
           peerKey: candidate.peerKey,
           reason: '旧端未就绪，暂时无法确认去向',
+          ...orgMetaOf(candidate),
         });
+      } else if (candidate.orgSource) {
+        toVerifyOrgOld.push(candidate);
       } else {
         const validTarget = resolveCurrentOldOnlyTarget(
           candidate,
@@ -904,6 +969,7 @@ export async function runBroadcastPreflight(
         subtitle: candidate.subtitle,
         status: 'blocked',
         reason: '新版 IM 联系人状态不可用或未就绪',
+        ...orgMetaOf(candidate),
       });
       continue;
     }
@@ -916,6 +982,7 @@ export async function runBroadcastPreflight(
         status: 'blocked',
         zulipUserId: uid,
         reason: '旧端状态探测中，请稍候重检',
+        ...orgMetaOf(candidate),
       });
     } else if (startSnapshot.old.phase === 'disabled' || startSnapshot.old.phase === 'unbound') {
       resolvedMap.set(candidate.id, {
@@ -925,6 +992,7 @@ export async function runBroadcastPreflight(
         status: 'ready',
         channel: 'new',
         zulipUserId: uid,
+        ...orgMetaOf(candidate),
       });
     } else if (startSnapshot.old.phase === 'ready') {
       toResolveViaOld.push(candidate);
@@ -936,6 +1004,7 @@ export async function runBroadcastPreflight(
         status: 'blocked',
         zulipUserId: uid,
         reason: '旧端未就绪，暂时无法确认去向',
+        ...orgMetaOf(candidate),
       });
     }
   }
@@ -1002,6 +1071,7 @@ export async function runBroadcastPreflight(
           zulipUserId: uid,
           ...(knownPeerKey !== undefined ? { peerKey: knownPeerKey } : {}),
           ...(knownOldTarget !== undefined ? { oldTarget: knownOldTarget } : {}),
+          ...orgMetaOf(item),
         });
       } else if (
         resolved?.channel === 'old'
@@ -1017,6 +1087,7 @@ export async function runBroadcastPreflight(
           zulipUserId: uid,
           oldTarget: resolved.target,
           peerKey: resolved.target.peerKey,
+          ...orgMetaOf(item),
         });
       } else {
         resolvedMap.set(item.id, {
@@ -1027,6 +1098,125 @@ export async function runBroadcastPreflight(
           zulipUserId: uid,
           ...(knownPeerKey !== undefined ? { peerKey: knownPeerKey } : {}),
           reason: '暂时无法确认消息去向',
+          ...orgMetaOf(item),
+        });
+      }
+    }
+  }
+
+  if (toVerifyOrgOld.length > 0) {
+    const roundAbort = new AbortController();
+    const onOuterAbort = () => roundAbort.abort();
+    if (signal.aborted) roundAbort.abort();
+    else signal.addEventListener('abort', onOuterAbort, { once: true });
+
+    let cursor = 0;
+    let fatalError: unknown = null;
+    const orgPeerResults = new Map<
+      string,
+      { readonly result?: { target?: OldTarget; newOnly?: boolean }; readonly error?: unknown }
+    >();
+
+    const worker = async () => {
+      while (cursor < toVerifyOrgOld.length && !roundAbort.signal.aborted) {
+        const item = toVerifyOrgOld[cursor++]!;
+        try {
+          const result = await resolveOldDirectoryPeer(item.directoryRef!, roundAbort.signal);
+          orgPeerResults.set(item.id, { result });
+        } catch (error) {
+          if (error instanceof DOMException && error.name === 'AbortError') return;
+          if (isOrgPreflightFatalError(error)) {
+            if (fatalError === null) fatalError = error;
+            roundAbort.abort();
+            return;
+          }
+          orgPeerResults.set(item.id, { error });
+        }
+      }
+    };
+
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(PREFLIGHT_CONCURRENCY, toVerifyOrgOld.length) }, () => worker()),
+      );
+    } finally {
+      signal.removeEventListener('abort', onOuterAbort);
+    }
+
+    if (signal.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+    if (fatalError !== null) {
+      return failedPreflightResult({ abortedReason: preflightFatalReason(fatalError) });
+    }
+
+    const expectedGen = startSnapshot.old.scope.generation;
+    for (const item of toVerifyOrgOld) {
+      const outcome = orgPeerResults.get(item.id);
+      const meta = orgMetaOf(item);
+      if (!outcome || outcome.error !== undefined) {
+        resolvedMap.set(item.id, {
+          id: item.id,
+          name: item.name,
+          subtitle: item.subtitle,
+          status: 'blocked',
+          peerKey: item.peerKey,
+          reason: orgDirectoryPeerBlockReason(outcome?.error),
+          ...meta,
+        });
+        continue;
+      }
+      const { target, newOnly } = outcome.result ?? {};
+      if (newOnly === true) {
+        resolvedMap.set(item.id, {
+          id: item.id,
+          name: item.name,
+          subtitle: item.subtitle,
+          status: 'blocked',
+          peerKey: item.peerKey,
+          reason: '该联系人已可使用新版 IM，请重新核对通道或重新发起群发',
+          ...meta,
+        });
+      } else if (!target || !target.peerKey || target.peerKeyGeneration !== expectedGen) {
+        resolvedMap.set(item.id, {
+          id: item.id,
+          name: item.name,
+          subtitle: item.subtitle,
+          status: 'blocked',
+          peerKey: item.peerKey,
+          reason: '无法在当前旧端连接中核实该组织收件人，暂不可发送',
+          ...meta,
+        });
+      } else if (item.peerKey !== undefined && target.peerKey !== item.peerKey) {
+        resolvedMap.set(item.id, {
+          id: item.id,
+          name: item.name,
+          subtitle: item.subtitle,
+          status: 'blocked',
+          peerKey: item.peerKey,
+          reason: '该组织收件人的旧端标识已变化，已阻断发送，请重新发起群发',
+          ...meta,
+        });
+      } else if (target.zulipUserId !== undefined || target.zulipMappingPending === true) {
+        resolvedMap.set(item.id, {
+          id: item.id,
+          name: item.name,
+          subtitle: item.subtitle,
+          status: 'blocked',
+          peerKey: target.peerKey,
+          reason: '该旧端联系人已关联新版账号或映射未就绪，请重新核对通道',
+          ...meta,
+        });
+      } else {
+        resolvedMap.set(item.id, {
+          id: item.id,
+          name: target.title || item.name,
+          subtitle: item.subtitle,
+          status: 'ready',
+          channel: 'old',
+          oldTarget: target,
+          peerKey: target.peerKey,
+          ...meta,
         });
       }
     }
@@ -1084,6 +1274,17 @@ export async function runBroadcastPreflight(
     }
   }
 
+  const orgConflictedPeerKeys = new Set<string>();
+  for (const candidate of uniqueCandidates) {
+    if (candidate.kind !== 'old_only' || !candidate.orgSource) continue;
+    const entry = resolvedMap.get(candidate.id);
+    if (!entry) continue;
+    const pk = entry.peerKey ?? candidate.peerKey;
+    if (pk !== undefined && claimedPeerKeysByPerson.has(pk)) {
+      orgConflictedPeerKeys.add(pk);
+    }
+  }
+
   const recipients: PreflightRecipient[] = [];
   const seenZulip = new Set<number>();
   const seenPeerKey = new Set<string>();
@@ -1092,9 +1293,12 @@ export async function runBroadcastPreflight(
     let entry = resolvedMap.get(candidate.id);
     if (!entry) continue;
 
-    // 若本轮 person:* 已认领该旧端 peerKey 且无冲突，直接合并去重，不保留重复 old-peer 项
+    // 仅非组织来源且未阻断的旧端项在同 peerKey 被 person:* 无冲突认领时合并去重；
+    // 组织旧端条目（含校验失败）绝不悄然丢弃。
     if (
       candidate.kind === 'old_only'
+      && !candidate.orgSource
+      && entry.status !== 'blocked'
       && entry.peerKey !== undefined
       && claimedPeerKeysByPerson.has(entry.peerKey)
       && !conflictedPeerKeys.has(entry.peerKey)
@@ -1102,6 +1306,7 @@ export async function runBroadcastPreflight(
       continue;
     }
 
+    const isOrgConflict = entry.peerKey !== undefined && orgConflictedPeerKeys.has(entry.peerKey);
     if (
       (entry.peerKey !== undefined && conflictedPeerKeys.has(entry.peerKey))
       || (entry.zulipUserId !== undefined && conflictedZulipIds.has(entry.zulipUserId))
@@ -1112,6 +1317,15 @@ export async function runBroadcastPreflight(
         channel: undefined,
         reason: '同一旧端标识存在冲突的新版账号映射，已禁止发送',
       };
+    } else if (isOrgConflict) {
+      if (entry.status === 'ready') {
+        entry = {
+          ...entry,
+          status: 'blocked',
+          channel: undefined,
+          reason: '该联系人同时存在新版账号与旧端组织条目冲突，已阻断发送，请重新核对',
+        };
+      }
     } else if (candidate.kind === 'old_only' && entry.status === 'ready') {
       const mappedUids = entry.peerKey !== undefined ? peerKeyToZulipIds.get(entry.peerKey) : undefined;
       if (mappedUids && mappedUids.size > 0) {
@@ -1143,8 +1357,10 @@ export async function runBroadcastPreflight(
       };
     }
 
-    if (entry.zulipUserId !== undefined && seenZulip.has(entry.zulipUserId)) continue;
-    if (entry.peerKey !== undefined && seenPeerKey.has(entry.peerKey)) continue;
+    if (!isOrgConflict) {
+      if (entry.zulipUserId !== undefined && seenZulip.has(entry.zulipUserId)) continue;
+      if (entry.peerKey !== undefined && seenPeerKey.has(entry.peerKey)) continue;
+    }
     if (entry.zulipUserId !== undefined) seenZulip.add(entry.zulipUserId);
     if (entry.peerKey !== undefined) seenPeerKey.add(entry.peerKey);
     recipients.push(entry);
@@ -1655,6 +1871,70 @@ function assertRecipientStillEligible(
   }
 }
 
+async function assertOrgOldDirectoryPeerValid(
+  recipient: PreflightRecipient,
+  expectedGeneration: string | null,
+  signal: AbortSignal,
+): Promise<void> {
+  if (recipient.channel !== 'old' || !recipient.orgSource) return;
+  if (!recipient.directoryRef || !recipient.peerKey || !expectedGeneration) {
+    throw new BroadcastStopError(
+      'org_directory_ref_invalid',
+      `组织收件人「${recipient.name}」的旧端核验引用缺失，已阻断提交并停止剩余发送。`,
+    );
+  }
+  let resolved: { target?: OldTarget; newOnly?: boolean };
+  try {
+    resolved = await resolveOldDirectoryPeer(recipient.directoryRef, signal);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new BroadcastStopError('cancelled', '已停止剩余发送。');
+    }
+    if (error instanceof ApiError) {
+      if (error.code === 'EMOBILE_DIRECTORY_REF_EXPIRED') {
+        throw new BroadcastStopError(
+          error.code,
+          `组织收件人「${recipient.name}」的核验引用已过期，已阻断提交并停止剩余发送，请重新在对话发起群发。`,
+        );
+      }
+      if (error.code === 'EMOBILE_TARGET_ROUTE_CHANGED') {
+        throw new BroadcastStopError(
+          error.code,
+          `组织收件人「${recipient.name}」的旧端路由已变化，已阻断提交并停止剩余发送，请重新核对。`,
+        );
+      }
+      if (error.code === 'im_mapping_unavailable') {
+        throw new BroadcastStopError(
+          error.code,
+          `IM 身份映射服务暂不可用，无法复核组织收件人「${recipient.name}」，已阻断提交并停止剩余发送。`,
+        );
+      }
+      throw new BroadcastStopError(
+        error.code,
+        `提交前复核组织收件人「${recipient.name}」失败，已阻断提交并停止剩余发送。`,
+      );
+    }
+    throw new BroadcastStopError(
+      'org_directory_peer_check_failed',
+      `提交前复核组织收件人「${recipient.name}」失败，已阻断提交并停止剩余发送。`,
+    );
+  }
+
+  if (
+    resolved.newOnly === true
+    || !resolved.target
+    || resolved.target.peerKeyGeneration !== expectedGeneration
+    || resolved.target.peerKey !== recipient.peerKey
+    || resolved.target.zulipUserId !== undefined
+    || resolved.target.zulipMappingPending === true
+  ) {
+    throw new BroadcastStopError(
+      'org_directory_peer_drifted',
+      `组织收件人「${recipient.name}」的旧端标识或路由已变化，已阻断提交并停止剩余发送，请重新核对。`,
+    );
+  }
+}
+
 /**
  * 串行群发执行器：
  * - 阶段 A：可取消读取任务状态并下载已勾选的 Chat 产物；
@@ -1906,6 +2186,11 @@ export async function executeBroadcastPlan(
       try {
         await assertCanProceed();
         assertRecipientStillEligible(recipient, plan.snapshot);
+        if (recipient.channel === 'old' && recipient.orgSource && allFiles.length === 0) {
+          await assertOrgOldDirectoryPeerValid(recipient, plan.snapshot.old.scope.generation, signal);
+          await assertCanProceed();
+          assertRecipientStillEligible(recipient, plan.snapshot);
+        }
       } catch (gateError) {
         stopReason = gateError instanceof BroadcastStopError ? gateError.message : '已停止剩余发送。';
         stopCode = gateError instanceof BroadcastStopError ? gateError.code : 'stopped';
@@ -1982,6 +2267,11 @@ export async function executeBroadcastPlan(
             await assertCanProceed();
             if (step === 'submitMediaText' || step === 'upload') {
               assertRecipientStillEligible(recipient, plan.snapshot);
+              if (recipient.orgSource) {
+                await assertOrgOldDirectoryPeerValid(recipient, plan.snapshot.old.scope.generation, signal);
+                await assertCanProceed();
+                assertRecipientStillEligible(recipient, plan.snapshot);
+              }
             }
           },
           onStepStarted: (step) => {

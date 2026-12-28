@@ -30,11 +30,22 @@ def validate_display_name(value: str | None) -> None:
         raise InvalidDirectorySnapshot("invalid organization directory name")
 
 
+def validate_job_title_name(value: str | None) -> None:
+    if value is not None and (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 100
+        or value != value.strip()
+        or any(char in "<>" or unicodedata.category(char).startswith("C") for char in value)
+    ):
+        raise InvalidDirectorySnapshot("invalid organization directory row")
+
+
 def validate_memberships(memberships: Sequence[OrganizationUserMembership]) -> None:
     names: dict[str, str | None] = {}
     keys: set[tuple[str, str]] = set()
     for member in memberships:
         validate_display_name(member.display_name)
+        validate_job_title_name(member.job_title_name)
         if member.job_title is not None and (
             not isinstance(member.job_title, str)
             or re.fullmatch(r"[1-9][0-9]*", member.job_title) is None

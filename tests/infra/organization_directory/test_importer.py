@@ -79,7 +79,8 @@ def test_projects_raw_jobtitle_without_rendered_label(job_title: str | int | Non
     page = _page(user_rows=[_user(jobtitle=job_title, jobtitlespan="<span>manager</span>")])
     assert page.memberships[0].job_title == (str(job_title) if job_title is not None else None)
     assert "jobtitlespan" not in page.model_dump_json()
-    assert "manager" not in page.model_dump_json()
+    assert page.memberships[0].job_title_name == "manager"
+    assert "<span>" not in page.model_dump_json()
 
 
 @pytest.mark.parametrize("job_title", [True, False, 75.0, [], {}, -1])

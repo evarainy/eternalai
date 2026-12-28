@@ -114,7 +114,10 @@ def asks_private_messages(message: str) -> bool:
 
 def parse_im_broadcast_capabilities(
     client_capabilities: dict[str, Any],
-) -> tuple[bool, tuple[str, ...]]:
+) -> tuple[bool, tuple[str, ...], bool]:
+    org = client_capabilities.get("im_broadcast_org_v1", False)
+    if not isinstance(org, bool):
+        raise ValueError("adapter_payload_invalid")
     enabled = client_capabilities.get("im_broadcast_card_v1", False)
     files = client_capabilities.get("im_broadcast_local_files", [])
     if not isinstance(enabled, bool) or not isinstance(files, list) or len(files) > 10:
@@ -127,7 +130,7 @@ def parse_im_broadcast_capabilities(
         ):
             raise ValueError("adapter_payload_invalid")
         filenames.append(name.strip())
-    return enabled, tuple(filenames)
+    return enabled, tuple(filenames), org
 
 
 SourceBranchStatus = Literal[
@@ -423,6 +426,7 @@ class ChatReadRequest:
     continuation_reference: str | None = field(default=None, repr=False)
     consumed_continuation_reference: str | None = field(default=None, repr=False)
     original_message: str = field(default="", repr=False)
+    im_broadcast_turn: bool = False
     pending_skill_records: list[RecordCall] = field(default_factory=list, repr=False)
     ephemeral_sensitive_values: set[str] = field(default_factory=set, repr=False)
     # None disables discovery. Only an authorized semantic ERP read can fill this snapshot.
@@ -748,7 +752,22 @@ def history_projection(
     *,
     temporary: bool,
     tijian_context: bool = False,
+    im_broadcast_turn: bool = False,
 ) -> tuple[str, ResponseEnvelope]:
+    proposal = (result.data or {}).get("im_broadcast_proposal")
+    if proposal is not None or im_broadcast_turn:
+        stored = None
+        notice = "IM 群发待补充确认"
+        if proposal is not None:
+            count = len(proposal.get("recipients", [])) + len(
+                proposal.get("resolved_recipients", [])
+            )
+            stored = {"im_broadcast_summary": {"recipient_count": count}}
+            notice = "已生成 IM 群发确认卡，请在原页面核对。"
+        return "IM 群发请求", result.model_copy(update={
+            "message": notice, "fallback_text": notice, "data": stored, "trace_summary": None,
+            "ui": UIComponent(component_type="none"),
+        })
     projected = (
         MultiSourceResult.model_validate(result.data)
         if result.data and result.data.get("kind") == "multi_source_result" else None
@@ -808,10 +827,7 @@ def history_projection(
             "trace_summary": None,
             "ui": UIComponent(component_type="none"),
         })
-    if result.data and "im_broadcast_proposal" in result.data:
-        recipients = result.data["im_broadcast_proposal"]["recipients"]
-        data = {"im_broadcast_summary": {"recipient_count": len(recipients)}}
-    elif projected is None:
+    if projected is None:
         data = result.data
     return _HISTORY_NUMBER.sub(_redact_history_number, message), result.model_copy(update={
         "message": _redact_history_value(result.message),

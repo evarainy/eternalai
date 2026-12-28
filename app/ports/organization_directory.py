@@ -42,6 +42,7 @@ class OrganizationUserMembership(BaseModel):
     organization_id: str | None = None
     subcompany_id: str | None = None
     job_title: str | None = None
+    job_title_name: str | None = Field(default=None, repr=False)
     display_name: str | None = Field(default=None, repr=False)
 
 
