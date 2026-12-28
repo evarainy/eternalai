@@ -18,7 +18,7 @@ export interface ImTransport {
   events(queueId: string, lastEventId: number, signal: AbortSignal): Promise<ZulipEventsResponse>;
   deleteQueue(queueId: string): Promise<void>;
   messages(query: ZulipMessagesQuery, signal?: AbortSignal): Promise<ZulipMessagesResponse>;
-  send(request: ZulipSendRequest): Promise<{ id: number }>;
+  send(request: ZulipSendRequest, options?: { expectedImUserId?: string; signal?: AbortSignal }): Promise<{ id: number }>;
   /** 编辑时取原文：同一 GET /messages 加 apply_markdown=false（合同 §3.2）。 */
   rawContent(messageId: number): Promise<string>;
   /** 转发时批量取原文：12.3 `message_ids` 精确读取，带会话 narrow 以覆盖入群前的共享历史。 */
@@ -32,7 +32,7 @@ export interface ImTransport {
   deleteDraft(draftId: number): Promise<void>;
   /** 新群一律私密、历史对成员可见、只用空话题（FE_PLAN §9 第 1 件）。 */
   createGroup(name: string, userIds: number[]): Promise<{ id: number }>;
-  upload(file: File, onProgress: (ratio: number) => void, signal: AbortSignal): Promise<ZulipUploadResult>;
+  upload(file: File, onProgress: (ratio: number) => void, signal: AbortSignal, expectedImUserId?: string): Promise<ZulipUploadResult>;
   /** 群成员（`GET /streams/{id}/members`）。 */
   streamMembers(streamId: number): Promise<number[]>;
   /** 本人的订阅属性：静音、固定到顶部（`POST /users/me/subscriptions/properties`）。 */
@@ -90,13 +90,21 @@ const FORM_HEADERS = { 'Content-Type': 'application/x-www-form-urlencoded' };
 async function zulip<T>(
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
   path: string,
-  options: { query?: Record<string, string | number | boolean>; form?: URLSearchParams; signal?: AbortSignal } = {},
+  options: {
+    query?: Record<string, string | number | boolean>;
+    form?: URLSearchParams;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<T> {
+  const headers = options.form || options.headers
+    ? { ...(options.form ? FORM_HEADERS : {}), ...options.headers }
+    : undefined;
   const { data } = await requestWithResponse<T>({
     url: `${IM_CLIENT_PREFIX}/zulip${path}`,
     method,
     params: options.query,
-    headers: options.form ? FORM_HEADERS : undefined,
+    headers,
     rawBody: options.form,
     signal: options.signal,
   });
@@ -237,7 +245,7 @@ export function createHttpTransport(): ImTransport {
         form: formBody({ status, ping_only: true, new_user_input: status === 'active' }),
       });
     },
-    send({ target, content, queueId, localId }) {
+    send({ target, content, queueId, localId }, options) {
       const recipient = target.type === 'stream'
         ? { type: 'stream', to: target.streamId, topic: target.topic }
         : { type: 'direct', to: target.userIds };
@@ -250,6 +258,10 @@ export function createHttpTransport(): ImTransport {
           queue_id: queueId,
           local_id: localId,
         }),
+        headers: options?.expectedImUserId !== undefined
+          ? { 'X-EternalAI-Expected-IM-User': options.expectedImUserId }
+          : undefined,
+        signal: options?.signal,
       });
     },
   };

@@ -8,7 +8,7 @@ import { createNodeClient } from 'emobile-interop/node-runtime';
 
 const BUFFER_SIZE = 512;
 const SOURCE_LOOKUP_PAGES = 5;
-const MEDIA_SEND_LIMIT = 32;
+const MEDIA_SEND_LIMIT = 128;
 const MEDIA_SEND_LIFETIME_MS = 15 * 60 * 1000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_THUMBNAIL_BYTES = 128 * 1024;
@@ -950,7 +950,12 @@ class Connection {
         ...(chatSummary !== undefined && { summary: chatSummary }),
       };
       const avatarContactId = isGroup || notification ? null : this.directPeerId(targetId);
-      if (avatarContactId) item.avatarGeneration = this.generation;
+      if (avatarContactId) {
+        item.avatarGeneration = this.generation;
+        item.peerKey = createHash('sha256').update(`peer\0${this.generation}\0${avatarContactId}`).digest('hex').slice(0, 24);
+        item.peerKeyGeneration = this.generation;
+        item.isSelf = avatarContactId === String(this.proof.messageUserId);
+      }
       this.targets.set(key, { ...item, avatarContactId, ...(notification && { nativeType }) });
       const nativeCount = notification || native?.targetType === Number(isGroup) ? native?.unread : undefined;
       const count = Number.isSafeInteger(unread) && unread >= 0 ? unread : nativeCount;
@@ -1605,7 +1610,12 @@ class Connection {
       const { personKey } = request;
       const known = [...this.targets.values()].filter(target => !target.isGroup && !target.isNotification
         && target.personKey === personKey);
-      const peer = known.length === 1 ? known[0] : null;
+      const peers = new Set(known.map(target => this.directPeerId(target.targetId)));
+      const [canonicalPeer] = peers;
+      const peer = peers.size === 1 && canonicalPeer
+        ? known.find(target => target.targetId === canonicalPeer)
+          ?? known.reduce((latest, target) => (target.timestamp ?? 0) > (latest.timestamp ?? 0) ? target : latest)
+        : null;
       const lookup = !known.length && this.site.resolvePerson
         ? await this.site.resolvePerson(this.client, personKey, this.owner.tenantId) : null;
       const resolved = peer ?? lookup?.target ?? (!known.length && !lookup
@@ -1657,7 +1667,7 @@ class Connection {
         result = { items: projected ? this.remember([{ ...projected, targetId, isGroup }]) : [] };
       } else {
         if (target.isNotification && op !== 'history') throw new InteropError('EMOBILE_TARGET_UNVERIFIED');
-        const historyTargetId = op === 'history' && !isGroup
+        const historyTargetId = (op === 'history' || op === 'routeHistory') && !isGroup
           ? target.isNotification ? this.notificationSourceId(targetId) : this.directPeerId(targetId) : targetId;
         if (historyTargetId === null) throw new InteropError('EMOBILE_TARGET_NOT_VISIBLE');
         const requireHistoryRoute = () => {
@@ -1738,7 +1748,8 @@ class Connection {
           projected.push(...recent.values());
         }
         const items = op === 'routeHistory'
-          ? projected.concat(this.events.flatMap(({ item }) => item && !item.isGroup && item.targetId === targetId ? [item] : []))
+          ? projected.concat(this.events.flatMap(({ item }) => !isGroup && item && !item.isGroup && !item.isNotification
+            && this.directPeerId(item.targetId) === historyTargetId ? [item] : []))
           : await this.nameGroupSenders(projected);
         requireHistoryRoute();
         console.info('im stage=%s source=emobile result=read items=%d native_items=%d empty_extra=%d omitted=%d target=%s',

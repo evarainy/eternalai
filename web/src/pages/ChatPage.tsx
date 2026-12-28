@@ -119,6 +119,10 @@ import {
 } from '../stores/aiDockStore';
 import { useAuthStore } from '../stores/authStore';
 import {
+  imBroadcastHref,
+  pendingImBroadcast,
+} from '../stores/imBroadcastHandoff';
+import {
   chatReplyDispatchText,
   NEW_DISPATCH_HREF,
   pendingDispatchMessage,
@@ -139,7 +143,10 @@ import {
   chatUploadMessage,
   isChatAttachmentRejection,
 } from '../features/chat-upload/chatUploadApi';
-import { useChatAttachments } from '../features/chat-upload/useChatAttachments';
+import {
+  isUploadedInAuthGeneration,
+  useChatAttachments,
+} from '../features/chat-upload/useChatAttachments';
 import { ChatWorkbookBar } from '../features/sheet-workbench/ChatWorkbookBar';
 import { SheetFillResultCard } from '../features/sheet-workbench/SheetFillResultCard';
 import { useSessionWorkbook } from '../features/sheet-workbench/useSessionWorkbook';
@@ -780,6 +787,8 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     { pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true },
   );
   const draft = useAIDockStore((state) => state.draft);
+  const draftRestricted = useAIDockStore((state) => state.draftRestricted);
+  const imSource = useAIDockStore((state) => state.imSource);
   const pendingDeskContext = useAIDockStore((state) => state.pendingDeskContext);
   const setPendingDeskContext = useAIDockStore((state) => state.setPendingDeskContext);
   const transcript = useAIDockStore((state) => state.transcript);
@@ -823,6 +832,88 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
   const [browserOptIn, setBrowserOptIn] = useState(false);
   const chatAttachments = useChatAttachments();
   const [attachmentsToggled, setAttachmentsToggled] = useState(false);
+  const turnTempInfo = useMemo(() => {
+    const temporaryEntryIndices = new Set<number>();
+    const restrictedArtifactIds = new Set<string>();
+    const restrictedJobIds = new Set<string>();
+
+    let turnUserIndex: number | null = null;
+    let turnAssistantIndices: number[] = [];
+    let turnTemporary = false;
+
+    const flushTurn = () => {
+      if (!turnTemporary) return;
+      if (turnUserIndex !== null) {
+        const userEntry = transcript[turnUserIndex];
+        if (userEntry?.role === 'user' && userEntry.attachments) {
+          for (const item of userEntry.attachments) {
+            restrictedArtifactIds.add(item.artifact_id);
+          }
+        }
+      }
+      for (const assistantIdx of turnAssistantIndices) {
+        temporaryEntryIndices.add(assistantIdx);
+        const assistantEntry = transcript[assistantIdx];
+        if (assistantEntry?.role === 'assistant') {
+          if (assistantEntry.reportJobId !== undefined) {
+            restrictedJobIds.add(assistantEntry.reportJobId);
+          }
+          if (assistantEntry.sheetFillResult?.jobId != null) {
+            restrictedJobIds.add(assistantEntry.sheetFillResult.jobId);
+          }
+        }
+      }
+    };
+
+    transcript.forEach((entry, index) => {
+      if (entry.role === 'user') {
+        flushTurn();
+        turnUserIndex = index;
+        turnAssistantIndices = [];
+        turnTemporary = entry.temporaryTurn === true || entry.ephemeralTurn === true;
+      } else {
+        turnAssistantIndices.push(index);
+        if (isTemporaryChatReply(entry)) {
+          turnTemporary = true;
+        }
+      }
+    });
+    flushTurn();
+
+    return { temporaryEntryIndices, restrictedArtifactIds, restrictedJobIds };
+  }, [transcript]);
+  const broadcastAttachments = useMemo(() => {
+    if (viewingSaved || viewOnly) return [];
+    const candidates: ChatAttachment[] = [];
+    for (const entry of transcript) {
+      if (entry.role !== 'user' || !entry.attachments?.length) continue;
+      if (entry.temporaryTurn === true || entry.ephemeralTurn === true) continue;
+      candidates.push(...entry.attachments);
+    }
+    if (!draftRestricted && imSource === null) {
+      candidates.push(...draftAttachments);
+    }
+    const seen = new Set<string>();
+    const allowed: ChatAttachment[] = [];
+    for (const item of candidates) {
+      if (seen.has(item.artifact_id)) continue;
+      if (turnTempInfo.restrictedArtifactIds.has(item.artifact_id)) continue;
+      if (item.needsReverify === true) continue;
+      if (!isUploadedInAuthGeneration(authGeneration, item.artifact_id)) continue;
+      seen.add(item.artifact_id);
+      allowed.push(item);
+    }
+    return allowed;
+  }, [
+    viewingSaved,
+    viewOnly,
+    transcript,
+    draftRestricted,
+    imSource,
+    draftAttachments,
+    turnTempInfo.restrictedArtifactIds,
+    authGeneration,
+  ]);
   const sessionWorkbook = useSessionWorkbook({
     sessionId: currentSessionId,
     authGeneration,
@@ -2008,12 +2099,27 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                           : <p className={styles.messageText}>{entry.text}</p>}
                         {entry.role === 'assistant' && entry.sheetFillResult !== undefined ? (
                           <SheetFillResultCard
+                            allowBroadcast={
+                              !viewingSaved
+                              && entry.readOnly !== true
+                              && !isTemporaryChatReply(entry)
+                              && !turnTempInfo.temporaryEntryIndices.has(index)
+                            }
                             readOnly={entry.readOnly === true}
                             result={entry.sheetFillResult}
                           />
                         ) : null}
                         {entry.role === 'assistant' && entry.reportJobId !== undefined ? (
-                          <ReportJobCard jobId={entry.reportJobId} onStatusChange={handleReportJobStatus} />
+                          <ReportJobCard
+                            allowBroadcast={
+                              !viewingSaved
+                              && entry.readOnly !== true
+                              && !isTemporaryChatReply(entry)
+                              && !turnTempInfo.temporaryEntryIndices.has(index)
+                            }
+                            jobId={entry.reportJobId}
+                            onStatusChange={handleReportJobStatus}
+                          />
                         ) : null}
                         {entry.role === 'assistant' && entry.sheetFillPlan !== undefined
                           && entry.reportJobId === undefined && entry.responseId !== null ? (
@@ -2107,6 +2213,11 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             && entry.userSkill === undefined
                             && hasText;
                           const dispatchText = chatReplyDispatchText(entry);
+                          const broadcastText = canDeliver
+                            && !viewingSaved
+                            && !turnTempInfo.temporaryEntryIndices.has(index)
+                            ? assistantText
+                            : null;
                           if (!hasText && dispatchText === null) return null;
                           return (
                             <div aria-label="回复操作" className={styles.messageActions} role="toolbar">
@@ -2129,6 +2240,26 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                                   key={`${authGeneration}/${currentSessionId}/${index}`}
                                   text={entry.text}
                                 />
+                              ) : null}
+                              {broadcastText !== null ? (
+                                <button
+                                  className={styles.actionBtn}
+                                  disabled={draftSession === null}
+                                  onClick={() => {
+                                    const broadcastDraftId = randomUuid();
+                                    if (!pendingImBroadcast.save(draftSession, {
+                                      id: broadcastDraftId,
+                                      text: broadcastText,
+                                      artifacts: [],
+                                      defaultSelectedArtifacts: false,
+                                    })) return;
+                                    navigate(imBroadcastHref(broadcastDraftId));
+                                  }}
+                                  type="button"
+                                >
+                                  <Icon name="users" size={13} strokeWidth={1.9} />
+                                  <span>IM 群发</span>
+                                </button>
                               ) : null}
                               {dispatchText !== null ? (
                                 <button
@@ -2161,6 +2292,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
               ))}
               {recoveredReportJobIds.filter((jobId) => !transcriptReportJobs.has(jobId)).map((jobId) => (
                 <ReportJobCard
+                  allowBroadcast={!viewingSaved && !turnTempInfo.restrictedJobIds.has(jobId)}
                   key={jobId}
                   jobId={jobId}
                   onStatusChange={handleReportJobStatus}
@@ -2353,9 +2485,33 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
           {attachmentsOpen ? (
             <div className={styles.attachments}>
               <ChatAttachmentBar controller={chatAttachments} allowed={attachmentsAllowed} />
-              {deliveryAttachments.length > 0 ? <DeliveryComposerButton
-                key={`${authGeneration}/${currentSessionId}/attachments`}
-                text="" attachments={deliveryAttachments} /> : null}
+              {deliveryAttachments.length > 0 || broadcastAttachments.length > 0 ? (
+                <Space size={8} wrap>
+                  {deliveryAttachments.length > 0 ? <DeliveryComposerButton
+                    key={`${authGeneration}/${currentSessionId}/attachments`}
+                    text="" attachments={deliveryAttachments} /> : null}
+                  {broadcastAttachments.length > 0 ? (
+                    <Button
+                      disabled={draftSession === null}
+                      onClick={() => {
+                        const broadcastDraftId = randomUuid();
+                        if (!pendingImBroadcast.save(draftSession, {
+                          id: broadcastDraftId,
+                          text: '',
+                          artifacts: broadcastAttachments.map((item) => ({
+                            artifactId: item.artifact_id,
+                            filename: item.filename,
+                          })),
+                          defaultSelectedArtifacts: broadcastAttachments.length === 1,
+                        })) return;
+                        navigate(imBroadcastHref(broadcastDraftId));
+                      }}
+                    >
+                      IM 群发
+                    </Button>
+                  ) : null}
+                </Space>
+              ) : null}
             </div>
           ) : null}
           {pendingDeskContext !== null ? (

@@ -12,6 +12,7 @@ import { DeliveryPanel } from './DeliveryPanel';
 import { PersonalAgentPanel } from './PersonalAgentPanel';
 import { DELIVERY_STATE_LABELS, deliveryError, deliveryTime, readDeliveries } from './deliveryApi';
 import type { DeliveryView } from './deliveryApi';
+import { BroadcastDrawer } from './im/BroadcastDrawer';
 import { ImWorkspace } from './im/ImWorkspace';
 import styles from './delivery.module.css';
 
@@ -225,10 +226,24 @@ export default function MessagesPage() {
   const assistantOpen = params.has('assistant');
   const assistantIdValid = assistantParam === '' || assistantParam === '1' || UUID_PATTERN.test(assistantParam);
   const targetAgentId = UUID_PATTERN.test(assistantParam) ? assistantParam.toLowerCase() : null;
+  const broadcastOpen = params.has('broadcast');
+  const broadcastParam = params.get('broadcast')?.trim() ?? '';
 
   return (
     <>
       <ImWorkspace key={generation} />
+      {broadcastOpen ? (
+        <BroadcastDrawer
+          draftId={broadcastParam || null}
+          key={`${generation}/${broadcastParam}`}
+          onClose={() => setParams((current) => {
+            const next = new URLSearchParams(current);
+            next.delete('broadcast');
+            return next;
+          })}
+          open
+        />
+      ) : null}
       <Drawer
         destroyOnHidden
         onClose={() => setParams((current) => {

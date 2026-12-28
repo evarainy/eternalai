@@ -181,6 +181,9 @@ class EMobileService:
             ))
             ids = {key: candidates[key] for key, ok in zip(candidates, allowed, strict=True) if ok}
         except IMClientError:
+            for item in items:
+                if not item["isGroup"] and not item.get("isNotification") and item.get("personKey"):
+                    item["zulipMappingPending"] = True
             return  # The independent legacy list remains usable during a new-channel outage.
         for item in items:
             if not item["isGroup"] and item.get("personKey") in ids:
@@ -229,7 +232,9 @@ class EMobileService:
             if await self._newer_zulip_incoming(zulip, new_lease, zulipUserId, old):
                 result["channel"] = "new"
         except IMClientError as error:
-            if error.code == "EMOBILE_CONNECTION_CHANGED":
+            if error.code in {
+                "EMOBILE_CONNECTION_CHANGED", "EMOBILE_NOT_CONNECTED", "EMOBILE_BINDING_CHANGED",
+            } or error.http_status == 429:
                 raise
             _log.info(
                 "im stage=peer_route source=emobile result=history_unavailable code=%s", error.code,

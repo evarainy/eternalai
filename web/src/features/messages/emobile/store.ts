@@ -20,6 +20,14 @@ export interface OldTarget {
   listed?: boolean;
   /** 实时首条直接消息先到，目标资料尚未确认个人或应用。 */
   unresolved?: true;
+  /** 非群非通知单聊目标的连接代次绑定不透明哈希键。 */
+  peerKey?: string;
+  /** 生成 `peerKey` 时的旧端连接代次。 */
+  peerKeyGeneration?: string;
+  /** 是否为本人旧端账号。 */
+  isSelf?: boolean;
+  /** 映射服务已配置但发生瞬时错误时为 true，避免误降级为纯旧端目标。 */
+  zulipMappingPending?: boolean;
 }
 
 export interface OldMessage {
@@ -606,7 +614,7 @@ function applyUnread(unread?: Record<string, number>, version?: number) {
 }
 
 function applyEvents(events: OldMessage[]) {
-  const { targets, histories, selected, sourceAnchor } = useEMobile.getState();
+  const { status, targets, histories, selected, sourceAnchor } = useEMobile.getState();
   const nextTargets = { ...targets };
   const nextHistories = { ...histories };
   const unknown = new Map<string, OldMessage>();
@@ -617,13 +625,18 @@ function applyEvents(events: OldMessage[]) {
     const old = nextTargets[key];
     const notification = item.isNotification || old?.isNotification;
     if (notification && (item.outgoing || (!item.isNotification && item.senderId !== item.targetId))) continue;
-    if ((!old || old.unresolved || (item.isNotification && !old.isNotification)) && !item.pending) unknown.set(key, item);
+    const stalePeerIdentity = !notification && !item.isGroup && Boolean(old)
+      && status.generation !== null && old?.peerKeyGeneration !== status.generation;
+    if ((!old || old.unresolved || (item.isNotification && !old.isNotification) || stalePeerIdentity) && !item.pending) {
+      unknown.set(key, item);
+    }
     const timestamp = item.timestamp ?? item.receivedAt;
     const unresolved = !notification && !item.isGroup && (old?.unresolved || (!old && !item.pending));
     const fallbackTitle = item.isGroup ? '旧群聊' : unresolved ? '旧端会话' : '旧联系人';
     const previousNotification = old?.isNotification ? old : undefined;
     const prevTs = previousNotification ? (previousNotification.timestamp ?? 0) : 0;
     const prevTargetTs = old?.timestamp ?? 0;
+    const keepOldPeerIdentity = Boolean(old && status.generation !== null && old.peerKeyGeneration === status.generation);
     const target: OldTarget = {
       ...old,
       targetId: item.targetId, isGroup: item.isGroup,
@@ -631,12 +644,16 @@ function applyEvents(events: OldMessage[]) {
       unresolved: unresolved || undefined,
       ...(notification ? {
         isNotification: true as const, zulipUserId: undefined, avatarGeneration: undefined,
+        peerKey: undefined, peerKeyGeneration: undefined, isSelf: undefined, zulipMappingPending: undefined,
         summary: !previousNotification || timestamp >= prevTs
           ? item.card?.title || item.text || item.card?.description || previousNotification?.summary
           : previousNotification.summary,
         notificationPreview: previousNotification?.notificationPreview,
         notificationLink: previousNotification && timestamp <= prevTs ? previousNotification.notificationLink : undefined,
       } : {
+        ...(keepOldPeerIdentity ? {} : {
+          peerKey: undefined, peerKeyGeneration: undefined, isSelf: undefined, zulipMappingPending: undefined,
+        }),
         summary: !old || (old.summary === '' ? timestamp > prevTargetTs : timestamp >= prevTargetTs)
           ? oldMessageSummary(item)
           : old.summary,
@@ -732,10 +749,14 @@ function remember(items: OldTarget[], listed: boolean) {
           : !previousNotification || nextTs > prevTs ? incomingLink || undefined
             : incomingLink !== undefined ? incomingLink || undefined
               : samePreview ? previousNotification.notificationLink : undefined;
+      const staleIncomingPeer = !notification
+        && target.peerKeyGeneration !== undefined
+        && target.peerKeyGeneration !== state.status.generation;
       targets[key] = {
         ...(keepApplication && previousNotification ? previousNotification : target),
         ...(notification ? {
           isNotification: true as const, zulipUserId: undefined, avatarGeneration: undefined,
+          peerKey: undefined, peerKeyGeneration: undefined, isSelf: undefined, zulipMappingPending: undefined,
           targetType: target.isNotification ? target.targetType ?? previousNotification?.targetType : previousNotification?.targetType,
           summary: keepOlderSummary ? previousNotification?.summary
             : target.summary || previousNotification?.summary,
@@ -743,6 +764,9 @@ function remember(items: OldTarget[], listed: boolean) {
             : incomingPreview ?? previousNotification?.notificationPreview,
           notificationLink: nextLink,
         } : {
+          ...(staleIncomingPeer ? {
+            peerKey: undefined, peerKeyGeneration: undefined, isSelf: undefined, zulipMappingPending: undefined,
+          } : {}),
           summary: prevTargetTs > nextTs && previous?.summary !== undefined
             ? previous.summary
             : target.summary !== undefined
@@ -880,6 +904,22 @@ export async function loadOldHistory(key: string, more: boolean, signal = identi
   }
 }
 
+function linkSignals(...signals: (AbortSignal | undefined)[]): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const active = signals.filter((item): item is AbortSignal => item !== undefined);
+  for (const signal of active) {
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const signal of active) signal.removeEventListener('abort', cancel);
+    },
+  };
+}
+
 export async function resolveOldPeer(zulipUserId: number): Promise<{ target?: OldTarget; channel: Channel | null }> {
   const status = useEMobile.getState().status;
   if (status.phase !== 'ready') return { channel: null };
@@ -894,6 +934,63 @@ export async function resolveOldPeer(zulipUserId: number): Promise<{ target?: Ol
   } catch (error) {
     if (error instanceof ApiError || (error instanceof DOMException && error.name === 'AbortError')) return { channel: null };
     throw error;
+  }
+}
+
+const STRICT_PEER_FATAL_CODES = new Set([
+  'EMOBILE_NOT_CONNECTED',
+  'EMOBILE_BINDING_CHANGED',
+  'EMOBILE_CONNECTION_CHANGED',
+  'authentication_required',
+  'identity_changed',
+]);
+
+/**
+ * 群发预检专用严格路由核对：支持取消，并向外透出限流、认证、连接/绑定变化异常（不静默吞为 null）；
+ * 返回的旧端目标须为当前代次、已解析、非群、非通知、非本人的单聊联系人。
+ */
+export async function resolveOldPeerStrict(
+  zulipUserId: number,
+  signal: AbortSignal,
+): Promise<{ target?: OldTarget; channel: Channel | null }> {
+  const current = identity;
+  const status = useEMobile.getState().status;
+  if (!current || status.phase !== 'ready' || !status.generation) {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
+  }
+  const linked = linkSignals(current.signal, signal);
+  try {
+    const result = await call<{ items: OldTarget[]; generation: string; channel: Channel | null }>(
+      { op: 'peer', zulipUserId },
+      linked.signal,
+    );
+    const liveStatus = useEMobile.getState().status;
+    if (liveStatus.phase !== 'ready' || liveStatus.generation !== result.generation || !sameSession(status, liveStatus)) {
+      throw new ApiError(409, 'EMOBILE_CONNECTION_CHANGED', '旧端连接状态已变化，请重新核对。');
+    }
+    const targets = useEMobile.getState().targets;
+    const target = result.items.find((item) =>
+      !item.isGroup
+      && !item.isNotification
+      && !item.unresolved
+      && !item.isSelf
+      && item.peerKeyGeneration === result.generation
+      && Boolean(item.peerKey)
+      && !targets[targetKey(item)]?.isNotification
+      && item.zulipUserId === zulipUserId,
+    );
+    if (target) remember([target], false);
+    return { target, channel: result.channel };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
+    if (error instanceof ApiError) {
+      if (error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
+      if (error.status === 429 || error.status === 401 || STRICT_PEER_FATAL_CODES.has(error.code)) throw error;
+      return { channel: null };
+    }
+    throw error;
+  } finally {
+    linked.dispose();
   }
 }
 
@@ -927,6 +1024,44 @@ export async function sendOld(target: OldTarget, text: string, messageId: string
   pendingMessage(target, result.messageId, result.text);
 }
 
+/** 群发专用单聊纯文本提交：固定 `isGroup: false`，响应外部 `AbortSignal`，不读写 `draftSends`。 */
+export async function sendOldDirect(
+  target: OldTarget,
+  text: string,
+  messageId: string,
+  signal: AbortSignal,
+): Promise<void> {
+  if (target.isGroup || target.isNotification || target.unresolved || target.isSelf) {
+    throw new ApiError(422, 'EMOBILE_DIRECT_ONLY', '群发仅支持单聊联系人。');
+  }
+  const current = identity;
+  const status = useEMobile.getState().status;
+  if (!current || status.phase !== 'ready' || !status.connection || !status.generation) {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
+  }
+  const linked = linkSignals(current.signal, signal);
+  try {
+    const result = await call<{ messageId: string; generation: string; text: string }>({
+      op: 'send', connection: status.connection, generation: status.generation,
+      targetId: target.targetId, isGroup: false, text, messageId,
+    }, linked.signal).catch((error: unknown) => {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      if (error instanceof ApiError) {
+        if (error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
+        if (error.status < 500 || error.code === 'EMOBILE_UNAVAILABLE' || error.code === 'EMOBILE_SEND_UNCONFIRMED') throw error;
+      }
+      if (linked.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');
+    });
+    if (useEMobile.getState().status.generation !== result.generation) {
+      throw new ApiError(503, 'EMOBILE_SEND_UNCONFIRMED', '发送结果待确认。');
+    }
+    pendingMessage({ ...target, isGroup: false }, result.messageId, result.text);
+  } finally {
+    linked.dispose();
+  }
+}
+
 function pendingMessage(target: OldTarget, messageId: string, content: string | NonNullable<OldMessage['attachment']>) {
   const key = targetKey(target);
   const messages = useEMobile.getState().histories[key]?.messages ?? [];
@@ -941,24 +1076,28 @@ function pendingMessage(target: OldTarget, messageId: string, content: string | 
   }]);
 }
 
-export async function sendOldMedia(key: string, id: string, composerSignal: AbortSignal) {
-  const draft = useEMobile.getState().draftSends[key];
-  const current = identity;
-  if (!draft?.media || draft.id !== id || !current) {
-    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
-  }
-  const controller = new AbortController();
-  const cancel = () => controller.abort();
-  const signals = [current.signal, composerSignal];
-  for (const signal of signals) {
-    if (signal.aborted) cancel();
-    else signal.addEventListener('abort', cancel, { once: true });
-  }
-  try {
-    await sendMediaParts(key, draft, draft.media, controller.signal);
-  } finally {
-    for (const signal of signals) signal.removeEventListener('abort', cancel);
-  }
+const VALID_OLD_CONTENT_TYPE = /^[a-z0-9][a-z0-9.+_-]*\/[a-z0-9][a-z0-9.+_-]*$/;
+const MAX_OLD_THUMBNAIL_BYTES = 128 * 1024;
+
+function normalizeOldContentType(raw: string): string {
+  const base = raw.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return base.length > 0 && base.length <= 128 && VALID_OLD_CONTENT_TYPE.test(base)
+    ? base
+    : 'application/octet-stream';
+}
+
+export interface OldMediaManifestItem {
+  readonly name: string;
+  readonly size: number;
+  readonly contentType: string;
+  readonly digest: string;
+  readonly inlineThumbnail?: { readonly size: number; readonly digest: string };
+}
+
+export interface PrecomputedOldMedia {
+  readonly files: readonly File[];
+  readonly manifest: readonly OldMediaManifestItem[];
+  readonly thumbnails: readonly (Blob | null)[];
 }
 
 async function digestMedia(blob: Blob): Promise<string> {
@@ -966,22 +1105,194 @@ async function digestMedia(blob: Blob): Promise<string> {
 }
 
 async function makeImageThumbnail(file: File): Promise<Blob> {
-  const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, 192 / Math.max(bitmap.width, bitmap.height));
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-  canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
-  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
-  if (!blob) throw new ApiError(422, 'EMOBILE_IMAGE_PREVIEW_FAILED', '无法生成图片缩略图。');
-  return blob;
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new ApiError(422, 'EMOBILE_IMAGE_PREVIEW_FAILED', `无法解析图片「${file.name}」，请确认图片未损坏。`);
+  }
+  try {
+    const scale = Math.min(1, 192 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new ApiError(422, 'EMOBILE_IMAGE_PREVIEW_FAILED', '无法生成图片缩略图。');
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+    if (!blob) throw new ApiError(422, 'EMOBILE_IMAGE_PREVIEW_FAILED', '无法生成图片缩略图。');
+    if (blob.size <= MAX_OLD_THUMBNAIL_BYTES) return blob;
+    const compact = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.55));
+    if (compact && compact.size <= MAX_OLD_THUMBNAIL_BYTES) return compact;
+    throw new ApiError(422, 'EMOBILE_IMAGE_PREVIEW_FAILED', `图片「${file.name}」缩略图超过 128 KB 限制，无法发送。`);
+  } finally {
+    bitmap.close();
+  }
+}
+
+/** 串行预计算旧端附件的规范化 MIME、SHA-256 摘要与图片缩略图，供群发复用。 */
+export async function precomputeOldMedia(
+  files: readonly File[],
+  signal?: AbortSignal,
+  ensureCurrent?: () => void,
+): Promise<PrecomputedOldMedia> {
+  const manifest: OldMediaManifestItem[] = [];
+  const thumbnails: (Blob | null)[] = [];
+  for (const file of files) {
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    ensureCurrent?.();
+    const contentType = normalizeOldContentType(file.type);
+    const thumbnail = contentType.startsWith('image/') ? await makeImageThumbnail(file) : null;
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    ensureCurrent?.();
+    const digest = await digestMedia(file);
+    const inlineThumbnail = thumbnail
+      ? { size: thumbnail.size, digest: await digestMedia(thumbnail) }
+      : undefined;
+    thumbnails.push(thumbnail);
+    manifest.push({
+      name: file.name,
+      size: file.size,
+      contentType,
+      digest,
+      ...(inlineThumbnail ? { inlineThumbnail } : {}),
+    });
+  }
+  return { files: [...files], manifest, thumbnails };
+}
+
+type OldMediaStep = 'prepareMedia' | 'submitMediaText' | 'upload';
+
+interface ExecuteOldMediaParams {
+  readonly target: OldTarget;
+  readonly isGroup: boolean;
+  readonly connection: string;
+  readonly generation: string;
+  readonly replyKey?: string;
+  readonly text: string;
+  readonly files: readonly File[];
+  readonly active: AbortSignal;
+  readonly stopOnPartUnconfirmed: boolean;
+  readonly existingActionId?: string;
+  readonly existingThumbnails?: readonly (Blob | null)[];
+  readonly precomputed?: PrecomputedOldMedia;
+  readonly initialTextQueued?: boolean;
+  readonly initialTextUnconfirmed?: boolean;
+  readonly initialNextFile?: number;
+  readonly initialUnconfirmedFiles?: number;
+  readonly ensureCurrent: () => void;
+  readonly beforeStep?: (step: OldMediaStep, fileIndex?: number) => Promise<void> | void;
+  readonly onStepStarted?: (step: OldMediaStep, fileIndex?: number) => void;
+  readonly onPrepared?: (actionId: string, thumbnails: (Blob | null)[]) => void;
+  readonly onTextCommitted?: () => void;
+  readonly onTextUnconfirmed?: () => void;
+  readonly onFileCommitted?: (index: number) => void;
+  readonly onFileStepDone?: (nextFile: number, unconfirmedFiles: number) => void;
+  readonly onFinishedWithUnconfirmed?: () => void;
+}
+
+async function executeOldMediaSend(params: ExecuteOldMediaParams): Promise<void> {
+  const {
+    target, isGroup, connection, generation, replyKey, text, files, active,
+    stopOnPartUnconfirmed, precomputed, ensureCurrent, beforeStep, onStepStarted,
+    onPrepared, onTextCommitted, onTextUnconfirmed, onFileCommitted, onFileStepDone,
+    onFinishedWithUnconfirmed,
+  } = params;
+  const effectiveTarget = target.isGroup === isGroup ? target : { ...target, isGroup };
+  const partIsUnconfirmed = (error: unknown) =>
+    error instanceof ApiError && error.code === 'EMOBILE_MEDIA_PART_UNCONFIRMED';
+
+  ensureCurrent();
+  let actionId = params.existingActionId;
+  let thumbnails = params.existingThumbnails ? [...params.existingThumbnails] : undefined;
+  let manifest = precomputed?.manifest;
+  if (!actionId) {
+    const computed = precomputed ?? await precomputeOldMedia(files, active, ensureCurrent);
+    manifest = computed.manifest;
+    thumbnails = [...computed.thumbnails];
+    await beforeStep?.('prepareMedia');
+    ensureCurrent();
+    onStepStarted?.('prepareMedia');
+    ({ actionId } = await call<{ actionId: string }>({
+      op: 'prepareMedia', connection, generation, targetId: effectiveTarget.targetId, isGroup,
+      replyKey, text: text || undefined, files: manifest,
+    }, active));
+    onPrepared?.(actionId, thumbnails);
+  }
+  let textUnconfirmed = params.initialTextUnconfirmed ?? false;
+  if (text && !params.initialTextQueued && !textUnconfirmed) {
+    await beforeStep?.('submitMediaText');
+    ensureCurrent();
+    onStepStarted?.('submitMediaText');
+    try {
+      const result = await call<{ messageId: string; text: string }>({
+        op: 'submitMediaText', connection, generation, actionId, text,
+      }, active);
+      onTextCommitted?.();
+      pendingMessage(effectiveTarget, result.messageId, result.text);
+    } catch (error) {
+      if (!partIsUnconfirmed(error)) throw error;
+      if (stopOnPartUnconfirmed) throw error;
+      textUnconfirmed = true;
+      onTextUnconfirmed?.();
+    }
+  }
+  const next = params.initialNextFile ?? 0;
+  let unconfirmedFiles = params.initialUnconfirmedFiles ?? 0;
+  for (const [index, file] of files.entries()) {
+    if (index < next) continue;
+    await beforeStep?.('upload', index);
+    ensureCurrent();
+    onStepStarted?.('upload', index);
+    const thumbnail = thumbnails?.[index];
+    try {
+      const { data } = await requestWithResponse<{ messageId: string; generation: string }>({
+        url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST',
+        rawBody: thumbnail ? new Blob([file, thumbnail]) : file, signal: active,
+        headers: {
+          'Content-Type': 'application/octet-stream', 'X-EMobile-Connection': connection,
+          'X-EMobile-Generation': generation, 'X-EMobile-Action': actionId, 'X-EMobile-Index': String(index),
+        },
+      });
+      ensureCurrent();
+      if (data?.generation !== generation || typeof data.messageId !== 'string' || !data.messageId) {
+        throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '附件发送结果待确认。');
+      }
+      const isImage = (manifest?.[index]?.contentType ?? normalizeOldContentType(file.type)).startsWith('image/');
+      pendingMessage(effectiveTarget, data.messageId, isImage
+        ? { kind: 'image', hasOriginal: false, hasThumbnail: false }
+        : { kind: 'file', name: file.name, size: file.size });
+      onFileCommitted?.(index);
+    } catch (error) {
+      if (!partIsUnconfirmed(error)) throw error;
+      if (stopOnPartUnconfirmed) throw error;
+      unconfirmedFiles += 1;
+    }
+    onFileStepDone?.(index + 1, unconfirmedFiles);
+  }
+  if (!stopOnPartUnconfirmed && (textUnconfirmed || unconfirmedFiles)) {
+    onFinishedWithUnconfirmed?.();
+    throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '部分发送结果待确认。');
+  }
+}
+
+export async function sendOldMedia(key: string, id: string, composerSignal: AbortSignal) {
+  const draft = useEMobile.getState().draftSends[key];
+  const current = identity;
+  if (!draft?.media || draft.id !== id || !current) {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
+  }
+  const linked = linkSignals(current.signal, composerSignal);
+  try {
+    await sendMediaParts(key, draft, draft.media, linked.signal);
+  } finally {
+    linked.dispose();
+  }
 }
 
 async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, active: AbortSignal) {
   const { id } = draft;
   const { files, connection, generation, target, replyKey } = media;
-  const text = draft.text.trim();
   const ensureCurrent = () => {
     if (active.aborted) throw new DOMException('Cancelled', 'AbortError');
     const { status, draftSends } = useEMobile.getState();
@@ -997,76 +1308,89 @@ async function sendMediaParts(key: string, draft: DraftSend, media: MediaSend, a
       return { draftSends: { ...draftSends, [key]: { ...entry, media: { ...entry.media, ...changes } } } };
     });
   };
-  const partIsUnconfirmed = (error: unknown) =>
-    error instanceof ApiError && error.code === 'EMOBILE_MEDIA_PART_UNCONFIRMED';
-  ensureCurrent();
-  let actionId = media.actionId;
-  let thumbnails = media.thumbnails;
-  if (!actionId) {
-    const manifest = [];
-    thumbnails = [];
-    for (const { file } of files) {
-      ensureCurrent();
-      const thumbnail = file.type.startsWith('image/') ? await makeImageThumbnail(file) : null;
-      thumbnails.push(thumbnail);
-      manifest.push({
-        name: file.name, size: file.size, contentType: file.type || 'application/octet-stream',
-        digest: await digestMedia(file),
-        inlineThumbnail: thumbnail ? { size: thumbnail.size, digest: await digestMedia(thumbnail) } : undefined,
-      });
-    }
-    ensureCurrent();
-    ({ actionId } = await call<{ actionId: string }>({
-      op: 'prepareMedia', connection, generation, targetId: target.targetId, isGroup: target.isGroup,
-      replyKey, text: text || undefined, files: manifest,
-    }, active));
-    update({ actionId, thumbnails });
+  await executeOldMediaSend({
+    target,
+    isGroup: target.isGroup,
+    connection,
+    generation,
+    replyKey,
+    text: draft.text.trim(),
+    files: files.map((item) => item.file),
+    active,
+    stopOnPartUnconfirmed: false,
+    existingActionId: media.actionId,
+    existingThumbnails: media.thumbnails,
+    initialTextQueued: media.textQueued,
+    initialTextUnconfirmed: media.textUnconfirmed,
+    initialNextFile: media.nextFile,
+    initialUnconfirmedFiles: media.unconfirmedFiles,
+    ensureCurrent,
+    onPrepared: (actionId, thumbnails) => update({ actionId, thumbnails }),
+    onTextCommitted: () => update({ textQueued: true }),
+    onTextUnconfirmed: () => update({ textUnconfirmed: true }),
+    onFileStepDone: (nextFile, unconfirmedFiles) => update({ nextFile, unconfirmedFiles }),
+    onFinishedWithUnconfirmed: () => update({ finished: true }),
+  });
+}
+
+export interface DirectOldMediaOptions {
+  readonly precomputed?: PrecomputedOldMedia;
+  readonly signal: AbortSignal;
+  readonly beforeStep?: (step: OldMediaStep, fileIndex?: number) => Promise<void> | void;
+  readonly onStepStarted?: (step: OldMediaStep, fileIndex?: number) => void;
+  readonly onPartCommitted?: (part: { readonly kind: 'text' } | { readonly kind: 'file'; readonly index: number }) => void;
+}
+
+/**
+ * 群发专用旧端单聊媒体提交：复用底层 `executeOldMediaSend`，但绝不读写 `draftSends`，
+ * 固定 `isGroup: false`，并开启 `stopOnPartUnconfirmed: true` 遇不确定立即停止剩余文件。
+ */
+export async function sendOldMediaDirect(
+  target: OldTarget,
+  text: string,
+  files: readonly File[],
+  options: DirectOldMediaOptions,
+): Promise<void> {
+  if (target.isGroup || target.isNotification || target.unresolved || target.isSelf) {
+    throw new ApiError(422, 'EMOBILE_DIRECT_ONLY', '群发仅支持单聊联系人。');
   }
-  let textUnconfirmed = media.textUnconfirmed ?? false;
-  if (text && !media.textQueued && !textUnconfirmed) {
-    ensureCurrent();
-    try {
-      const result = await call<{ messageId: string; text: string }>({
-        op: 'submitMediaText', connection, generation, actionId, text,
-      }, active);
-      update({ textQueued: true });
-      pendingMessage(target, result.messageId, result.text);
-    } catch (error) {
-      if (!partIsUnconfirmed(error)) throw error;
-      textUnconfirmed = true;
-      update({ textUnconfirmed });
-    }
+  const current = identity;
+  const status = useEMobile.getState().status;
+  if (!current || status.phase !== 'ready' || !status.connection || !status.generation) {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
   }
-  const next = media.nextFile ?? 0;
-  let unconfirmedFiles = media.unconfirmedFiles ?? 0;
-  for (const [index, { file }] of files.entries()) {
-    if (index < next) continue;
-    ensureCurrent();
-    const thumbnail = thumbnails?.[index];
-    try {
-      const { data } = await requestWithResponse<{ messageId: string; generation: string }>({
-        url: IM_CLIENT_PREFIX + '/emobile/upload', method: 'POST',
-        rawBody: thumbnail ? new Blob([file, thumbnail]) : file, signal: active,
-        headers: {
-          'Content-Type': 'application/octet-stream', 'X-EMobile-Connection': connection,
-          'X-EMobile-Generation': generation, 'X-EMobile-Action': actionId, 'X-EMobile-Index': String(index),
-        },
-      });
-      ensureCurrent();
-      if (data?.generation !== generation || typeof data.messageId !== 'string' || !data.messageId) {
-        throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '附件发送结果待确认。');
-      }
-      pendingMessage(target, data.messageId, file.type.startsWith('image/')
-        ? { kind: 'image', hasOriginal: false, hasThumbnail: false }
-        : { kind: 'file', name: file.name, size: file.size });
-    } catch (error) {
-      if (!partIsUnconfirmed(error)) throw error;
-      unconfirmedFiles += 1;
+  const { connection, generation } = status;
+  const linked = linkSignals(current.signal, options.signal);
+  const ensureCurrent = () => {
+    if (linked.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const live = useEMobile.getState().status;
+    if (live.phase !== 'ready' || !sameSession(status, live)) {
+      throw new ApiError(409, 'EMOBILE_MEDIA_PROGRESS_LOST', '连接已变化，发送结果待确认。');
     }
-    update({ nextFile: index + 1, unconfirmedFiles });
-  }
-  if (textUnconfirmed || unconfirmedFiles) {
-    update({ finished: true });
-    throw new ApiError(409, 'EMOBILE_MEDIA_UNCONFIRMED', '部分发送结果待确认。');
+  };
+  try {
+    await executeOldMediaSend({
+      target,
+      isGroup: false,
+      connection,
+      generation,
+      text: text.trim(),
+      files,
+      active: linked.signal,
+      stopOnPartUnconfirmed: true,
+      precomputed: options.precomputed,
+      ensureCurrent,
+      beforeStep: options.beforeStep,
+      onStepStarted: options.onStepStarted,
+      onTextCommitted: () => options.onPartCommitted?.({ kind: 'text' }),
+      onFileCommitted: (index) => options.onPartCommitted?.({ kind: 'file', index }),
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'EMOBILE_BINDING_CHANGED') {
+      report(error, current);
+    }
+    throw error;
+  } finally {
+    linked.dispose();
   }
 }
