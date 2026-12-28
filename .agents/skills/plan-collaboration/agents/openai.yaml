@@ -1,0 +1,6 @@
+interface:
+  display_name: "开发方案协作"
+  short_description: "仅在你主动调用时，组织开发方案的独立设计、比较和评审"
+
+policy:
+  allow_implicit_invocation: false
