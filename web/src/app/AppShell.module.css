@@ -265,10 +265,6 @@
   width: 384px;
 }
 
-.popover[data-panel='notifications'] {
-  width: 340px;
-}
-
 .popover[data-panel='admin'] {
   width: 220px;
 }
@@ -488,27 +484,6 @@
   margin: 4px 12px 6px;
   color: var(--text-3);
   font-size: 0.867rem;
-}
-
-.popBody {
-  padding: 4px 12px 8px;
-}
-
-.popEmpty {
-  margin: 6px 0;
-  font-weight: 700;
-}
-
-.popHint {
-  margin: 0 0 4px;
-  color: var(--text-2);
-  font-size: 0.867rem;
-}
-
-.inlineLink {
-  margin: 0 0.2em;
-  color: var(--primary);
-  font-weight: 600;
 }
 
 .statusRow {

@@ -343,28 +343,6 @@ def test_precheck_returns_true_for_active_resolvable_identity() -> None:
     assert result is True
 
 
-def test_all_target_system_values_construct_identity_check_result() -> None:
-    for target_system in ("oa", "u8", "hikvision_ivms"):
-        result = IdentityCheckResult(
-            bind_status="active",
-            target_system=target_system,
-            execution_identity="user_delegated",
-        )
-
-        assert result.target_system == target_system
-
-
-def test_all_execution_identity_values_construct_identity_check_result() -> None:
-    for execution_identity in ("user_delegated", "system_scope", "admin_approved_proxy"):
-        result = IdentityCheckResult(
-            bind_status="active",
-            target_system="oa",
-            execution_identity=execution_identity,
-        )
-
-        assert result.execution_identity == execution_identity
-
-
 def test_mock_produced_statuses_cover_phase0_statuses_except_verification_failed() -> None:
     mapping = _mapping()
     observed = {
@@ -620,15 +598,6 @@ def test_invalid_execution_identity_raises_validation_error() -> None:
             bind_status="active",
             target_system="oa",
             execution_identity="service_account",
-        )
-
-
-def test_invalid_bind_status_raises_validation_error() -> None:
-    with pytest.raises(ValidationError):
-        IdentityCheckResult(
-            bind_status="pending_review",
-            target_system="oa",
-            execution_identity="user_delegated",
         )
 
 

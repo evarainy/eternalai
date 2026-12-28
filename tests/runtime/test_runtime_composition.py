@@ -285,7 +285,6 @@ def test_production_entry_request_reaches_agent_and_real_gateway_once(
         source_tenant_id="synthetic-production-tenant",
         oa_read_adapter_mode="mock",
     )
-    assert settings.oa_read_adapter_mode == "mock"
     structured = MockStructuredOutputProvider()
     arguments = {"remark": "合成入口请求", "amount": 12}
     structured.register(
@@ -346,7 +345,6 @@ def test_production_entry_request_reaches_agent_and_real_gateway_once(
     async def exercise() -> None:
         engine = make_async_engine(orchestration_clean_database_url)
         factory = make_async_session_factory(engine)
-        task_id: str | None = None
         try:
             # Only synthetic opaque bytes and metadata are seeded. The real
             # metadata-only identity adapter never decrypts or selects the bytes.
@@ -821,7 +819,6 @@ def test_production_components_have_no_optional_dependency_gaps() -> None:
         PostgreSQLOAIdentityMapping,
     )
     assert gateway._capability_registry is not None
-    assert gateway._identity_mapping is not None
     assert gateway._policy_guard is not None
     assert gateway._trace_port is not None
     assert gateway._adapters is not None

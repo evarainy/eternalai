@@ -29,7 +29,6 @@ from scripts.smoke.capabilities import expected_oa_capabilities, schema_digest
 @dataclass(frozen=True, slots=True)
 class _RegistrySandbox:
     database_url: str
-    schema_name: str
     table: sa.Table
 
 
@@ -73,7 +72,6 @@ def postgresql_registry_sandbox() -> Iterator[_RegistrySandbox]:
     try:
         yield _RegistrySandbox(
             database_url=database_url,
-            schema_name=schema_name,
             table=table,
         )
     finally:
@@ -867,7 +865,6 @@ def test_apply_uses_one_transaction_and_reaches_exact_postcondition(
     assert engine.connect_count == 0
     assert engine.begin_count == 1
     assert engine.connection.operations == ["Select", "Update", "Insert", "Select"]
-    assert "Delete" not in engine.connection.operations
     assert engine.dispose_count == 1
     assert result.insert_count == 2
     assert result.disable_count == 9
@@ -895,8 +892,6 @@ def test_apply_updates_only_pending_canonical_row_in_place(
     assert result.insert_count == 0
     assert result.disable_count == 0
     assert engine.connection.operations == ["Select", "Update", "Select"]
-    assert "Insert" not in engine.connection.operations
-    assert "Delete" not in engine.connection.operations
     assert tuple(row["capability_id"] for row in engine.connection.rows) == (
         "oa.list_pending_workflows",
         "oa.list_system_messages",
@@ -979,7 +974,6 @@ def test_empty_registry_apply_then_reapply_is_idempotent(
     assert rows_after_first == expected_oa_capabilities()
     assert rows_after_second == rows_after_first
     assert engine.connection.operations == ["Select", "Insert", "Select", "Select"]
-    assert engine.connection.operations[len(first_operations) :] == ["Select"]
 
 
 def test_apply_rejects_partial_state_without_writes(

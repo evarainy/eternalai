@@ -33,9 +33,7 @@ def test_sanitizer_redacts_bearer_token() -> None:
     }
     result = sanitizer(payload)
     result_json = json.dumps(result)
-    # Raw input substring must be absent
     assert "interceptor-test-value-abc" not in result_json
-    # Safe field must be preserved
     assert "safe_value" in result_json
 
 
@@ -75,7 +73,6 @@ def test_sanitizer_compatible_with_trace_port_set_sanitizer() -> None:
     )
 
     hook: SanitizerHookFn = make_credential_sanitizer()
-    # Verify it's callable and returns a dict
     test_input: dict[str, Any] = {"key": "value"}
     result = hook(test_input)
     assert isinstance(result, dict)

@@ -227,7 +227,6 @@ interface TierMeta {
   readonly light: string;
   readonly dark: string;
   readonly label: string;
-  readonly ladderStatus: string;
   readonly cardPillClass: string | undefined;
   readonly cockpitPillClass: string | undefined;
 }
@@ -238,7 +237,6 @@ function getLineTierMeta(line: ErpLineProgressItem): TierMeta {
       light: '#0f6b5c',
       dark: '#2dd4bf',
       label: '已达超争',
-      ladderStatus: '已达超争档',
       cardPillClass: styles.tpStretch,
       cockpitPillClass: styles.stpStretch,
     };
@@ -248,7 +246,6 @@ function getLineTierMeta(line: ErpLineProgressItem): TierMeta {
       light: '#1a7f45',
       dark: '#3ecf8e',
       label: '已达争取',
-      ladderStatus: '冲刺超争',
       cardPillClass: styles.tpStrive,
       cockpitPillClass: styles.stpStrive,
     };
@@ -258,7 +255,6 @@ function getLineTierMeta(line: ErpLineProgressItem): TierMeta {
       light: '#2450c8',
       dark: '#7fa2ff',
       label: '已达确保',
-      ladderStatus: '已达保底',
       cardPillClass: styles.tpEnsure,
       cockpitPillClass: styles.stpEnsure,
     };
@@ -268,7 +264,6 @@ function getLineTierMeta(line: ErpLineProgressItem): TierMeta {
       light: '#6b778c',
       dark: '#94a3b8',
       label: '待判定',
-      ladderStatus: '待判定',
       cardPillClass: styles.tpMuted,
       cockpitPillClass: styles.stpMuted,
     };
@@ -278,7 +273,6 @@ function getLineTierMeta(line: ErpLineProgressItem): TierMeta {
       light: '#6b778c',
       dark: '#94a3b8',
       label: '无目标',
-      ladderStatus: '无目标',
       cardPillClass: styles.tpMuted,
       cockpitPillClass: styles.stpMuted,
     };
@@ -287,7 +281,6 @@ function getLineTierMeta(line: ErpLineProgressItem): TierMeta {
     light: '#c93a26',
     dark: '#ff7a66',
     label: '未达确保',
-    ladderStatus: '未达确保线',
     cardPillClass: styles.tpBelow,
     cockpitPillClass: styles.stpBelow,
   };
@@ -409,7 +402,6 @@ function splitCustomerInitials(raw: string | null | undefined): string[] {
   if (!raw) return [];
   return raw
     .split(/[\s/、,，;；]+/)
-    .map((s) => s.trim())
     .filter((s) => s.length > 0);
 }
 

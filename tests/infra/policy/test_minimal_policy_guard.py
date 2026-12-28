@@ -64,7 +64,6 @@ def test_none_arguments_denies_policy_denied() -> None:
     assert isinstance(result, PolicyDecision)
     assert result.decision == "deny"
     assert result.reason_code == "policy_denied"
-    assert result.reason_code
 
 
 def test_admin_capability_denies_role_not_allowed() -> None:

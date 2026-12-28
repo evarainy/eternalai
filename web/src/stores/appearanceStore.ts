@@ -92,11 +92,6 @@ export const useAppearanceStore = create<AppearanceState>()(
   ),
 );
 
-/** 采用服务器上本人的外观；没有记录（`null`）就是默认外观。 */
-export function adoptAppearance(value: unknown): void {
-  useAppearanceStore.setState(parseAppearance(value));
-}
-
 export function appearanceChoices({ skin, size, clock, fx }: AppearanceChoices): AppearanceChoices {
   return { skin, size, clock, fx };
 }

@@ -600,8 +600,6 @@ def _response_json(
         return None
     text = _decoded_response_text(content, selected=selected)
     if not isinstance(text, str):
-        if selected:
-            raise SanitizationError("selected_entry_invalid")
         return None
     try:
         payload = _bounded_json_loads(text)
@@ -813,15 +811,11 @@ def _optional_blankable_string(
 
 
 def _synthetic_identifier(length: int, index: int) -> str:
-    if length <= 0:
-        raise SanitizationError("response_required_string_invalid")
     seed = f"900{index:05d}"
     return (seed * ((length // len(seed)) + 1))[:length]
 
 
 def _synthetic_unique_identifier(length: int, index: int) -> str:
-    if length <= 0:
-        raise SanitizationError("response_required_string_invalid")
     suffix = str(index)
     if len(suffix) > length:
         raise SanitizationError("synthetic_identifier_capacity_exceeded")
@@ -829,8 +823,6 @@ def _synthetic_unique_identifier(length: int, index: int) -> str:
 
 
 def _synthetic_chinese_text(length: int, index: int) -> str:
-    if length <= 0:
-        raise SanitizationError("response_required_string_invalid")
     alphabet = "系统消息合成样本文本内容通知提醒待办查阅"
     offset = index % len(alphabet)
     rotated = alphabet[offset:] + alphabet[:offset]
@@ -839,14 +831,10 @@ def _synthetic_chinese_text(length: int, index: int) -> str:
 
 def _synthetic_timestamp(length: int) -> str:
     seed = "2000-01-01 00:00:00"
-    if length <= 0:
-        raise SanitizationError("response_required_string_invalid")
     return (seed * ((length // len(seed)) + 1))[:length]
 
 
 def _synthetic_machine_text(length: int, index: int) -> str:
-    if length <= 0:
-        raise SanitizationError("response_required_string_invalid")
     seed = str((index % 8) + 1)
     return seed * length
 

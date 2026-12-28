@@ -126,7 +126,6 @@ export function returnToIMSource(link: string): void {
 export function imLogoutInProgress(): boolean { return loggingOut; }
 export function imBridgeBlocked(): boolean { return bridgeBlocked; }
 export function blockIMBridge(): void { bridgeBlocked = true; }
-export function hasIMConfiguration(): boolean { return configuration !== null; }
 export function completeIMLogout(): void { loggingOut = false; bridgeBlocked = false; }
 /** Host logout confirmed while IM logout could not be confirmed (e.g. mixed content): end logout state but keep IM bridge frozen until a confirmed login. */
 export function finishHostLogoutKeepIMBlocked(): void { loggingOut = false; bridgeBlocked = true; }

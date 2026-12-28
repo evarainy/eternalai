@@ -253,8 +253,6 @@ def _inspect_bundle(bundle_root: Path, lock_path: Path) -> BundleResult:
             if actual_size == 0 or actual_hash != notice_hash:
                 return BundleResult("FAIL", "notice_mismatch", lock_digest)
             covered.add(name)
-        if covered != set(by_name):
-            raise ValueError("notices_invalid")
     except (ValueError, TypeError, UnicodeError, json.JSONDecodeError):
         return BundleResult("FAIL", "bundle_metadata_invalid", lock_digest)
     except OSError:

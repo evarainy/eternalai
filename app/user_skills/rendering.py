@@ -66,8 +66,6 @@ def derive_status(run: DefinitionRunResult) -> RunStatus:
     for outcome in run.steps.values():
         if outcome.status == "ok":
             any_rows = True
-        if outcome.status != "ok" and run.status == "deadline":
-            any_gap = True
         if _partial_data(outcome.data):
             any_gap = True
         for item in outcome.items or ():

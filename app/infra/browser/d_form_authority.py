@@ -745,7 +745,5 @@ class RegisteredDFormTargetAuthority:
             await self._current()
         except BrowserLeaseError:
             raise
-        except asyncio.CancelledError:
-            raise
         except Exception:
             raise BrowserLeaseError("d_form_subject_proof_unavailable") from None

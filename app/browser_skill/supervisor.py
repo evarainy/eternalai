@@ -83,8 +83,6 @@ class BrowserWorkerSupervisor:
             try:
                 result = await callback()
                 completed = lane == "business" and isinstance(result, tuple) and bool(result)
-            except asyncio.CancelledError:
-                raise
             except Exception:
                 # Only the fixed lane classification is retained, never identities,
                 # protected values or exception text.

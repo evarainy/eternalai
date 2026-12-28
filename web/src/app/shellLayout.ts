@@ -10,9 +10,6 @@ export const RAIL_WIDTH = 76;
 /** 窄栏上每个导航项的高度；选中指示块按它的整数倍平移。 */
 export const RAIL_ITEM_HEIGHT = 58;
 
-/** 纸面与墨框之间的留边（上、右、下）。 */
-export const SHEET_INSET = 8;
-
 /** 设置菜单宽度。 */
 export const USER_MENU_WIDTH = 268;
 

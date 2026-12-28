@@ -166,4 +166,3 @@ def test_candidate_policy_is_distinct_from_execution_authorization() -> None:
     assert hints["request_context"] is RequestOrgContext
     assert hints["return"] == CandidateVisibility
     assert inspect.iscoroutinefunction(CapabilityCandidatePolicyPort.preview_capability)
-    assert set(PolicyGuardPort.__protocol_attrs__) == {"decide"}

@@ -1104,7 +1104,6 @@ def test_same_bound_session_uses_verified_tenant(pg_workflow_factory, mode):
                 for key, value in claims_a.items()
             )
             assert await gate.get_decision(pending.response_id) is None
-            assert await tasks.list_tasks(session_id=sid, tenant_id=b.org_ctx.tenant_id) != [task_a]
             assert task_a not in await tasks.list_tasks(
                 session_id=sid, tenant_id=b.org_ctx.tenant_id
             )

@@ -37,18 +37,6 @@ PLAINTEXT_CREDENTIAL_FIELD_NAMES = {
 }
 
 
-def flattened_values(payload: dict[str, Any]) -> list[Any]:
-    values: list[Any] = []
-    for value in payload.values():
-        if isinstance(value, dict):
-            values.extend(flattened_values(value))
-        elif isinstance(value, list):
-            values.extend(value)
-        else:
-            values.append(value)
-    return values
-
-
 def test_secret_provider_port_is_protocol_only() -> None:
     assert hasattr(SecretProviderPort, "__protocol_attrs__")
     assert set(SecretProviderPort.__protocol_attrs__) == {
@@ -184,10 +172,6 @@ def test_resolution_model_dump_contains_no_plaintext_credential_values() -> None
         "credential_ref": "credential-ref-001",
         "redacted_placeholder": "<redacted>",
     }
-    assert not any(
-        isinstance(value, str) and value.lower() in PLAINTEXT_CREDENTIAL_FIELD_NAMES
-        for value in flattened_values(payload)
-    )
 
 
 def test_injection_model_dump_contains_no_plaintext_credential_values() -> None:
@@ -197,10 +181,6 @@ def test_injection_model_dump_contains_no_plaintext_credential_values() -> None:
         "credential_ref": "credential-ref-001",
         "mock_secret_injected": True,
     }
-    assert not any(
-        isinstance(value, str) and value.lower() in PLAINTEXT_CREDENTIAL_FIELD_NAMES
-        for value in flattened_values(payload)
-    )
 
 
 def test_redacted_placeholder_alias_is_limited_to_redacted_marker() -> None:

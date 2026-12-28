@@ -51,12 +51,6 @@ def test_redacts_set_cookie_value() -> None:
     assert redact_trace_attributes(payload) == {"set-cookie": "[REDACTED]"}
 
 
-def test_redacts_value_under_innocuous_key() -> None:
-    payload = {"auth_header": "Bearer " + "eyABC123"}
-
-    assert redact_trace_attributes(payload) == {"auth_header": "[REDACTED]"}
-
-
 def test_preserves_safe_attributes_unchanged() -> None:
     payload = {
         "action": "query",

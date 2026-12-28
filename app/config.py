@@ -1491,7 +1491,6 @@ __all__ = (
 
 
 def _directory_max_age(source: Mapping[str, str]) -> int:
-    import re
 
     raw = source.get("ORGANIZATION_DIRECTORY_MAX_AGE_S", "172800")
     if re.fullmatch(r"[1-9][0-9]{0,5}", raw) is None or not 86400 <= int(raw) <= 604800:

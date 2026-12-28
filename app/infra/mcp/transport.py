@@ -198,18 +198,17 @@ class BoundedPostTransport:
                     # Notifications have no response ID to wake an SDK request. Terminate
                     # the task group, so queued list/call packets cannot outlive rejection.
                     raise failure
-                if request_id is not None:
-                    await incoming.send(
-                        SessionMessage(
-                            _MESSAGE.validate_python(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": request_id,
-                                    "error": {"code": -32099, "message": failure.code},
-                                }
-                            )
+                await incoming.send(
+                    SessionMessage(
+                        _MESSAGE.validate_python(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": request_id,
+                                "error": {"code": -32099, "message": failure.code},
+                            }
                         )
                     )
+                )
 
     async def _post(
         self,

@@ -202,9 +202,6 @@ def test_non_empty_historical_tasks_survive_upgrade_downgrade_upgrade(
     connection = predecessor_connection
     migration = _load_migration()
     migration.op = Operations(MigrationContext.configure(connection))
-    assert "tenant_id" not in {
-        column["name"] for column in inspect(connection).get_columns("tasks")
-    }
 
     connection.execute(
         text(

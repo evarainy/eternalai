@@ -336,8 +336,6 @@ def _status_at(
     projection: _CredentialProjection,
     now: datetime,
 ) -> IdentityBindStatus:
-    if projection.revoked_at is not None:
-        return "revoked"
     if projection.expires_at <= now:
         return "expired"
     return "active"

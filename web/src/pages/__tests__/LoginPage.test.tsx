@@ -193,7 +193,6 @@ describe('LoginPage', () => {
   });
 
   it('asks for the account and the password in plain words', async () => {
-    authMocks.login.mockResolvedValue({ authenticated: false });
     renderLogin();
 
     fireEvent.click(screen.getByRole('button', { name: /登\s*录/ }));

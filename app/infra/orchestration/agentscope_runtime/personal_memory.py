@@ -106,8 +106,6 @@ async def _extract(model: ChatModelBase, message: str) -> list[_ExtractedMemory]
 
 
 def _memory_block(rows: list[UserMemory]) -> tuple[str, int]:
-    if not rows:
-        return "", 0
     # JSON quotes separate text from structure. Escaping "<" keeps edited text
     # from closing the data block or manufacturing a tag.
     capped = rows[:MEMORY_LIMIT]

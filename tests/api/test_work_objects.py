@@ -654,7 +654,6 @@ class RecordingGateway:
 
 
 def test_sync_keeps_unfiltered_completion_contract(dispatch_db, monkeypatch):
-    from datetime import UTC, datetime
 
     db = dispatch_db
     ids = []
@@ -1821,7 +1820,6 @@ def test_directory_missing_preserves_self_reads_and_stale_keeps_head_scope(dispa
     assert db.client.get("/api/v1/work-objects/" + departmental).status_code == (
         404 if missing else 200
     )
-    from tests.auth_fakes import TEST_CSRF_HEADERS
 
     db.service._gateway = RecordingGateway(_success_result())
     synced = db.client.post("/api/v1/work-objects/sync", headers=TEST_CSRF_HEADERS)

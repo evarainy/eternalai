@@ -82,10 +82,8 @@ class Authority:
         self.cleanup_calls = []
         self.registration = source()
         self.subject_digest = DIGEST
-        self.calls = 0
 
     async def current(self, expected):
-        self.calls += 1
         return self.binding
 
     async def source(self, expected):
@@ -157,13 +155,10 @@ class HTTP:
         self.calls = []
         self.status = 200
         self.corrupt = None
-        self.failure = None
         self.names = set()
 
     async def request(self, method, url, body, timeout, limit):
         self.calls.append((method, url, body))
-        if self.failure:
-            raise self.failure
         payload = json.loads(body) if body else {}
         base = "https://production-sfo.browserless.io"
         if method == "DELETE":

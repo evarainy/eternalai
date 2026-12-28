@@ -100,7 +100,6 @@ class _CandidateIdentity:
     target_id: str
     epoch: int
     element: Any = field(repr=False)
-    ref: TargetRef | None = None
 
 
 @dataclass(slots=True)
@@ -505,8 +504,6 @@ class PlaywrightObserver:
                     allocated.extend(found)
                     if len(found) != count:
                         raise _failure("stale")
-                    if len(allocated) > policy.maximum_candidates:
-                        raise _failure("overloaded")
                     for node in found:
                         if not await node.is_visible():
                             await _dispose(node)
@@ -835,7 +832,6 @@ class PlaywrightObserver:
         may dispose it, so a reader must clone and own its temporary handle.
         This lookup is not an action authorization or a dispatch barrier.
         """
-        self._observe_wait.pop(session.session_ref, None)
         projection = await self.observe(session, request, policy)
         if projection.coverage.state == "unsupported":
             raise _failure("unsupported")

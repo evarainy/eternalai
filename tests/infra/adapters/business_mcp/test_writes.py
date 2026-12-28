@@ -88,7 +88,6 @@ def test_valid_external_submit_permission_never_replaces_local_gate(
                     result = await h["adapter"].execute(
                         ready.leaf_capability_id, ready.arguments, context
                     )
-                assert peer.effects == 0
                 assert provider.verified == 1
                 assert result.status == "error" and result.error_code == "adapter_payload_invalid"
                 assert peer.calls == [] and peer.effects == 0

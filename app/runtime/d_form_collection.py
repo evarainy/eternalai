@@ -107,8 +107,6 @@ def collect_arguments(
                 r"\s*[:：=]?\s*(?:是|为)?\s*" + re.escape(value) + r"(?=$|[\s，,。；;！？!?])",
                 message, re.IGNORECASE,
             ) is not None)
-            if previous is not None and category_options is None and not explicit:
-                continue
             if category_options is not None:
                 matches = tuple(item for item in category_options if item in message)
                 if category_options.count(value) != 1 or (not explicit and len(matches) != 1):

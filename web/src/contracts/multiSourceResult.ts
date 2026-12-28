@@ -128,7 +128,6 @@ function optionalBoolean(value: unknown): boolean | null {
 }
 
 function parseCoverage(value: unknown): SourceCoverageView | null {
-  if (value === null || value === undefined) return null;
   if (!isPlainRecord(value)) return null;
   return {
     page: optionalInt(value.page),
@@ -288,8 +287,6 @@ export function parseMultiSourceResult(
     branches,
     ...(clarification === undefined ? {} : { clarification }),
     hasConfirmationData:
-      value.confirmation_data !== undefined &&
-      value.confirmation_data !== null &&
       isPlainRecord(value.confirmation_data),
     ...(sheetFillResult === undefined ? {} : { sheetFillResult }),
   };

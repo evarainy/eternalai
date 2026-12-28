@@ -905,7 +905,6 @@ def check_typescript_source(path: Path) -> list[WeakTestFinding]:
 
 
 def _is_tautological_assert(node: ast.Assert) -> bool:
-    """Check if an assert statement is tautological."""
     test = node.test
     # assert True
     if isinstance(test, ast.Constant) and test.value is True:
@@ -994,7 +993,6 @@ def _check_python_source(path: Path) -> list[WeakTestFinding]:
         if not node.name.startswith("test_"):
             continue
 
-        # Check for pass-only
         if _is_pass_only(node):
             findings.append(WeakTestFinding(
                 file=path,

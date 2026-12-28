@@ -327,16 +327,10 @@ class PlatformChatReads:
                 row.model_dump(
                     mode="json",
                     include={
-                        "event_type",
-                        "command",
                         "operation",
-                        "previous_status",
-                        "next_status",
                         "from_status",
                         "to_status",
                         "occurred_at",
-                        "created_at",
-                        "version",
                         "result_version",
                     },
                 )

@@ -1343,8 +1343,6 @@ class DFormRuntime:
                     if not state.attachment_cleanup_proven
                     else "OWNED_PROOF_MISSING"
                     if not state.owned_resource_cleanup_proven
-                    else "RESOURCE_REF_MISSING"
-                    if state.resource_ref is None
                     else "LEASE_RELEASE_REJECTED"
                 )
                 log_d_form_stage(stage, "failed", reason, state.began)

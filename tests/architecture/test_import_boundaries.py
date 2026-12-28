@@ -126,14 +126,6 @@ def _boundary_rules() -> list[BoundaryRule]:
             name="runtime_no_execution_fabric",
             source="app.runtime",
             forbidden_imports=("app.execution_fabric",),
-            not_applicable_reason=(
-                "app/runtime/ does not exist yet; runtime not implemented in Phase 0"
-            ),
-            not_applicable_scope="waiting_dependency",
-            blocked_by_task_id="none",
-            activation_task_id="future runtime implementation task",
-            expiry_condition="app/runtime/ directory and modules exist",
-            evidence="app/runtime/ directory absent from repo",
         ),
         BoundaryRule(
             name="memory_no_infra_or_execution_fabric_imports",
@@ -184,14 +176,6 @@ def _boundary_rules() -> list[BoundaryRule]:
                 "app.ports.policy_guard",
                 "app.ports.secret_provider",
             ),
-            not_applicable_reason=(
-                "app/workflow/ does not exist yet; workflow not implemented in Phase 0"
-            ),
-            not_applicable_scope="waiting_dependency",
-            blocked_by_task_id="none",
-            activation_task_id="future workflow implementation task",
-            expiry_condition="app/workflow/ directory and modules exist",
-            evidence="app/workflow/ directory absent from repo",
         ),
         BoundaryRule(
             name="skill_no_execution_fabric",

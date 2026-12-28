@@ -868,7 +868,6 @@ class PostgreSQLUserSkillSessionStore:
                     )
                 else:
                     seq = await self._insert_record(session, key, body)
-                # Both branches end with the same expired-row cleanup.
                 await self._drop_expired_items(session, key)
                 await _sweep(session)
         except SQLAlchemyError as exc:

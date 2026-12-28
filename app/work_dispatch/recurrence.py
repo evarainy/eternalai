@@ -242,8 +242,6 @@ class WorkObjectSeriesScheduler:
         while not self._stop.is_set():
             try:
                 await self._service.generate_due(self._clock())
-            except asyncio.CancelledError:
-                raise
             except WorkDispatchError as exc:
                 _LOGGER.error("work_series stage=tick_failed code=%s", exc.code)
             except Exception as exc:

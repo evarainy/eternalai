@@ -22,10 +22,6 @@ _HEADER_SCAN_MAX_ROW = 10
 _SEQ_KEYWORDS = frozenset({"序号", "编号", "序", "no", "no.", "#"})
 _FOOTER_EXACT = frozenset(
     {
-        "合计",
-        "总计",
-        "小计",
-        "汇总",
         "总和",
         "平均",
         "均值",
@@ -227,7 +223,6 @@ def extract_sheet_table(sheet_grid: dict[str, Any], table_id: str) -> dict[str, 
 
     first_row = header_rows[-1] + 1
 
-    # Detect footer rows from bottom upward (within rows >= first_row).
     footer_rows: list[int] = []
     footer_labels: dict[str, str] = {}
     for r in sorted(r for r in rows if r >= first_row):
@@ -308,7 +303,6 @@ def extract_sheet_table(sheet_grid: dict[str, Any], table_id: str) -> dict[str, 
                 if fc not in row_total_cols:
                     row_total_cols.append(fc)
 
-    # Assemble excluded_cols & writable_cols.
     excluded_cols: dict[str, str] = {}
     if seq_col:
         excluded_cols[seq_col] = "seq_col(序号列，勿放入values，可用seq参数)"

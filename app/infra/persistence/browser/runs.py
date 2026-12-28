@@ -1851,14 +1851,11 @@ class PostgreSQLBrowserRunStore:
                 event_id=self._write_event_id("teaching-plan", current.run_id),
                 data=payload,
             )
-            try:
-                checked = await self._teaching_plan_in_session(
-                    session,
-                    current,
-                    manifest,
-                )
-            except BrowserRunStoreError:
-                raise
+            checked = await self._teaching_plan_in_session(
+                session,
+                current,
+                manifest,
+            )
             if checked != plan:
                 raise BrowserRunStoreError("browser_teaching_plan_mismatch")
             return await self._update(session, current, {"effect": current.effect})

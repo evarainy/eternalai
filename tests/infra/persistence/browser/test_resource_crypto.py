@@ -42,7 +42,6 @@ def test_every_immutable_identity_dimension_rejects_ciphertext_swap(field: str) 
     cipher = BrowserResourceCipher({"synthetic": b"k" * 32}, active_key_id="synthetic")
     original = claim()
     envelope = cipher.encrypt(original, b"synthetic-resource")
-    changed = original
     if field in {"lease_epoch", "holder_id", "operation_id", "provider_key"}:
         changed = replace(original, **{field: 2 if field == "lease_epoch" else "different"})
     elif field in {"tenant", "user", "session"}:

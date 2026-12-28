@@ -36,8 +36,6 @@ class BrowserVerticalCollection:
             raise ValueError("browser_multi_authority_mismatch")
         catalog = BrowserPublicationCatalog(tuple(item._seed for item in components))
         by_digest = {item._seed.digest: item for item in components}
-        if len(by_digest) != len(components):
-            raise ValueError("browser_multi_installation_invalid")
         self._components = components
         self._default = default
         self._catalog = catalog

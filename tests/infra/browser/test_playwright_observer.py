@@ -73,9 +73,6 @@ class Handle:
     async def dispose(self) -> None:
         self.disposed = True
 
-    def as_element(self) -> Handle:
-        return self
-
 
 @dataclass
 class Region:
@@ -224,8 +221,6 @@ def label(name: str = "Open", *, enabled: bool = True) -> tuple[Node, dict[str, 
         "row_label": None,
         "column_label": None,
         "value_state": "not_applicable",
-        "visible": True,
-        "enabled": enabled,
     }
 
 

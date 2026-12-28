@@ -146,11 +146,9 @@ def _harness(
         tasks=tasks,
         trace=trace,
         engine=engine,
-        structured=structured,
         principal=_principal("seam-user", tenant_id="seam-tenant"),
         session_id="seam-session",
         arguments=actual_arguments,
-        waiting=None,
     )
 
 

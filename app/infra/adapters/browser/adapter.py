@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 import time
@@ -199,8 +198,6 @@ class BrowserCapabilityAdapter:
                 error_code="adapter_timeout",
                 browser_diagnostic=BrowserGatewayDiagnostic("admission", "admission_timeout"),
             )
-        except asyncio.CancelledError:
-            raise
         except Exception as error:
             _log_submission_failure(
                 "admission", "browser_request_admission_uncertain", error, began

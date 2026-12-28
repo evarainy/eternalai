@@ -981,7 +981,6 @@ export function DispatchComposer({ token, messageDraftId, initialRequest, initia
     if (messageDraftId) navigate(NEW_DISPATCH_HREF, { replace: true });
   };
 
-  // 版式照 v7 样板：左边是一张可以直接改的表（大标题 + 一行一项），右边是「发布后」会发生什么和发布按钮。
   return <div className={styles.composer}>
     <div className={styles.form}>
       {typeof children === 'function' ? children(locked) : children}

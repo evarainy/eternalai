@@ -1230,14 +1230,6 @@ def _read_process_state(layout: Layout) -> dict[str, Any]:
     return payload
 
 
-def _process_exists(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
 def _required_process_identity(pid: int) -> str:
     identity = _process_identity(pid)
     if identity is None:
@@ -1415,9 +1407,6 @@ def _candidate_fingerprint(
 
 
 def _code_fingerprint(repo_root: Path) -> str:
-    head = b""
-    diff = b""
-    untracked = b""
     try:
         head_result = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "HEAD"],

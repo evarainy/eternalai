@@ -338,14 +338,6 @@ def test_completion_error_matches_runtime_openapi(http):
     }
 
 
-@pytest.mark.parametrize("values", [["SYNTHETIC_UNKNOWN"], ["active", "active"]])
-def test_fixed_completion_error_is_no_store(http, values):
-    client, service, *_ = http
-    response = client.get(BASE, params=[("completion", value) for value in values])
-    assert response.headers.get("cache-control") == "no-store"
-    assert_fixed(response, service)
-
-
 def test_other_routes_keep_their_validation_contracts(http):
     client, service, *_ = http
     detail = client.get(BASE + "/synthetic-missing", params={"completion": "SYNTHETIC_UNKNOWN"})

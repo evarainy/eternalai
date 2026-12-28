@@ -805,7 +805,6 @@ def test_diagnostic_write_failure_preserves_original_poll_classification(
 
 @pytest.mark.parametrize("wrong_tenant", [False, True])
 def test_poll_scope_and_identity_mismatch(dispatch_db, wrong_tenant):
-    from dataclasses import replace
 
     from sqlalchemy import text
 
@@ -1040,7 +1039,6 @@ def test_poll_password_load_preserves_stale_and_local_failures(
 
 
 def test_sync_failure_uses_cookie_write_receipt_instead_of_reloading_latest_stamp():
-    from dataclasses import replace
 
     async def exercise():
         store = FakeBindingStore()

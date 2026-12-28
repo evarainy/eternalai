@@ -1,5 +1,3 @@
-"""No-op TracePort implementation for Phase 0 when OTel SDK is unavailable."""
-
 from __future__ import annotations
 
 import logging

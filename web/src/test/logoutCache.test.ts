@@ -9,7 +9,6 @@ const checkpoints = [
   { name: 'cleanup', phase: 'unauthenticated', currentGeneration: 41 },
   { name: 'pending', phase: 'identity-pending', currentGeneration: 42 },
   { name: 'ready', phase: 'identity-ready', currentGeneration: 42 },
-  { name: 'late-settled', phase: 'identity-ready', currentGeneration: 42 },
 ] as const;
 const disposals: (() => void)[] = [];
 afterEach(() => { for (const dispose of disposals.splice(0).reverse()) dispose(); });

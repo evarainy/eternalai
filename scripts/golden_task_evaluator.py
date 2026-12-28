@@ -170,7 +170,6 @@ class FixtureObservation:
 class SpyTaskStore:
     def __init__(self) -> None:
         self.created: list[TaskRecord] = []
-        self.status_updates: list[tuple[str, str, str | None]] = []
         self.events: list[Any] = []
 
     async def create_task(self, record: TaskRecord) -> TaskRecord:
@@ -186,7 +185,6 @@ class SpyTaskStore:
         status: str,
         error_code: str | None = None,
     ) -> TaskRecord:
-        self.status_updates.append((task_id, status, error_code))
         created = self.created[0]
         return TaskRecord(
             task_id=task_id,
@@ -303,7 +301,6 @@ class SpyTracePort:
 class AdapterSpy:
     def __init__(self, inner: AdapterPort) -> None:
         self._inner = inner
-        self.call_count = 0
         self.calls: list[dict[str, Any]] = []
 
     async def execute(
@@ -312,12 +309,10 @@ class AdapterSpy:
         arguments: dict[str, Any],
         execution_context: dict[str, Any],
     ) -> AdapterResult:
-        self.call_count += 1
         self.calls.append(
             {
                 "capability_id": capability_id,
                 "arguments": arguments,
-                "execution_context": execution_context,
             }
         )
         return await self._inner.execute(capability_id, arguments, execution_context)

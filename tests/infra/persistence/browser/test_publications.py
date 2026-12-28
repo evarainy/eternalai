@@ -20,7 +20,6 @@ def fixtures(callback=None):
     registry.get = AsyncMock(return_value=manifest.capability)
     authority.verify_manifest = AsyncMock(return_value=True)
     result = Mock()
-    result.mappings.return_value.first.return_value = manifest.capability.model_dump(mode="python")
     session.execute = AsyncMock(return_value=result)
     store = PostgreSQLBrowserPublicationStore(
         Mock(), registry, authority, capability_in_session=callback

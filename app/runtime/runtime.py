@@ -368,7 +368,6 @@ class RuntimeImpl:
                     principal,
                     session_id,
                     message,
-                    client_capabilities,
                     document_request=document_request,
                 )
             except asyncio.CancelledError:
@@ -408,7 +407,6 @@ class RuntimeImpl:
                         principal,
                         session_id,
                         message,
-                        client_capabilities,
                         document_request=document_request,
                     )
             settled = True
@@ -502,7 +500,6 @@ class RuntimeImpl:
         principal: Principal,
         session_id: str,
         message: str,
-        client_capabilities: dict[str, Any],
         *,
         document_request: _DocumentRequest | None = None,
     ) -> ResponseEnvelope:

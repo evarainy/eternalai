@@ -267,7 +267,6 @@ function AgentLiveQuery({ agent }: { agent: PersonalAgent }) {
   const canPreview = agent.status === 'active'
     && !busy
     && granteeId !== undefined
-    && selectedSource !== undefined
     && sourceGrantable
     && draft.capabilities.length > 0
     && scopeValid

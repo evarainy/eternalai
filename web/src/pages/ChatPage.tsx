@@ -688,9 +688,6 @@ function AssistantDetails({
         />
       )}
       {entry.records === null ? null : <RecordsList records={entry.records} />}
-      {entry.dFormCategoryOptions?.length ? (
-        <Text type="secondary">可选报修类别：{entry.dFormCategoryOptions.join('、')}</Text>
-      ) : null}
     </>
   );
 }
@@ -841,7 +838,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
     setBlankSheetOpen(false);
     setChatSheetOpen(false);
   }, [setChatSheetOpen]);
-  // 「历史对话」是输入框底栏打开的小面板。
   const [historyOpen, setHistoryOpen] = useState(false);
   const pageRef = useRef<HTMLDivElement>(null);
   const composerDockRef = useRef<HTMLDivElement>(null);
@@ -1887,7 +1883,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
         </Drawer>
       ) : null}
 
-      {/* 首页一直在；对话纸摊开时它退到后面。 */}
       <div
         className={styles.scroll}
         data-desk-occluded={sheetShown ? 'true' : 'false'}
@@ -2296,7 +2291,6 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             <Icon name="up" size={15} strokeWidth={2} />
           </button>
         ) : null}
-        {/* 快捷指令是开头用的；有了对话以后，这一行的位置让给「回到对话」。 */}
         {inConversation || customizing ? null : (
           <div aria-label="可以这样问我" className={styles.chips} role="group">
             {STARTER_PROMPTS.map((prompt) => (

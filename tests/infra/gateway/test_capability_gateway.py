@@ -154,11 +154,9 @@ class FakeRegistry:
     def __init__(self, capability: CapabilitySpec | None) -> None:
         self._capability = capability
         self.call_count = 0
-        self.last_capability_id: str | None = None
 
     async def get(self, capability_id: str) -> CapabilitySpec | None:
         self.call_count += 1
-        self.last_capability_id = capability_id
         return self._capability
 
 
@@ -166,7 +164,6 @@ class FakeIdentityMapping:
     def __init__(self, result: IdentityCheckResult) -> None:
         self._result = result
         self.call_count = 0
-        self.last_call: dict[str, Any] | None = None
 
     async def resolve_execution_identity(
         self,
@@ -176,12 +173,6 @@ class FakeIdentityMapping:
         request_context: RequestOrgContext,
     ) -> IdentityCheckResult:
         self.call_count += 1
-        self.last_call = {
-            "ai_user_id": ai_user_id,
-            "target_system": target_system,
-            "execution_identity": execution_identity,
-            "request_context": request_context,
-        }
         return self._result
 
 
@@ -189,7 +180,6 @@ class FakePolicyGuard:
     def __init__(self, decision: PolicyDecision) -> None:
         self._decision = decision
         self.call_count = 0
-        self.last_call: dict[str, Any] | None = None
 
     async def decide(
         self,
@@ -199,12 +189,6 @@ class FakePolicyGuard:
         request_context: RequestOrgContext,
     ) -> PolicyDecision:
         self.call_count += 1
-        self.last_call = {
-            "ai_user_id": ai_user_id,
-            "capability_id": capability_id,
-            "arguments": arguments,
-            "request_context": request_context,
-        }
         return self._decision
 
 
@@ -361,22 +345,6 @@ def _execute_gateway_with_ports(
             request_context,
         )
     )
-
-
-def _assert_trace_finalized(
-    trace: FakeTrace,
-    status: str,
-    error_code: str | None,
-) -> None:
-    assert trace.finalize_task_trace_count == 1
-    assert trace.finalize_task_trace_kwargs is not None
-    assert trace.finalize_task_trace_kwargs["trace_id"] == "trace-short-001"
-    assert trace.finalize_task_trace_kwargs["task_id"] == "task-001"
-    assert trace.finalize_task_trace_kwargs["session_id"] == "session-001"
-    assert trace.finalize_task_trace_kwargs["status"] == status
-    assert trace.finalize_task_trace_kwargs["error_code"] == error_code
-    attributes = trace.finalize_task_trace_kwargs.get("attributes") or {}
-    assert "arguments" not in attributes
 
 
 def _assert_trace_not_finalized(trace: FakeTrace) -> None:
@@ -1223,8 +1191,6 @@ def test_gateway_production_code_has_no_mock_adapter_imports() -> None:
 
 def test_profile_mismatch_stops_before_all_gateway_dependencies():
     from unittest.mock import AsyncMock
-
-    from app.ports.request_context import RequestOrgContext
 
     dependencies = [AsyncMock() for _ in range(5)]
     registry, identity, policy, adapter, trace = dependencies

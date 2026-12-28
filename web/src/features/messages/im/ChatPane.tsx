@@ -26,7 +26,6 @@ import styles from './ChatPane.module.css';
 /** 话题筛选里「全部话题」的取值；真实话题名不会是这个（含控制字符）。 */
 const ALL_TOPICS = '\u0000all';
 
-/** 聊天区：头部、消息记录、输入框。会话内搜索、加成员、群设置抽屉在 lane 2/4 接入。 */
 export function ChatPane() {
   const state = useImStore();
   const ownAvatarPath = useCurrentIdentity().avatarPath;

@@ -632,7 +632,6 @@ export const useAIDockStore = create<AIDockState>((set, get) => ({
         restoredPageContext: current === null ? restored.pageContext : null,
         collection,
         draftAttachments: applyAttachments ? (restored.draftAttachments ?? []) : state.draftAttachments,
-        draftAttachmentsDirty: state.draftAttachmentsDirty,
         savedConversation: restored.savedConversation ?? null,
         chatSheetOpen: restored.chatSheetOpen ?? false,
       };

@@ -705,8 +705,6 @@ async def _apply_registry(
             plan = _plan_registry_management(catalog)
             if plan_observer is not None:
                 plan_observer(plan)
-            if plan.state == "already_applied":
-                return plan
             if plan.state not in {
                 "ready_canonical_update",
                 "ready_empty",

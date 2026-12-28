@@ -33,7 +33,6 @@ def _context() -> SimpleNamespace:
 
 @pytest.mark.anyio
 async def test_cleanup_candidate_refuses_recent_head_and_live_run(
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     row = {"disposition": "retired", "disposition_changed_at": None,

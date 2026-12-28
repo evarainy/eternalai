@@ -354,7 +354,6 @@ class OACredentialVerifier:
         expected_write: CredentialWriteStamp | None = None,
     ) -> tuple[CredentialAuthenticationResult, OASessionCredential]:
         failure_stage: OAAuthenticationFailureStage = "oa_session_setup_failed"
-        failure_kind: OAAuthenticationFailureKind = "local_failure"
         failure_diagnostics: dict[str, str] = {}
         setup_stage: OAAuthenticationFailureStage = "oa_setup_identity_derivation_failed"
         try:

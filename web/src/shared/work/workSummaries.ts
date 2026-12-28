@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import type {
-  OAWorkObjectView,
   WorkObjectListResponseItemsItem,
 } from '../../generated/work-objects/work-objects.schemas';
 
@@ -53,78 +52,6 @@ const monthDay = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'nume
 
 export function formatClock(timestamp: number): string {
   return clock.format(timestamp);
-}
-
-export interface DueRow {
-  id: string;
-  /** 这一行左边的时间：今天、明天写钟点，已超期写日期。 */
-  when: string;
-  overdue: boolean;
-  title: string;
-  /** 来源与要我做什么。 */
-  note: string;
-}
-
-export interface DueGroups {
-  overdue: DueRow[];
-  today: DueRow[];
-  tomorrow: DueRow[];
-}
-
-const HANDLING_ACTION_LABELS: Record<OAWorkObjectView['handling_action'], string> = {
-  ai_draft: '让 AI 先写',
-  self_serve: '我自己办',
-  go_source_system: '去 OA 办',
-  view_only: '先看看',
-};
-
-function sourceLabel(item: WorkItem): string {
-  return item.state_authority === 'internal' ? '任务交办' : 'OA 办公';
-}
-
-/**
- * 已超期（截止时间已过，含今天已经过点的）、今天还没到点的、明天到期的，各自按时间从早到晚。
- * 没有截止时间的事不在这张卡片里。
- */
-export function groupByDue(items: readonly WorkItem[], now: Date): DueGroups {
-  const todayStart = startOfDay(now, 0);
-  const tomorrowStart = startOfDay(now, 1);
-  const afterTomorrow = startOfDay(now, 2);
-  const groups: DueGroups = { overdue: [], today: [], tomorrow: [] };
-  const dated = items
-    .map((item) => ({ item, due: dueTime(item) }))
-    .filter((entry): entry is { item: WorkItem; due: number } => entry.due !== null)
-    .sort((a, b) => a.due - b.due);
-  for (const { item, due } of dated) {
-    if (due >= afterTomorrow) continue;
-    const overdue = due < now.getTime();
-    const row: DueRow = {
-      id: item.work_object_id,
-      when: due < todayStart ? monthDay.format(due) : formatClock(due),
-      overdue,
-      title: workItemTitle(item),
-      note: `${sourceLabel(item)} · ${HANDLING_ACTION_LABELS[item.handling_action]}`,
-    };
-    if (overdue) groups.overdue.push(row);
-    else if (due < tomorrowStart) groups.today.push(row);
-    else groups.tomorrow.push(row);
-  }
-  return groups;
-}
-
-export interface CountBar {
-  label: string;
-  value: number;
-}
-
-/** 手上的事按「要我做什么」来分，多的排前面。 */
-export function countByHandlingAction(items: readonly WorkItem[]): CountBar[] {
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    const label = HANDLING_ACTION_LABELS[item.handling_action];
-    counts.set(label, (counts.get(label) ?? 0) + 1);
-  }
-  return [...counts].map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value);
 }
 
 export interface DayColumn {
@@ -243,31 +170,4 @@ export function summarizeCompleted(items: readonly WorkItem[]): CompletedSummary
     if (completed <= due) onTime += 1;
   }
   return { total: items.length, onTime, withDue };
-}
-
-export interface RecentRow {
-  id: string;
-  title: string;
-  when: string;
-}
-
-/** OA 里最近收到的几件。 */
-export function recentOaItems(items: readonly WorkItem[], now: Date, limit: number): RecentRow[] {
-  const todayStart = startOfDay(now, 0);
-  const yesterdayStart = startOfDay(now, -1);
-  return items
-    .filter((item): item is OAWorkObjectView => item.state_authority === 'external_snapshot')
-    .map((item) => ({ item, received: Date.parse(item.source_received_at) }))
-    .filter((entry) => !Number.isNaN(entry.received))
-    .sort((a, b) => b.received - a.received)
-    .slice(0, limit)
-    .map(({ item, received }) => ({
-      id: item.work_object_id,
-      title: item.source_title,
-      when: received >= todayStart ? '今天' : received >= yesterdayStart ? '昨天' : monthDay.format(received),
-    }));
-}
-
-export function countOaItems(items: readonly WorkItem[]): number {
-  return items.filter((item) => item.state_authority === 'external_snapshot').length;
 }

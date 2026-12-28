@@ -213,7 +213,6 @@ def main() -> None:
 
     print("env_ok")
 
-    # Instructor check
     importable, ver = check_instructor()
     print(f"instructor_importable: {str(importable).lower()}")
     print(f"instructor_version: {ver}")
@@ -221,7 +220,6 @@ def main() -> None:
         print("instructor_not_installed")
         sys.exit(1)
 
-    # API probe
     print("probing api...")
     probe = probe_api()
     print(f"api_reachable: {str(probe['api_reachable']).lower()}")

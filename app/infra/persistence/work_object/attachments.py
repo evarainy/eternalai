@@ -273,7 +273,6 @@ async def publish_relation_results_in_session(
     scope: AuthorizedWorkObjectScope,
     work_object_id: str,
     handling_relation_id: UUID,
-    now: datetime,
 ) -> None:
     """An explicitly approved department review publishes its current result files."""
     recheck_scope(scope)

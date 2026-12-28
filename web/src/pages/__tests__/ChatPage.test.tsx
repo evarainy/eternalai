@@ -44,8 +44,6 @@ vi.mock('../../generated/me/me', () => ({
 
 // 首页独立取数，不能消耗下面各业务用例专用的 fetch 响应。
 const deskMock = vi.hoisted(() => ({
-  listWorkObjects: vi.fn(),
-  readWorkQueue: vi.fn(),
   getBinding: vi.fn(),
   getDeskOaPendingDocuments: vi.fn(),
   getDeskOaSystemMessages: vi.fn(),
@@ -72,15 +70,6 @@ vi.mock('../../api/desk', async (importOriginal) => ({
   createDeskU8Session: deskMock.createDeskU8Session,
   listDeskMemos: deskMock.listDeskMemos,
   getDeskWorkSummary: deskMock.getDeskWorkSummary,
-}));
-vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../generated/work-objects/work-objects')>(),
-  listWorkObjectsApiV1WorkObjectsGet: deskMock.listWorkObjects,
-}));
-
-vi.mock('../../features/work-dispatch/workObjectLifecycleApi', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../features/work-dispatch/workObjectLifecycleApi')>(),
-  readWorkQueue: deskMock.readWorkQueue,
 }));
 
 vi.mock('../../generated/credential-bindings/credential-bindings', async (importOriginal) => ({
@@ -342,9 +331,6 @@ beforeEach(() => {
     if (previousFx === undefined) delete document.documentElement.dataset.fx;
     else document.documentElement.dataset.fx = previousFx;
   });
-  const emptyWork = { items: [], limit: 200, limit_exceeded: false, oa_sync: { last_success_at: null } };
-  deskMock.listWorkObjects.mockResolvedValue(emptyWork);
-  deskMock.readWorkQueue.mockResolvedValue(emptyWork);
   deskMock.getBinding.mockResolvedValue({
     bound: false, poll_failure_count: 0, poll_status: 'active', target_system: 'oa', updated_at: null,
   });
@@ -670,7 +656,6 @@ describe('ChatPage request boundary', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('正在办理');
     expect(screen.getByLabelText('办理请求')).toBeDisabled();
     const pendingButton = screen.getByRole('button', { name: '发送' });
-    expect(pendingButton).not.toBeNull();
     fireEvent.click(pendingButton as HTMLButtonElement);
     const form = screen.getByLabelText('办理请求').closest('form');
     expect(form).not.toBeNull();
@@ -1313,7 +1298,6 @@ describe('ChatPage response projection', () => {
     expect(screen.getByText('采购申请审批')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole('button', { name: '确认提交' })).not.toBeInTheDocument());
     expect(screen.getByText('提交 OA 审批同意操作')).toBeInTheDocument();
-    // 保留旧测试保护的 44×44 点击区域；新版卡片尚无等价样式，交主控修复。
     expect(confirmButton.className).toContain('minimumActionTarget');
   });
 
@@ -1697,10 +1681,6 @@ describe('ChatPage HTTP failures', () => {
   });
 });
 
-/*
- * 2026-09-02 裁决把「我问过的」从工作事项页迁到 AI 助手页左栏；2026-11-20 起对话历史由后端保存，
- * 左栏只列本人已保存的对话，不再写「存不起来」的限制说明。
- */
 describe('ChatPage assistant surfaces', () => {
   it('offers the starter prompts instead of an empty box, and a prompt fills the request', () => {
     renderChat();
@@ -1728,7 +1708,6 @@ describe('ChatPage assistant surfaces', () => {
     expect(input.tagName).toBe('TEXTAREA');
     expect(input).toHaveAttribute('id', 'chat-request');
     expect(input).toHaveAttribute('aria-label', '办理请求');
-    // 可见标签与底注都不该再出现，`aria-describedby` 不许指向不存在的 id。
     expect(document.querySelector('label[for="chat-request"]')).toBeNull();
     expect(input).not.toHaveAttribute('aria-describedby');
     expect(document.getElementById('chat-request-hint')).toBeNull();

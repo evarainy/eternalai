@@ -26,7 +26,6 @@ _mod = importlib.util.module_from_spec(_spec)
 sys.modules["check_weak_tests"] = _mod
 _spec.loader.exec_module(_mod)
 
-WeakTestFinding = _mod.WeakTestFinding
 check_source = _mod.check_source
 main = _mod.main
 severity_rank = _mod.severity_rank
@@ -55,7 +54,6 @@ class TestWeakTestDetection:
                 assert True
         """)
         findings = check_source(path)
-        assert len(findings) >= 1
         assert any(f.kind == "tautology" for f in findings)
 
     def test_detects_pass_only(self, tmp_path: Path) -> None:
@@ -64,7 +62,6 @@ class TestWeakTestDetection:
                 pass
         """)
         findings = check_source(path)
-        assert len(findings) >= 1
         assert any(
             "pass-only" in f.description.lower()
             or "no assertion" in f.description.lower()
@@ -78,7 +75,6 @@ class TestWeakTestDetection:
                 result = x * 2
         """)
         findings = check_source(path)
-        assert len(findings) >= 1
         assert any("no assertion" in f.description.lower() for f in findings)
 
     def test_detects_assert_one_equals_one(self, tmp_path: Path) -> None:
@@ -87,7 +83,6 @@ class TestWeakTestDetection:
                 assert 1 == 1
         """)
         findings = check_source(path)
-        assert len(findings) >= 1
         assert any(
             "tautology" in f.description.lower()
             or "assert True" in f.description
@@ -102,7 +97,6 @@ class TestWeakTestDetection:
                 assert value == value
         """)
         findings = check_source(path)
-        assert len(findings) >= 1
         assert any("tautology" in f.description.lower() for f in findings)
 
     def test_detects_tautology_alongside_pytest_raises(
@@ -118,7 +112,6 @@ class TestWeakTestDetection:
                 assert True
         """)
         findings = check_source(path)
-        assert len(findings) >= 1
         assert any(f.kind == "tautology" for f in findings)
 
 

@@ -429,7 +429,6 @@ class WorkObjectService:
         )
         self.attachments = attachment_service
         self.series = series_service
-        self._directory_max_age_s = directory_max_age_s
         self._monotonic = monotonic
         self._store = store
         self._gateway = gateway
@@ -799,7 +798,6 @@ _VERSION_PARAMETER = {
     "name": "If-Match",
     "in": "header",
     "required": True,
-    "schema": {"type": "string", "pattern": '"wolc-[0-9a-f]{64}"'},
 }
 
 

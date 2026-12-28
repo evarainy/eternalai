@@ -378,8 +378,6 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
         seen_call_ids: set[str] = set()
         for tc_id, tc_name, tc_args in tool_calls.values():
             if not tc_id or not tc_name or tc_id in seen_call_ids:
-                if emitted_any:
-                    await emitter("", True)
                 raise AgentScopeModelError("provider_error")
             seen_call_ids.add(tc_id)
             content_blocks.append(

@@ -1032,7 +1032,6 @@ function historyDataSummary(data: Record<string, unknown>): string | undefined {
   if ('user_skill' in data) return '当时展示了「我的功能」卡片，这里只能查看。';
   if ('sheet_fill_plan' in data) return '当时给出了表格填写方案，这里只能查看。';
   if (data.kind === 'd_form_collection') return '当时在追问报修信息，这里不能继续填写。';
-  if (data.kind === 'multi_source_result') return undefined;
   return undefined;
 }
 

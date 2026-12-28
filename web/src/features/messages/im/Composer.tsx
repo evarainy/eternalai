@@ -688,7 +688,6 @@ export function Composer({ conversationKey, enterSends, placeholder, topic: topi
         const target = route?.target ?? interop?.target;
         const { status, draftSends } = useEMobile.getState();
         if (!target || !memoryKey || status.phase !== 'ready' || !status.connection || !status.generation
-          || draftEpoch.current !== oldEpoch
           || useEMobile.getState().clearEpoch !== oldEpoch) {
           setError(oldPhase === 'captcha' ? '旧端要求本人完成验证码，草稿已保留。' : '暂时无法确认旧端收件人或连接，草稿已保留。');
           return;

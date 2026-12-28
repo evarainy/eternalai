@@ -93,14 +93,11 @@ class SyntheticAuthority:
 
 class PgHarness:
     def __init__(self, first: AsyncEngine, second: AsyncEngine, name: str) -> None:
-        self.engines = first, second
         self.factories = (async_sessionmaker(first, expire_on_commit=False),
                           async_sessionmaker(second, expire_on_commit=False))
         self.waiter_name = name
         self.pool = "pool_" + uuid4().hex
         self.tenant = "tenant_" + uuid4().hex
-        self.user = "user_" + uuid4().hex
-        self.sid = "sid_v1." + uuid4().hex
         # Immutable keys are recorded only after this fixture's INSERT returns.
         # A conflicting quota row belongs to someone else and is never recorded.
         self._owned_bindings: set[BrowserBindingKey] = set()

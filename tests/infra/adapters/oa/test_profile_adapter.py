@@ -7,7 +7,6 @@ avatar path from OA appears in this file.
 from __future__ import annotations
 
 import asyncio
-import socket
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -265,7 +264,6 @@ def test_credential_failures_are_classified(error: Exception, expected: str) -> 
     "error",
     [
         TimeoutError(),
-        socket.timeout(),
         URLError("synthetic"),
         HTTPError("https://oa.invalid/x", 500, "server", None, None),  # type: ignore[arg-type]
         HTTPError("https://oa.invalid/x", 403, "denied", None, None),  # type: ignore[arg-type]

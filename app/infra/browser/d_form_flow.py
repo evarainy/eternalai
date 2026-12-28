@@ -581,9 +581,7 @@ class Flow:
         self.allowed: set[Origin] = set()
         self.pages: set[Page] = set()
         self.route_installed = False
-        self.ws_installed = False
         self.http_route: Callable[[Route], Awaitable[None]] | None = None
-        self.ws_route: Callable[[WebSocketRoute], Awaitable[None]] | None = None
         self.handlers: list[tuple[BrowserContext | Page, str, Callable[..., object]]] = []
         self.mutex: tuple[Any, Any] | None = None
         self.observe_depth = 0
@@ -920,9 +918,7 @@ class Flow:
             except BaseException:
                 self.flag("REQUEST_GUARD_FAILED")
 
-        self.ws_route = websocket
         await self.context.route_web_socket("**/*", websocket)
-        self.ws_installed = True
 
     @staticmethod
     def walk(tree: FrameTree) -> Iterator[FrameTree]:
@@ -1435,7 +1431,6 @@ class Flow:
         stage = 3
         stamp = began
         self.began = began
-        # __init__ validates the three-key dict for FILL_STOP; only that mode reads it.
         inputs = cast(Mapping[str, str], self.inputs)
         try:
             await self.bounded(self.connect(), 20, "CONNECT_TIMEOUT")

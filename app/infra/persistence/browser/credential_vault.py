@@ -23,7 +23,6 @@ from app.ports.credential_vault import (
 
 
 class MissingBrowserCurrentAuthChecker:
-    """No production authorization-version source has been approved or wired yet."""
 
     async def check_current(self, fact: BrowserAuthFact) -> None:
         raise BrowserAuthorizationError("browser_authorization_revision_unavailable")

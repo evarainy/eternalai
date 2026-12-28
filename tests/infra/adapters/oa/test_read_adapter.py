@@ -1729,16 +1729,6 @@ def test_live_adapter_requires_server_issued_credential_reference(
     capability_id: str,
 ) -> None:
     opener = SequencedOpener(
-        FakeHTTPResponse(
-            {
-                "data": {
-                    "records": [],
-                    "hasMore": False,
-                    "total": 0,
-                    "nextCursor": None,
-                }
-            }
-        )
     )
     secret_provider = StaticSecretProvider(_credential())
     adapter = OAReadAdapter(
@@ -1954,7 +1944,6 @@ def test_live_provider_paginates_internally_and_normalizes_records() -> None:
 
 def test_server_mapped_live_cookie_never_enters_gateway_trace(
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     marker = secrets.token_hex(32)
     trusted_ai_user_id = f"usr_v1_{'a' * 43}"
@@ -2026,7 +2015,6 @@ def test_server_mapped_live_cookie_never_enters_gateway_trace(
         _live_provider(opener),
         secret_provider=secret_provider,
     )
-    monkeypatch.setenv("ENV", "testing")
     trace_logger = logging.getLogger("tests.oa.live_trace")
     trace = NoopTraceWriter(logger=trace_logger)
     caplog.set_level(logging.DEBUG, logger=trace_logger.name)
@@ -2702,16 +2690,6 @@ def test_secret_resolution_errors_are_safely_mapped(
     expected_error_code: str,
 ) -> None:
     opener = SequencedOpener(
-        FakeHTTPResponse(
-            {
-                "data": {
-                    "records": [],
-                    "hasMore": False,
-                    "total": 0,
-                    "nextCursor": None,
-                }
-            }
-        )
     )
     adapter = OAReadAdapter(
         _live_provider(opener),

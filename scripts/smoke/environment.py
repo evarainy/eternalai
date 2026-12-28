@@ -174,7 +174,6 @@ def prepare_environment(
 ) -> PreparedEnvironment:
     """Append missing defaults; rewrite stale or obsolete entries only on repair."""
 
-    failure_code = "smoke_environment_rejected"
     try:
         return _prepare_environment(
             repo_root=repo_root,
@@ -284,7 +283,6 @@ def load_runtime_environment(
     smoke_env_path: Path,
     process_environment: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    failure_code = "smoke_environment_rejected"
     try:
         return _load_runtime_environment(
             base_env_path=base_env_path,

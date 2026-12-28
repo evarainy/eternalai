@@ -660,7 +660,6 @@ def select_and_transform_dataset(
     if transform is not None:
         dataset = _apply_transform(dataset, transform)
         summary = _transform_summary(transform, {})
-        if summary:
-            text = f"{source_label} · {summary}"
-            source_label = text if len(text) <= 120 else text[:119] + "…"
+        text = f"{source_label} · {summary}"
+        source_label = text if len(text) <= 120 else text[:119] + "…"
     return dataset, source_label

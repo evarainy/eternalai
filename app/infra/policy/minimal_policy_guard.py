@@ -1,5 +1,3 @@
-"""Minimal pure-logic PolicyGuard implementation for Phase 0."""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
@@ -22,7 +20,6 @@ def _is_management_plane_capability(capability_id: str) -> bool:
 
 
 class MinimalPolicyGuard(PolicyGuardPort, CapabilityCandidatePolicyPort):
-    """Deterministic minimal policy skeleton used by downstream gateway tests."""
 
     def __init__(
         self,

@@ -237,8 +237,6 @@ class WorkDispatchService:
 
     async def build_scope(self, principal: Principal) -> AuthorizedWorkObjectScope:
         # No directory adapter means no head privilege; authenticated direct identity survives.
-        if self._organization_directory is None:
-            return self._scope(self.subject(principal))
         return await self.build_scope_for_subject(self.subject(principal))
 
     @staticmethod

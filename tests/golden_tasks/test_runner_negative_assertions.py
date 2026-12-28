@@ -483,7 +483,6 @@ def test_fixture_expectation_blocks_reject_credential_canary(
         "then_workflow": None,
     }
     fixture[expectation_key] = {
-        **(fixture.get(expectation_key) or {}),
         "synthetic_expected": {"password": credential_value},
     }
 
@@ -974,7 +973,6 @@ def test_assertion_failure_is_classified_failed_not_skipped_or_not_applicable() 
     )
 
     assert result.status == "failed"
-    assert result.status not in {"skipped", "not_applicable"}
     assert any("adapter_called" in reason for reason in result.reasons)
 
 

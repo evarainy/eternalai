@@ -448,7 +448,6 @@ class LiveOAReadProvider:
             category_id=system_messages_category_id,
             bizstate=system_messages_bizstate,
             select_state=system_messages_select_state,
-            allow_empty_category=True,
         )
         if timeout_seconds <= 0:
             raise ValueError("OA HTTP timeout must be positive")
@@ -540,9 +539,6 @@ class LiveOAReadProvider:
                 raise OALiveRequestError(
                     "OA response processing failed"
                 ) from None
-            if collection is None:
-                _log_provider_failure("normalization")
-                raise OALiveRequestError("OA response processing failed")
             return collection
         finally:
             credential = None
@@ -599,9 +595,6 @@ class LiveOAReadProvider:
                 raise OALiveRequestError(
                     "OA response processing failed"
                 ) from None
-            if collection is None:
-                _log_provider_failure("normalization")
-                raise OALiveRequestError("OA response processing failed")
             return collection
         finally:
             credential = None
@@ -1315,18 +1308,14 @@ class OASessionHeartbeat:
             http_status, cookie_names, payload = await asyncio.to_thread(
                 self._open, self._opener_factory(), request
             )
-            try:
-                _raise_for_business_error(payload)
-            except OALiveIdentityExpired:
-                result = "dead"
-            else:
-                status = payload.get("status")
-                alive = (
-                    isinstance(status, (str, int))
-                    and not isinstance(status, bool)
-                    and str(status).strip() == _HEARTBEAT_ALIVE_STATUS
-                )
-                result = "alive" if alive else "dead"
+            _raise_for_business_error(payload)
+            status = payload.get("status")
+            alive = (
+                isinstance(status, (str, int))
+                and not isinstance(status, bool)
+                and str(status).strip() == _HEARTBEAT_ALIVE_STATUS
+            )
+            result = "alive" if alive else "dead"
         except OALiveIdentityExpired:
             result = "dead"
         except HTTPError as exc:
@@ -1335,8 +1324,6 @@ class OASessionHeartbeat:
                 result = "dead"
             else:
                 _raise_heartbeat_unavailable(_http_error_kind(http_status))
-        except OALiveProviderError:
-            raise
         except (TimeoutError, socket.timeout):
             _raise_heartbeat_unavailable("timeout")
         except URLError as exc:
@@ -1466,8 +1453,6 @@ def _load_contract_pack(
         raise OAContractPackPayloadInvalid(
             "Contract Pack sample violates the normalized OA model"
         ) from None
-    if not isinstance(fingerprint_payload, dict):
-        raise OAContractPackError("Contract Pack fingerprint is invalid")
     drift_baseline = build_contract_drift_baseline_fingerprint(sample_payload)
     return collection, drift_baseline
 
@@ -2035,23 +2020,19 @@ def _validate_message_center_form(
     category_id: str,
     bizstate: str,
     select_state: str,
-    allow_empty_category: bool,
 ) -> Mapping[str, str]:
     return {
         "id": _validate_message_center_form_value(
             category_id,
             name="category id",
-            allow_empty=allow_empty_category,
         ),
         "bizstate": _validate_message_center_form_value(
             bizstate,
             name="business state",
-            allow_empty=True,
         ),
         "selectState": _validate_message_center_form_value(
             select_state,
             name="selection state",
-            allow_empty=True,
         ),
     }
 
@@ -2060,12 +2041,10 @@ def _validate_message_center_form_value(
     value: str,
     *,
     name: str,
-    allow_empty: bool,
 ) -> str:
     if (
         not isinstance(value, str)
         or value != value.strip()
-        or (not value and not allow_empty)
         or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value)
     ):
         raise ValueError(f"OA message-center {name} is invalid")

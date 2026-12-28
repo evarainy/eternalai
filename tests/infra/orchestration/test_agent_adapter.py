@@ -539,7 +539,6 @@ def test_prepare_confirmation_preserves_exact_payload_rules(
         "displayed_argument_values": {"remark": "合成说明", "amount": "12"},
     }
     assert list(preview.to_payload()["displayed_argument_values"]) == ["remark", "amount"]
-    assert preview.to_payload()["field_names"] == ["amount", "remark"]
     assert arguments == original
     arguments["remark"] = "changed"
     capability.displayable_argument_fields.reverse()

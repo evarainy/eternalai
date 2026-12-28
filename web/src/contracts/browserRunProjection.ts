@@ -298,7 +298,6 @@ function frozenView(view: BrowserRunView): ParsedBrowserRunView {
   for (const artifact of view.artifacts) Object.freeze(artifact);
   Object.freeze(view.artifacts);
   if (view.draft !== null) {
-    Object.freeze(view.draft.parameter_names);
     Object.freeze(view.draft);
   }
   Object.freeze(view);

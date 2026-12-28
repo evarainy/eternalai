@@ -231,13 +231,6 @@ def test_llm_completion_response_model_used_accepts_arbitrary_string() -> None:
     assert resp.model_used == "arbitrary-model-name-sentinel-xyz-qwen3-72b-custom"
 
 
-def test_llm_provider_port_supports_complete_or_chat_abstraction() -> None:
-    assert (
-        "complete" in LLMProviderPort.__protocol_attrs__
-        or "chat" in LLMProviderPort.__protocol_attrs__
-    )
-
-
 def test_llm_provider_port_defines_complete_and_chat() -> None:
     assert "complete" in LLMProviderPort.__protocol_attrs__
     assert "chat" in LLMProviderPort.__protocol_attrs__

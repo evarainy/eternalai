@@ -10,8 +10,6 @@ import pytest
 from app.infra.job_queue.in_memory import InMemoryJobQueue
 from app.ports.job_queue import JobQueuePort
 
-# -- Protocol contract tests --
-
 
 class TestJobQueuePortProtocol:
     def test_is_protocol(self) -> None:
@@ -33,9 +31,6 @@ class TestJobQueuePortProtocol:
         assert not getattr(JobQueuePort, "_is_runtime_protocol", False)
 
 
-# -- Handler fixtures --
-
-
 async def _async_square(payload: dict[str, Any]) -> int:
     return payload["n"] ** 2
 
@@ -50,9 +45,6 @@ async def _async_boom(payload: dict[str, Any]) -> None:
 
 def _sync_boom(payload: dict[str, Any]) -> None:
     raise RuntimeError("boom")
-
-
-# -- InMemoryJobQueue tests --
 
 
 class TestInMemoryJobQueueAsyncHandler:

@@ -1329,8 +1329,6 @@ def build_production_components(
         if document_settings is not None else None
     )
     overview_evaluator = OverviewPostconditionEvaluator()
-    if not isinstance(overview_evaluator, OverviewPostconditionEvaluator):
-        raise RuntimeError("overview_evaluator_configuration_invalid")
     capability_formatters: Mapping[str, Callable[[dict[str, Any]], str]] | None = (
         {
             fixed_read.capability.capability_id: fixed_read.format_result,

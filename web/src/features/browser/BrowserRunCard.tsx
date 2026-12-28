@@ -1,5 +1,3 @@
-/** Unwired browser run presentation. Callbacks only hand IDs to future owner-checked APIs. */
-
 import { useRef, useState } from 'react';
 import { Alert, Button, Card, Flex, Space, Tag, Typography } from 'antd';
 import {

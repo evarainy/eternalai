@@ -129,7 +129,6 @@ def build_dataset_export_xlsx(
     sheet.set_row(1, 22)
     if plan.include_seq:
         sheet.write_string(1, 0, "序号", header_fmt)
-        widths[0] = 8
     for idx, col in enumerate(plan.columns):
         sheet.write_string(1, col_offset + idx, col.label, header_fmt)
         widths[col_offset + idx] = max(widths[col_offset + idx], _display_width(col.label) + 4)

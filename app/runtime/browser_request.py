@@ -1,8 +1,5 @@
 """Browser ordinary-request and D collection helpers shared by Runtime chat paths.
 
-Moved verbatim from ``RuntimeImpl``; the legacy browser shell (budget, route
-ownership, exception branches and document failures) stays in ``RuntimeImpl``.
-This module depends only on ports and ``app.runtime.d_form_collection``.
 """
 
 from __future__ import annotations

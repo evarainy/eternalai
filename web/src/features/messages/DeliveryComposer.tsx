@@ -17,7 +17,6 @@ import styles from './delivery.module.css';
 export interface LockedDeliveryAttachment {
   readonly artifact_id: string;
   readonly filename: string;
-  readonly job_id?: string;
 }
 
 interface ComposerProps {

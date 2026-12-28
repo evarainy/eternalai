@@ -137,8 +137,6 @@ VALID_RUNTIME_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
     },
 }
 
-VALID_RUNTIME_OUTPUT_SCHEMA = VALID_RUNTIME_OUTPUT_SCHEMAS["registry_fakes.default"]
-
 
 def runtime_output_schema(name: str) -> dict[str, Any]:
     """Return an isolated copy of a machine-inventoried Runtime fake schema."""

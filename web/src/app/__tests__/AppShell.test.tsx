@@ -496,7 +496,6 @@ describe('AppShell user bar', () => {
     await waitFor(() => expect(identity).toHaveAccessibleName(`设置：${DISPLAY_NAME}`));
     // 个人栏取不到部门时不加一个字的提示——说明留给用户菜单。
     expect(identity.textContent).toBe(DISPLAY_NAME.slice(0, 1));
-    expect(identity.textContent).not.toContain('取不到');
   });
 
   it('renders no name in the user bar before the backend has answered', () => {

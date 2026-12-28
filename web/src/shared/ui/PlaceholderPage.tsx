@@ -58,5 +58,3 @@ export function PlaceholderPage({
     </section>
   );
 }
-
-export default PlaceholderPage;

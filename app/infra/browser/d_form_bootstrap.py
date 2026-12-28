@@ -493,40 +493,39 @@ class DFormManagement:
                 log_d_form_stage(stage, "started", "OK", began)
                 await vertical.publications.assert_current(actor.owner, vertical._seed)
                 log_d_form_stage(stage, "success", "OK", began)
-            if is_business:
-                stage = "management_grant"
-                log_d_form_stage(stage, "started", "OK", began)
-                operations_to_check = (
-                    (("prepare", "prepare"), ("activate", "activate"))
-                    if self.fixed_binding is not None
-                    else (
-                        ("prepare", "prepare"),
-                        ("validate", "execute"),
-                        ("request_review", "activate"),
-                        ("confirm_review", "activate"),
-                        ("activate", "activate"),
-                    )
+            stage = "management_grant"
+            log_d_form_stage(stage, "started", "OK", began)
+            operations_to_check = (
+                (("prepare", "prepare"), ("activate", "activate"))
+                if self.fixed_binding is not None
+                else (
+                    ("prepare", "prepare"),
+                    ("validate", "execute"),
+                    ("request_review", "activate"),
+                    ("confirm_review", "activate"),
+                    ("activate", "activate"),
                 )
-                for operation, grant in operations_to_check:
-                    if await grants.check(
-                        actor.owner,
-                        grants.skill_id,
-                        cast(PublicationOperation, grant),
-                        grants.digest,
+            )
+            for operation, grant in operations_to_check:
+                if await grants.check(
+                    actor.owner,
+                    grants.skill_id,
+                    cast(PublicationOperation, grant),
+                    grants.digest,
+                ):
+                    if (
+                        self.fixed_binding is not None
+                        and operation == "activate"
+                        and not callable(
+                            getattr(vertical.publications, "activate_fixed_initial", None)
+                        )
                     ):
-                        if (
-                            self.fixed_binding is not None
-                            and operation == "activate"
-                            and not callable(
-                                getattr(vertical.publications, "activate_fixed_initial", None)
-                            )
-                        ):
-                            gaps.append("d_form_authorization_missing")
-                        elif (
-                            operation != "validate" or self.loaded.config.login_controls is not None
-                        ):
-                            operations.append(cast(DFormManagementOperation, operation))
-                log_d_form_stage(stage, "success", "OK", began)
+                        gaps.append("d_form_authorization_missing")
+                    elif (
+                        operation != "validate" or self.loaded.config.login_controls is not None
+                    ):
+                        operations.append(cast(DFormManagementOperation, operation))
+            log_d_form_stage(stage, "success", "OK", began)
         except Exception as error:
             log_d_form_stage(stage, "failed", _management_error_code(error), began)
             gaps.append("d_form_review_pending")

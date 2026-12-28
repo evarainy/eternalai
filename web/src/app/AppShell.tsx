@@ -130,7 +130,6 @@ type SystemStatusFetch = 'loading' | 'ready' | 'error';
 
 interface SystemStatusRow {
   action: { label: string; to: string } | null;
-  icon: IconName;
   kind: SystemStatusKind;
   key: string;
   name: string;
@@ -157,7 +156,6 @@ function oaSystemStatusRow(
     return {
       ...base,
       action: null,
-      icon: 'clock',
       kind: 'loading',
       statusText: '正在读取。读到了这里会自己变。',
       technical: null,
@@ -167,7 +165,6 @@ function oaSystemStatusRow(
     return {
       ...base,
       action: null,
-      icon: 'help',
       kind: 'unknown',
       statusText: '读不到，暂时不知道。刷新本页；还是取不到就找管理员，别当成正常。',
       technical: null,
@@ -177,7 +174,6 @@ function oaSystemStatusRow(
     return {
       ...base,
       action: BINDINGS_ACTION,
-      icon: 'alert',
       kind: 'attention',
       statusText: '你在 OA 的密码已经失效，现在取不到新数据。重新绑定大概 10 秒。',
       technical: binding.poll_status,
@@ -187,7 +183,6 @@ function oaSystemStatusRow(
     return {
       ...base,
       action: BINDINGS_ACTION,
-      icon: 'alert',
       kind: 'attention',
       statusText: 'OA 要求输入验证码，现在取不到新数据。重新绑定大概 10 秒。',
       technical: binding.poll_status,
@@ -197,7 +192,6 @@ function oaSystemStatusRow(
     return {
       ...base,
       action: { label: '绑定 OA 账号', to: BINDINGS_PATH },
-      icon: 'minus',
       kind: 'unbound',
       statusText: '还没绑账号，后台同步没开始。',
       technical: null,
@@ -207,7 +201,6 @@ function oaSystemStatusRow(
     return {
       ...base,
       action: null,
-      icon: 'alert',
       kind: 'retrying',
       statusText: '正在重试，不是密码问题。先照常办事；一直不好就找管理员。',
       technical: binding.poll_status,
@@ -216,7 +209,6 @@ function oaSystemStatusRow(
   return {
     ...base,
     action: null,
-    icon: 'check',
     kind: 'normal',
     statusText: '正常。',
     technical: binding.poll_status,
@@ -227,7 +219,6 @@ function oaSystemStatusRow(
 const UNCHECKED_STATUS_ROWS: readonly SystemStatusRow[] = [
   {
     action: null,
-    icon: 'help',
     key: 'assistant',
     kind: 'unchecked',
     name: 'AI 助手',
@@ -236,7 +227,6 @@ const UNCHECKED_STATUS_ROWS: readonly SystemStatusRow[] = [
   },
   {
     action: null,
-    icon: 'help',
     key: 'workbench',
     kind: 'unchecked',
     name: '工作台自己的数据',

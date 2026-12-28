@@ -18,8 +18,6 @@ import {
 } from '../features/messages/hostBridge';
 
 /**
- * 「我是谁」只问后端一次，三个消费点（顶栏、用户菜单、AI 助手问候语）读同一份缓存。
- *
  * 查询在 `status === 'unauthenticated'` 时关掉。这不只是省一次请求：401 会让
  * `mutator.ts` 置为未认证，`AuthenticationEffects` 随即 `queryClient.clear()`，
  * 若查询仍处于 enabled，清空后挂载中的 observer 会立刻重取，再拿到 401——一个自我维持的循环。

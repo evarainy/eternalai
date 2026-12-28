@@ -788,10 +788,6 @@ def _registered_d_form_text(harness: BrowserHarness) -> None:
             "short_description": (
                 "仅在已打开且获准的表单填写类别、故障位置和故障描述，随后停止；不保存或提交。"
             ),
-            "input_schema": {
-                **_d_form_capability().input_schema,
-                "required": ["category", "position", "description"],
-            },
         }
     )
 

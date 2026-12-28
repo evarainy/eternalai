@@ -407,7 +407,6 @@ def test_one_users_cookie_never_yields_another_users_identity() -> None:
     assert BOB_NAME not in str(alice)
     assert BOB_DEPARTMENT not in str(alice)
     assert alice_avatar.content == ALICE_IMAGE
-    assert BOB_IMAGE not in alice_avatar.content
 
     assert bob["display_name"] == BOB_NAME
     assert bob["org"]["department_name"] == BOB_DEPARTMENT

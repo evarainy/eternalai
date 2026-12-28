@@ -357,7 +357,6 @@ export function setImRestart(next: (() => void) | null): void {
 /** 读失败后手动重试（「重新连接」）：从头走一遍，configuration 读失败的情形也能恢复。 */
 export function retryIm(): void {
   if (restart) restart();
-  else if (transport) void startIm(transport);
 }
 
 /* ---------- 本人在线状态（FE_PLAN §6 lane 3「presence」） ---------- */

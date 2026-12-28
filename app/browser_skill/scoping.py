@@ -26,7 +26,6 @@ def scope_snapshot(
         path = (*parent, (frame.frame.frame_id, frame.frame.frame_epoch))
         if (
             len(path) > 32
-            or path in paths
             or len(paths) >= 256
             or frame.frame.frame_id in seen_frame_ids
         ):

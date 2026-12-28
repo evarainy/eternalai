@@ -330,8 +330,6 @@ def main(argv: list[str] | None = None) -> int:
                 asyncio.run(task, loop_factory=loop_factory)
             else:
                 asyncio.run(task)
-        elif args.check_config:
-            raise DFormConfigurationError("d_form_config_missing")
         else:
             asyncio.run(_serve(
                 _load_factory(args.factory), args.port, args.host, role=args.role,
