@@ -68,6 +68,13 @@ export interface OrgOldPeerRefMeta {
   readonly jobTitle?: string;
 }
 
+export interface VerifiedUnitLeadersState {
+  readonly zulipIds: readonly string[];
+  readonly oldGeneration: string | null;
+  readonly oldIds: readonly string[];
+  readonly oldPeerKeys: readonly string[];
+}
+
 export interface LiveBroadcastBatchEntry extends LiveBroadcastBatchScope {
   readonly batchId: string;
   readonly requestId: string | null;
@@ -76,6 +83,7 @@ export interface LiveBroadcastBatchEntry extends LiveBroadcastBatchScope {
   claimedLocalFiles: readonly LocalFileEntry[];
   editorState: BroadcastEditorState | null;
   orgOldPeerRefs: Record<string, OrgOldPeerRefMeta>;
+  verifiedUnitLeaders: VerifiedUnitLeadersState;
 }
 
 const SEARCH_DEBOUNCE_MS = 300;
@@ -218,6 +226,12 @@ export function registerLiveBroadcastBatch(params: {
     claimedLocalFiles: [...params.claimedLocalFiles],
     editorState: null,
     orgOldPeerRefs: cloneOrgRefs(),
+    verifiedUnitLeaders: {
+      zulipIds: [],
+      oldGeneration: null,
+      oldIds: [],
+      oldPeerKeys: [],
+    },
   };
   liveBroadcastBatchRegistry.set(params.batchId, entry);
   return entry;
@@ -242,7 +256,12 @@ export function getLiveBroadcastBatch(
 
 export function updateLiveBroadcastBatch(
   batchId: string,
-  patch: Partial<Pick<LiveBroadcastBatchEntry, 'lockedTargets' | 'lastProgress' | 'editorState' | 'orgOldPeerRefs'>>,
+  patch: Partial<
+    Pick<
+      LiveBroadcastBatchEntry,
+      'lockedTargets' | 'lastProgress' | 'editorState' | 'orgOldPeerRefs' | 'verifiedUnitLeaders'
+    >
+  >,
 ): void {
   const entry = liveBroadcastBatchRegistry.get(batchId);
   if (!entry) return;
@@ -250,6 +269,14 @@ export function updateLiveBroadcastBatch(
   if (patch.lastProgress !== undefined) entry.lastProgress = patch.lastProgress;
   if (patch.editorState !== undefined) entry.editorState = patch.editorState;
   if (patch.orgOldPeerRefs !== undefined) entry.orgOldPeerRefs = cloneOrgRefs(patch.orgOldPeerRefs);
+  if (patch.verifiedUnitLeaders !== undefined) {
+    entry.verifiedUnitLeaders = {
+      zulipIds: [...patch.verifiedUnitLeaders.zulipIds],
+      oldGeneration: patch.verifiedUnitLeaders.oldGeneration,
+      oldIds: [...patch.verifiedUnitLeaders.oldIds],
+      oldPeerKeys: [...patch.verifiedUnitLeaders.oldPeerKeys],
+    };
+  }
 }
 
 function initialResumeIdsFrom(progress: BroadcastExecutionProgress | null): Record<string, boolean> {

@@ -1,6 +1,6 @@
 import { downloadFileArtifactAsFile } from '../../../api/chatUpload';
 import { ApiError, requestWithResponse } from '../../../api/mutator';
-import { currentIdentityPending } from '../../../app/identity';
+import { currentIdentityPending, subscribeIdentityPending } from '../../../app/identity';
 import { isRecord } from '../../../contracts/runtimeProjection';
 import { parseSheetFillResult } from '../../../contracts/sheetFillResult';
 import type { BackgroundJobResponse } from '../../../generated/background-jobs/background-jobs.schemas';
@@ -2073,8 +2073,8 @@ export async function executeBroadcastPlan(
     || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
   );
 
-  // 紧贴实际提交前的组织旧端复核：在 directoryPeer 在途期间监听页面隐藏/焦点切回与身份复核通知，
-  // 一旦在途发生中断（即便返回瞬间已恢复可见或复核结束），强制重新等待门禁并再次复核。
+  // 紧贴实际提交前的组织旧端复核：直接订阅身份待确认状态并监听页面隐藏，
+  // 一旦在途发生任何身份复核（含本标签页 userPreferencesSync 触发）或隐藏中断，强制重新等待门禁并再次复核。
   const assertOrgOldReadyToSubmit = async (recipient: PreflightRecipient) => {
     const MAX_REVERIFY_ATTEMPTS = 3;
     for (let attempt = 0; attempt < MAX_REVERIFY_ATTEMPTS; attempt += 1) {
@@ -2090,32 +2090,9 @@ export async function executeBroadcastPlan(
           interrupted = true;
         }
       };
-      const onVisibility = () => {
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-          interrupted = true;
-        } else {
-          checkPendingOrHidden();
-        }
-      };
-      const onFocus = () => {
-        interrupted = true;
-      };
+      const unsubscribeIdentity = subscribeIdentityPending(checkPendingOrHidden);
       if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', onVisibility);
-      }
-      if (typeof window !== 'undefined') {
-        window.addEventListener('focus', onFocus);
-      }
-      let authChannel: BroadcastChannel | null = null;
-      try {
-        if (typeof BroadcastChannel !== 'undefined') {
-          authChannel = new BroadcastChannel('eternalai-auth');
-          authChannel.onmessage = () => {
-            interrupted = true;
-          };
-        }
-      } catch {
-        authChannel = null;
+        document.addEventListener('visibilitychange', checkPendingOrHidden);
       }
 
       try {
@@ -2123,13 +2100,10 @@ export async function executeBroadcastPlan(
         await assertOrgOldDirectoryPeerValid(recipient, plan.snapshot.old.scope.generation, signal);
         checkPendingOrHidden();
       } finally {
+        unsubscribeIdentity();
         if (typeof document !== 'undefined') {
-          document.removeEventListener('visibilitychange', onVisibility);
+          document.removeEventListener('visibilitychange', checkPendingOrHidden);
         }
-        if (typeof window !== 'undefined') {
-          window.removeEventListener('focus', onFocus);
-        }
-        authChannel?.close();
       }
 
       assertNotSwitching();

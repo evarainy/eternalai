@@ -866,15 +866,17 @@ function LiveChatBroadcastCard({
     ctrl.pool,
   ]);
 
-  const verifiedZulipLeaderIdsRef = useRef<Set<string>>(new Set());
+  const verifiedZulipLeaderIdsRef = useRef<Set<string>>(
+    new Set(batch.verifiedUnitLeaders.zulipIds),
+  );
   const verifiedOldLeaderCacheRef = useRef<{
     generation: string | null;
     ids: Set<string>;
     peerKeys: Set<string>;
   }>({
-    generation: null,
-    ids: new Set<string>(),
-    peerKeys: new Set<string>(),
+    generation: batch.verifiedUnitLeaders.oldGeneration,
+    ids: new Set(batch.verifiedUnitLeaders.oldIds),
+    peerKeys: new Set(batch.verifiedUnitLeaders.oldPeerKeys),
   });
 
   const { unitLeaderCandidateIds, unitLeaderPeerKeys } = useMemo(() => {
@@ -921,6 +923,17 @@ function LiveChatBroadcastCard({
     const peerKeys = new Set<string>(oldCache.peerKeys);
     return { unitLeaderCandidateIds: ids, unitLeaderPeerKeys: peerKeys };
   }, [resolvedRecipients, resolutions, ctrl.oldGeneration, orgOldLookup.generation, orgOldLookup.outcomes]);
+
+  useEffect(() => {
+    updateLiveBroadcastBatch(batch.batchId, {
+      verifiedUnitLeaders: {
+        zulipIds: [...verifiedZulipLeaderIdsRef.current],
+        oldGeneration: verifiedOldLeaderCacheRef.current.generation,
+        oldIds: [...verifiedOldLeaderCacheRef.current.ids],
+        oldPeerKeys: [...verifiedOldLeaderCacheRef.current.peerKeys],
+      },
+    });
+  }, [batch.batchId, unitLeaderCandidateIds, unitLeaderPeerKeys, ctrl.oldGeneration]);
 
   // 自动勾选非单位领导的唯一精确命中（并禁止任何显式别名自动勾选已落入单位领导名册的候选人）；
   // 若目录刷新或领导条目解析完成导致原自动勾选不再合规，立即撤销自动勾选并作废预检。
