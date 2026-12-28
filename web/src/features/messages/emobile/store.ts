@@ -346,7 +346,8 @@ async function updateStatus(current: AbortController) {
 }
 
 export function refreshOldOnEntry() {
-  if (identity && useEMobile.getState().status.phase === 'unbound') void updateStatus(identity);
+  const phase = useEMobile.getState().status.phase;
+  if (identity && (phase === 'unbound' || phase === 'unavailable')) void updateStatus(identity);
 }
 
 export function startOldOnce() {

@@ -161,7 +161,6 @@ export function BroadcastDrawer({
     }
     ctrl.setSelectedMap(nextMap);
     if (remaining.length === 0) {
-      ctrl.invalidatePreflight();
       setStep('compose');
       return;
     }
@@ -215,7 +214,6 @@ export function BroadcastDrawer({
         <>
           <Button
             onClick={() => {
-              ctrl.invalidatePreflight();
               ctrl.setSelectedMap((current) => {
                 const next: Record<string, BroadcastCandidate> = {};
                 for (const [id, candidate] of Object.entries(current)) {
@@ -709,7 +707,12 @@ export function BroadcastDrawer({
                             }}
                           />
                         ) : null}
-                        <span className={styles.candidateName}>{rec.recipient.name}</span>
+                        <span className={styles.candidateText}>
+                          <span className={styles.candidateName}>{rec.recipient.name}</span>
+                          {rec.recipient.subtitle ? (
+                            <span className={styles.candidateSub}>{rec.recipient.subtitle}</span>
+                          ) : null}
+                        </span>
                         <Tag>{rec.recipient.channel === 'old' ? '旧版' : '新版'}</Tag>
                       </div>
                       <div className={styles.resultRight}>

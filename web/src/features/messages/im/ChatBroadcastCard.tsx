@@ -4,7 +4,7 @@ import { ApiError } from '../../../api/mutator';
 import type { ImBroadcastProposal } from '../../../contracts/imBroadcastProposal';
 import { Icon } from '../../../shared/ui/Icon';
 import { isUploadedInAuthGeneration } from '../../chat-upload/useChatAttachments';
-import { searchOld, useEMobile } from '../emobile/store';
+import { refreshOldOnEntry, searchOld, startOldOnce, useEMobile } from '../emobile/store';
 import { useImStore } from '../zulip/imStore';
 import { Avatar } from './Avatar';
 import { DeliveryStatusTag } from './BroadcastDrawer';
@@ -35,6 +35,16 @@ const AUTO_PREFLIGHT_DEBOUNCE_MS = 200;
 
 function hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function cloneNullRecord<T>(source?: Readonly<Record<string, T>>): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  if (source) {
+    for (const key of Object.keys(source)) {
+      out[key] = source[key]!;
+    }
+  }
+  return out;
 }
 
 export interface ChatBroadcastCardProps {
@@ -127,7 +137,7 @@ function LiveChatBroadcastCard({
   });
 
   const [autoSelectedByName, setAutoSelectedByName] = useState<Record<string, string>>(
-    () => ({ ...(restoredEditor?.resolution?.autoSelectedByName ?? {}) }),
+    () => cloneNullRecord(restoredEditor?.resolution?.autoSelectedByName),
   );
   const [manualSelectedIds, setManualSelectedIds] = useState<string[]>(
     () => [...(restoredEditor?.resolution?.manualSelectedIds ?? [])],
@@ -139,7 +149,7 @@ function LiveChatBroadcastCard({
     () => [...(restoredEditor?.resolution?.ignoredNames ?? [])],
   );
   const [disambiguated, setDisambiguated] = useState<Record<string, string>>(
-    () => ({ ...(restoredEditor?.resolution?.disambiguated ?? {}) }),
+    () => cloneNullRecord(restoredEditor?.resolution?.disambiguated),
   );
   const [searchOpen, setSearchOpen] = useState(proposal.recipients.length === 0);
   const [localFileNotice, setLocalFileNotice] = useState<string | null>(null);
@@ -185,14 +195,15 @@ function LiveChatBroadcastCard({
   const imLoading = ctrl.imPhase === 'idle' || ctrl.imPhase === 'loading';
   const imFailed = ctrl.imPhase === 'failed';
   const imOfflineUnavailable = ctrl.imPhase === 'ready' && ctrl.imOffline;
-  const oldLoading = !ctrl.oldProbed
+  const oldInitialProbeFailed = !ctrl.oldProbed && ctrl.oldPhase === 'unavailable';
+  const oldLoading = (!ctrl.oldProbed && !oldInitialProbeFailed)
     || ctrl.oldPhase === 'idle'
     || ctrl.oldPhase === 'starting'
     || ctrl.oldPhase === 'authenticating'
     || ctrl.oldPhase === 'reconnecting';
   const oldReady = ctrl.oldProbed && ctrl.oldPhase === 'ready' && ctrl.oldGeneration !== null;
   const oldOff = ctrl.oldProbed && (ctrl.oldPhase === 'disabled' || ctrl.oldPhase === 'unbound');
-  const oldFailed = !oldLoading && !oldReady && !oldOff;
+  const oldFailed = oldInitialProbeFailed || (!oldLoading && !oldReady && !oldOff);
 
   // 旧端就绪时按并发 ≤ 3 查找提案收件人姓名，并严格校验连接代次未漂移。
   useEffect(() => {
@@ -366,14 +377,14 @@ function LiveChatBroadcastCard({
   ]);
 
   // 自动勾选唯一精确命中；若目录刷新导致该姓名降级为 ambiguous/incomplete/unmatched，立即撤销其自动勾选并作废预检。
-  const { setSelectedMap, lockedTargetsRef, invalidatePreflight } = ctrl;
+  const { setSelectedMap, lockedTargetsRef } = ctrl;
   useEffect(() => {
     if (ctrl.execution !== null || ctrl.oldLockGenerationChanged) return;
 
     const resByName = new Map<string, RecipientResolution>();
     for (const item of resolutions) resByName.set(item.name, item);
 
-    const nextAuto: Record<string, string> = { ...autoSelectedByName };
+    const nextAuto = cloneNullRecord(autoSelectedByName);
     let autoChanged = false;
     const toAdd: BroadcastCandidate[] = [];
     const candidateIdsToCheckRevoke = new Set<string>();
@@ -423,7 +434,6 @@ function LiveChatBroadcastCard({
 
     setAutoSelectedByName(nextAuto);
     if (idsToRemove.size > 0 || toAdd.length > 0) {
-      invalidatePreflight();
       setSelectedMap((current) => {
         const next: Record<string, BroadcastCandidate> = { ...current };
         let changed = false;
@@ -454,7 +464,6 @@ function LiveChatBroadcastCard({
     ctrl.oldLockGenerationChanged,
     setSelectedMap,
     lockedTargetsRef,
-    invalidatePreflight,
   ]);
 
   const blockingResolutions = useMemo(
@@ -534,7 +543,11 @@ function LiveChatBroadcastCard({
     if (ctrl.oldLockGenerationChanged || isTargetLocked(candidate, ctrl.lockedTargetsRef.current)) return;
     if (!hasOwn(ctrl.selectedMap, candidate.id) && ctrl.selectedCount >= MAX_BROADCAST_RECIPIENTS) return;
     setManualSelectedIds((current) => (current.includes(candidate.id) ? current : [...current, candidate.id]));
-    setDisambiguated((current) => ({ ...current, [requestedName]: candidate.id }));
+    setDisambiguated((current) => {
+      const next = cloneNullRecord(current);
+      next[requestedName] = candidate.id;
+      return next;
+    });
     ctrl.selectCandidate(candidate);
   };
 
@@ -542,13 +555,13 @@ function LiveChatBroadcastCard({
     setIgnoredNames((current) => (current.includes(requestedName) ? current : [...current, requestedName]));
     setDisambiguated((current) => {
       if (!hasOwn(current, requestedName)) return current;
-      const next = { ...current };
+      const next = cloneNullRecord(current);
       delete next[requestedName];
       return next;
     });
     if (hasOwn(autoSelectedByName, requestedName)) {
       const prevId = autoSelectedByName[requestedName]!;
-      const nextAuto = { ...autoSelectedByName };
+      const nextAuto = cloneNullRecord(autoSelectedByName);
       delete nextAuto[requestedName];
       setAutoSelectedByName(nextAuto);
       const stillReferenced = Object.values(nextAuto).includes(prevId);
@@ -572,7 +585,7 @@ function LiveChatBroadcastCard({
     );
     if (dismissed.length > 0) {
       setAutoSelectedByName((current) => {
-        const next = { ...current };
+        const next = cloneNullRecord(current);
         for (const reqName of dismissed) delete next[reqName];
         return next;
       });
@@ -583,7 +596,7 @@ function LiveChatBroadcastCard({
     }
     setDisambiguated((current) => {
       let changed = false;
-      const next = { ...current };
+      const next = cloneNullRecord(current);
       for (const reqName of Object.keys(next)) {
         if (next[reqName] === candidateId) {
           delete next[reqName];
@@ -643,7 +656,7 @@ function LiveChatBroadcastCard({
     );
     if (dismissed.length > 0) {
       setAutoSelectedByName((current) => {
-        const next = { ...current };
+        const next = cloneNullRecord(current);
         for (const reqName of dismissed) delete next[reqName];
         return next;
       });
@@ -654,7 +667,7 @@ function LiveChatBroadcastCard({
     }
     setDisambiguated((current) => {
       let changed = false;
-      const next = { ...current };
+      const next = cloneNullRecord(current);
       for (const reqName of Object.keys(next)) {
         if (blockedSet.has(next[reqName]!)) {
           delete next[reqName];
@@ -668,6 +681,20 @@ function LiveChatBroadcastCard({
   const startResume = () => {
     const { chosen, nextMap } = ctrl.collectResumableSelection();
     if (chosen.length === 0) return;
+    const excludedAutoNames = Object.keys(autoSelectedByName).filter(
+      (reqName) => !hasOwn(nextMap, autoSelectedByName[reqName]!),
+    );
+    if (excludedAutoNames.length > 0) {
+      setAutoSelectedByName((current) => {
+        const next = cloneNullRecord(current);
+        for (const reqName of excludedAutoNames) delete next[reqName];
+        return next;
+      });
+      setAutoDismissedNames((current) => [
+        ...current,
+        ...excludedAutoNames.filter((name) => !current.includes(name)),
+      ]);
+    }
     ctrl.setSelectedMap(nextMap);
     ctrl.setExecution(null);
   };
@@ -759,7 +786,12 @@ function LiveChatBroadcastCard({
                           }}
                         />
                       ) : null}
-                      <span className={styles.candidateName}>{rec.recipient.name}</span>
+                      <span className={styles.optionText}>
+                        <span className={styles.candidateName}>{rec.recipient.name}</span>
+                        {rec.recipient.subtitle ? (
+                          <span className={styles.candidateSub}>{rec.recipient.subtitle}</span>
+                        ) : null}
+                      </span>
                       <Tag>{rec.recipient.channel === 'old' ? '旧版' : '新版'}</Tag>
                     </div>
                     <div className={styles.resultRight}>
@@ -801,7 +833,11 @@ function LiveChatBroadcastCard({
                 <h4 className={styles.blockTitle}>收件人匹配待确认</h4>
                 <Button
                   htmlType="button"
-                  onClick={() => setLookupRevision((r) => r + 1)}
+                  onClick={() => {
+                    refreshOldOnEntry();
+                    startOldOnce();
+                    setLookupRevision((r) => r + 1);
+                  }}
                   size="small"
                 >
                   重试查找
