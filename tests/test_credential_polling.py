@@ -341,6 +341,18 @@ class CanaryWorkObjectStore(MemoryWorkObjectStore):
         assert snapshots == []
 
 
+def _work_hours_policy(*, global_concurrency: int) -> CredentialPollingPolicy:
+    return CredentialPollingPolicy(
+        interval_seconds=600,
+        maximum_backoff_seconds=3600,
+        work_start_hour=8,
+        work_end_hour=18,
+        timezone_name="Asia/Shanghai",
+        global_concurrency=global_concurrency,
+        scheduler_tick_seconds=60,
+    )
+
+
 def _service(
     store: FakeBindingStore,
     acquirer: FakeAcquirer,
@@ -351,15 +363,7 @@ def _service(
         binding_store=store,
         acquirer=acquirer,
         work_objects=FakeWorkObjects(),
-        policy=CredentialPollingPolicy(
-            interval_seconds=600,
-            maximum_backoff_seconds=3600,
-            work_start_hour=8,
-            work_end_hour=18,
-            timezone_name="Asia/Shanghai",
-            global_concurrency=4,
-            scheduler_tick_seconds=60,
-        ),
+        policy=_work_hours_policy(global_concurrency=4),
         clock=lambda: clock,
         tenant_id="default",
     )
@@ -373,15 +377,7 @@ def _service_with_work_objects(
         binding_store=store,
         acquirer=FakeAcquirer(),
         work_objects=work_objects,
-        policy=CredentialPollingPolicy(
-            interval_seconds=600,
-            maximum_backoff_seconds=3600,
-            work_start_hour=8,
-            work_end_hour=18,
-            timezone_name="Asia/Shanghai",
-            global_concurrency=4,
-            scheduler_tick_seconds=60,
-        ),
+        policy=_work_hours_policy(global_concurrency=4),
         clock=lambda: NOW,
         tenant_id="default",
     )
@@ -524,15 +520,7 @@ def test_password_canary_stops_before_trace_and_response_envelope_boundary(
         binding_store=binding_store,
         acquirer=acquirer,
         work_objects=work_objects,
-        policy=CredentialPollingPolicy(
-            interval_seconds=600,
-            maximum_backoff_seconds=3600,
-            work_start_hour=8,
-            work_end_hour=18,
-            timezone_name="Asia/Shanghai",
-            global_concurrency=4,
-            scheduler_tick_seconds=60,
-        ),
+        policy=_work_hours_policy(global_concurrency=4),
         clock=lambda: NOW,
         tenant_id="default",
     )
@@ -680,15 +668,7 @@ def test_committed_sync_is_not_classified_as_directory_failure(dispatch_db, monk
         binding_store=binding_store,
         acquirer=Acquirer(),
         work_objects=db.service,
-        policy=CredentialPollingPolicy(
-            interval_seconds=600,
-            maximum_backoff_seconds=3600,
-            work_start_hour=8,
-            work_end_hour=18,
-            timezone_name="Asia/Shanghai",
-            global_concurrency=1,
-            scheduler_tick_seconds=60,
-        ),
+        policy=_work_hours_policy(global_concurrency=1),
         clock=lambda: NOW,
         tenant_id="default",
     )
@@ -722,15 +702,7 @@ def test_superseded_and_local_storage_failure_are_not_poll_success(failure):
         binding_store=bindings,
         acquirer=FakeAcquirer(),
         work_objects=objects,
-        policy=CredentialPollingPolicy(
-            interval_seconds=600,
-            maximum_backoff_seconds=3600,
-            work_start_hour=8,
-            work_end_hour=18,
-            timezone_name="Asia/Shanghai",
-            global_concurrency=4,
-            scheduler_tick_seconds=60,
-        ),
+        policy=_work_hours_policy(global_concurrency=4),
         clock=lambda: NOW,
         tenant_id="default",
     )
@@ -774,15 +746,7 @@ def test_diagnostic_write_failure_preserves_original_poll_classification(
         binding_store=bindings,
         acquirer=FakeAcquirer(),
         work_objects=objects,
-        policy=CredentialPollingPolicy(
-            interval_seconds=600,
-            maximum_backoff_seconds=3600,
-            work_start_hour=8,
-            work_end_hour=18,
-            timezone_name="Asia/Shanghai",
-            global_concurrency=1,
-            scheduler_tick_seconds=60,
-        ),
+        policy=_work_hours_policy(global_concurrency=1),
         clock=lambda: NOW,
         tenant_id="default",
     )

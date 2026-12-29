@@ -1365,6 +1365,28 @@ def test_verify_environment_drift_stops_before_settings_registry_and_credentials
     assert not layout.scratch.exists()
 
 
+def _patch_rehearsal_prerequisites(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    preflight_ok: bool,
+) -> None:
+    monkeypatch.setattr(
+        smoke_runner,
+        "load_runtime_environment",
+        lambda **_kwargs: {},
+    )
+    monkeypatch.setattr(
+        smoke_runner,
+        "_validate_settings",
+        lambda _environment: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        smoke_runner,
+        "_run_capability_registry_preflight",
+        lambda _settings: preflight_ok,
+    )
+
+
 def test_rehearse_prints_full_value_free_actual_drift_nodes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1385,21 +1407,7 @@ def test_rehearse_prints_full_value_free_actual_drift_nodes(
     )
     drift = compare_structural_fingerprints(expected, actual)
     layout = _synthetic_layout(tmp_path, har_name="system-messages.har")
-    monkeypatch.setattr(
-        smoke_runner,
-        "load_runtime_environment",
-        lambda **_kwargs: {},
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_validate_settings",
-        lambda _environment: SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: True,
-    )
+    _patch_rehearsal_prerequisites(monkeypatch, preflight_ok=True)
     monkeypatch.setattr(
         smoke_runner,
         "_run_rehearsal",
@@ -1438,21 +1446,7 @@ def test_rehearse_prints_every_capability_failure_reason(
         ("oa.list_system_messages", "trace_incomplete", None),
     )
     layout = _synthetic_layout(tmp_path, har_name="system-messages.har")
-    monkeypatch.setattr(
-        smoke_runner,
-        "load_runtime_environment",
-        lambda **_kwargs: {},
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_validate_settings",
-        lambda _environment: SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: True,
-    )
+    _patch_rehearsal_prerequisites(monkeypatch, preflight_ok=True)
     monkeypatch.setattr(
         smoke_runner,
         "_run_rehearsal",
@@ -1488,21 +1482,7 @@ def test_rehearse_registry_preflight_failure_stops_before_full_chain(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     layout = _synthetic_layout(tmp_path, har_name="system-messages.har")
-    monkeypatch.setattr(
-        smoke_runner,
-        "load_runtime_environment",
-        lambda **_kwargs: {},
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_validate_settings",
-        lambda _environment: SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: False,
-    )
+    _patch_rehearsal_prerequisites(monkeypatch, preflight_ok=False)
     monkeypatch.setattr(
         smoke_runner,
         "_run_rehearsal",
@@ -3011,16 +2991,23 @@ def _successful_full_chain_outcome(
     )
 
 
-def _patch_successful_command_verify_chain(
-    monkeypatch: pytest.MonkeyPatch,
-    outcomes: tuple[LiveOutcome, LiveOutcome],
-) -> None:
+def _patch_verify_prerequisites(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        smoke_runner,
+        "load_runtime_environment",
+        lambda **_kwargs: {},
+    )
     monkeypatch.setattr(
         smoke_runner,
         "_validate_settings",
         lambda _environment: SimpleNamespace(
             oa_base_url="https://synthetic.invalid"
         ),
+    )
+    monkeypatch.setattr(
+        smoke_runner,
+        "_run_capability_registry_preflight",
+        lambda _settings: True,
     )
     monkeypatch.setattr(
         smoke_runner,
@@ -3032,6 +3019,13 @@ def _patch_successful_command_verify_chain(
         "_prompt_credentials",
         lambda: ("synthetic-account", "synthetic-password"),
     )
+
+
+def _patch_successful_command_verify_chain(
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: tuple[LiveOutcome, LiveOutcome],
+) -> None:
+    _patch_verify_prerequisites(monkeypatch)
     monkeypatch.setattr(
         smoke_runner,
         "_run_full_chain_subprocess",
@@ -3370,12 +3364,6 @@ def test_both_live_checks_continue_after_system_added(
     assert smoke_runner._drift_state(result[0]) == "added"
     assert smoke_runner._drift_state(result[1]) == "none"
     layout = _synthetic_layout(tmp_path)
-    monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kw: {})
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: True,
-    )
     _patch_successful_command_verify_chain(monkeypatch, result)
 
     return_code = smoke_runner._command_verify(
@@ -3436,12 +3424,6 @@ def test_verify_none_for_both_capabilities_returns_success(
 ) -> None:
     layout = _synthetic_layout(tmp_path)
     outcomes = (_verification_outcome(), _verification_outcome())
-    monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kw: {})
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: True,
-    )
     _patch_successful_command_verify_chain(monkeypatch, outcomes)
 
     result = smoke_runner._command_verify(
@@ -4576,33 +4558,7 @@ def test_verify_full_chain_failure_writes_safe_report_and_returns_one(
     capture_calls: list[tuple[Path, Path, str]] = []
     report_safety_calls: list[str] = []
     outcomes = (_verification_outcome(), _verification_outcome())
-    monkeypatch.setattr(
-        smoke_runner,
-        "load_runtime_environment",
-        lambda **_kwargs: {},
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_validate_settings",
-        lambda _environment: SimpleNamespace(
-            oa_base_url="https://synthetic.invalid"
-        ),
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: True,
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_oa_endpoint_reachable",
-        lambda _base_url: True,
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_prompt_credentials",
-        lambda: ("synthetic-account", "synthetic-password"),
-    )
+    _patch_verify_prerequisites(monkeypatch)
 
     def fail_full_chain(**kwargs: object) -> FullChainOutcome:
         capability_ids = kwargs["expected_capability_ids"]
@@ -4611,22 +4567,16 @@ def test_verify_full_chain_failure_writes_safe_report_and_returns_one(
         assert isinstance(capability_id, str)
         reason = failure_reasons[capability_id]
         if reason == "runtime_execution_failed":
-            failure_type = getattr(
-                smoke_runner,
-                "_FullChainSubprocessFailure",
-                None,
-            )
-            if failure_type is not None:
-                raise failure_type(
-                    FullChainFailure.model_validate(
-                        {
-                            "error_code": reason,
-                            "runtime_error_code": "adapter_http_500",
-                            "schema_version": _FULL_CHAIN_FAILURE_SCHEMA_VERSION,
-                        },
-                        strict=True,
-                    )
+            raise smoke_runner._FullChainSubprocessFailure(
+                FullChainFailure.model_validate(
+                    {
+                        "error_code": reason,
+                        "runtime_error_code": "adapter_http_500",
+                        "schema_version": _FULL_CHAIN_FAILURE_SCHEMA_VERSION,
+                    },
+                    strict=True,
                 )
+            )
         raise SmokeError(reason)
 
     monkeypatch.setattr(
@@ -4712,33 +4662,7 @@ def test_verify_full_chain_failure_prints_exact_run_pass_fail_counts(
 ) -> None:
     layout = _synthetic_layout(tmp_path)
     outcomes = (_verification_outcome(), _verification_outcome())
-    monkeypatch.setattr(
-        smoke_runner,
-        "load_runtime_environment",
-        lambda **_kwargs: {},
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_validate_settings",
-        lambda _environment: SimpleNamespace(
-            oa_base_url="https://synthetic.invalid"
-        ),
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: True,
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_oa_endpoint_reachable",
-        lambda _base_url: True,
-    )
-    monkeypatch.setattr(
-        smoke_runner,
-        "_prompt_credentials",
-        lambda: ("synthetic-account", "synthetic-password"),
-    )
+    _patch_verify_prerequisites(monkeypatch)
     monkeypatch.setattr(
         smoke_runner,
         "_run_full_chain_capability_checks",
@@ -4785,12 +4709,6 @@ def test_verify_pending_normalization_failure_returns_nonzero(
         drift_matches=False,
         normalized=False,
         error_kind="normalization_or_structure_drift",
-    )
-    monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kw: {})
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: True,
     )
     _patch_successful_command_verify_chain(monkeypatch, (system, pending))
 
@@ -4876,12 +4794,6 @@ def test_verify_prints_deterministic_value_free_drift_nodes(
         protocol=pending_base.protocol,
         normalized=True,
         error_kind=None,
-    )
-    monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kw: {})
-    monkeypatch.setattr(
-        smoke_runner,
-        "_run_capability_registry_preflight",
-        lambda _settings: True,
     )
     _patch_successful_command_verify_chain(monkeypatch, (system, pending))
 
@@ -5089,6 +5001,18 @@ def test_spawn_service_discards_old_configuration_marker(
     assert classification == "process_exited"
 
 
+def _probe_and_classify_backend(
+    tmp_path: Path,
+) -> tuple[bool, tuple[str, ...], str]:
+    healthy, failed_checks = smoke_runner._backend_health()
+    classification = _classify_backend_failure(
+        failed_checks=failed_checks,
+        process_exited=False,
+        log_path=tmp_path / "backend.log",
+    )
+    return healthy, failed_checks, classification
+
+
 def test_backend_health_receives_boundary_503_and_classifies_vllm_without_leak(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -5117,12 +5041,7 @@ def test_backend_health_receives_boundary_503_and_classifies_vllm_without_leak(
         SimpleNamespace(open=open_health),
     )
 
-    healthy, failed_checks = smoke_runner._backend_health()
-    classification = _classify_backend_failure(
-        failed_checks=failed_checks,
-        process_exited=False,
-        log_path=tmp_path / "backend.log",
-    )
+    healthy, failed_checks, classification = _probe_and_classify_backend(tmp_path)
 
     assert healthy is False
     assert failed_checks == ("vllm",)
@@ -5171,12 +5090,7 @@ def test_backend_health_invalid_503_response_is_safely_classified(
         SimpleNamespace(open=open_health),
     )
 
-    healthy, failed_checks = smoke_runner._backend_health()
-    classification = _classify_backend_failure(
-        failed_checks=failed_checks,
-        process_exited=False,
-        log_path=tmp_path / "backend.log",
-    )
+    healthy, failed_checks, classification = _probe_and_classify_backend(tmp_path)
 
     assert healthy is False
     assert failed_checks == ("health_response_invalid",)
@@ -5208,12 +5122,7 @@ def test_backend_health_unknown_failed_component_is_safely_classified(
         SimpleNamespace(open=open_health),
     )
 
-    healthy, failed_checks = smoke_runner._backend_health()
-    classification = _classify_backend_failure(
-        failed_checks=failed_checks,
-        process_exited=False,
-        log_path=tmp_path / "backend.log",
-    )
+    healthy, failed_checks, classification = _probe_and_classify_backend(tmp_path)
 
     assert healthy is False
     assert failed_checks == ("health_component_failed",)
@@ -5236,12 +5145,7 @@ def test_backend_health_timeout_after_new_budget_remains_health_timeout(
         SimpleNamespace(open=open_health),
     )
 
-    healthy, failed_checks = smoke_runner._backend_health()
-    classification = _classify_backend_failure(
-        failed_checks=failed_checks,
-        process_exited=False,
-        log_path=tmp_path / "backend.log",
-    )
+    healthy, failed_checks, classification = _probe_and_classify_backend(tmp_path)
 
     assert observed_timeouts == [smoke_runner._BACKEND_HEALTH_HTTP_TIMEOUT_SECONDS]
     assert healthy is False
@@ -5280,12 +5184,7 @@ def test_backend_health_only_timeout_errors_retain_health_timeout(
         SimpleNamespace(open=open_health),
     )
 
-    healthy, failed_checks = smoke_runner._backend_health()
-    classification = _classify_backend_failure(
-        failed_checks=failed_checks,
-        process_exited=False,
-        log_path=tmp_path / "backend.log",
-    )
+    healthy, failed_checks, classification = _probe_and_classify_backend(tmp_path)
 
     assert healthy is False
     assert failed_checks == ()
@@ -5324,12 +5223,7 @@ def test_backend_health_non_timeout_transport_errors_are_connection_failed(
         SimpleNamespace(open=open_health),
     )
 
-    healthy, failed_checks = smoke_runner._backend_health()
-    classification = _classify_backend_failure(
-        failed_checks=failed_checks,
-        process_exited=False,
-        log_path=tmp_path / "backend.log",
-    )
+    healthy, failed_checks, classification = _probe_and_classify_backend(tmp_path)
 
     assert healthy is False
     assert failed_checks == ("health_connection_failed",)
