@@ -37,6 +37,7 @@ from tests.runtime.registry_fakes import (
     active_capability,
     runtime_output_schema,
 )
+from tests.runtime.trace_fakes import SpyTracePort
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SYSTEM_MESSAGE_CONTRACT_PACK = (
@@ -96,87 +97,6 @@ class ExistingSessionStore:
 
     async def get_session(self, session_id: str, *, tenant_id: str) -> SessionRecord | None:
         return SessionRecord(session_id=session_id, tenant_id=tenant_id)
-
-
-class SpyTracePort:
-    def __init__(self) -> None:
-        self.steps: list[dict[str, Any]] = []
-
-    def set_sanitizer(self, hook: Any) -> None:
-        return None
-
-    async def record_event(self, event: Any) -> None:
-        return None
-
-    async def start_task_trace(
-        self,
-        trace_id: str,
-        task_id: str,
-        session_id: str,
-        **_owner: Any,
-    ) -> None:
-        return None
-
-    async def record_step(
-        self,
-        trace_id: str,
-        task_id: str,
-        session_id: str,
-        event_type: str,
-        status: str,
-        capability_id: str | None = None,
-        error_code: str | None = None,
-        attributes: dict[str, Any] | None = None,
-        **_owner: Any,
-    ) -> None:
-        self.steps.append(
-            {
-                "event_type": event_type,
-                "status": status,
-                "capability_id": capability_id,
-                "error_code": error_code,
-                "attributes": attributes or {},
-            }
-        )
-
-    async def record_policy_decision(
-        self,
-        trace_id: str,
-        task_id: str,
-        session_id: str,
-        status: str,
-        capability_id: str | None = None,
-        error_code: str | None = None,
-        attributes: dict[str, Any] | None = None,
-        **_owner: Any,
-    ) -> None:
-        return None
-
-    async def record_gateway_call(
-        self,
-        trace_id: str,
-        task_id: str,
-        session_id: str,
-        status: str,
-        capability_id: str | None = None,
-        error_code: str | None = None,
-        attributes: dict[str, Any] | None = None,
-        **_owner: Any,
-    ) -> None:
-        return None
-
-    async def finalize_task_trace(
-        self,
-        trace_id: str,
-        task_id: str,
-        session_id: str,
-        status: str,
-        capability_id: str | None = None,
-        error_code: str | None = None,
-        attributes: dict[str, Any] | None = None,
-        **_owner: Any,
-    ) -> None:
-        return None
 
 
 class SpyGateway:

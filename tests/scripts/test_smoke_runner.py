@@ -542,6 +542,17 @@ def _todo_list_capture_entries(
     ]
 
 
+def _synthetic_layout(tmp_path: Path, *, har_name: str = "synthetic.har") -> Layout:
+    return Layout(
+        repo_root=tmp_path,
+        shared_root=tmp_path,
+        base_env=tmp_path / ".env",
+        smoke_env=tmp_path / ".env.smoke",
+        source_har=tmp_path / har_name,
+        scratch=tmp_path / "_scratch",
+    )
+
+
 def _optional_capture_layout(
     tmp_path: Path,
     *,
@@ -569,6 +580,25 @@ def _optional_capture_layout(
             todo_source_har=source_har,
         ),
         har_directory,
+    )
+
+
+def _create_contract_pack_dirs(tmp_path: Path) -> None:
+    for profile in (
+        "ecology9-pending-workflows-v3",
+        "ecology9-system-messages-v1",
+    ):
+        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(parents=True)
+
+
+def _synthetic_message_contract(*, source_entry_index: int = 0) -> MessageCenterContract:
+    return MessageCenterContract(
+        source_entry_index=source_entry_index,
+        matching_entry_count=1,
+        base_url="https://synthetic.invalid",
+        endpoint_path="/api/message-center",
+        bizstate="synthetic-biz",
+        select_state="synthetic-select",
     )
 
 
@@ -621,6 +651,25 @@ _D5_PENDING_PACK_V2 = "tests/contract_packs/oa/ecology9-pending-workflows-v2"
 _D5_PENDING_PACK_V3 = "tests/contract_packs/oa/ecology9-pending-workflows-v3"
 
 
+def _repair_environment(
+    tmp_path: Path,
+    base_env: Path,
+    smoke_env: Path,
+    contract: MessageCenterContract,
+    todo_contract: TodoListContract,
+) -> smoke_environment.PreparedEnvironment:
+    return prepare_environment(
+        repo_root=tmp_path,
+        base_env_path=base_env,
+        smoke_env_path=smoke_env,
+        contract=contract,
+        todo_contract=todo_contract,
+        process_environment={},
+        check_infra=False,
+        repair=True,
+    )
+
+
 def _d5_complete_environment(
     tmp_path: Path,
 ) -> tuple[Path, Path, MessageCenterContract, TodoListContract]:
@@ -631,32 +680,10 @@ def _d5_complete_environment(
         encoding="utf-8",
     )
     smoke_env = tmp_path / ".env.smoke"
-    for profile in (
-        "ecology9-pending-workflows-v3",
-        "ecology9-system-messages-v1",
-    ):
-        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(
-            parents=True
-        )
-    contract = MessageCenterContract(
-        source_entry_index=0,
-        matching_entry_count=1,
-        base_url="https://synthetic.invalid",
-        endpoint_path="/api/message-center",
-        bizstate="synthetic-biz",
-        select_state="synthetic-select",
-    )
+    _create_contract_pack_dirs(tmp_path)
+    contract = _synthetic_message_contract()
     todo_contract = _synthetic_todo_contract()
-    prepare_environment(
-        repo_root=tmp_path,
-        base_env_path=base_env,
-        smoke_env_path=smoke_env,
-        contract=contract,
-        todo_contract=todo_contract,
-        process_environment={},
-        check_infra=False,
-        repair=True,
-    )
+    _repair_environment(tmp_path, base_env, smoke_env, contract, todo_contract)
     return base_env, smoke_env, contract, todo_contract
 
 
@@ -1300,14 +1327,7 @@ def test_verify_environment_drift_stops_before_settings_registry_and_credentials
     monkeypatch: pytest.MonkeyPatch,
     error_code: str,
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
 
     def fail_load(**_kwargs: object) -> dict[str, str]:
         raise SmokeError(error_code)
@@ -1364,14 +1384,7 @@ def test_rehearse_prints_full_value_free_actual_drift_nodes(
         }
     )
     drift = compare_structural_fingerprints(expected, actual)
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "system-messages.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path, har_name="system-messages.har")
     monkeypatch.setattr(
         smoke_runner,
         "load_runtime_environment",
@@ -1424,14 +1437,7 @@ def test_rehearse_prints_every_capability_failure_reason(
         ("oa.list_pending_workflows", "authentication_failed", None),
         ("oa.list_system_messages", "trace_incomplete", None),
     )
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "system-messages.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path, har_name="system-messages.har")
     monkeypatch.setattr(
         smoke_runner,
         "load_runtime_environment",
@@ -1481,14 +1487,7 @@ def test_rehearse_registry_preflight_failure_stops_before_full_chain(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "system-messages.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path, har_name="system-messages.har")
     monkeypatch.setattr(
         smoke_runner,
         "load_runtime_environment",
@@ -1520,14 +1519,7 @@ def test_rehearsal_runs_both_replay_packs_through_full_chain_subprocess(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "system-messages.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path, har_name="system-messages.har")
     fingerprint = build_structural_fingerprint({"messages": []})
     observed: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -2076,21 +2068,8 @@ def test_prepare_is_idempotent_and_never_writes_base_env(
     )
     before_hash = hashlib.sha256(base_env.read_bytes()).hexdigest()
     smoke_env = tmp_path / ".env.smoke"
-    for profile in (
-        "ecology9-pending-workflows-v3",
-        "ecology9-system-messages-v1",
-    ):
-        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(
-            parents=True
-        )
-    contract = MessageCenterContract(
-        source_entry_index=7,
-        matching_entry_count=1,
-        base_url="https://synthetic.invalid",
-        endpoint_path="/api/message-center",
-        bizstate="synthetic-biz",
-        select_state="synthetic-select",
-    )
+    _create_contract_pack_dirs(tmp_path)
+    contract = _synthetic_message_contract(source_entry_index=7)
 
     first = prepare_environment(
         repo_root=tmp_path,
@@ -2139,26 +2118,13 @@ def test_prepare_reports_session_cookie_secure_without_auto_writing_it(
         encoding="utf-8",
     )
     smoke_env = tmp_path / ".env.smoke"
-    for profile in (
-        "ecology9-pending-workflows-v3",
-        "ecology9-system-messages-v1",
-    ):
-        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(
-            parents=True
-        )
+    _create_contract_pack_dirs(tmp_path)
 
     prepared = prepare_environment(
         repo_root=tmp_path,
         base_env_path=base_env,
         smoke_env_path=smoke_env,
-        contract=MessageCenterContract(
-            source_entry_index=0,
-            matching_entry_count=1,
-            base_url="https://synthetic.invalid",
-            endpoint_path="/api/message-center",
-            bizstate="synthetic-biz",
-            select_state="synthetic-select",
-        ),
+        contract=_synthetic_message_contract(),
         todo_contract=_synthetic_todo_contract(),
         process_environment={},
         check_infra=False,
@@ -2179,21 +2145,8 @@ def test_prepare_completes_a_half_filled_file_then_is_idempotent(
         encoding="utf-8",
     )
     smoke_env = tmp_path / ".env.smoke"
-    for profile in (
-        "ecology9-pending-workflows-v3",
-        "ecology9-system-messages-v1",
-    ):
-        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(
-            parents=True
-        )
-    contract = MessageCenterContract(
-        source_entry_index=0,
-        matching_entry_count=1,
-        base_url="https://synthetic.invalid",
-        endpoint_path="/api/message-center",
-        bizstate="synthetic-biz",
-        select_state="synthetic-select",
-    )
+    _create_contract_pack_dirs(tmp_path)
+    contract = _synthetic_message_contract()
     prepare_environment(
         repo_root=tmp_path,
         base_env_path=base_env,
@@ -2288,34 +2241,12 @@ def test_prepare_round_trip_rejection_redacts_dotenv_and_har_values(
         encoding="utf-8",
     )
     smoke_env = tmp_path / ".env.smoke"
-    for profile in (
-        "ecology9-pending-workflows-v3",
-        "ecology9-system-messages-v1",
-    ):
-        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(
-            parents=True
-        )
-    contract = MessageCenterContract(
-        source_entry_index=0,
-        matching_entry_count=1,
-        base_url="https://synthetic.invalid",
-        endpoint_path="/api/message-center",
-        bizstate="synthetic-biz",
-        select_state="synthetic-select",
-    )
+    _create_contract_pack_dirs(tmp_path)
+    contract = _synthetic_message_contract()
     todo_contract = replace(_synthetic_todo_contract(), actiontype=har_value)
 
     with pytest.raises(SmokeError, match="env_value_invalid") as exc_info:
-        prepare_environment(
-            repo_root=tmp_path,
-            base_env_path=base_env,
-            smoke_env_path=smoke_env,
-            contract=contract,
-            todo_contract=todo_contract,
-            process_environment={},
-            check_infra=False,
-            repair=True,
-        )
+        _repair_environment(tmp_path, base_env, smoke_env, contract, todo_contract)
 
     _assert_smoke_environment_traceback_is_redacted(
         exc_info.value,
@@ -2340,21 +2271,8 @@ def test_prepare_unexpected_failure_redacts_dotenv_and_har_values(
         encoding="utf-8",
     )
     smoke_env = tmp_path / ".env.smoke"
-    for profile in (
-        "ecology9-pending-workflows-v3",
-        "ecology9-system-messages-v1",
-    ):
-        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(
-            parents=True
-        )
-    contract = MessageCenterContract(
-        source_entry_index=0,
-        matching_entry_count=1,
-        base_url="https://synthetic.invalid",
-        endpoint_path="/api/message-center",
-        bizstate="synthetic-biz",
-        select_state="synthetic-select",
-    )
+    _create_contract_pack_dirs(tmp_path)
+    contract = _synthetic_message_contract()
     todo_contract = replace(_synthetic_todo_contract(), actiontype=har_value)
 
     def fail_rewrite(*_args: object, **_kwargs: object) -> None:
@@ -2370,16 +2288,7 @@ def test_prepare_unexpected_failure_redacts_dotenv_and_har_values(
         SmokeError,
         match="^smoke_environment_rejected$",
     ) as exc_info:
-        prepare_environment(
-            repo_root=tmp_path,
-            base_env_path=base_env,
-            smoke_env_path=smoke_env,
-            contract=contract,
-            todo_contract=todo_contract,
-            process_environment={},
-            check_infra=False,
-            repair=True,
-        )
+        _repair_environment(tmp_path, base_env, smoke_env, contract, todo_contract)
 
     _assert_smoke_environment_traceback_is_redacted(
         exc_info.value,
@@ -2402,21 +2311,8 @@ def test_prepare_does_not_replace_existing_blank_value(
     )
     smoke_env = tmp_path / ".env.smoke"
     smoke_env.write_text("OA_BASE_URL=\n", encoding="utf-8")
-    for profile in (
-        "ecology9-pending-workflows-v3",
-        "ecology9-system-messages-v1",
-    ):
-        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(
-            parents=True
-        )
-    contract = MessageCenterContract(
-        source_entry_index=0,
-        matching_entry_count=1,
-        base_url="https://synthetic.invalid",
-        endpoint_path="/api/message-center",
-        bizstate="synthetic-biz",
-        select_state="synthetic-select",
-    )
+    _create_contract_pack_dirs(tmp_path)
+    contract = _synthetic_message_contract()
 
     original = smoke_env.read_bytes()
     with pytest.raises(SmokeError, match="^smoke_environment_incomplete$"):
@@ -2447,13 +2343,7 @@ def test_prepare_treats_explicit_blank_filter_values_as_complete(
         encoding="utf-8",
     )
     smoke_env = tmp_path / ".env.smoke"
-    for profile in (
-        "ecology9-pending-workflows-v3",
-        "ecology9-system-messages-v1",
-    ):
-        (tmp_path / "tests" / "contract_packs" / "oa" / profile).mkdir(
-            parents=True
-        )
+    _create_contract_pack_dirs(tmp_path)
     contract = MessageCenterContract(
         source_entry_index=0,
         matching_entry_count=1,
@@ -2665,16 +2555,7 @@ def test_d5_explicit_environment_repair_is_exact_atomic_and_byte_idempotent(
         )
     )
 
-    repaired = prepare_environment(
-        repo_root=tmp_path,
-        base_env_path=base_env,
-        smoke_env_path=smoke_env,
-        contract=contract,
-        todo_contract=todo_contract,
-        process_environment={},
-        check_infra=False,
-        repair=True,
-    )
+    repaired = _repair_environment(tmp_path, base_env, smoke_env, contract, todo_contract)
 
     first_repair = smoke_env.read_bytes()
     repaired_values = parse_env_file(smoke_env)
@@ -2692,16 +2573,7 @@ def test_d5_explicit_environment_repair_is_exact_atomic_and_byte_idempotent(
     assert all(key in repaired_values for key in _D5_PENDING_PROTOCOL_KEYS)
     assert all(key not in repaired_values for key in _D5_OBSOLETE_PENDING_KEYS)
 
-    repeated = prepare_environment(
-        repo_root=tmp_path,
-        base_env_path=base_env,
-        smoke_env_path=smoke_env,
-        contract=contract,
-        todo_contract=todo_contract,
-        process_environment={},
-        check_infra=False,
-        repair=True,
-    )
+    repeated = _repair_environment(tmp_path, base_env, smoke_env, contract, todo_contract)
 
     assert repeated.added_keys == ()
     assert repeated.missing_keys == ()
@@ -2735,16 +2607,7 @@ def test_d5_environment_repair_failure_rolls_back_without_sensitive_locals(
     monkeypatch.setattr(smoke_environment.os, "replace", fail_replace)
 
     with pytest.raises(SmokeError, match="^smoke_env_write_failed$") as exc_info:
-        prepare_environment(
-            repo_root=tmp_path,
-            base_env_path=base_env,
-            smoke_env_path=smoke_env,
-            contract=contract,
-            todo_contract=todo_contract,
-            process_environment={},
-            check_infra=False,
-            repair=True,
-        )
+        _repair_environment(tmp_path, base_env, smoke_env, contract, todo_contract)
 
     _assert_smoke_environment_traceback_is_redacted(
         exc_info.value,
@@ -2771,16 +2634,7 @@ def test_d5_repair_never_overwrites_non_v2_pending_pack_value(
         SmokeError,
         match="^smoke_pending_workflows_contract_pack_stale$",
     ) as exc_info:
-        prepare_environment(
-            repo_root=tmp_path,
-            base_env_path=base_env,
-            smoke_env_path=smoke_env,
-            contract=contract,
-            todo_contract=todo_contract,
-            process_environment={},
-            check_infra=False,
-            repair=True,
-        )
+        _repair_environment(tmp_path, base_env, smoke_env, contract, todo_contract)
 
     _assert_smoke_environment_traceback_is_redacted(
         exc_info.value,
@@ -3515,14 +3369,7 @@ def test_both_live_checks_continue_after_system_added(
     assert result == (system, pending)
     assert smoke_runner._drift_state(result[0]) == "added"
     assert smoke_runner._drift_state(result[1]) == "none"
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kw: {})
     monkeypatch.setattr(
         smoke_runner,
@@ -3587,14 +3434,7 @@ def test_verify_none_for_both_capabilities_returns_success(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     outcomes = (_verification_outcome(), _verification_outcome())
     monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kw: {})
     monkeypatch.setattr(
@@ -3711,14 +3551,7 @@ def test_owned_service_reuse_requires_same_candidate_and_process_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     layout.scratch.mkdir()
     identity = "b" * 64
     candidate = "c" * 64
@@ -3787,14 +3620,7 @@ def test_restarting_backend_does_not_mark_old_frontend_as_current(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     layout.scratch.mkdir()
     old_candidate = "a" * 64
     new_candidate = "b" * 64
@@ -3845,14 +3671,7 @@ def test_restarting_backend_does_not_mark_old_frontend_as_current(
 
 
 def _legacy_process_layout(tmp_path: Path) -> Layout:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     layout.scratch.mkdir()
     (layout.scratch / "smoke_processes.json").write_text(
         json.dumps({"backend_pid": 40001, "frontend_pid": 40002}),
@@ -3987,14 +3806,7 @@ def test_failed_start_cleanup_terminates_only_new_processes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     layout.scratch.mkdir()
     environment = {
         "OA_SOURCE_PROFILE_ID": "synthetic-oa",
@@ -4052,14 +3864,7 @@ def test_each_start_failure_path_runs_retry_cleanup(
     failed_stage: str,
     backend_failure: str | None,
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     backend = _FakeProcess(42001)
     frontend = _FakeProcess(42002)
     cleanups: list[tuple[object | None, object | None]] = []
@@ -4128,14 +3933,7 @@ def test_successful_start_prints_plain_next_step(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     backend = _FakeProcess(43001)
     frontend = _FakeProcess(43002)
     monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kwargs: {})
@@ -4191,14 +3989,7 @@ def test_start_registry_preflight_failure_stops_before_frontend_and_login(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     backend = _FakeProcess(44001)
     cleanups: list[tuple[object | None, object | None]] = []
     monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kw: {})
@@ -4733,14 +4524,7 @@ def test_verify_registry_preflight_failure_stops_before_live_checks(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     monkeypatch.setattr(smoke_runner, "load_runtime_environment", lambda **_kw: {})
     monkeypatch.setattr(
         smoke_runner,
@@ -4783,14 +4567,7 @@ def test_verify_full_chain_failure_writes_safe_report_and_returns_one(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     failure_reasons = {
         "oa.list_pending_workflows": "authentication_failed",
         "oa.list_system_messages": "runtime_execution_failed",
@@ -4933,14 +4710,7 @@ def test_verify_full_chain_failure_prints_exact_run_pass_fail_counts(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     outcomes = (_verification_outcome(), _verification_outcome())
     monkeypatch.setattr(
         smoke_runner,
@@ -5009,14 +4779,7 @@ def test_verify_pending_normalization_failure_returns_nonzero(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     system = _verification_outcome()
     pending = _verification_outcome(
         drift_matches=False,
@@ -5050,14 +4813,7 @@ def test_verify_prints_deterministic_value_free_drift_nodes(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    layout = Layout(
-        repo_root=tmp_path,
-        shared_root=tmp_path,
-        base_env=tmp_path / ".env",
-        smoke_env=tmp_path / ".env.smoke",
-        source_har=tmp_path / "synthetic.har",
-        scratch=tmp_path / "_scratch",
-    )
+    layout = _synthetic_layout(tmp_path)
     added_value_canary = f"sensitive-added-{secrets.token_hex(24)}"
     removed_value_canary = f"sensitive-removed-{secrets.token_hex(24)}"
     changed_value_canary = f"sensitive-changed-{secrets.token_hex(24)}"

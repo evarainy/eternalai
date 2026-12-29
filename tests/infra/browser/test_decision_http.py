@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -24,6 +25,17 @@ def deployment() -> DecisionDeployment:
         endpoint_origin="https://decision.invalid",
         manifest_digest=DIGEST,
         registered_sources=(source(),),
+    )
+
+
+def _decision_client(
+    handler: Callable[[httpx2.Request], httpx2.Response]
+    | Callable[[httpx2.Request], Awaitable[httpx2.Response]],
+) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(
+        base_url="https://decision.invalid",
+        trust_env=False,
+        transport=httpx2.MockTransport(handler),
     )
 
 
@@ -50,11 +62,7 @@ def run(body: object, status: int = 200):
             calls.append(req)
             return httpx2.Response(status, content=json.dumps(body).encode())
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             return await DecisionHTTPProvider(client, TypeSafeCodec(), deployment()).decide(
                 request(), context()
             )
@@ -94,8 +102,7 @@ def test_http_collector_records_only_same_invocation_transport_facts(boundary, e
                 raise httpx2.ConnectError("private exception marker", request=req)
             return httpx2.Response(504, content=b"private body marker")
 
-        async with httpx2.AsyncClient(base_url="https://decision.invalid", trust_env=False,
-                                     transport=httpx2.MockTransport(handler)) as client:
+        async with _decision_client(handler) as client:
             collector = {}
             result = await DecisionHTTPProvider(
                 client, TypeSafeCodec(), deployment()
@@ -142,10 +149,7 @@ def test_transport_classification_reaches_bounded_trace_without_text_or_retry(
             calls.append(req)
             raise error_type(marker)
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid", trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             provider = DecisionHTTPProvider(client, TypeSafeCodec(), deployment())
             factory = SimpleNamespace(decision=provider, _fence=AsyncMock())
             decision = _FencedDecision(factory, object())
@@ -213,10 +217,7 @@ def test_transport_classification_preserves_headers_when_response_body_fails(
             calls.append(req)
             return httpx2.Response(200, stream=FailedBody())
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid", trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             collector = {}
             provider = DecisionHTTPProvider(client, TypeSafeCodec(), deployment())
             result = await provider._decide_with_collector(
@@ -253,8 +254,7 @@ def test_late_cancelled_http_task_cannot_change_frozen_or_next_invocation_summar
                 return httpx2.Response(401, content=b"late private response")
             return httpx2.Response(200, json=response_body())
 
-        async with httpx2.AsyncClient(base_url="https://decision.invalid", trust_env=False,
-                                     transport=httpx2.MockTransport(handler)) as client:
+        async with _decision_client(handler) as client:
             provider = DecisionHTTPProvider(client, TypeSafeCodec(), deployment())
             factory = SimpleNamespace(decision=provider, _fence=AsyncMock())
             decision = _FencedDecision(factory, object())
@@ -403,11 +403,7 @@ def test_unregistered_source_and_manifest_are_blocked_before_dispatch(change: st
                 ctx,
                 source=DecisionSource.model_validate({**source().model_dump(), **changes[change]}),
             )
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             result = await DecisionHTTPProvider(client, TypeSafeCodec(), deployment()).decide(
                 request(), ctx
             )
@@ -436,11 +432,7 @@ def test_target_generation_changed_before_or_during_http_is_rejected(phase, fiel
         if phase == "before":
             mutate()
         ctx = replace(context(), current_targets=lambda: tuple(refs))
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             result = await DecisionHTTPProvider(client, TypeSafeCodec(), deployment()).decide(
                 request(), ctx
             )
@@ -459,11 +451,7 @@ def test_deadline_cancellation_and_request_budget_prevent_dispatch() -> None:
             calls.append(req)
             return httpx2.Response(200, json=response_body())
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             provider = DecisionHTTPProvider(client, TypeSafeCodec(), deployment())
             timeout = await provider.decide(
                 request(), replace(context(), deadline_monotonic=time.monotonic() - 1)
@@ -497,11 +485,7 @@ def test_inflight_cancel_reaps_http_task() -> None:
             finally:
                 reaped.set()
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             result = await DecisionHTTPProvider(client, TypeSafeCodec(), deployment()).decide(
                 request(), ctx
             )
@@ -532,11 +516,7 @@ def test_unsettled_transport_does_not_hold_the_decision_past_its_deadline(reason
                 settled.set()
             return httpx2.Response(200, json=response_body())
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             provider = DecisionHTTPProvider(client, TypeSafeCodec(), deployment())
             job = asyncio.create_task(provider.decide(request(), ctx))
             await started.wait()
@@ -568,11 +548,7 @@ def test_local_deployment_precondition_rejection_keeps_model_mismatch() -> None:
             calls.append(req)
             return httpx2.Response(412, json={"diagnostic": "untrusted synthetic marker"})
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             result = await DecisionHTTPProvider(client, LocalChoiceCodec(), deployment()).decide(
                 request(), context()
             )
@@ -611,11 +587,7 @@ def test_distinct_local_codec_goes_through_http_and_binds_snapshot() -> None:
                 },
             )
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             result = await DecisionHTTPProvider(client, LocalChoiceCodec(), deployment()).decide(
                 request(), context()
             )
@@ -648,11 +620,7 @@ def test_wire_and_transport_failure_boundaries(mode: str) -> None:
         ctx = context()
         if mode == "oversized":
             ctx = replace(ctx, budget=DecisionBudget(max_response_bytes=1))
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             result = await DecisionHTTPProvider(client, TypeSafeCodec(), deployment()).decide(
                 request(),
                 ctx,
@@ -704,11 +672,7 @@ def test_relevant_scope_changes_while_typesafe_is_inflight_are_rejected(change: 
             refs[0] = refs[0].model_copy(update={"scope": stamp.model_copy(update=update)})
             return httpx2.Response(200, json=response_body())
 
-        async with httpx2.AsyncClient(
-            base_url="https://decision.invalid",
-            trust_env=False,
-            transport=httpx2.MockTransport(handler),
-        ) as client:
+        async with _decision_client(handler) as client:
             return await DecisionHTTPProvider(client, TypeSafeCodec(), deployment()).decide(
                 request(),
                 replace(context(), current_targets=lambda: tuple(refs)),
