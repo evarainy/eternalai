@@ -129,7 +129,7 @@ function setIdentityPending(value: IdentityPending | null): void {
   pendingListeners.forEach((listener) => listener());
 }
 
-function subscribeIdentityPending(listener: () => void): () => void {
+export function subscribeIdentityPending(listener: () => void): () => void {
   pendingListeners.add(listener);
   return () => { pendingListeners.delete(listener); };
 }

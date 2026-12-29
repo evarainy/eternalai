@@ -62,6 +62,19 @@ export interface LiveBroadcastBatchScope {
   readonly conversationGeneration: number;
 }
 
+export interface OrgOldPeerRefMeta {
+  readonly directoryRef: string;
+  readonly department?: string;
+  readonly jobTitle?: string;
+}
+
+export interface VerifiedUnitLeadersState {
+  readonly zulipIds: readonly string[];
+  readonly oldGeneration: string | null;
+  readonly oldIds: readonly string[];
+  readonly oldPeerKeys: readonly string[];
+}
+
 export interface LiveBroadcastBatchEntry extends LiveBroadcastBatchScope {
   readonly batchId: string;
   readonly requestId: string | null;
@@ -69,6 +82,8 @@ export interface LiveBroadcastBatchEntry extends LiveBroadcastBatchScope {
   lastProgress: BroadcastExecutionProgress | null;
   claimedLocalFiles: readonly LocalFileEntry[];
   editorState: BroadcastEditorState | null;
+  orgOldPeerRefs: Record<string, OrgOldPeerRefMeta>;
+  verifiedUnitLeaders: VerifiedUnitLeadersState;
 }
 
 const SEARCH_DEBOUNCE_MS = 300;
@@ -87,6 +102,48 @@ export function formatBytes(bytes: number): string {
 
 function hasOwn(record: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function cloneOrgRefs(
+  source?: Readonly<Record<string, OrgOldPeerRefMeta>>,
+): Record<string, OrgOldPeerRefMeta> {
+  const out = Object.create(null) as Record<string, OrgOldPeerRefMeta>;
+  if (source) {
+    for (const key of Object.keys(source)) {
+      out[key] = source[key]!;
+    }
+  }
+  return out;
+}
+
+function hydrateCandidateOrgMeta(
+  base: BroadcastCandidate,
+  fallback: Pick<BroadcastCandidate, 'orgSource' | 'directoryRef' | 'orgDepartment' | 'orgJobTitle'> | undefined,
+  refs: Readonly<Record<string, OrgOldPeerRefMeta>>,
+): BroadcastCandidate {
+  const registered = hasOwn(refs, base.id) ? refs[base.id] : undefined;
+  if (registered) {
+    return {
+      ...base,
+      orgSource: true,
+      directoryRef: registered.directoryRef,
+      ...(registered.department !== undefined ? { orgDepartment: registered.department } : {}),
+      ...(registered.jobTitle !== undefined ? { orgJobTitle: registered.jobTitle } : {}),
+    };
+  }
+  if (
+    !fallback
+    || (!fallback.orgSource && fallback.orgDepartment === undefined && fallback.orgJobTitle === undefined)
+  ) {
+    return base;
+  }
+  return {
+    ...base,
+    ...(fallback.orgSource ? { orgSource: true } : {}),
+    ...(fallback.directoryRef !== undefined ? { directoryRef: fallback.directoryRef } : {}),
+    ...(fallback.orgDepartment !== undefined ? { orgDepartment: fallback.orgDepartment } : {}),
+    ...(fallback.orgJobTitle !== undefined ? { orgJobTitle: fallback.orgJobTitle } : {}),
+  };
 }
 
 export function withoutRecordKey<T>(
@@ -168,6 +225,13 @@ export function registerLiveBroadcastBatch(params: {
     lastProgress: null,
     claimedLocalFiles: [...params.claimedLocalFiles],
     editorState: null,
+    orgOldPeerRefs: cloneOrgRefs(),
+    verifiedUnitLeaders: {
+      zulipIds: [],
+      oldGeneration: null,
+      oldIds: [],
+      oldPeerKeys: [],
+    },
   };
   liveBroadcastBatchRegistry.set(params.batchId, entry);
   return entry;
@@ -192,13 +256,27 @@ export function getLiveBroadcastBatch(
 
 export function updateLiveBroadcastBatch(
   batchId: string,
-  patch: Partial<Pick<LiveBroadcastBatchEntry, 'lockedTargets' | 'lastProgress' | 'editorState'>>,
+  patch: Partial<
+    Pick<
+      LiveBroadcastBatchEntry,
+      'lockedTargets' | 'lastProgress' | 'editorState' | 'orgOldPeerRefs' | 'verifiedUnitLeaders'
+    >
+  >,
 ): void {
   const entry = liveBroadcastBatchRegistry.get(batchId);
   if (!entry) return;
   if (patch.lockedTargets !== undefined) entry.lockedTargets = patch.lockedTargets;
   if (patch.lastProgress !== undefined) entry.lastProgress = patch.lastProgress;
   if (patch.editorState !== undefined) entry.editorState = patch.editorState;
+  if (patch.orgOldPeerRefs !== undefined) entry.orgOldPeerRefs = cloneOrgRefs(patch.orgOldPeerRefs);
+  if (patch.verifiedUnitLeaders !== undefined) {
+    entry.verifiedUnitLeaders = {
+      zulipIds: [...patch.verifiedUnitLeaders.zulipIds],
+      oldGeneration: patch.verifiedUnitLeaders.oldGeneration,
+      oldIds: [...patch.verifiedUnitLeaders.oldIds],
+      oldPeerKeys: [...patch.verifiedUnitLeaders.oldPeerKeys],
+    };
+  }
 }
 
 function initialResumeIdsFrom(progress: BroadcastExecutionProgress | null): Record<string, boolean> {
@@ -222,6 +300,7 @@ export interface UseBroadcastControllerOptions {
   readonly initialArtifacts: readonly BroadcastDraftArtifact[];
   readonly initialLocalFiles?: readonly LocalFileEntry[];
   readonly initialSelectedMap?: Readonly<Record<string, BroadcastCandidate>>;
+  readonly initialOrgOldPeerRefs?: Readonly<Record<string, OrgOldPeerRefMeta>>;
   readonly initialLockedTargets?: LockedBroadcastTargets;
   readonly initialExecution?: BroadcastExecutionProgress | null;
   readonly onBeforePageHide?: () => void;
@@ -274,6 +353,32 @@ export function useBroadcastController(options: UseBroadcastControllerOptions) {
   const [selectedMap, setSelectedMapState] = useState<Record<string, BroadcastCandidate>>(
     () => ({ ...(options.initialSelectedMap ?? {}) }),
   );
+  const [orgOldPeerRefs, setOrgOldPeerRefs] = useState<Record<string, OrgOldPeerRefMeta>>(
+    () => cloneOrgRefs(options.initialOrgOldPeerRefs),
+  );
+  const orgOldPeerRefsRef = useRef(orgOldPeerRefs);
+  orgOldPeerRefsRef.current = orgOldPeerRefs;
+
+  const registerOrgOldPeerRef = useCallback((candidateId: string, meta: OrgOldPeerRefMeta) => {
+    const prev = hasOwn(orgOldPeerRefsRef.current, candidateId)
+      ? orgOldPeerRefsRef.current[candidateId]
+      : undefined;
+    if (
+      prev
+      && prev.directoryRef === meta.directoryRef
+      && prev.department === meta.department
+      && prev.jobTitle === meta.jobTitle
+    ) {
+      return;
+    }
+    const next = cloneOrgRefs(orgOldPeerRefsRef.current);
+    next[candidateId] = meta;
+    orgOldPeerRefsRef.current = next;
+    setOrgOldPeerRefs(next);
+    if (persistInRegistry) {
+      updateLiveBroadcastBatch(batchId, { orgOldPeerRefs: next });
+    }
+  }, [batchId, persistInRegistry]);
   const [lockedTargets, setLockedTargets] = useState<LockedBroadcastTargets>(
     () => options.initialLockedTargets ?? emptyLockedTargets(),
   );
@@ -528,8 +633,12 @@ export function useBroadcastController(options: UseBroadcastControllerOptions) {
   }, [pool.selectable]);
 
   const selectedList = useMemo(
-    () => Object.entries(selectedMap).map(([id, saved]) => candidateById.get(id) ?? saved),
-    [selectedMap, candidateById],
+    () => Object.entries(selectedMap).map(([id, saved]) => hydrateCandidateOrgMeta(
+      candidateById.get(id) ?? saved,
+      saved,
+      orgOldPeerRefs,
+    )),
+    [selectedMap, candidateById, orgOldPeerRefs],
   );
   const selectedCount = selectedList.length;
   const selectedArtifactCount = artifacts.filter((a) => a.selected).length;
@@ -798,8 +907,16 @@ export function useBroadcastController(options: UseBroadcastControllerOptions) {
     for (const rec of execution.records) {
       if (rec.status !== 'pending' && rec.status !== 'failed') continue;
       if (!resumeIds[rec.recipient.id]) continue;
-      const candidate = candidateById.get(rec.recipient.id) ?? selectedMap[rec.recipient.id];
-      if (!candidate || isTargetLocked(candidate, lockedTargetsRef.current)) continue;
+      const rawCandidate = candidateById.get(rec.recipient.id) ?? selectedMap[rec.recipient.id];
+      if (!rawCandidate) continue;
+      const candidate = hydrateCandidateOrgMeta(
+        rawCandidate,
+        rec.recipient.orgSource || rec.recipient.orgDepartment !== undefined || rec.recipient.orgJobTitle !== undefined
+          ? rec.recipient
+          : selectedMap[rec.recipient.id],
+        orgOldPeerRefsRef.current,
+      );
+      if (isTargetLocked(candidate, lockedTargetsRef.current)) continue;
       nextMap[candidate.id] = candidate;
       chosen.push(candidate);
     }
@@ -831,6 +948,7 @@ export function useBroadcastController(options: UseBroadcastControllerOptions) {
     removeLocalFile,
     selectedMap,
     setSelectedMap,
+    registerOrgOldPeerRef,
     selectedList,
     selectedCount,
     selectedArtifactCount,

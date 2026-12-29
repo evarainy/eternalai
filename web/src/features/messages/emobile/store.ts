@@ -995,6 +995,77 @@ export async function resolveOldPeerStrict(
   }
 }
 
+const DIRECTORY_PEER_FATAL_CODES = new Set([
+  ...STRICT_PEER_FATAL_CODES,
+  'EMOBILE_DIRECTORY_REF_EXPIRED',
+  'EMOBILE_TARGET_ROUTE_CHANGED',
+  'im_mapping_unavailable',
+]);
+
+/**
+ * 组织目录收件人专用旧端严格核验：按后端签发的 `directoryRef` 查询旧端单聊目标，
+ * 校验连接与代次未漂移并向上抛出过期、路由变更、映射不可用及限流/认证/绑定变化错误。
+ */
+export async function resolveOldDirectoryPeer(
+  directoryRef: string,
+  signal: AbortSignal,
+): Promise<{ target?: OldTarget; newOnly?: boolean }> {
+  const current = identity;
+  const status = useEMobile.getState().status;
+  if (!current || status.phase !== 'ready' || !status.connection || !status.generation) {
+    throw new ApiError(409, 'EMOBILE_NOT_CONNECTED', '旧端未连接。');
+  }
+  const linked = linkSignals(current.signal, signal);
+  try {
+    const result = await call<{
+      items: OldTarget[];
+      generation: string;
+      channel: Channel | null;
+      newOnly?: boolean;
+    }>(
+      { op: 'directoryPeer', connection: status.connection, directoryRef },
+      linked.signal,
+    );
+    const liveStatus = useEMobile.getState().status;
+    if (
+      liveStatus.phase !== 'ready'
+      || liveStatus.generation !== result.generation
+      || !sameSession(status, liveStatus)
+    ) {
+      throw new ApiError(409, 'EMOBILE_CONNECTION_CHANGED', '旧端连接状态已变化，请重新核对。');
+    }
+    const targets = useEMobile.getState().targets;
+    const target = result.items.find((item) =>
+      !item.isGroup
+      && !item.isNotification
+      && !item.unresolved
+      && !item.isSelf
+      && item.peerKeyGeneration === result.generation
+      && Boolean(item.peerKey)
+      && !targets[targetKey(item)]?.isNotification,
+    );
+    if (target) remember([target], false);
+    return { target, newOnly: Boolean(result.newOnly) };
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
+    if (error instanceof ApiError) {
+      if (error.code === 'EMOBILE_BINDING_CHANGED') report(error, current);
+      if (
+        error.status === 429
+        || error.status === 401
+        || error.status >= 500
+        || DIRECTORY_PEER_FATAL_CODES.has(error.code)
+      ) {
+        throw error;
+      }
+      return { target: undefined, newOnly: false };
+    }
+    throw error;
+  } finally {
+    linked.dispose();
+  }
+}
+
 export async function searchOld(query: string, signal: AbortSignal, strictGeneration = false) {
   const result = await call<{ items: OldTarget[]; generation: string }>({ op: 'search', query }, signal);
   if (useEMobile.getState().status.generation !== result.generation) {

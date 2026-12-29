@@ -122,6 +122,13 @@ app/ports/*
 app/runtime/*
 !app/semantics/
 app/semantics/*
+!app/semantics/org/
+app/semantics/org/*
+!app/semantics/org/__init__.py
+!app/semantics/org/contracts.py
+!app/semantics/org/titles.py
+!app/semantics/org/resolver.py
+!app/semantics/org/default_rules.py
 !app/semantics/packs/
 app/semantics/packs/*
 !app/work_dispatch/
@@ -525,6 +532,7 @@ services/decision/*
 !uv.lock
 !app/api/v1/im_client.py
 !app/im_client.py
+!app/org_audience.py
 !app/ports/im_client.py
 !app/emobile.py
 !app/emobile_text.py

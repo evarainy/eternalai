@@ -19,6 +19,7 @@ from app.im_client import (
     _RequestLease,
     check_im_session,
     check_im_ticket_deadline,
+    peer_visible,
 )
 from app.ports.auth import (
     AuthenticatedSessionContext,
@@ -71,12 +72,15 @@ class EMobileService:
         revocations: SessionRevocationStorePort, tenant_id: str,
         zulip: IMClientService | None,
         peer_ids: Callable[[list[str]], Awaitable[dict[str, int]]] | None,
+        verify_directory_ref: Callable[[Principal, AuthenticatedSessionContext, str], str]
+        | None = None,
         directory_key: Callable[[int], Awaitable[str | None]] | None = None,
     ) -> None:
         self._connector, self._bindings, self._reader = connector, bindings, reader
         self._verifier, self._revocations, self._tenant_id = verifier, revocations, tenant_id
         self._zulip, self._peer_ids = zulip, peer_ids
         self._directory_key = directory_key
+        self._verify_directory_ref = verify_directory_ref
         self._watchers: dict[str, _ConnectionWatch] = {}
 
     async def _lease(self, principal: Principal) -> Lease | None:
@@ -181,7 +185,7 @@ class EMobileService:
                     item["zulipMappingPending"] = True
             return  # The independent legacy list remains usable during a new-channel outage.
         allowed = await asyncio.gather(
-            *(self._peer_visible(zulip, lease, im_id) for im_id in candidates.values()),
+            *(peer_visible(zulip, lease, im_id) for im_id in candidates.values()),
             return_exceptions=True,
         )
         ids: dict[str, int] = {}
@@ -208,17 +212,40 @@ class EMobileService:
     async def _empty_body() -> AsyncIterator[bytes]:
         yield b""
 
-    async def _peer_visible(self, zulip: IMClientService, lease: _RequestLease, im_id: int) -> bool:
+    async def _directory_peer_route(
+        self, principal: Principal, lease: Lease, *, connection: str, directoryRef: str,
+    ) -> dict[str, Any]:
+        if self._verify_directory_ref is None:
+            raise IMClientError("EMOBILE_TARGET_UNVERIFIED", 409, "Legacy recipient is unverified.")
+        key = self._verify_directory_ref(principal, lease.session, directoryRef)
+        if self._peer_ids is None:
+            raise IMClientError("im_mapping_unavailable", 503, "IM mapping is unavailable.")
         try:
-            async with zulip.request(lease, IMClientRequest(
-                kind="api", method="GET", path=f"/users/{im_id}", query=b"", headers={},
-                body=self._empty_body(), session_scope=lease.scope,
-            )) as response:
-                return response.status == 200
-        except IMClientError as error:
-            if error.http_status in {403, 404}:
-                return False
-            raise
+            candidates = await self._peer_ids([key])
+        except IMClientError:
+            raise IMClientError(
+                "im_mapping_unavailable", 503, "IM mapping is unavailable.",
+            ) from None
+        if key in candidates:
+            raise IMClientError("EMOBILE_TARGET_ROUTE_CHANGED", 409, "Recipient route changed.")
+        result = await self._connector.call(
+            lease.scope, "peer", connection=connection, personKey=key, expiresAt=lease.expires_ms,
+        )
+        if result["items"] == []:
+            return {
+                "items": [], "newOnly": bool(result.pop("newOnly", False)),
+                "channel": None, "generation": result["generation"],
+            }
+        items = []
+        for item in result["items"]:
+            if (
+                item.pop("personKey", None) == key and not item.get("isSelf")
+                and not item.get("isGroup") and not item.get("isNotification")
+            ):
+                items.append(item)
+        return {
+            "items": items, "channel": "old" if items else None, "generation": result["generation"],
+        }
 
     async def _peer_route(
         self, principal: Principal, lease: Lease, *, connection: str, zulipUserId: int,
@@ -228,7 +255,7 @@ class EMobileService:
         if key is None or zulip is None:
             raise IMClientError("EMOBILE_TARGET_UNVERIFIED", 409, "Legacy recipient is unverified.")
         new_lease = await zulip.acquire(principal)
-        if not await self._peer_visible(zulip, new_lease, zulipUserId):
+        if not await peer_visible(zulip, new_lease, zulipUserId):
             raise IMClientError("EMOBILE_TARGET_UNVERIFIED", 409, "Legacy recipient is unverified.")
         result = await self._connector.call(
             lease.scope, "peer", connection=connection, personKey=key, expiresAt=lease.expires_ms,
@@ -308,6 +335,8 @@ class EMobileService:
                 result = await self._login(lease, connection=result["connection"])
         elif operation == "login":
             result = await self._login(lease, **args)
+        elif operation == "directoryPeer":
+            result = await self._directory_peer_route(principal, lease, **args)
         elif operation == "peer":
             result = await self._peer_route(principal, lease, **args)
         else:

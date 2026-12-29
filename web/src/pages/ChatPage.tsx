@@ -246,6 +246,7 @@ function buildBroadcastClientCapabilities(submission: ChatSubmission): Record<st
     .slice(0, OLD_MAX_FILES);
   return {
     im_broadcast_card_v1: true,
+    im_broadcast_org_v1: true,
     ...(localNames.length > 0 ? { im_broadcast_local_files: localNames } : {}),
   };
 }
@@ -2314,6 +2315,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             authGeneration={authGeneration}
                             conversationGeneration={conversationGeneration}
                             isArtifactUploaded={isUploadedInAuthGeneration}
+                            onPrefillPrompt={askFromDesk}
                             proposal={entry.imBroadcastProposal}
                             restrictedArtifactIds={turnTempInfo.restrictedArtifactIds}
                             sessionId={currentSessionId}

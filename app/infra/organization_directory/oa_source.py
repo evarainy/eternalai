@@ -42,7 +42,7 @@ _TREE_PATH = "/api/hrm/base/getHrmSearchTree"
 _SEARCH_PATH = "/api/hrm/search/getHrmSearchResult"
 _PAGE_PATH = "/api/ec/dev/table/datas"
 _COUNT_PATH = "/api/ec/dev/table/counts"
-_MEMBER_FIELDS = ("id", "departmentid", "lastname", "jobtitle", "subcompanyid1")
+_MEMBER_FIELDS = ("id", "departmentid", "lastname", "jobtitle", "jobtitlespan", "subcompanyid1")
 
 
 @dataclass(frozen=True, repr=False, slots=True)

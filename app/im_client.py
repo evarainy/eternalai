@@ -81,6 +81,22 @@ class _RequestLease:
     entry: _CredentialEntry | None = field(default=None, repr=False)
 
 
+async def peer_visible(zulip: IMClientService, lease: _RequestLease, im_id: int) -> bool:
+    async def empty_body() -> AsyncIterator[bytes]:
+        yield b""
+
+    try:
+        async with zulip.request(lease, IMClientRequest(
+            kind="api", method="GET", path=f"/users/{im_id}", query=b"", headers={},
+            body=empty_body(), session_scope=lease.scope,
+        )) as response:
+            return response.status == 200
+    except IMClientError as error:
+        if error.http_status in {403, 404}:
+            return False
+        raise
+
+
 class IMClientService:
     def __init__(
         self, store: IMClientBindingStorePort, client: CommunicationClientPort,

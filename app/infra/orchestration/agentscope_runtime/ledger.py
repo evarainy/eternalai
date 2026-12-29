@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from app.infra.llm.agentscope_chat import ReadGeneration, ToolErrorKind
     from app.infra.orchestration.agentscope_read_tools import TaskClose
     from app.infra.orchestration.agentscope_runtime.read_goals import ReadGoals
+    from app.semantics.org.contracts import OrgAudienceResolution
     from app.sheet_workbench.service import WorkbookTurn
 
 ExecutionMode = Literal["attach", "own"]
@@ -186,6 +187,8 @@ class IMBroadcastProposal:
     recipients: tuple[str, ...] = field(repr=False)
     text: str = field(repr=False)
     attachments: tuple[IMBroadcastAttachment, ...]
+    resolved_recipients: tuple[dict[str, Any], ...] = field(default=(), repr=False)
+    audience_meta: dict[str, Any] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,6 +297,8 @@ class TurnLedger:
     sheet_outcome: SheetFillResultPayload | None = field(default=None, repr=False)
     sheet_attempts: int = 0
     im_broadcast_attempts: int = 0
+    org_resolution_attempts: int = 0
+    org_resolutions: dict[str, OrgAudienceResolution] = field(default_factory=dict, repr=False)
     read_labels: dict[str, str] = field(default_factory=dict)
     calls: dict[int, CallSnapshot] = field(default_factory=dict)
     call_of: dict[str, int] = field(default_factory=dict)

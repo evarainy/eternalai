@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from html.parser import HTMLParser
 from typing import Any, Literal
 
 from app.infra.organization_directory.validation import (
@@ -12,6 +14,7 @@ from app.infra.organization_directory.validation import (
     has_complete_snapshot_evidence,
     validate_department_graph,
     validate_display_name,
+    validate_job_title_name,
     validate_memberships,
 )
 from app.ports.organization_directory import (
@@ -87,7 +90,9 @@ def _raw_fields(row: Mapping[str, Any]) -> dict[str, Any]:
     for key, value in row.items():
         normalized_key = str(key)
         folded = normalized_key.casefold()
-        if folded.endswith("span") or folded in _CREDENTIAL_FIELDS:
+        if folded in _CREDENTIAL_FIELDS or (
+            folded.endswith("span") and normalized_key != "jobtitlespan"
+        ):
             continue
         safe[normalized_key] = value
     return safe
@@ -109,6 +114,7 @@ def _membership(row: Mapping[str, Any]) -> OrganizationUserMembership:
         organization_id=_optional_text(row, "orgid"),
         subcompany_id=_optional_text(row, "subcompanyid1"),
         job_title=_optional_job_title(row),
+        job_title_name=_optional_job_title_name(row),
         display_name=_optional_display_name(row),
     )
 
@@ -134,6 +140,39 @@ def _optional_job_title(row: Mapping[str, Any]) -> str | None:
     raise InvalidDirectorySnapshot("invalid organization directory row")
 
 
+class _JobTitleParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style"}:
+            raise InvalidDirectorySnapshot("invalid organization directory row")
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
+def _optional_job_title_name(row: Mapping[str, Any]) -> str | None:
+    value = row.get("jobtitlespan")
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 512:
+        raise InvalidDirectorySnapshot("invalid organization directory row")
+    parser = _JobTitleParser()
+    try:
+        parser.feed(value)
+        parser.close()
+    except (ValueError, AssertionError, OverflowError):
+        raise InvalidDirectorySnapshot("invalid organization directory row") from None
+    text = "".join(parser.parts)
+    if any(char not in "\t\n\r" and unicodedata.category(char).startswith("C") for char in text):
+        raise InvalidDirectorySnapshot("invalid organization directory row")
+    normalized = " ".join(text.split()) or None
+    validate_job_title_name(normalized)
+    return normalized
+
+
 def _optional_display_name(row: Mapping[str, Any]) -> str | None:
     value = row.get("lastname")
     if value is None:
@@ -141,8 +180,6 @@ def _optional_display_name(row: Mapping[str, Any]) -> str | None:
     if not isinstance(value, str):
         raise InvalidDirectorySnapshot("invalid organization directory name")
     # Reject controls even when stripping would erase them.
-    import unicodedata
-
     if any(unicodedata.category(char).startswith("C") for char in value):
         raise InvalidDirectorySnapshot("invalid organization directory name")
     normalized = value.strip() or None
