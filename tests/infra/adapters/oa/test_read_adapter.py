@@ -57,6 +57,7 @@ from app.infra.auth.secret_provider import CredentialStoreSecretProvider
 from app.infra.gateway.capability_gateway import CapabilityGateway
 from app.infra.observability.noop_trace_writer import NoopTraceWriter
 from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
+from app.ports.adapter import AdapterResult
 from app.ports.auth import (
     AuthenticatedSessionContext,
     CredentialSnapshot,
@@ -1872,6 +1873,16 @@ def test_replay_never_resolves_or_uses_a_credential() -> None:
     assert result.data == EXPECTED_REPLAY_DATA
 
 
+def _run_pending_workflows(adapter: OAReadAdapter) -> AdapterResult:
+    return asyncio.run(
+        adapter.execute(
+            "oa.list_pending_workflows",
+            {},
+            {"credential_ref": "oa-session-v1:server-surrogate"},
+        )
+    )
+
+
 def test_live_provider_paginates_internally_and_normalizes_records() -> None:
     sessionkey = _session_key()
     opener = SequencedOpener(
@@ -1886,13 +1897,7 @@ def test_live_provider_paginates_internally_and_normalizes_records() -> None:
         secret_provider=secret_provider,
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "success"
     assert result.error_code is None
@@ -2093,13 +2098,7 @@ def test_live_http_status_is_safely_classified(
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == expected_status
     assert result.error_code == expected_error_code
@@ -2115,13 +2114,7 @@ def test_live_business_session_expiry_requires_reauthentication() -> None:
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "identity_expired"
@@ -2160,13 +2153,7 @@ def test_live_timeout_and_payload_failures_are_classified(
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.error_code == expected_error_code
     assert result.data is None
@@ -2246,13 +2233,7 @@ def test_provider_programming_errors_log_only_safe_classification(
     )
     caplog.set_level(logging.ERROR, logger=oa_provider.__name__)
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.error_code == "adapter_error"
     assert f"stage={stage}" in caplog.text
@@ -2273,13 +2254,7 @@ def test_live_pending_fails_closed_when_count_exceeds_records_at_page_limit() ->
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "adapter_payload_invalid"
@@ -2300,13 +2275,7 @@ def test_live_pending_fails_closed_on_early_empty_page() -> None:
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "adapter_payload_invalid"
@@ -2369,13 +2338,7 @@ def test_live_pending_split_counts_and_datas_fail_closed_on_invalid_envelopes(
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "adapter_payload_invalid"
@@ -2400,13 +2363,7 @@ def test_live_pending_payload_rejection_never_logs_business_or_session_values(
     )
     caplog.set_level(logging.WARNING, logger=oa_provider.__name__)
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "adapter_payload_invalid"
@@ -2426,13 +2383,7 @@ def test_live_pending_fails_closed_when_sessionkey_is_not_verbatim_safe() -> Non
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "adapter_payload_invalid"
@@ -2451,13 +2402,7 @@ def test_live_pending_fails_before_datas_when_authoritative_count_exceeds_limit(
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "adapter_payload_invalid"
@@ -2481,13 +2426,7 @@ def test_live_pending_fails_closed_on_cross_page_duplicate() -> None:
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "adapter_payload_invalid"
@@ -2596,13 +2535,7 @@ def test_live_pending_rejects_html_in_every_projected_text_field(
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == "error"
     assert result.error_code == "adapter_payload_invalid"
@@ -2656,13 +2589,7 @@ def test_pending_sessionkey_never_reaches_adapter_result_or_trace_metadata(
     )
     caplog.set_level(logging.DEBUG)
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     rendered = repr(result) + repr(result.trace_metadata) + caplog.text
     assert result.error_code == "adapter_timeout"
@@ -2784,13 +2711,7 @@ def test_live_reports_reachable_structural_drift_without_values(
         secret_provider=StaticSecretProvider(_credential()),
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert result.status == expected_status
     if expected_status == "error":
@@ -3273,13 +3194,7 @@ def test_provider_identity_failure_after_credential_read_is_transport_stage(
         secret_provider=secret_provider,
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
 
     assert secret_provider.calls == ["oa-session-v1:server-surrogate"]
     assert result.status == "error"
@@ -3332,13 +3247,7 @@ def test_unexpected_failure_log_result_and_repr_do_not_leak_credential(
         logger="app.infra.adapters.oa.adapter",
     )
 
-    result = asyncio.run(
-        adapter.execute(
-            "oa.list_pending_workflows",
-            {},
-            {"credential_ref": "oa-session-v1:server-surrogate"},
-        )
-    )
+    result = _run_pending_workflows(adapter)
     rendered = "\n".join(
         (
             caplog.text,
