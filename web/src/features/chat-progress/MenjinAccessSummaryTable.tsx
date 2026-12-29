@@ -284,8 +284,6 @@ export function MenjinAccessSummaryTable({
     });
   }, [rows, searchText, selectedPerson, stayingOnly]);
 
-  if (branches.length === 0) return null;
-
   const successCount = people.filter((p) => p.status === 'ok' && p.returnedCount > 0).length;
   const emptyCount = people.filter((p) => p.status === 'ok' && p.returnedCount === 0).length;
   const errorPeople = people.filter((p) => p.status !== 'ok');

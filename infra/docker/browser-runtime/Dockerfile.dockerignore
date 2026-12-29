@@ -137,17 +137,11 @@ app/infra/adapters/zhzx/*
 !app/infra/auth/secret_provider.py
 !app/infra/auth/session_revocations.py
 !app/infra/browser/__init__.py
-!app/infra/browser/browserless_provider.py
-!app/infra/browser/browserless_wire.py
 !app/infra/browser/chat_inputs.py
 !app/infra/browser/composition.py
 !app/infra/browser/decision_adapters.py
 !app/infra/browser/deployment_manifest.py
 !app/infra/browser/dom_snapshot.js
-!app/infra/browser/enterprise_connector.py
-!app/infra/browser/enterprise_manifest.py
-!app/infra/browser/enterprise_provider.py
-!app/infra/browser/enterprise_wire.py
 !app/infra/browser/fixed_synthetic_seed.py
 !app/infra/browser/local_installation.py
 !app/infra/browser/local_read_execution.py

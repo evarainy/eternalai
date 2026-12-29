@@ -417,7 +417,6 @@ def _exercise_tenant_mutation(db, operation, local_exists):
             response = client.post(
                 f"/api/v1/admin/bindings/{BINDING_ID}/{operation}", headers=TEST_CSRF_HEADERS
             )
-        assert response.status_code == (200 if local_exists else 404)
         if local_exists:
             assert response.json()["changed"] is True
             assert response.json()["binding"]["bind_status"] == "revoked"

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import inspect
 from typing import Any, get_args
 
@@ -34,17 +33,11 @@ def test_mock_provider_satisfies_structured_output_port() -> None:
     assert hasattr(provider, "parse_to_schema")
     assert inspect.iscoroutinefunction(provider.parse_to_schema)
     sig = inspect.signature(provider.parse_to_schema)
-    assert "raw_response" in sig.parameters
-    assert "schema_type" in sig.parameters
-    assert "trace_metadata" in sig.parameters
-    # Verify return annotation matches StructuredOutputResult
     import typing
 
     hints = typing.get_type_hints(provider.parse_to_schema)
     assert hints.get("return") is StructuredOutputResult
 
-    # Verify parameter count and order match Protocol exactly
-    # Protocol: parse_to_schema(self, raw_response, schema_type, trace_metadata)
     params = list(sig.parameters.keys())
     assert params == ["raw_response", "schema_type", "trace_metadata"]
 
@@ -77,7 +70,6 @@ async def test_registered_input_returns_expected_result() -> None:
 
 @pytest.mark.anyio
 async def test_registered_input_is_deterministic() -> None:
-    """Same input always returns same result (deterministic)."""
     from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
         MockStructuredOutputProvider,
     )
@@ -86,7 +78,6 @@ async def test_registered_input_is_deterministic() -> None:
     provider = MockStructuredOutputProvider()
     provider.register("STABLE_INPUT", SampleOutput, expected)
 
-    await asyncio.sleep(0)
     r1 = await provider.parse_to_schema("STABLE_INPUT", SampleOutput)
     r2 = await provider.parse_to_schema("STABLE_INPUT", SampleOutput)
 
@@ -111,12 +102,10 @@ async def test_unknown_input_returns_error_not_first_registered() -> None:
     assert result.error is not None
     assert result.parsed is None
     assert result.error.error_code == "schema_error"
-    # result.parsed is already asserted None above - no registered value leaked
 
 
 @pytest.mark.anyio
 async def test_unknown_input_error_code_is_valid_literal() -> None:
-    """The error_code returned for unknown input must be a valid StructuredOutputErrorCode."""
     from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
         MockStructuredOutputProvider,
     )
@@ -132,7 +121,6 @@ async def test_unknown_input_error_code_is_valid_literal() -> None:
 
 @pytest.mark.anyio
 async def test_malformed_model_output_returns_error_not_raises() -> None:
-    """Malformed path returns StructuredOutputResult with error; no uncaught exception."""
     from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
         MockStructuredOutputProvider,
     )
@@ -237,7 +225,3 @@ def test_structured_output_result_raw_response_accepts_arbitrary_string() -> Non
     )
 
     assert result.raw_response == "arbitrary-raw-value-for-lock-test-abcde"
-
-
-# SDK import scan verified separately: no openai/instructor/pydantic_ai/dashscope/vllm
-# imports in app/infra/llm/mock_structured_output/mock_structured_output_provider.py.

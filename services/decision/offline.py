@@ -181,7 +181,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if (
             not _permitted_absolute(args.manifest)
-            or args.manifest.name.startswith(".env")
             or args.manifest.suffix != ".json"
             or _contains_link(args.manifest)
         ):

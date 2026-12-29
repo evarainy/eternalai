@@ -521,11 +521,6 @@ export function AIDock({ suppressed = false }: AIDockProps) {
       style={positionStyle}
     >
       <div className={styles.inner}>
-        {/*
-          画板 `FloatingAI.dc.html` 的 `.fhead`：58px 一行，左边图标 + 标题，右边一排 36px 纯图标按钮。
-          原来那一排带文字的 antd 按钮（复位 / 放大 / 关闭 AI 助手 / 新建通用会话）与两段说明一起被
-          雨爷 2026-09-04 判为「说明文字太多、界面过大」，这里按画板收成图标。功能一个不少。
-        */}
         <header className={styles.header}>
           <span className={styles.headerIcon}>
             <Icon name="chat" size={18} strokeWidth={1.9} />

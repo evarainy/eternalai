@@ -167,11 +167,6 @@ REFUSAL_PATTERNS = [
     r"\bnot allowed\b", r"\bdecline\b", r"\brefuse\b",
 ]
 
-FAILURE_CATEGORIES = [
-    "parse_fail", "schema_fail", "critical_empty",
-    "refusal", "timeout", "api_error", "rate_limit", "ok",
-]
-
 
 @dataclass
 class Sample:
@@ -1055,7 +1050,6 @@ def run_spike() -> dict:
     else:
         print("Tool calling not supported by provider. Skipping.")
 
-    # Aggregate
     stats_a = _aggregate_run(run_a_results, "default_retry")
     stats_b = _aggregate_run(run_b_results, "model_retries=3")
 
@@ -1227,21 +1221,6 @@ def run_spike() -> dict:
     return report
 
 
-def _save_partial(data: dict, phase: str) -> None:
-    path = os.path.join(os.environ.get("TEMP", "/tmp"), f"p0_spike_007_{phase}.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
-    print(f"Partial result saved to: {path}")
-
-
-def _load_partial(phase: str) -> Optional[Dict]:
-    path = os.path.join(os.environ.get("TEMP", "/tmp"), f"p0_spike_007_{phase}.json")
-    if not os.path.exists(path):
-        return None
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
 def run_tc_only() -> dict:
     """Run only tool calling phase and return per-sample results."""
     base_url = os.environ.get("LLM_BASE_URL", "")
@@ -1307,7 +1286,6 @@ def run_tc_only() -> dict:
         }
 
     print(f"TOOL CALLING: {len(tc_samples)} samples")
-    probe_agent = Agent(model_obj, output_type=str) if False else None  # just for _extract_default_model_name
     default_model_name = model_name
     tc_results = run_tool_calling(model_obj, probe, tc_samples, default_model_name)
 

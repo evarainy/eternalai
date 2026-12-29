@@ -174,13 +174,6 @@ def test_mock_error_mode_literal_values_match_contract() -> None:
     assert get_args(MockErrorMode) == EXPECTED_MOCK_ERROR_MODE_VALUES
 
 
-def test_mock_error_modes_are_representable_in_execution_context() -> None:
-    for mode in get_args(MockErrorMode):
-        execution_context: dict[str, Any] = {"mock_error_mode": mode}
-
-        assert execution_context["mock_error_mode"] == mode
-
-
 def test_mock_error_mode_to_error_code_mapping_matches_contract() -> None:
     assert dict(MOCK_ERROR_MODE_TO_ERROR_CODE) == EXPECTED_MOCK_ERROR_MODE_TO_ERROR_CODE
 

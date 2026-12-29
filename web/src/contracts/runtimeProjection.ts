@@ -1076,7 +1076,6 @@ function historyDataSummary(data: Record<string, unknown>): string | undefined {
     return '当时生成了 IM 群发确认卡，历史记录中不可重新发送。';
   }
   if (data.kind === 'd_form_collection') return '当时在追问报修信息，这里不能继续填写。';
-  if (data.kind === 'multi_source_result') return undefined;
   return undefined;
 }
 

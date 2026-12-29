@@ -289,7 +289,6 @@ def test_disabled_or_invalid_start_never_imports_factory(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.strip() == "browser_worker_unavailable"
-    assert "unexpected-private-argument" not in captured.err
     assert imported == []
 
 

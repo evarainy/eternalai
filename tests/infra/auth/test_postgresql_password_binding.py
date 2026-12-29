@@ -736,7 +736,6 @@ class RevocationRaceAuthentication:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.calls = 0
-        self.reactivation_flags: list[bool] = []
         self.store_completed = False
 
     async def refresh_credential(
@@ -748,7 +747,6 @@ class RevocationRaceAuthentication:
     ) -> Principal:
         del credential
         self.calls += 1
-        self.reactivation_flags.append(False)
         self.started.set()
         await self.release.wait()
         receipt = await self._store.store(
@@ -847,7 +845,6 @@ def test_revocation_committed_during_poll_is_not_reactivated() -> None:
 
             assert await polling_task == 1
             assert authentication.calls == 1
-            assert authentication.reactivation_flags == [False]
             assert authentication.store_completed is False
             binding = await mapping.get_mapping(ai_user_id, "oa", tenant_id="default")
             assert binding is not None

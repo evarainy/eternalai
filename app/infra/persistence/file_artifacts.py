@@ -81,7 +81,6 @@ _DEFAULT_FILENAME = "file"
 _MAX_FILENAME_CHARACTERS = 255
 _RESERVATION_LOST = "file_artifact_reservation_lost"
 _PRODUCTION_FAILED = "production_failed"
-_SEAL_OUTCOME_UNKNOWN = "file_artifact_seal_outcome_unknown"
 _UPLOAD_TIMEOUT = "chat_upload_timeout"
 _ATTACHMENT_INVALID = "chat_attachment_invalid"
 _SESSION_INPUT_LIMIT = 30

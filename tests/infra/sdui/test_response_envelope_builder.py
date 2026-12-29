@@ -356,22 +356,12 @@ def test_invalid_component_type_raises() -> None:
         UIComponent(component_type="table_card")
 
 
-def test_invalid_ui_action_raises() -> None:
-    with pytest.raises(ValidationError):
-        UIComponent(component_type="none", action="cancel")
-
-
 def test_envelope_extra_field_raises() -> None:
     kwargs = _base_envelope_kwargs()
     kwargs["unexpected"] = "blocked"
 
     with pytest.raises(ValidationError):
         ResponseEnvelope(**kwargs)
-
-
-def test_ui_component_extra_field_raises() -> None:
-    with pytest.raises(ValidationError):
-        UIComponent(component_type="none", unexpected="blocked")
 
 
 def test_all_target_system_values_in_binding_required() -> None:

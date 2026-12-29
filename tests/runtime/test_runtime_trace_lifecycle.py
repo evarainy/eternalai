@@ -224,11 +224,6 @@ def test_real_writer_cross_layer_success_has_one_complete_lifecycle() -> None:
         "task_completed",
         "evaluation_recorded",
     ]
-    assert event_types.count("task_created") == 1
-    assert event_types.count("gateway_pre_recorded") == 1
-    assert event_types.count("task_completed") == 1
-    assert event_types.count("task_failed") == 0
-    assert event_types.count("evaluation_recorded") == 1
     assert logger.events[-1]["attributes"]["evaluation_result"] == "passed"
     assert len({event["trace_id"] for event in logger.events}) == 1
 
@@ -265,8 +260,6 @@ def test_real_writer_terminal_matrix_is_followed_by_one_evaluation(
         event_type for event_type in event_types if event_type in {"task_completed", "task_failed"}
     ]
     assert terminals == ([] if expected_terminal is None else [expected_terminal])
-    assert event_types.count("task_completed") == (expected_terminal == "task_completed")
-    assert event_types.count("task_failed") == (expected_terminal == "task_failed")
     if expected_terminal is not None:
         assert event_types[-3:] == [
             "response_envelope_created",

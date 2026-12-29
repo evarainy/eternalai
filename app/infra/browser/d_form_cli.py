@@ -26,7 +26,6 @@ class _WindowsProcedure(Protocol):
 
 
 class _WindowsKernel(Protocol):
-    GetSystemDirectoryW: _WindowsProcedure
     CreateEventW: _WindowsProcedure
     OpenEventW: _WindowsProcedure
     SetEvent: _WindowsProcedure
@@ -236,9 +235,6 @@ async def worker(
         async def watch() -> None:
             while not cancel.is_set():
                 state = kernel.WaitForSingleObject(event_handle, 0)
-                if state == 0:
-                    cancel.set()
-                    return
                 if state != 258:
                     cancel.set()
                     return

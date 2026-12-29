@@ -63,7 +63,6 @@ def _handoff_recoverable(run: RunSnapshot, record: HandoffRecord | None) -> bool
         record is not None
         and record.run_id == run.run_id
         and record.sealed_revision <= run.state_revision
-        and _handoff_candidate(run)
     )
 
 
@@ -506,8 +505,6 @@ class BrowserReadWorker:
         """Persist an interrupted claim without repeating a possibly sent Skill."""
         await checkpoint.refresh(allow_cancel=True)
         run = checkpoint.run
-        if run.status in {"completed", "failed", "cancelled"}:
-            return
         if await self._recover_handoff(checkpoint):
             return
         if run.verification == "verified":

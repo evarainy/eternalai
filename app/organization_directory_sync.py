@@ -134,8 +134,6 @@ class OrganizationDirectorySyncService:
                 fetched_at = await lease.start_attempt()
                 await self._attempt(lease, fetched_at, stop, started)
                 return True
-        except asyncio.CancelledError:
-            raise
         except Exception:
             self._failed("storage_unavailable", started)
             return False

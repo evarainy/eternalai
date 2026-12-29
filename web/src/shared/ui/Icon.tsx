@@ -120,5 +120,3 @@ export function Icon({ className, name, size = 20, strokeWidth = 1.7 }: IconProp
     </svg>
   );
 }
-
-export default Icon;

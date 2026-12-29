@@ -599,7 +599,6 @@ def test_durable_terminal_survives_entire_runtime_completion(state, fault):
                 "task_cancelled" if state == "CANCELLED" else "task_confirmation_invalidated"
             )) == 1
             assert events.count("evaluation_recorded") == 1
-            # One initial preview response and exactly one terminal response trace.
             assert events.count("response_envelope_created") == (
                 1 if fault in {"envelope", "guard_exit", "guard_cancel"} else 2
             )

@@ -117,8 +117,6 @@ class ProfileCleanupScheduler:
         while not self._stop.is_set():
             try:
                 await self.sweep()
-            except asyncio.CancelledError:
-                raise
             except Exception:
                 # The payload and immutable receipt remain for a later attempt.
                 pass

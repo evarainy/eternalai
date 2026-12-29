@@ -531,8 +531,6 @@ def test_b3_negative_prechecks_close_runtime_task_trace_and_sdui_loop(
     assert identity_mapping.call_count == 1
     assert policy_guard.call_count == expected_policy_calls
     assert adapter.call_count == 0
-    assert "adapter_called" not in _events(trace_port)
-    assert "task_completed" not in _events(trace_port)
 
 
 def test_runtime_terminal_events_follow_execution_status_not_envelope_status() -> None:

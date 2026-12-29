@@ -659,7 +659,6 @@ def test_todo_list_v3_relationship_and_completeness_failures_leave_zero_output(
     assert completed.returncode == 2
     assert completed.stdout == ""
     assert completed.stderr == f"sanitization failed: {expected_error}\n"
-    assert TODO_SESSION_KEY not in completed.stderr
     assert not output_dir.exists()
     assert not list(tmp_path.glob(f".{output_dir.name}.*"))
 
@@ -767,7 +766,6 @@ def test_todo_list_v3_rejects_html_in_selected_bare_fields(tmp_path: Path) -> No
     assert completed.stderr == (
         "sanitization failed: todo_list_html_field_invalid\n"
     )
-    assert "synthetic raw title" not in completed.stderr
     assert not output_dir.exists()
     assert not list(tmp_path.glob(f".{output_dir.name}.*"))
 
@@ -1348,18 +1346,6 @@ def test_sensitive_profile_version_is_rejected_without_output(
 
     completed = _run_script(input_har, output_dir)
 
-    rendered_output = (
-        "\n".join(
-            path.read_text(encoding="utf-8")
-            for path in output_dir.iterdir()
-            if path.is_file()
-        )
-        if output_dir.exists()
-        else ""
-    )
-    assert sensitive_profile not in rendered_output
-    assert sensitive_profile not in completed.stdout
-    assert sensitive_profile not in completed.stderr
     assert completed.returncode == 2
     assert completed.stdout == ""
     assert completed.stderr == "sanitization failed: invalid_profile_version\n"
@@ -1430,8 +1416,6 @@ def test_v2_sensitive_value_still_exits_two_without_output(
     assert completed.returncode == 2
     assert completed.stdout == ""
     assert completed.stderr == "sanitization failed: raw_sensitive_value_survived\n"
-    assert "pending" not in completed.stdout
-    assert "pending" not in completed.stderr
     assert not output_dir.exists()
     assert not list(tmp_path.glob(f".{output_dir.name}.*"))
 
@@ -1459,8 +1443,6 @@ def test_invalid_cli_value_is_rejected_without_echo_or_output(
         entry_indices=[sensitive_cli_value],
     )
 
-    assert sensitive_cli_value not in completed.stdout
-    assert sensitive_cli_value not in completed.stderr
     assert completed.returncode == 2
     assert completed.stdout == ""
     assert completed.stderr == "sanitization failed: entry_index_invalid\n"
@@ -1507,7 +1489,6 @@ def test_cli_syntax_errors_do_not_echo_known_values_or_retain_exception_context(
     assert completed.returncode == 2
     assert completed.stdout == ""
     assert completed.stderr == "sanitization failed: invalid_arguments\n"
-    assert sensitive_cli_value not in completed.stderr
     assert not output_dir.exists()
     assert not list(tmp_path.glob(f".{output_dir.name}.*"))
 

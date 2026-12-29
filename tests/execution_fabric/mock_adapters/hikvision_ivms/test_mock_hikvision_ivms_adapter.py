@@ -7,7 +7,6 @@ import inspect
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
 
 from app.execution_fabric.mock_adapters.hikvision_ivms.mock_hikvision_ivms_adapter import (
     MockHikvisionIVMSAdapter,
@@ -157,11 +156,6 @@ async def test_error_modes_return_exact_mock_error_code_mapping(
     assert result.status == "error"
     assert result.data is None
     assert result.error_code == expected_code
-
-
-def test_adapter_result_extra_forbid() -> None:
-    with pytest.raises(ValidationError):
-        AdapterResult(status="success", data=None, unexpected_field="bad")  # type: ignore[call-arg]
 
 
 def test_mock_hikvision_ivms_adapter_has_no_http_client_imports() -> None:

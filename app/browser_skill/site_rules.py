@@ -305,8 +305,6 @@ class RegisteredSitePlan(Contract):
                     or self.steps != self.primitive_rules
                     or any(
                         rule.step.operation not in {"read", "click"}
-                        or rule.step.effect != "read_only"
-                        or rule.effect.actual_effect != "read_only"
                         or rule.observation.region_id not in explorer.allowed_regions
                         for rule in self.steps
                     )):

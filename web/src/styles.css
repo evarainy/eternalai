@@ -73,7 +73,6 @@
   --workbench-text-caption: var(--text-3);
   --workbench-primary: var(--primary);
   --workbench-focus: var(--primary);
-  --workbench-success: var(--ok);
   --workbench-warning: var(--warn);
   --workbench-error: var(--seal);
   --workbench-panel-fill: var(--paper);
@@ -89,13 +88,10 @@
   --workbench-chip-fill-strong: linear-gradient(var(--paper), var(--paper));
   --workbench-chip-edge-strong: 0 1px 2px rgb(16 26 46 / 14%), 0 0 0 1px var(--line);
   --workbench-well-fill: linear-gradient(var(--paper-2), var(--paper-2));
-  --workbench-well-edge: 0 0 0 0 transparent;
   --workbench-control-edge: var(--line-2);
   --workbench-control-edge-primary: var(--primary);
   --workbench-control-glow: 0 0 0 0 transparent;
-  --workbench-control-glow-strong: 0 0 0 0 transparent;
   --workbench-control-ring: inset 0 0 0 1px var(--line-2);
-  --workbench-control-ring-primary: inset 0 0 0 1px var(--primary);
   --workbench-field-edge: var(--line-3);
   --workbench-field-fill: var(--paper);
   --workbench-field-face: inset 0 0 0 1px var(--line-3);
@@ -108,21 +104,8 @@
   --workbench-font-caption: 0.867rem;
   --workbench-line-height: 1.6;
   --workbench-target-size: 2.4rem;
-  --workbench-font-body-family: var(--font-ui);
 
-  --chat-color-bg: var(--paper);
-  --chat-color-bg-soft: var(--paper-2);
-  --chat-color-border: var(--line-2);
-  --chat-color-primary: var(--primary);
-  --chat-color-primary-soft: var(--primary-soft);
-  --chat-color-on-primary: var(--text);
-  --chat-color-success: var(--ok);
-  --chat-color-warning: var(--warn);
-  --chat-color-error: var(--seal);
-  --chat-color-neutral: var(--text-3);
-  --chat-color-text: var(--text);
   --chat-color-text-secondary: var(--text-2);
-  --chat-shadow: var(--card-shadow);
 }
 
 /* 皮肤：只换左栏和外框；樱、竹另外把助手页桌面染一点点色。 */

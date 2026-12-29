@@ -1202,7 +1202,6 @@ def test_bounded_list_ties_use_created_at_and_c_collated_id(dispatch_db) -> None
     store_ids = _row_ids(run(db.store.list_for_scope(scope)))
     service_ids, overflow = _service_list(db)
     assert store_ids == expected
-    assert "tie-in" in store_ids
     assert store_ids[199] == "tie-in"
     assert store_ids[200] == "tie-out"
     assert service_ids == expected[:200]
@@ -1210,8 +1209,6 @@ def test_bounded_list_ties_use_created_at_and_c_collated_id(dispatch_db) -> None
     assert overflow is True
     list_sql = " ".join(_collapsed_sql(sql) for sql in statements)
     assert _STABLE_LIST_ORDER_BY in list_sql
-    assert 'COLLATE "C"' in list_sql
-    assert "NULLS LAST" in list_sql
 
 
 @pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 205])
@@ -1243,8 +1240,6 @@ def test_bounded_list_limit_and_overflow_edges(dispatch_db, count: int) -> None:
     ]
     assert payload["limit"] == 200
     assert payload["limit_exceeded"] is (count >= 201)
-    if count in {201, 205}:
-        assert len(payload["items"]) == 200
 
 
 def test_search_orders_matching_subset_before_limit(dispatch_db) -> None:

@@ -152,13 +152,10 @@ def parse_orginfo(value: object, *, require_complete: bool = False) -> OrgInfo |
         if not value or len(value) > MAX_ORGINFO_LENGTH:
             return None
         parser = _OrgInfoParser()
-        try:
-            parser.feed(value)
-            if require_complete and not parser.complete:
-                return None
-            parser.close()
-        except Exception:
+        parser.feed(value)
+        if require_complete and not parser.complete:
             return None
+        parser.close()
         if parser.failed:
             return None
         # A trailing anchor that never closed is simply dropped: the parser

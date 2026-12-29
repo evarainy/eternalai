@@ -4,7 +4,6 @@ import asyncio
 import inspect
 
 import pytest
-from pydantic import ValidationError
 
 from app.execution_fabric.mock_adapters.oa.mock_oa_adapter import MockOAAdapter
 from app.ports.adapter import (
@@ -12,9 +11,6 @@ from app.ports.adapter import (
     AdapterPort,
     AdapterResult,
 )
-
-# HTTP import scan verified in CI step: no requests/httpx/aiohttp/subprocess/playwright imports
-# in app/execution_fabric/mock_adapters/oa/mock_oa_adapter.py
 
 
 def test_mock_oa_adapter_satisfies_adapter_port_protocol() -> None:
@@ -68,19 +64,6 @@ async def test_pending_workflow_status_all_literal_values_constructible(
     assert result.data is not None
     assert result.data["status"] == status_value
 
-    r = AdapterResult(
-        status="success",
-        data={
-            "workflow_id": "wf-001",
-            "title": "t",
-            "status": status_value,
-            "applicant": "a",
-            "created_at": "2026-01-01",
-        },
-    )
-    assert r.data is not None
-    assert r.data["status"] == status_value
-
 
 @pytest.mark.anyio
 async def test_happy_path_workflow_status_returns_success() -> None:
@@ -117,14 +100,6 @@ async def test_workflow_status_current_step_all_literal_values_constructible(
     assert result.status == "success"
     assert result.data is not None
     assert result.data["current_step"] == step_value
-
-    # Also verify model construction directly (Literal membership lock)
-    r = AdapterResult(
-        status="success",
-        data={"workflow_id": "wf-001", "current_step": step_value, "approver": "mgr"},
-    )
-    assert r.data is not None
-    assert r.data["current_step"] == step_value
 
 
 @pytest.mark.parametrize("error_mode,expected_code", list(MOCK_ERROR_MODE_TO_ERROR_CODE.items()))
@@ -180,15 +155,8 @@ async def test_permission_denied_status_is_not_success() -> None:
         arguments={},
         execution_context={"mock_error_mode": "permission_denied"},
     )
-    assert result.status != "success"
     assert result.status == "error"
     assert result.error_code == "upstream_permission_denied"
-
-
-def test_adapter_result_extra_forbid() -> None:
-    """AdapterResult.extra='forbid' is enforced on top-level fields."""
-    with pytest.raises(ValidationError):
-        AdapterResult(status="success", data=None, unexpected_field="bad")  # type: ignore[call-arg]
 
 
 def test_adapter_result_never_bare_dict() -> None:

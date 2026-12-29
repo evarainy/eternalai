@@ -322,8 +322,6 @@ def test_generic_formatter_never_interpolates_capability_values() -> None:
     message = _format_capability_response("SYNTHETIC_UNKNOWN_CAPABILITY", data)
 
     assert message == "操作完成"
-    assert "SYNTHETIC_GENERIC_CANARY" not in message
-    assert "SYNTHETIC_NESTED_CANARY" not in message
 
 
 @pytest.mark.parametrize("data", (None, {}))

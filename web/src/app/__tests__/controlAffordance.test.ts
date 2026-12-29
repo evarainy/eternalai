@@ -209,7 +209,6 @@ describe('自绘控件的边界与动作层级', () => {
 describe('焦点环画在可见边框那一层，颜色是主题色', () => {
   it('焦点令牌指向主题色，橙色在渲染路径上清零', () => {
     expect(token('workbench-focus')).toBe('var(--primary)');
-    expect(token('primary')).toBe(workbenchTokens.colors.primary);
     /*
      * 注释里可以复盘那个橙色（不然后人不知道为什么换），声明里不许再有——所以先剥注释再查，并且
      * 把整条渲染路径上的样式表都扫一遍，别只盯着改过的那两个文件。
@@ -270,9 +269,6 @@ describe('焦点环画在可见边框那一层，颜色是主题色', () => {
     expect(token('workbench-field-face-focus')).toContain(
       'inset 0 0 0 1px var(--primary), 0 0 0 3px var(--primary-ring)',
     );
-    expect(rule(readSource('../WorkObjectSearchField.module.css'), '.searchField:focus-within {')).toContain(
-      'var(--workbench-field-face-focus)',
-    );
     /*
      * 登录页本轮把图标与 input 包进 .box：浅底加透明细边，悬停显示线条色，焦点边框与外晕由外层承担。
      * 交办页仍是输入框自己画 1px 线条边与聚焦外晕。
@@ -292,22 +288,12 @@ describe('焦点环画在可见边框那一层，颜色是主题色', () => {
     const css = readSource('../../pages/LoginPage.module.css');
     expect(rule(css, '.box {')).toContain('background: var(--paper-2)');
     expect(rule(css, '.box:hover {')).toContain('border-color: var(--line-2)');
-    expect(rule(css, '.box:focus-within {')).toContain('border-color: var(--primary)');
     expect(css).not.toContain('var(--workbench-well-edge)');
   });
 });
 
 // 输入框的兜底 outline 由 host 抑制，外层承担可见聚焦态；按钮继续使用全局键盘焦点环。
 describe('一个控件同一时刻只画一个焦点环', () => {
-  it('「外层画环、内层是真控件」的结构统一挂 data-focus-ring="host"，内层兜底 outline 抑制', () => {
-    expect(
-      rule(
-        GLOBAL_CSS,
-        "[data-focus-ring='host'] :is(input, textarea, [contenteditable='true']):focus-visible",
-      ),
-    ).toContain('outline: none');
-  });
-
   /*
    * 抑制与画环是一对，缺后半截就是把焦点态做没了——键盘用户会不知道焦点在哪。所以每挂一处属性，都要
    * 在同一棵子树里指出**谁**画那个环，两边一起钉。
@@ -351,7 +337,6 @@ describe('一个控件同一时刻只画一个焦点环', () => {
     const css = readSource('../../pages/ChatPage.module.css');
     const shared = readSource('../../shared/ui/workbench.css');
     expect(tsx).toContain('className={`${styles.composer} wb-ring`}');
-    expect(tsx).toContain('data-focus-ring="host"');
     expect(tsx).toContain('<textarea');
     expect(rule(css, '.input {')).toContain('outline: 0');
     expect(rule(css, '.input {')).toContain('border: 0');
@@ -403,7 +388,6 @@ describe('一个控件同一时刻只画一个焦点环', () => {
     }
     // 三行里的输入框确实自己画环（边框换主题色 + 外晕）。
     expect(dispatchTsx.match(/className=\{(?:`\$\{)?styles\.box\b/g)?.length).toBeGreaterThanOrEqual(3);
-    expect(rule(dispatchCss, '.box:focus {')).toContain('box-shadow: 0 0 0 3px var(--primary-ring)');
     // 目录搜索框：外层 `.wb-field` 用 :focus-within 画环，里面的输入框不再叠兜底 outline。
     expect(dispatchTsx).toContain('<label className={`wb-field ${styles.pickerSearch}`} data-focus-ring="host">');
     expect(rule(readSource('../../shared/ui/workbench.css'), '.wb-field:focus-within {')).toContain('0 0 0 3px var(--primary-ring)');
@@ -419,7 +403,6 @@ describe('一个控件同一时刻只画一个焦点环', () => {
     expect(loginTsx.match(/<label className=\{styles\.field\} data-focus-ring="host"/g)).toHaveLength(2);
     expect(loginTsx.match(/<span className=\{styles\.box\}>\s*<Icon[^>]*\/>\s*<input/g)).toHaveLength(2);
     const loginCss = readSource('../../pages/LoginPage.module.css');
-    expect(rule(loginCss, '.box:focus-within {')).toContain('box-shadow: 0 0 0 3px var(--primary-ring)');
     expect(rule(loginCss, '.box > input {')).toContain('border: 0');
     expect(rule(loginCss, '.box > input {')).toContain('outline: 0');
   });

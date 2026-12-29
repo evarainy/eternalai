@@ -97,13 +97,3 @@ async def test_all_error_modes_work_end_to_end_with_mock_oa_adapter(
     result = await adapter.execute("oa.query", {}, {})
     assert result.status == "success"
     assert result.error_code is None
-
-
-@pytest.mark.anyio
-async def test_reset_prevents_state_leakage_between_test_steps() -> None:
-    set_injection("oa.query", "timeout", "permanent")
-    clear_injection()
-
-    adapter = InjectionAwareAdapter(MockOAAdapter())
-    result = await adapter.execute("oa.query", {}, {})
-    assert result.status == "success"

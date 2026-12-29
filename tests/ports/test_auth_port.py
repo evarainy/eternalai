@@ -11,7 +11,6 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.ports.auth import (
-    CredentialStoreError,
     CredentialStorePort,
     LoginCredential,
     OASessionCredential,
@@ -80,13 +79,6 @@ def test_oa_session_credential_masks_repr_dump_json_and_asdict_paths() -> None:
         asdict(credential)  # type: ignore[arg-type]
     assert oa_user_id not in str(exc_info.value)
     assert cookie_value not in str(exc_info.value)
-
-
-def test_credential_store_error_has_no_sensitive_context_by_default() -> None:
-    error = CredentialStoreError("OA session credential cannot be loaded")
-
-    assert error.__context__ is None
-    assert error.__cause__ is None
 
 
 def test_verified_session_metadata_repr_hides_identity_and_fingerprint() -> None:

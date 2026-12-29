@@ -1041,7 +1041,6 @@ def test_accepted_result_drops_undeclared_credential_key_without_placeholder() -
 
     assert _outcome(response) == "accepted"
     assert response.data["result"] == {"safe": "ok"}
-    assert "[REDACTED]" not in response.data["result"]
     assert "password" not in response.model_dump_json()
     _assert_envelope_omits(response, "SYNTHETIC_private_canary")
 

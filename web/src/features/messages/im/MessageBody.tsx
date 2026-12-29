@@ -13,7 +13,6 @@ import styles from './MessageItem.module.css';
 /**
  * 消息正文的唯一 HTML 入口（FE_PLAN §4.2）。服务端渲染的 HTML 只在这里经 DOMPurify 净化后插入；
  * 附件、缩略图、头像和组织 emoji 的地址改写到代理文件入口（合同 §4.2），外链新窗口打开。
- * 识别消息链接与交付卡片链接在 lane 4 接入。
  */
 const purifier = DOMPurify(window);
 
@@ -165,7 +164,6 @@ export function MessageBody({ html = '', plain, mine, media }: {
       onClick={onClick}
       className={styles.bubble}
       data-mine={mine ? 'true' : 'false'}
-      // 已经过 DOMPurify 净化，这是本模块唯一的 HTML 插入点。
       dangerouslySetInnerHTML={{ __html: clean }}
     />
   );

@@ -542,7 +542,6 @@ class ChatReadHTTPFixture:
                         != "application/x-www-form-urlencoded"
                     ):
                         raise ValueError("query_request_invalid")
-                    self.connection.settimeout(2)
                     params = parse_qs(
                         self.rfile.read(length).decode("ascii"),
                         strict_parsing=True,

@@ -124,7 +124,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* 冒号一秒一亮一暗：这只钟是走着的。 */
 .clock > i {
   display: inline-block;
   margin: 0 0.04em;
@@ -158,7 +157,6 @@
   animation-delay: 0.16s;
 }
 
-/* 产品名前面一小段线，进场时从左边长出来。 */
 .product::before {
   width: 2.6rem;
   height: 2px;
@@ -262,7 +260,6 @@
   animation: shake 0.4s var(--ease);
 }
 
-/* 登录没成功：提示左右晃一下。 */
 @keyframes shake {
   25% {
     transform: translateX(-5px);
@@ -288,7 +285,6 @@
   font-weight: 600;
 }
 
-/* 输入框：平时是一块浅底，聚焦时变白、描蓝边，前面的小图标跟着变蓝。 */
 .box {
   display: flex;
   height: 3.2rem;
@@ -361,7 +357,6 @@
   border-radius: 12px;
 }
 
-/* 箭头：鼠标移上按钮时往前走一步。 */
 .go {
   transition: transform 0.25s var(--ease);
 }

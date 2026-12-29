@@ -435,8 +435,6 @@ class FileArtifactCleanupScheduler:
         while not self._stop.is_set():
             try:
                 await self._artifacts.cleanup_expired(limit=self._limit)
-            except asyncio.CancelledError:
-                raise
             except Exception:
                 # The PG event stays available for retry; never log a path or owner.
                 self.last_result = "failed"

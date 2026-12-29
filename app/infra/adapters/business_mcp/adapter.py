@@ -287,7 +287,6 @@ class BusinessMcpAdapter:
                 else:
                     raise McpFailure("mcp_postcondition_unconfirmed", may_have_sent=True)
             if write:
-                # Preserve the governed write outcome path.
                 model_data, ui_data = (
                     policy.project(validated, "model"),
                     policy.project(validated, "ui"),

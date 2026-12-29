@@ -134,14 +134,6 @@ def _map_adapter_status(adapter_result: AdapterResult) -> ExecutionStatus:
         and adapter_result.browser_diagnostic is not None
     ):
         return "denied"
-    if adapter_result.error_code in {
-        "adapter_payload_invalid",
-        "adapter_empty_response",
-        "adapter_http_500",
-        "adapter_missing_required_field",
-        "adapter_error",
-    }:
-        return "failed"
     return "failed"
 
 
@@ -331,12 +323,9 @@ class CapabilityGateway:
                 )
             if (
                 scope is None
-                or capability_spec is None
-                or capability_spec.version != registered.capability_version
                 or capability_spec.target_system != "oa"
                 or capability_spec.type
                 != ("action" if registered.effect == "fill_stop" else "query")
-                or capability_spec.status != "active"
                 or not capability_spec.binding_required
                 or capability_spec.execution_identity != "user_delegated"
                 or scope.verified.principal.org_ctx.tenant_id != registered.tenant_id

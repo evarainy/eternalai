@@ -73,10 +73,6 @@ class RouteLoadErrorBoundary extends Component<
     return { failed: true };
   }
 
-  componentDidCatch(): void {
-    // 下载失败已由局部回退呈现；不要向页面注入额外的错误文本或自动重试。
-  }
-
   override render() {
     const { children, label, surface = 'page' } = this.props;
     if (this.state.failed) {

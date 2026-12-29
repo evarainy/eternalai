@@ -401,7 +401,6 @@ def validate_sample(sample: Sample, raw_text: str) -> SampleResult:
         sr.error = f"empty_critical_fields: {empty_critical}"
         return sr
 
-    # All checks passed
     sr.failure_category = "ok"
     sr.success = True
     return sr
@@ -421,7 +420,6 @@ def _self_check(samples: List[Sample]) -> List[str]:
         errors.append(f"Sample count {len(samples)} < required minimum {MIN_SAMPLE_COUNT}")
 
     # 3. Verify Literal fields exist in models for documented enums
-    import inspect
     for type_name, enum_fields in ENUM_FIELD_DEFINITIONS.items():
         model_cls = SCHEMA_MAP.get(type_name)
         if model_cls is None:
@@ -461,7 +459,6 @@ def run_spike() -> dict:
     )
     samples = build_samples()
 
-    # Self-check before execution
     check_errors = _self_check(samples)
     if check_errors:
         print("SELF-CHECK FAILED:", file=sys.stderr)
@@ -685,7 +682,6 @@ if __name__ == "__main__":
         json.dump(report, f, ensure_ascii=False, indent=2)
     print(f"Report saved to: {report_path}")
 
-    # Exit non-zero if below threshold
     if not report["meets_threshold"]:
         print("EXIT 1: success rate below 80% threshold", file=sys.stderr)
         sys.exit(1)

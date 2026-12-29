@@ -54,7 +54,6 @@ services:
   api:
     image: python:3.12-slim
     profiles: [app]
-    # No cross-profile depends_on on postgres or redis.
     environment:
       API_HOST: 0.0.0.0
       API_PORT: 8000
@@ -95,7 +94,6 @@ services:
   frontend:
     image: node:22-alpine
     profiles: [app]
-    # No cross-profile depends_on on postgres or redis.
     environment:
       API_URL: http://api:${API_PORT:-8000}
     ports:

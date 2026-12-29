@@ -124,11 +124,6 @@ def test_snapshot_carries_no_upstream_url_or_raw_markup_field() -> None:
         "unit_name",
         "unit_id",
     }
-    # No field can statically carry a URL or an HTML fragment onward.
-    assert all(
-        "url" not in name and "html" not in name and "orginfo" not in name
-        for name in {*hints, *org_hints}
-    )
 
 
 def test_avatar_repr_never_shows_the_image_bytes() -> None:

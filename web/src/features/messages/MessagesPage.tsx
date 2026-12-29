@@ -159,7 +159,6 @@ function DeliveryPrepareWorkspace() {
           attachment: {
             artifact_id: artifactId,
             filename: access.filename ?? `原报告附件 (${artifactId.slice(0, 8)})`,
-            ...(jobId === null ? {} : { job_id: jobId }),
           },
         });
       } catch {

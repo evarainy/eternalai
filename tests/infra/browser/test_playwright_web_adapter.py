@@ -931,7 +931,6 @@ def test_repair_candidate_rejects_unregistered_hint_and_changed_owner() -> None:
 
 def test_repair_label_cannot_drop_original_business_row_key() -> None:
     async def run() -> None:
-        from app.browser_skill.models import SealedParameter
 
         w = World()
         w.control.selector = "#replacement"
@@ -1015,7 +1014,6 @@ def test_effect_fact_and_step_claim_cannot_authorize_write() -> None:
     async def run():
         w = World()
         rule = w.plan.steps[0]
-        from app.browser_skill.site_rules import FrozenSiteAdapter
 
         w.adapter._site = FrozenSiteAdapter(
             (
@@ -1356,8 +1354,6 @@ def test_private_errors_and_context_are_not_printable_or_serializable() -> None:
 @pytest.mark.parametrize("scenario", ["matched", "different", "outside_region", "last_recheck"])
 def test_business_key_locator_matches_private_actual_row_within_region(scenario: str) -> None:
     async def run():
-        from app.browser_skill.models import LocatorHint, SealedParameter
-        from app.browser_skill.site_rules import FrozenSiteAdapter
         from tests.browser_skill.fakes import make_plan
 
         w = World()
@@ -1367,7 +1363,6 @@ def test_business_key_locator_matches_private_actual_row_within_region(scenario:
         w.skill = w.skill.model_copy(update={"steps": (step,)})
         w.plan = make_plan(w.skill)
         w.site = FrozenSiteAdapter((w.plan,))
-        w.control.parent = w.row
         if scenario == "different":
             w.row.values[".key"] = secrets.token_urlsafe(24)
         elif scenario == "outside_region":
@@ -1405,12 +1400,10 @@ def test_business_key_locator_matches_private_actual_row_within_region(scenario:
             leaked = str(w._inputs["key"]) in repr(candidates)
             assert leaked is False
             if scenario in {"matched", "last_recheck"}:
-                w.authority_calls = 0
                 command = await w.command()
                 receipt = await w.adapter.execute(w.session, command, w.context)
                 assert receipt.state == "acknowledged" and w.dom_sends == ["click"]
                 if scenario == "last_recheck":
-                    w.authority_calls = 0
                     w.dom_sends.clear()
 
                     def change():
@@ -1428,7 +1421,6 @@ def test_option_value_mutation_at_last_authority_check_invalidates_selected_ref(
     async def run():
         w = World("select_option")
         command = await w.command()
-        w.authority_calls = 0
 
         def mutate():
             w.control.children[0].value = secrets.token_urlsafe(24)

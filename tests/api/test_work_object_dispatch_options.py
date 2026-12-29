@@ -385,7 +385,6 @@ def test_authentication_precedes_parameter_validation(dispatch_db):
     db.client.cookies.clear()
     response = options(db, "kind=synthetic-private-marker")
     assert_error(response, 401, "authentication_required")
-    assert response.json()["detail"]["message"] == "Valid authentication is required."
     assert response.headers["www-authenticate"] == "Session"
 
 

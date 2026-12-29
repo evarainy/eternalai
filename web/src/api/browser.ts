@@ -23,11 +23,6 @@ export interface BrowserPending {
   readonly task_id: string;
 }
 
-export interface BrowserFailed {
-  readonly kind: 'failed';
-  readonly error_code: string;
-}
-
 export function isBrowserUnconfirmed(envelope: unknown, clientRequestId: string): boolean {
   if (typeof envelope !== 'object' || envelope === null || !('status' in envelope)
       || envelope.status !== 'running' || !('schema_version' in envelope)
@@ -299,20 +294,6 @@ export function parseBrowserPending(envelope: unknown): BrowserPending | null {
     const data = exactRecord(envelope.data, ['kind', 'task_id']);
     if (data === null || data.kind !== 'pending' || !isSafeBrowserId(data.task_id)) return null;
     return { kind: 'pending', task_id: data.task_id };
-  } catch {
-    return null;
-  }
-}
-
-export function parseBrowserFailed(envelope: unknown): BrowserFailed | null {
-  try {
-    if (typeof envelope !== 'object' || envelope === null || !('data' in envelope)
-        || !('status' in envelope) || envelope.status !== 'failed'
-        || !('schema_version' in envelope)
-        || envelope.schema_version !== 'phase0.sdui.v1') return null;
-    const data = exactRecord(envelope.data, ['kind', 'error_code']);
-    if (data === null || data.kind !== 'failed' || !isSafeBrowserId(data.error_code)) return null;
-    return { kind: 'failed', error_code: data.error_code };
   } catch {
     return null;
   }

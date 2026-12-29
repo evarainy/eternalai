@@ -76,17 +76,6 @@
   border-color: transparent;
 }
 
-.wb-btn-ink {
-  color: #fff;
-  background: var(--text);
-  border-color: var(--text);
-}
-
-.wb-btn-ink:hover {
-  background: #1f2a40;
-  border-color: #1f2a40;
-}
-
 /* 督办：朱红只在「要紧」和「亲手授权」时出现。先点一次变成确认，再点才执行。 */
 .wb-btn-urge {
   color: var(--seal);
@@ -194,11 +183,6 @@
   background: var(--ok-soft);
 }
 
-.wb-tag-mute {
-  color: var(--text-2);
-  background: var(--paper-3);
-}
-
 .wb-dot {
   width: 7px;
   height: 7px;
@@ -213,10 +197,6 @@
 
 .wb-dot[data-tone='hot'] {
   background: var(--seal);
-}
-
-.wb-dot[data-tone='mute'] {
-  background: var(--text-3);
 }
 
 /* ── 页头里的搜索框 ── */
@@ -353,53 +333,10 @@ html[data-gpu='soft'] .wb-glass {
   background: var(--paper);
 }
 
-.wb-page-body[data-flush='true'] {
-  padding-bottom: 18px;
-}
-
 html[data-clock='dial'] .wb-page-body {
   padding-top: 54px;
 }
 
-.wb-sync {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding-bottom: 0.55rem;
-  color: var(--text-3);
-  font-size: 0.867rem;
-  white-space: nowrap;
-}
-
-.wb-enter {
-  animation: wb-rise 0.34s var(--ease) both;
-}
-
-.wb-enter:nth-child(2) {
-  animation-delay: 0.04s;
-}
-
-.wb-enter:nth-child(3) {
-  animation-delay: 0.08s;
-}
-
-.wb-enter:nth-child(4) {
-  animation-delay: 0.12s;
-}
-
-@keyframes wb-rise {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-html[data-fx='lite'] .wb-enter,
 html[data-fx='lite'] .wb-stamp {
   animation-duration: 0s;
   animation-delay: 0s;

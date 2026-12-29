@@ -910,7 +910,6 @@ def test_identity_mapping_source_cannot_select_or_decrypt_credential_material() 
 
 
 def test_same_user_tenant_projection(dispatch_db):
-    from app.infra.identity.postgresql import PostgreSQLOAIdentityMapping
 
     async def exercise():
         store = PostgreSQLCredentialStore(

@@ -117,13 +117,6 @@ def test_scope_module_has_no_environment_configuration_or_io_dependencies() -> N
             assert node.attr not in {"environ", "getenv", "settings", "config", "__dict__"}
 
 
-def test_scope_lists_and_dependencies_remain_literal_and_io_free() -> None:
-    test_scope_allowlists_are_exact_module_level_frozenset_literals()
-    test_scope_module_has_no_environment_configuration_or_io_dependencies()
-    tree = ast.parse(PORT_PATH.read_text(encoding="utf-8"))
-    assert not any(isinstance(node, (ast.AsyncFunctionDef, ast.Await)) for node in ast.walk(tree))
-
-
 def test_work_object_routes_and_store_calls_use_scoped_boundary() -> None:
     root = PORT_PATH.parents[2]
     tree = ast.parse((root / "app/api/v1/work_objects.py").read_text(encoding="utf-8"))

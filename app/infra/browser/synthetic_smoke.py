@@ -6,7 +6,6 @@ has no approved registry or tokenizer evidence yet and therefore fails closed.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import threading
@@ -263,8 +262,6 @@ class SyntheticSmoke:
             if result.status != "selected" or result.selected != request.candidates[0].ref:
                 return SmokeOutcome("FAIL", "unexpected_selection")
             return SmokeOutcome("PASS", "neutral_choice_verified")
-        except asyncio.CancelledError:
-            raise
         except Exception:
             # Deliberately expose no exception message, URL, header or response body.
             return SmokeOutcome("FAIL", "local_or_transport_failure")

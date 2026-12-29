@@ -435,7 +435,6 @@ describe('application authentication boundary', () => {
     const a = draftToken();
     saveDraft(parseDraft({ title: 'A-private' }), a);
     saveNewSoftwareDraft(parseNewSoftwareDraft({ name: 'A-private' }), a);
-    // 2026-09-02 定稿把「退出登录」从左导航底部移进顶栏头像的用户菜单（画板 `TopPops.dc.html`）。
     fireEvent.click(screen.getByTestId('user-bar-identity'));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ authenticated: false }), { status: 200 }));
     fireEvent.click(screen.getByRole('button', { name: /退出登录/ }));

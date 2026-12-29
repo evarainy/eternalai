@@ -554,8 +554,6 @@ class LocalPlaywrightDriver:
                 # shared transport through the documented request API.
                 request = await asyncio.wait_for(self._driver.request.new_context(), 3)
                 await asyncio.wait_for(request.dispose(), 3)
-            except asyncio.CancelledError:
-                raise
             except Exception:
                 self.fail()
                 return False

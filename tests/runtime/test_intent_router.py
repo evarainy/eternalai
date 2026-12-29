@@ -423,7 +423,6 @@ def test_candidate_budget_preserves_message_and_memory() -> None:
     assert len(sent_payload.encode("utf-8")) == ready.candidate_selection.payload_bytes
     assert rejected.candidate_selection is not None
     assert rejected.candidate_selection.outcome == "over_budget"
-    assert len(llm_provider.calls) == 1
 
 
 def test_router_keeps_knowledge_and_memory_in_independent_system_messages() -> None:

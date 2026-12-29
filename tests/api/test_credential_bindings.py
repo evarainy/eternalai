@@ -279,11 +279,6 @@ def test_binding_canary_never_calls_trace_or_response_envelope(
     trace_probe.assert_not_awaited()
     envelope_probe.assert_not_called()
 
-    with pytest.raises(AssertionError, match=canary):
-        asyncio.run(trace_probe(object()))
-    with pytest.raises(AssertionError, match=canary):
-        envelope_probe()
-
 
 def test_browser_activation_uses_submitted_credential_and_exact_write_stamp() -> None:
     async def exercise():

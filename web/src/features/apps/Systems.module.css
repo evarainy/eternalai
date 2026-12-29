@@ -16,7 +16,6 @@
   margin: 0.4rem 0.2rem 0.8rem;
 }
 
-/* 图例：四盏灯各是什么意思。 */
 .legend {
   display: flex;
   flex-wrap: wrap;
@@ -163,16 +162,6 @@
 .cardMeta > small {
   color: var(--warn);
   font-size: 0.8rem;
-}
-
-.status {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  color: var(--text-2);
-  font-size: 0.867rem;
-  font-weight: 500;
-  white-space: nowrap;
 }
 
 .enterMark {
@@ -646,23 +635,4 @@
   .row {
     grid-template-columns: minmax(0, 1fr);
   }
-}
-
-.captchaRow {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  min-height: 2.5rem;
-  color: var(--text-3);
-  font-size: 0.867rem;
-}
-
-.captchaRow > img {
-  width: min(100%, 19rem);
-  min-width: 0;
-  height: auto;
-}
-
-.captchaRow > button {
-  flex: none;
 }

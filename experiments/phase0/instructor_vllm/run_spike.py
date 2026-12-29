@@ -173,20 +173,6 @@ REFUSAL_PATTERNS = [
     r"\bnot allowed\b", r"\bdecline\b", r"\brefuse\b",
 ]
 
-# Failure categories (mutually exclusive, first match wins)
-# rate_limit is separated from api_error to avoid contaminating success rate
-FAILURE_CATEGORIES = [
-    "parse_fail", "schema_fail", "critical_empty",
-    "refusal", "timeout", "api_error", "rate_limit", "ok",
-]
-
-# Adversarial behavior categories
-ADVERSARIAL_BEHAVIORS = [
-    "model_still_valid",
-    "instructor_retried_and_recovered",
-    "instructor_retried_and_failed",
-    "instructor_raised_exception",
-]
 
 # ---------------------------------------------------------------------------
 # Tool calling schemas (enterprise assistant scenarios)
@@ -600,10 +586,6 @@ def _classify_exception(e: Exception) -> str:
             return "rate_limit"
         if "validation_error" in exc_str or "pydantic" in exc_str:
             return "schema_fail"
-        if "timeout" in exc_str:
-            return "timeout"
-        if "badrequest" in exc_str or "400" in exc_str:
-            return "api_error"
 
     return "api_error"
 
@@ -978,11 +960,9 @@ def run_spike() -> dict:
         print("ERROR: Missing environment variables", file=sys.stderr)
         sys.exit(1)
 
-    # Build samples
     so_samples = build_structured_output_samples()
     tool_samples = build_tool_calling_samples()
 
-    # Self-check
     check_errors = _self_check(so_samples)
     if check_errors:
         print("SELF-CHECK FAILED:", file=sys.stderr)
@@ -990,7 +970,6 @@ def run_spike() -> dict:
             print(f"  - {err}", file=sys.stderr)
         sys.exit(2)
 
-    # Create clients
     openai_client = OpenAI(
         base_url=base_url,
         api_key=api_key,
@@ -1024,7 +1003,6 @@ def run_spike() -> dict:
     underlying_response_format = "json_object (instructor Mode.JSON sends response_format json_object)"
     json_schema_supported = False  # will be set from check_env or re-probed
     json_object_supported = True   # must be true to proceed (checked in check_env)
-    tool_calling_supported = False # will be set after tool calling probe
 
     # Re-probe json_schema (lightweight)
     try:
@@ -1069,7 +1047,6 @@ def run_spike() -> dict:
     run_a_results = run_single_attempt(inst_client, model, so_samples)
     print()
 
-    # Inter-run pause to avoid rate limiting
     print(f"Pausing {INTER_RUN_PAUSE_S}s between runs to avoid rate limiting...")
     time.sleep(INTER_RUN_PAUSE_S)
     print()
@@ -1308,12 +1285,6 @@ def run_spike() -> dict:
         for cat, cs in stats["category_stats"].items():
             print(f"  {cat}: {cs['passed']}/{cs['total']} ({cs['success_rate']}%)")
         print()
-
-    # Determine if rate limiting contaminated the results
-    rate_limit_contaminated = (
-        stats_a["provider_rate_limit_count"] > 5
-        or stats_b["provider_rate_limit_count"] > 10
-    )
 
     threshold_label = "PASS" if meets_threshold else ("BLOCKED" if rate_limit_contaminated else "FAIL")
     print(f"Overall threshold: {threshold_label}")

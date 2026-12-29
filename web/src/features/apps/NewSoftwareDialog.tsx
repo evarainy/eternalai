@@ -295,5 +295,3 @@ function SoftwareForm({ onClose, open, token }: NewSoftwareDialogProps & { token
     </Modal>
   );
 }
-
-export default NewSoftwareDialog;

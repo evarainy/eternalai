@@ -846,7 +846,6 @@ class ExecutionContext(_ProcessLocal):
     frozen Skill and current authorization; calling execute directly cannot
     bypass them. Callbacks must use authoritative current state, not caller
     assertions or stale ContextVars. Parameter resolution is purpose/step-bound.
-    M0 permits only fact-proven read-only effects; may_write remains denied.
     """
 
     # frozen+slots dataclasses otherwise synthesize a getstate returning every

@@ -132,8 +132,6 @@ class RuntimeLLMExplorationSuggester:
             if parsed.get("status") != "next" or parsed.get("primitive_id") not in self._catalog:
                 raise RepairError("exploration_suggestion_invalid")
             return str(parsed["primitive_id"])
-        except asyncio.CancelledError:
-            raise
         except RepairError:
             raise
         except Exception:

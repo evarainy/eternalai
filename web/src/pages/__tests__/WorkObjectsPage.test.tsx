@@ -495,10 +495,6 @@ describe('WorkObjectsPage', () => {
     await waitFor(() => expect(apiMocks.syncWorkObjects).toHaveBeenCalledTimes(1));
   });
 
-  /*
-   * 「已完成」后端没有数据源。这条钉死两件事：计数只给占位符（既不是编出来的数字，也不是会被读成
-   * 「我没有已完成的」的 0），空态把缺口本身说出来。任何一处改成显示数字都会变红。
-   */
   it('shows the Done category without inventing a count and names the missing data source', async () => {
     renderPage();
 
@@ -516,9 +512,6 @@ describe('WorkObjectsPage', () => {
     expect(screen.queryByText('核对本月采购流程')).not.toBeInTheDocument();
   });
 
-  /*
-   * 画板上首屏顶部只有分类控件与列表。把 hero 卡或页面内凭证卡加回来，这条就会变红。
-   */
   it('drops the hero card and the in-page credential card from the first screen', async () => {
     renderPage();
 
@@ -744,8 +737,6 @@ describe('WorkObjectsPage', () => {
     await act(async () => {
       apiMocks.listWorkObjects.mockResolvedValue(listResponse({ items: [refreshedSource] }));
       apiMocks.getWorkObject.mockResolvedValue(refreshedSource);
-      apiMocks.listWorkObjects.mockResolvedValue(listResponse({ items: [refreshedSource] }));
-    apiMocks.getWorkObject.mockResolvedValue(refreshedSource);
     resolveSync(listResponse({ items: [refreshedSource] }));
       await pendingSync;
     });
@@ -1360,27 +1351,6 @@ describe('completed work-object version merge', () => {
       (item) => item.work_object_id === COMPLETED_BASE.work_object_id,
     );
     return completed?.state_authority === 'internal' ? completed.version ?? undefined : undefined;
-  }
-
-  function makeClient() {
-    return new QueryClient({
-      defaultOptions: {
-        mutations: { retry: false },
-        queries: { retry: false },
-      },
-    });
-  }
-
-  function renderPage(queryClient: QueryClient) {
-    return render(
-      <ConfigProvider theme={{ token: { motion: false } }}>
-        <AntApp>
-          <QueryClientProvider client={queryClient}>
-            <MemoryRouter><WorkObjectsPage /></MemoryRouter>
-          </QueryClientProvider>
-        </AntApp>
-      </ConfigProvider>,
-    );
   }
 
   function listQueriesAreIdle(queryClient: QueryClient) {

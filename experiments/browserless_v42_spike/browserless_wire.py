@@ -174,7 +174,6 @@ class BrowserlessWire:
                 or parsed.username
                 or parsed.password
                 or any(c in value for c in "\\\r\n\t")
-                or len(pairs) != 1
                 or pairs != [("token", self._credential)]
             ):
                 raise ValueError("url")
@@ -202,8 +201,6 @@ class BrowserlessWire:
                     self.deployment.timeout_seconds,
                     self.deployment.max_response_bytes,
                 )
-        except asyncio.CancelledError:
-            raise
         except TimeoutError:
             raise BrowserProviderError(
                 "timeout", phase, "deadline", sent=True, cleanup=True

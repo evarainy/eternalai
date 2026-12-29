@@ -145,12 +145,6 @@
   gap: 20px;
 }
 
-.resultHeading > strong {
-  color: var(--workbench-text);
-  font-size: var(--workbench-font-body);
-  line-height: var(--workbench-line-height);
-}
-
 .matchTags {
   display: flex;
   flex: none;

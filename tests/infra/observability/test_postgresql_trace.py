@@ -152,10 +152,6 @@ def test_reader_hides_historical_null_owned_row_from_any_tenant_query() -> None:
     must never surface through PostgreSQLTraceReader for any tenant, even one that
     shares the same trace/task/session ids as the NULL row.
 
-    This is a direct reader-level assertion for the fail-closed property that was
-    previously only guaranteed indirectly by SQL `NULL = :tenant_id` semantics
-    (see PHASE2_PLAN.md active debt "缺少 reader 层『历史 NULL 归属行不可见』的直接断言").
-
     The NULL row is inserted via raw SQL because the TracePersistedEvent/TraceEvent
     port models require a non-empty tenant_id string; a NULL-owned row can only
     exist as a historical artifact, matching how migration 20260901_090000 leaves
@@ -236,9 +232,6 @@ def test_reader_hides_historical_null_owned_row_from_any_tenant_query() -> None:
             assert [event.event_id for event in by_trace] == [owned_event_id]
             assert [event.event_id for event in by_task] == [owned_event_id]
             assert [event.event_id for event in by_session] == [owned_event_id]
-            assert all(
-                event.event_id != null_event_id for event in (*by_trace, *by_task, *by_session)
-            )
 
             other_tenant_view = await reader.list_events_by_trace(
                 trace_id,

@@ -725,7 +725,6 @@ def test_d_form_collection_description_may_only_grow_by_appending(dispatch_db):
         saved = await store.save_d_form_collection(supplemented, **owner, expected_version=1)
         assert saved.task_status == "waiting_user"
         rejected = [
-            # Rewritten or replaced words, a changed place, a stale card.
             (following(supplemented, {"description": "黑屏无法查看"}), 2),
             (following(supplemented, {"description": "监控；黑屏无法查看"}), 2),
             (following(supplemented, {"description": "监控坏了；黑屏无法查看"}), 1),

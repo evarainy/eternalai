@@ -327,7 +327,6 @@ export function findBlurLayers(container: HTMLElement): BlurLayer[] {
         hit = element.matches(rule.matchSelector);
       } catch {
         // 解析不了的选择器由 unparsableBlurSelectors() 单独报出来，这里不吞成「没命中」。
-        hit = false;
       }
       if (hit) {
         matched = rule;

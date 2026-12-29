@@ -31,12 +31,10 @@ def test_noop_secret_provider_satisfies_secret_provider_port() -> None:
     assert inspect.iscoroutinefunction(provider.resolve_secret_ref)
     assert inspect.iscoroutinefunction(provider.inject_execution_secret)
     assert inspect.iscoroutinefunction(provider.resolve_oa_session)
-    # signature check resolve_secret_ref
     sig_r = inspect.signature(provider.resolve_secret_ref)
     assert "credential_ref" in sig_r.parameters
     assert "task_id" in sig_r.parameters
     assert "capability_id" in sig_r.parameters
-    # signature check inject_execution_secret
     sig_i = inspect.signature(provider.inject_execution_secret)
     assert "execution_context" in sig_i.parameters
     assert "credential_ref" in sig_i.parameters
@@ -80,7 +78,6 @@ async def test_resolve_secret_ref_returns_credential_ref_and_redacted_placeholde
         capability_id="oa.query_pending_workflows",
     )
     assert isinstance(result, dict)
-    # Exact key set: only credential_ref and redacted_placeholder
     assert set(result.keys()) == {"credential_ref", "redacted_placeholder"}
     assert result["credential_ref"] == "oa_service_account"
     assert result["redacted_placeholder"] == "<redacted>"
@@ -161,7 +158,6 @@ async def test_inject_execution_secret_does_not_leak_execution_context() -> None
         credential_ref="svc_account",
     )
     result_json = json.dumps(result)
-    # Must NOT contain any of the context body values
     assert context_value not in result_json
     assert session_value not in result_json
     # Must contain the expected safe fields only

@@ -54,7 +54,6 @@ def ensure_bucket(s3_client, bucket: str = TEST_BUCKET):
 def put_object(s3_client, bucket: str = TEST_BUCKET, key: str = TEST_OBJECT_KEY, body: bytes = TEST_OBJECT_BODY):
     """Upload an object to the S3-compatible store."""
     s3_client.put_object(Bucket=bucket, Key=key, Body=body)
-    return True
 
 
 def get_object(s3_client, bucket: str = TEST_BUCKET, key: str = TEST_OBJECT_KEY) -> bytes:
@@ -66,7 +65,6 @@ def get_object(s3_client, bucket: str = TEST_BUCKET, key: str = TEST_OBJECT_KEY)
 def delete_object(s3_client, bucket: str = TEST_BUCKET, key: str = TEST_OBJECT_KEY):
     """Delete an object from the S3-compatible store."""
     s3_client.delete_object(Bucket=bucket, Key=key)
-    return True
 
 
 def cleanup_bucket(s3_client, bucket: str = TEST_BUCKET):

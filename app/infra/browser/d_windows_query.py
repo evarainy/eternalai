@@ -754,12 +754,6 @@ class DWindowsQueryFactory:
             raise ValueError("windows_query_leases_already_installed")
         self._leases = leases
 
-    def _state(self, run: RunSnapshot) -> _RunBrowser:
-        state = self._states.get(run.run_id)
-        if state is None or state.run.admission != run.admission:
-            raise BrowserReadExecutionError("stale")
-        return state
-
     async def _fence(self, state: _RunBrowser) -> None:
         if state.closed or state.cancellation.is_set():
             raise BrowserReadExecutionError("cancelled")

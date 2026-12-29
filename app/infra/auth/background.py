@@ -15,7 +15,6 @@ from app.infra.auth.oa import (
 from app.ports.auth import (
     AuthenticationPort,
     CredentialAuthenticationResult,
-    CredentialStoreError,
     LoginCredential,
     StaleCredentialWrite,
 )
@@ -72,8 +71,6 @@ class OAPasswordCredentialAcquirer:
             raise
         except OAAuthenticationError as error:
             raise CredentialAcquisitionError(error.failure_kind) from None
-        except CredentialStoreError:
-            raise CredentialAcquisitionError("local_failure") from None
         except Exception:
             raise CredentialAcquisitionError("local_failure") from None
         principal = result.principal

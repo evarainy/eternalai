@@ -6,11 +6,6 @@ import type { OldMessage, OldSourceAnchor, OldTarget } from '../emobile/store';
 import { SYSTEM_NOTIFICATIONS_KEY, oldMessageSummary, targetKey, useEMobile } from '../emobile/store';
 import { conversationRows, listTime, userName } from './viewModel';
 
-export interface Channels {
-  old: OldTarget;
-  newKey: ConversationKey | null;
-}
-
 export function pairedUser(target: OldTarget, targets: Record<string, OldTarget>, state: ImState): number | null {
   const id = target.zulipUserId;
   if (target.isGroup || target.isNotification || id === undefined || id === state.selfId || !state.users[id]?.is_active || state.users[id]?.is_bot) return null;

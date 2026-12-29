@@ -586,8 +586,6 @@ def build_local_browser_vertical(
                     and bool(source.download_expectations)
                     and not isinstance(deps.file_artifacts, LocalFileArtifacts))):
             raise ValueError("browser_local_review_installation_invalid")
-    if registered and review is None:
-        raise ValueError("browser_local_review_installation_invalid")
     if registered and isinstance(source, RegisteredLocalSite):
         decision = deps.decision
         checkpoint = deps.approved_checkpoint

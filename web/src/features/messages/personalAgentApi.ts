@@ -19,17 +19,10 @@ export {
 
 export type {
   GrantLiveQuery,
-  ListPersonalAgentRecipientsParams,
   ListPersonalAgentRecordsParams,
-  QueryCapabilityOption,
-  QueryGrantView,
-  QueryGrantViewSourceSystem,
   QueryGrantViewStatus,
-  QuerySourceView,
   QuerySourceViewOwnerStatus,
-  QuerySourceViewScopeKind,
   RecordList,
-  RequestViewAnswerMode,
 } from '../../generated/personal-agents/personal-agents.schemas';
 
 export const readPersonalAgents = listPersonalAgents;
@@ -163,7 +156,6 @@ export interface ResolvedPerson {
   aiUserId: string;
   name: string;
   departments: string[];
-  jobTitle: string | null;
   label: string;
   searchText: string;
 }
@@ -215,7 +207,6 @@ export function resolveRecipient(recipient: AgentRecipient, imState: ImState): R
     aiUserId: recipient.ai_user_id,
     name,
     departments,
-    jobTitle,
     label,
     searchText,
   };

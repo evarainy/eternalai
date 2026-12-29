@@ -55,13 +55,6 @@ describe('OACredentialBindingCard', () => {
     vi.clearAllMocks();
     useAuthStore.setState({ generation: 1, status: 'authenticated' });
     apiMocks.getBinding.mockResolvedValue(UNBOUND_CREDENTIAL);
-    apiMocks.bindPassword.mockResolvedValue({
-      ...UNBOUND_CREDENTIAL,
-      bound: true,
-      poll_status: 'active',
-      updated_at: '2026-08-21T03:00:00Z',
-    });
-    apiMocks.unbindPassword.mockResolvedValue(UNBOUND_CREDENTIAL);
   });
 
   it('clears plaintext fields immediately while an OA binding request is pending', async () => {

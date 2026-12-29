@@ -814,7 +814,6 @@ class BrowserExecutor:
             or publication.site_plan() != plan
         ):
             raise failure("denied")
-        assert exploration is not None
         run_id = context.expected_binding.authorization_run_id
         if run_id is None:
             raise failure("denied")

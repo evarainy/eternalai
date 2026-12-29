@@ -933,7 +933,6 @@ def test_existing_v2_survives_tenant_binding(dispatch_db):
 def test_roles_are_tenant_scoped(dispatch_db):
     from app.infra.auth.crypto import identity_surrogate
     from app.infra.auth.postgresql import PostgreSQLCredentialStore, PostgreSQLPrincipalRoleReader
-    from tests.api.test_work_object_dispatch import run
     from tests.infra.auth.test_oa_credential_verifier import _fixture
 
     async def exercise():

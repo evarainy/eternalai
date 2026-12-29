@@ -4,7 +4,6 @@ import type { CompletionMode, DispatchMode } from './dispatchApi';
 
 /** 草稿字段规范化与当前认证会话内的显式快照；不持久化。 */
 
-/** 交办类型：单选闭集，界面上是下拉不是文本框。 */
 export const DISPATCH_KINDS = ['通知', '督办令', '工作任务', '提醒'] as const;
 
 export type DispatchKind = (typeof DISPATCH_KINDS)[number];
@@ -30,7 +29,6 @@ export interface DispatchDraft {
   messageDraftId?: string;
   dispatchMode: DispatchMode;
   completionMode: CompletionMode;
-  /** 顶部一句话输入。 */
   brief: string;
   kind: DispatchKind;
   title: string;

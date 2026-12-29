@@ -373,7 +373,6 @@ def test_allowed_origin_without_custom_header_is_rejected() -> None:
 
     assert response.status_code == 403
     assert response.json() == _CSRF_REJECTION
-    assert response.content != b""
     assert runtime.calls == 0
 
 
@@ -411,7 +410,6 @@ def test_duplicate_csrf_security_headers_are_rejected(
 
     assert response.status_code == 403
     assert response.json() == _CSRF_REJECTION
-    assert response.content != b""
     assert runtime.calls == 0
 
 
@@ -455,7 +453,6 @@ def test_login_without_csrf_headers_is_rejected_before_authentication() -> None:
 
     assert response.status_code == 403
     assert response.json() == _CSRF_REJECTION
-    assert response.content != b""
     assert authentication.calls == 0
     assert "set-cookie" not in response.headers
 
@@ -602,6 +599,5 @@ def test_all_cookie_authenticated_writes_reject_invalid_csrf_matrix(
 
     assert response.status_code == 403
     assert response.json() == _CSRF_REJECTION
-    assert response.content != b""
     assert admin_service.calls == []
     assert runtime.calls == 0

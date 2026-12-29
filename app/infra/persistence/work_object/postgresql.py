@@ -73,7 +73,6 @@ from app.ports.work_object_lifecycle import (
     RemarkHistoryPage,
     RemarkMutationResult,
     RemarkView,
-    compute_lifecycle_actions,
     relation_actions,
     relation_actor_allowed,
     relation_head_allowed,
@@ -723,37 +722,6 @@ class PostgreSQLWorkObjectStore:
             await session.commit()
             return record
 
-    async def _lifecycle_event(
-        self,
-        session: AsyncSession,
-        work_object_id: str,
-        tenant_id: str,
-        actor_ai_user_id: str,
-        idempotency_key: UUID,
-    ) -> LifecycleEventRecord | None:
-        row = (
-            (
-                await session.execute(
-                    sql_text(
-                        (
-                            "SELECT * FROM work_object_lifecycle_events WHERE work_o"
-                            "bject_id = :id AND tenant_id = :tenant AND actor_ai_use"
-                            "r_id = :actor AND idempotency_key = :key"
-                        )
-                    ),
-                    {
-                        "id": work_object_id,
-                        "tenant": tenant_id,
-                        "actor": actor_ai_user_id,
-                        "key": idempotency_key,
-                    },
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
-        return None if row is None else LifecycleEventRecord.model_validate(dict(row))
-
     async def get_lifecycle_event_for_scope(
         self,
         work_object_id: str,
@@ -1221,7 +1189,6 @@ class PostgreSQLWorkObjectStore:
                             scope=scope,
                             work_object_id=work_object_id,
                             handling_relation_id=relation.relation_id,
-                            now=now,
                         )
                     if operation == "assign" and record.status == "awaiting_acceptance":
                         await invalidate_submissions(session, changed_relations, now)
@@ -1568,30 +1535,6 @@ _PENDING_OWNER = (
     "state_authority = 'external_snapshot' AND source_system = 'oa' "
     "AND source_kind = 'pending_workflow' AND assignee_ai_user_id = :ai_user_id"
 )
-
-
-def _lifecycle_representation(
-    record: InternalWorkObjectRecord, actor: LifecycleActor
-) -> dict[str, Any]:
-    def utc(value: datetime | None) -> str | None:
-        return (
-            None
-            if value is None
-            else value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-        )
-
-    actions = compute_lifecycle_actions(record, actor)
-    return {
-        "work_object_id": record.work_object_id,
-        "status": record.status,
-        "version": record.version,
-        "accepted_at": utc(record.accepted_at),
-        "completed_at": utc(record.completed_at),
-        "available_commands": actions,
-        "unavailable_reason": None
-        if actions or record.status == "completed"
-        else "work_object_action_forbidden",
-    }
 
 
 async def _commit_publication(session: AsyncSession) -> None:

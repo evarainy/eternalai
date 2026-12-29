@@ -729,8 +729,6 @@ def _approved_query_public_schema(
 
         named_fields_only(public_schema, frozenset(), ())
         return public_schema
-    except McpFailure:
-        raise
     except (KeyError, TypeError, ValueError, RecursionError):
         raise McpFailure("mcp_output_contract_invalid") from None
 

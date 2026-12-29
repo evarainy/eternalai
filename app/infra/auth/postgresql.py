@@ -937,9 +937,6 @@ class PostgreSQLCredentialStore:
                 async with self.poll_lock(ai_user_id, target_system, tenant_id=tenant_id) as locked:
                     yield locked
             return
-        guard = self._ddl_guard.get()
-        if guard is None:
-            raise StaleCredentialWrite("credential coordinator lost")
         connection = guard[0]
         if connection.closed or connection.invalidated:
             raise StaleCredentialWrite("credential coordinator lost")

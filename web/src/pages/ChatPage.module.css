@@ -505,25 +505,6 @@
   margin-bottom: 0.4rem;
 }
 
-.pendingNotice {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding-left: 40px;
-  color: var(--text-2);
-  font-size: 0.933rem;
-}
-
-.pendingDot {
-  width: 15px;
-  height: 15px;
-  border: 2px solid rgba(36, 80, 200, 0.18);
-  border-top-color: var(--primary);
-  border-right-color: rgba(36, 80, 200, 0.52);
-  border-radius: 50%;
-  animation: spin 0.78s linear infinite;
-}
-
 @keyframes spin {
   to {
     transform: rotate(360deg);

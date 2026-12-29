@@ -246,9 +246,6 @@ def make_router(
         if body is None:
             _log_login_failure(request_id, "invalid_login_request")
             _raise_authentication_failed()
-        assert authentication is not None
-        assert session_tokens is not None
-        assert session_cookie_ttl_seconds is not None
         principal = await _authenticate(authentication, body, request_id=request_id)
         if principal is None:
             _raise_authentication_failed()

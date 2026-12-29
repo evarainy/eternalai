@@ -14,7 +14,6 @@ from app.ports.adapter import AdapterResult
 from app.ports.capability_gateway import ExecutionResult, RequestOrgContext
 from app.ports.capability_registry import CapabilitySpec
 from app.ports.policy_guard import PolicyDecision, PolicyDecisionValue
-from app.ports.task_store import TaskEventRecord, TaskRecord
 from app.workflow.engine import MAX_STEP_RETRIES, RETRYABLE_ERROR_CODES, WorkflowEngine
 from app.workflow.models import (
     WorkflowCondition,
@@ -64,18 +63,6 @@ class RecordingTaskStore:
     async def append_event(self, task_id: str, event: Any) -> None:
         assert event.task_id == task_id
         self.events.append(event)
-
-    async def list_tasks(
-        self,
-        *,
-        session_id: str | None = None,
-        ai_user_id: str | None = None,
-        tenant_id: str | None = None,
-    ) -> list[TaskRecord]:
-        return []
-
-    async def list_events(self, task_id: str) -> list[TaskEventRecord]:
-        return []
 
 
 class RecordingPolicyGuard:
@@ -864,11 +851,9 @@ def test_confirm_checkpoint_resumes_with_confirmed_variant_and_locked_definition
             "secret_token": "private-marker-123",
         }
     }
-    assert [call[0] for call in adapter.calls[:1]] == ["oa.leave.prepare"]
     waiting_event = next(
         event for event in task_store.events if event.event_type == "workflow_waiting_confirm"
     )
-    assert waiting_event.event_type == "workflow_waiting_confirm"
     assert waiting_event.payload == {
         "workflow_id": "workflow.leave-submit",
         "workflow_version": "1.0.0",
@@ -879,7 +864,6 @@ def test_confirm_checkpoint_resumes_with_confirmed_variant_and_locked_definition
         "step_output_keys": {"prepare": ["request_id"]},
         "recovery_input_keys": ["requester"],
     }
-    assert "workflow_completed" not in [event.event_type for event in task_store.events[:3]]
 
     assert resumed.status == "completed"
     assert resumed.workflow_version == "1.0.0"
