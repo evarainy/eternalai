@@ -2077,6 +2077,13 @@ def test_live_provider_accepts_a_legal_empty_collection() -> None:
     ]
 
 
+def _live_adapter(opener: SequencedOpener) -> OAReadAdapter:
+    return OAReadAdapter(
+        _live_provider(opener),
+        secret_provider=StaticSecretProvider(_credential()),
+    )
+
+
 @pytest.mark.parametrize(
     ("status_code", "expected_status", "expected_error_code"),
     [
@@ -2093,10 +2100,7 @@ def test_live_http_status_is_safely_classified(
     opener = SequencedOpener(
         FakeHTTPResponse({}, status_code=status_code)
     )
-    adapter = OAReadAdapter(
-        _live_provider(opener),
-        secret_provider=StaticSecretProvider(_credential()),
-    )
+    adapter = _live_adapter(opener)
 
     result = _run_pending_workflows(adapter)
 
@@ -2109,10 +2113,7 @@ def test_live_business_session_expiry_requires_reauthentication() -> None:
     opener = SequencedOpener(
         FakeHTTPResponse({"errorCode": "session_expired"})
     )
-    adapter = OAReadAdapter(
-        _live_provider(opener),
-        secret_provider=StaticSecretProvider(_credential()),
-    )
+    adapter = _live_adapter(opener)
 
     result = _run_pending_workflows(adapter)
 
@@ -2148,10 +2149,7 @@ def test_live_timeout_and_payload_failures_are_classified(
     expected_error_code: str,
 ) -> None:
     opener = SequencedOpener(response)
-    adapter = OAReadAdapter(
-        _live_provider(opener),
-        secret_provider=StaticSecretProvider(_credential()),
-    )
+    adapter = _live_adapter(opener)
 
     result = _run_pending_workflows(adapter)
 
@@ -2333,10 +2331,7 @@ def test_live_pending_split_counts_and_datas_fail_closed_on_invalid_envelopes(
                     )
                 )
     opener = SequencedOpener(*responses)
-    adapter = OAReadAdapter(
-        _live_provider(opener),
-        secret_provider=StaticSecretProvider(_credential()),
-    )
+    adapter = _live_adapter(opener)
 
     result = _run_pending_workflows(adapter)
 
@@ -2378,10 +2373,7 @@ def test_live_pending_fails_closed_when_sessionkey_is_not_verbatim_safe() -> Non
     opener = SequencedOpener(
         FakeHTTPResponse(_pending_split_payload(unsafe_sessionkey))
     )
-    adapter = OAReadAdapter(
-        _live_provider(opener),
-        secret_provider=StaticSecretProvider(_credential()),
-    )
+    adapter = _live_adapter(opener)
 
     result = _run_pending_workflows(adapter)
 
@@ -2530,10 +2522,7 @@ def test_live_pending_rejects_html_in_every_projected_text_field(
     record = _raw_workflow(1)
     record[field_name] = "<b>synthetic</b>"
     opener, _sessionkey = _pending_opener([record])
-    adapter = OAReadAdapter(
-        _live_provider(opener),
-        secret_provider=StaticSecretProvider(_credential()),
-    )
+    adapter = _live_adapter(opener)
 
     result = _run_pending_workflows(adapter)
 
