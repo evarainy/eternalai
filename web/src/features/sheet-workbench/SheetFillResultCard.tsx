@@ -10,6 +10,11 @@ import {
 } from '../../contracts/sheetFillResult';
 import { randomUuid } from '../../shared/lib/randomUuid';
 import { Icon } from '../../shared/ui/Icon';
+import {
+  imBroadcastHref,
+  pendingImBroadcast,
+  type PendingImBroadcast,
+} from '../../stores/imBroadcastHandoff';
 import { NEW_DISPATCH_HREF, pendingDispatchMessage } from '../../stores/messageDispatchHandoff';
 import { useDraftSession } from '../../stores/sessionDraftStore';
 import styles from './SheetFillResultCard.module.css';
@@ -18,6 +23,8 @@ export interface SheetFillResultCardProps {
   readonly result: SheetFillResultView;
   readonly readOnly?: boolean;
   readonly compact?: boolean;
+  readonly allowBroadcast?: boolean;
+  readonly onOpenBroadcast?: (payload: Omit<PendingImBroadcast, 'id'>) => void;
 }
 
 const UNMATCHED_KIND_LABELS: Record<SheetUnmatchedKind, string> = {
@@ -40,30 +47,59 @@ function SheetFillHandoffActions({
   jobId,
   filename,
   summaryText,
+  allowBroadcast,
+  onOpenBroadcast,
 }: {
   readonly artifactId: string;
   readonly jobId: string | null;
   readonly filename: string;
   readonly summaryText: string | null;
+  readonly allowBroadcast: boolean;
+  readonly onOpenBroadcast?: (payload: Omit<PendingImBroadcast, 'id'>) => void;
 }) {
   const navigate = useNavigate();
   const draftSession = useDraftSession();
 
+  const buildSummaryMessage = () => (
+    summaryText !== null
+      ? `表格填写「${filename}」：${summaryText}`
+      : `表格填写「${filename}」已生成副本。`
+  );
+
   const toDispatch = () => {
     if (draftSession === null) return;
     const messageDraftId = randomUuid();
-    const text = summaryText !== null
-      ? `表格填写「${filename}」：${summaryText}`
-      : `表格填写「${filename}」已生成副本。`;
     if (!pendingDispatchMessage.save(draftSession, {
       id: messageDraftId,
-      text,
+      text: buildSummaryMessage(),
       artifactId,
     })) {
       return;
     }
     console.info('[work-dispatch]', { stage: 'message_draft_prepared', source: 'sheet_fill_result' });
     navigate(NEW_DISPATCH_HREF, { state: { messageDraftId } });
+  };
+
+  const toBroadcast = () => {
+    const payload: Omit<PendingImBroadcast, 'id'> = {
+      text: buildSummaryMessage(),
+      artifacts: [{
+        artifactId,
+        filename,
+        ...(jobId !== null ? { jobId } : {}),
+      }],
+      defaultSelectedArtifacts: true,
+    };
+    if (onOpenBroadcast !== undefined) {
+      onOpenBroadcast(payload);
+      return;
+    }
+    if (draftSession === null) return;
+    const broadcastDraftId = randomUuid();
+    if (!pendingImBroadcast.save(draftSession, { id: broadcastDraftId, ...payload })) {
+      return;
+    }
+    navigate(imBroadcastHref(broadcastDraftId));
   };
 
   return (
@@ -83,6 +119,17 @@ function SheetFillHandoffActions({
         <Icon name="todo" size={13} strokeWidth={1.9} />
         <span>转为交办</span>
       </button>
+      {allowBroadcast ? (
+        <button
+          className={styles.secondaryAction}
+          disabled={onOpenBroadcast === undefined && draftSession === null}
+          onClick={toBroadcast}
+          type="button"
+        >
+          <Icon name="users" size={13} strokeWidth={1.9} />
+          <span>IM 群发</span>
+        </button>
+      ) : null}
     </>
   );
 }
@@ -91,6 +138,8 @@ export function SheetFillResultCard({
   result,
   readOnly = false,
   compact = false,
+  allowBroadcast = false,
+  onOpenBroadcast,
 }: SheetFillResultCardProps) {
   const isPublished = result.status === 'published' && result.artifactId !== null;
   const summaryText = result.summary !== null ? sheetFillResultSummaryText(result.summary) : null;
@@ -133,9 +182,11 @@ export function SheetFillResultCard({
           </a>
           {!readOnly && !compact ? (
             <SheetFillHandoffActions
+              allowBroadcast={allowBroadcast}
               artifactId={result.artifactId}
               filename={result.filename}
               jobId={result.jobId}
+              onOpenBroadcast={onOpenBroadcast}
               summaryText={summaryText}
             />
           ) : null}

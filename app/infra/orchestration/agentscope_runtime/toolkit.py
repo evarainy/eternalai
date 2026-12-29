@@ -102,6 +102,15 @@ from app.infra.orchestration.agentscope_runtime.catalog import (
     ToolCatalog,
     question_schema,
 )
+from app.infra.orchestration.agentscope_runtime.im_broadcast_tool import (
+    LIST_ORG_STRUCTURE,
+    PROPOSE_IM_BROADCAST,
+    RESOLVE_ORG_RECIPIENTS,
+    IMBroadcastTurnContext,
+    ListOrgStructure,
+    ProposeIMBroadcast,
+    ResolveOrgRecipients,
+)
 from app.infra.orchestration.agentscope_runtime.ledger import (
     FIRST_TURN_READ_TOOLS,
     AuthorizationRequired,
@@ -158,6 +167,9 @@ CONTROL_TOOLS = frozenset(
         EXPORT_OA_PENDING_REPORT,
         EXPORT_DATASET_XLSX,
         *WORKBOOK_TOOLS,
+        LIST_ORG_STRUCTURE,
+        RESOLVE_ORG_RECIPIENTS,
+        PROPOSE_IM_BROADCAST,
         PROPOSE_USER_SKILL,
     }
 )
@@ -243,6 +255,7 @@ async def build_turn_toolkit(
     knowledge_digest: str | None = None,
     authorization_recheck: Callable[[str], bool] | None = None,
     user_skill_turn: UserSkillTurn | None = None,
+    im_broadcast: IMBroadcastTurnContext | None = None,
 ) -> TurnToolkit:
     """Register this turn's catalog as tool groups plus the two control tools.
 
@@ -332,6 +345,13 @@ async def build_turn_toolkit(
         controls = [AskUser(ledger)]
     elif user_skill_turn is not None and user_skill_turn.summary is not None:
         controls.append(ProposeUserSkill(ledger, user_skill_turn, _control_conflict))
+    if im_broadcast is not None:
+        if im_broadcast.org_audience is not None:
+            controls.extend([
+                ListOrgStructure(ledger, scope, im_broadcast, _control_conflict),
+                ResolveOrgRecipients(ledger, scope, im_broadcast, _control_conflict),
+            ])
+        controls.append(ProposeIMBroadcast(ledger, scope, im_broadcast, _control_conflict))
     toolkit = Toolkit(
         tools=controls,
         tool_groups=groups,
@@ -455,6 +475,8 @@ def _control_conflict(ledger: TurnLedger, name: str) -> bool:
     siblings = list(ledger.response_tools.get(index, ()))
     if name in siblings:
         siblings.remove(name)
+    if name in {LIST_ORG_STRUCTURE, RESOLVE_ORG_RECIPIENTS, PROPOSE_IM_BROADCAST}:
+        return bool(siblings)
     return any(item in ledger.business_tools or item in CONTROL_TOOLS for item in siblings)
 
 
@@ -1303,6 +1325,7 @@ class M1Middleware(MiddlewareBase):
                         EXPORT_OA_PENDING_REPORT,
                         EXPORT_DATASET_XLSX,
                         *FILL_TOOLS,
+                        PROPOSE_IM_BROADCAST,
                         PROPOSE_USER_SKILL,
                     }
                     or name in ledger.browser_tools
@@ -1407,6 +1430,16 @@ class M1Middleware(MiddlewareBase):
             return ledger.rejected_details[tool_call_id]
         if code == "duplicate_success_limit":
             return "discovery"
+        if (
+            name == PROPOSE_IM_BROADCAST and code in {None, "im_broadcast_rejected"}
+            or name in {LIST_ORG_STRUCTURE, RESOLVE_ORG_RECIPIENTS} and code is None
+        ):
+            ledger.im_broadcast_attempts += 1
+            if ledger.im_broadcast_attempts < 2:
+                return "discovery"
+            if code is None:
+                ledger.record_pre_exec(tool_call_id, name, "tool_input_rejected", "schema_invalid")
+            return "business"
         if code in DISCOVERY_CODES or name == RESET_TOOLS:
             return "discovery"
         request = chat_read_request.get()

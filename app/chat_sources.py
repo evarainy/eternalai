@@ -88,7 +88,8 @@ def gate_name_key(value: str) -> str:
 
 
 _IM_CONTENT_REQUEST = re.compile(
-    r"(?:群|频道|私聊|Zulip|E[- ]?Mobile).{0,36}(?:消息|会话历史|聊天记录)",
+    r"(?:群(?!发(?!(?:布|出|送|的|过|来)))|频道|私聊|Zulip|E[- ]?Mobile)"
+    r".{0,36}(?:消息|会话历史|聊天记录)",
     re.IGNORECASE,
 )
 _PERSONAL_NUMBER = re.compile(
@@ -109,6 +110,27 @@ _ID_CHECK_DIGITS = "10X98765432"
 
 def asks_private_messages(message: str) -> bool:
     return _IM_CONTENT_REQUEST.search(message) is not None
+
+
+def parse_im_broadcast_capabilities(
+    client_capabilities: dict[str, Any],
+) -> tuple[bool, tuple[str, ...], bool]:
+    org = client_capabilities.get("im_broadcast_org_v1", False)
+    if not isinstance(org, bool):
+        raise ValueError("adapter_payload_invalid")
+    enabled = client_capabilities.get("im_broadcast_card_v1", False)
+    files = client_capabilities.get("im_broadcast_local_files", [])
+    if not isinstance(enabled, bool) or not isinstance(files, list) or len(files) > 10:
+        raise ValueError("adapter_payload_invalid")
+    filenames = []
+    for name in files:
+        if (
+            not isinstance(name, str) or not 1 <= len(name.strip()) <= 120
+            or re.search(r"[\x00-\x1f\x7f]", name)
+        ):
+            raise ValueError("adapter_payload_invalid")
+        filenames.append(name.strip())
+    return enabled, tuple(filenames), org
 
 
 SourceBranchStatus = Literal[
@@ -404,6 +426,7 @@ class ChatReadRequest:
     continuation_reference: str | None = field(default=None, repr=False)
     consumed_continuation_reference: str | None = field(default=None, repr=False)
     original_message: str = field(default="", repr=False)
+    im_broadcast_turn: bool = False
     pending_skill_records: list[RecordCall] = field(default_factory=list, repr=False)
     ephemeral_sensitive_values: set[str] = field(default_factory=set, repr=False)
     # None disables discovery. Only an authorized semantic ERP read can fill this snapshot.
@@ -723,13 +746,39 @@ def _redact_history_value(
     return value
 
 
+_IM_BROADCAST_REQUEST = "IM 群发请求"
+_IM_BROADCAST_PENDING = "IM 群发待补充确认"
+_IM_BROADCAST_PROPOSED = "已生成 IM 群发确认卡，请在原页面核对。"
+
+
+def is_im_broadcast_history_placeholder(question: str, answer: str) -> bool:
+    return question == _IM_BROADCAST_REQUEST and answer in (
+        _IM_BROADCAST_PENDING, _IM_BROADCAST_PROPOSED,
+    )
+
+
 def history_projection(
     message: str,
     result: ResponseEnvelope,
     *,
     temporary: bool,
     tijian_context: bool = False,
+    im_broadcast_turn: bool = False,
 ) -> tuple[str, ResponseEnvelope]:
+    proposal = (result.data or {}).get("im_broadcast_proposal")
+    if proposal is not None or im_broadcast_turn:
+        stored = None
+        notice = _IM_BROADCAST_PENDING
+        if proposal is not None:
+            count = len(proposal.get("recipients", [])) + len(
+                proposal.get("resolved_recipients", [])
+            )
+            stored = {"im_broadcast_summary": {"recipient_count": count}}
+            notice = _IM_BROADCAST_PROPOSED
+        return _IM_BROADCAST_REQUEST, result.model_copy(update={
+            "message": notice, "fallback_text": notice, "data": stored, "trace_summary": None,
+            "ui": UIComponent(component_type="none"),
+        })
     projected = (
         MultiSourceResult.model_validate(result.data)
         if result.data and result.data.get("kind") == "multi_source_result" else None
@@ -789,10 +838,12 @@ def history_projection(
             "trace_summary": None,
             "ui": UIComponent(component_type="none"),
         })
+    if projected is None:
+        data = result.data
     return _HISTORY_NUMBER.sub(_redact_history_number, message), result.model_copy(update={
         "message": _redact_history_value(result.message),
         "fallback_text": _redact_history_value(result.fallback_text),
-        "data": _redact_history_value(data if projected is not None else result.data),
+        "data": _redact_history_value(data),
     })
 
 

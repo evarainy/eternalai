@@ -174,14 +174,21 @@ class _EMobilePeer(BaseModel):
     zulipUserId: int = Field(strict=True, gt=0)
 
 
+class _EMobileDirectoryPeer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op: Literal["directoryPeer"]
+    connection: str = Field(min_length=1, max_length=64)
+    directoryRef: str = Field(min_length=1, max_length=512, repr=False)
+
+
 _EMOBILE_INPUT: TypeAdapter[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
     | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
-    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead
+    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead | _EMobileDirectoryPeer
 ] = TypeAdapter(Annotated[
     _EMobileRequest | _EMobileLogin | _EMobileConversations | _EMobileHistory
     | _EMobileSend | _EMobileEvents | _EMobileSearch | _EMobileResolve | _EMobilePeer
-    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead,
+    | _EMobilePrepareMedia | _EMobileMediaText | _EMobileMarkRead | _EMobileDirectoryPeer,
     Field(discriminator="op"),
 ])
 
@@ -309,6 +316,15 @@ def make_router(
             buffered_body = await request.body()
             body_done.set()
         lease = await current.acquire(principal)
+        expected_im_users = request.headers.getlist("x-eternalai-expected-im-user")
+        if expected_im_users:
+            if (
+                len(expected_im_users) != 1
+                or expected_im_users[0] != lease.snapshot.binding.im_user_id
+            ):
+                raise IMClientError(
+                    "im_identity_mismatch", 409, "IM identity does not match.",
+                )
 
         async def request_body() -> AsyncIterator[bytes]:
             if buffered_body is not None:

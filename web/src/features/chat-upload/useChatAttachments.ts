@@ -5,6 +5,31 @@ import type { ChatAttachment } from '../../stores/aiDockStore';
 import { useAuthStore } from '../../stores/authStore';
 import { CHAT_ATTACHMENT_LIMIT, chatUploadMessage, uploadChatFile } from './chatUploadApi';
 
+/**
+ * 显式记录本认证代次实传成功的附件 ID 集合；重登录恢复（`reauthRestore`）即使核验通过清除
+ * `needsReverify` 也不会进入该集合，从而阻止无本代次上传溯源的恢复附件进入群发。
+ */
+let uploadedInGeneration: { generation: number; ids: Set<string> } = {
+  generation: useAuthStore.getState().generation,
+  ids: new Set(),
+};
+
+useAuthStore.subscribe((state, previous) => {
+  if (state.generation !== previous.generation || state.status !== 'authenticated') {
+    uploadedInGeneration = { generation: state.generation, ids: new Set() };
+  }
+});
+
+function recordUploadedArtifact(generation: number, artifactId: string): void {
+  const auth = useAuthStore.getState();
+  if (auth.status !== 'authenticated' || auth.generation !== generation) return;
+  uploadedInGeneration.ids.add(artifactId);
+}
+
+export function isUploadedInAuthGeneration(generation: number, artifactId: string): boolean {
+  return uploadedInGeneration.generation === generation && uploadedInGeneration.ids.has(artifactId);
+}
+
 /** An upload that has not finished; finished ones live in the dock store's draft attachments. */
 export interface PendingUpload {
   readonly uid: string;
@@ -87,6 +112,7 @@ export function useChatAttachments(): ChatAttachmentsController {
           || store.conversationGeneration !== startedConversation
           || useAuthStore.getState().generation !== startedGeneration
           || store.draftAttachments.some((entry) => entry.artifact_id === result.artifact_id)) return;
+      recordUploadedArtifact(startedGeneration, result.artifact_id);
       store.setDraftAttachments([...store.draftAttachments, {
         artifact_id: result.artifact_id,
         filename: result.filename,

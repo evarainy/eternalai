@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     from app.background_jobs import BackgroundJobService
     from app.dataset_export import DatasetExportAdmission
     from app.infra.orchestration.agentscope_runtime.personal_memory import PersonalMemory
+    from app.org_audience import OrgAudienceService
     from app.sheet_workbench.service import SheetWorkbench
     from app.user_skills.service import UserSkillService
 
@@ -196,6 +197,7 @@ class AgentScopeRuntimeDependencies:
     personal_memory: PersonalMemory | None = None
     first_turn_reads: bool = False
     semantic_qa: str = "on"
+    org_audience: OrgAudienceService | None = None
 
 
 @dataclass(frozen=True, slots=True)
