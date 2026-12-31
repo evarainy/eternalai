@@ -65,8 +65,7 @@ export interface ImState {
   mentions: Record<number, true>;
   windows: Partial<Record<ConversationKey, MessageWindow>>;
   selected: ConversationKey | null;
-  /** 打开会话时要定位的消息（搜索命中、返回原消息、消息链接）。 */
-  /** 按锚点打开的消息；`fromSearch` 时横幅写「正在查看搜索结果所在位置」。 */
+  /** `fromSearch` 为真时横幅显示「正在查看搜索结果所在位置」。 */
   anchor: { key: ConversationKey; messageId: number; fromSearch?: boolean } | null;
   drafts: Partial<Record<number, StoredDraft>>;
   realmEmoji: ZulipRealmEmoji[];

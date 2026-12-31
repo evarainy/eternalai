@@ -1198,8 +1198,7 @@ class Flow:
 
         async def open_widget() -> None:
             nonlocal before, referenced_before
-            # action() has completed identity/source/fullscreen checks. Snapshot
-            # here, immediately before the one already-authorized widget click.
+            # Snapshot just before the click to exclude lists already visible.
             referenced_before = await node.evaluate(HAS_OPTION_REFERENCES)
             before = await frame.evaluate_handle(VISIBLE_LISTS)
             await node.click(timeout=20000)

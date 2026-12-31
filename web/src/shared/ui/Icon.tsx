@@ -2,8 +2,7 @@
  * 界面图标：24×24 描边内联 SVG，零依赖、不引图标库、不用图标字体。
  *
  * 路径逐字来自定稿画板的符号表 `_scratch/design/icons.py` 的 `P` 字典（`Inline stroke icons
- * (24x24 viewBox). No dependency, no icon font.`）。此前界面用的是 `✦ ▤ ✎ ▦ ✉ ☻ ⊘ ◇ ➜` 这类字符
- * 符号——同一段文字里字形大小与基线各不相同，是「难看」的直接来源，本组件把它们全部替换掉。
+ * (24x24 viewBox). No dependency, no icon font.`）。
  *
  * 画板的渲染参数（`icons.py` 的 `ic()`）是 `fill="none"`、`stroke="currentColor"`、
  * `stroke-width` 默认 1.7、`stroke-linecap`/`stroke-linejoin` 为 `round`，这里逐项对齐。颜色一律

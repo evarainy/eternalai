@@ -534,8 +534,7 @@ class PlaywrightObserver:
             finally:
                 if located is not None:
                     await _dispose(located)
-            # Unselected handles were disposed when filtered. A native locator
-            # result may not be retained beyond this observation round.
+            # The caller owns the returned handles for DOM identity checks.
             coverage["trusted_empty"] = (
                 coverage["state"] == "complete" and not candidates
                 and coverage["trusted_empty"] is True

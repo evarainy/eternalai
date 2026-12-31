@@ -741,7 +741,7 @@ export default function WorkObjectsPage() {
 
   /*
    * 空态按 `Empty.dc.html` 的语言：先说清「为什么是空的」，再给一条能立刻做的下一步。
-   * 「已完成」是后端缺口，空态必须把缺口本身说出来，不能写成「你没有已完成的事项」。
+   * 「已完成」仅接入近 30 天内部办结，OA 已办结尚未接入，空态须明确说明该缺口。
    */
   const [emptyReason, emptyNextStep] =
     view === 'done'
@@ -917,8 +917,8 @@ export default function WorkObjectsPage() {
           tableLayout="fixed"
         />
         {/*
-          汇总句照画板，但去掉「加起来就是你的全部事项」——「已完成」还没有数据源，那句话会变成
-          一个查不出来的承诺。
+          汇总句照画板，但去掉「加起来就是你的全部事项」——OA 已办结数据尚未接入，
+          不能把当前已加载结果承诺为全部事项。
         */}
         <p className={styles.after}>
           当前已加载工作集：紧急 {listsAligned ? urgentItems.length : UNAVAILABLE_COUNT} 件、待办 {listsAligned ? todoItems.length : UNAVAILABLE_COUNT} 件，互不重叠。「已完成」仅展示近 30 天内部办结事项，OA 已办结数据尚未接入。

@@ -141,8 +141,8 @@ interface SystemStatusRow {
 const BINDINGS_ACTION = { label: '重新绑定 OA 账号', to: BINDINGS_PATH } as const;
 
 /**
- * 系统状态只能回答「目标系统凭证是否可用」。`credential-bindings` 只有按 `target_system` 单查的
- * GET，现役闭集里只有 `oa`，所以只有 OA 这一行有真实判定来源。
+ * 系统状态只能回答「目标系统凭证是否可用」。`credential-bindings` 按 `target_system` 单查，
+ * 当前系统状态只查询 `oa`，所以只有 OA 这一行有真实判定来源。
  *
  * 画板 `TopPops.dc.html` 还画了「AI 助手」「工作台自己的数据」两行。它们的判定来源尚未落盘（活欠债），
  * 因此照画板保留行位与顺序，但**状态一律标成「还没有接上检查」**，既不编「正常」也不编「不正常」。
@@ -551,7 +551,7 @@ export function AppShell() {
 
       {/*
         窄栏底部的浮层：浮在正文之上，不占据也不推挤主内容。关着的时候不在 DOM 里，不参与绘制。
-        四种面板共用这一个元素，所以毛玻璃只算一层。
+        三种面板共用这一个元素，所以毛玻璃只算一层。
       */}
       {openPanel === null ? null : (
         <section

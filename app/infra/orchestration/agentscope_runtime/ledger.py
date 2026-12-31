@@ -76,8 +76,7 @@ def first_turn_read_mask(names: Collection[str]) -> int:
     return sum(1 << index for index, name in enumerate(FIRST_TURN_READ_TOOLS) if name in names)
 
 
-# Id of the tool call being executed, set by the M1 middleware around the
-# SDK's acting step; tools run sequentially in the same task.
+# Set and restore the ID per call so concurrent reads keep distinct contexts.
 current_tool_call_id: ContextVar[str | None] = ContextVar(
     "eternalai_m1_tool_call_id", default=None
 )

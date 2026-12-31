@@ -245,7 +245,7 @@
   padding-top: 128px;
 }
 
-/* ── 窄栏底部的浮层：设置、管理、系统状态、通知 ── */
+/* ── 窄栏底部的浮层：设置、管理、系统状态 ── */
 .popover {
   position: fixed;
   z-index: 30;
@@ -413,7 +413,7 @@
   font-size: 0.867rem;
 }
 
-/* 二级面板：系统状态、通知、管理 */
+/* 二级面板：系统状态、管理 */
 .popHead {
   display: flex;
   flex: none;
