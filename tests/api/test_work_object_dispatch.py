@@ -123,8 +123,9 @@ class DispatchHarness:
             clock=lambda: NOW,
         )
         self.tokens = StaticSessionTokens(roles=("user",))
+        # Keep the successful sync in the past even if the database clock briefly steps back.
         self.execute(
-            "WITH moment AS (SELECT clock_timestamp() AS now) "
+            "WITH moment AS (SELECT clock_timestamp() - interval '1 minute' AS now) "
             "UPDATE organization_directory_sync_state SET snapshot_version=1, "
             "source_fetched_at=moment.now,last_success_at=moment.now,"
             "last_attempt_started_at=moment.now,last_attempt_finished_at=moment.now,"
