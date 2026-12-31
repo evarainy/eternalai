@@ -69,6 +69,16 @@ async def claim(store, tenant, user):
     return await store.claim_write(await store.snapshot(user, "oa", tenant_id=tenant))
 
 
+async def _bind_fresh_password(store, tenant, user):
+    await store.bind_password(
+        user,
+        "oa",
+        password(),
+        tenant_id=tenant,
+        expected_write=await claim(store, tenant, user),
+    )
+
+
 async def state(factory, tenant, user):
     async with factory() as session:
         return dict(
@@ -115,24 +125,12 @@ def test_every_late_completion_is_fenced_after_binding_change(
 ):
     async def exercise():
         async with isolated(migrated_database_url) as (_, factory, store, tenant, user):
-            await store.bind_password(
-                user,
-                "oa",
-                password(),
-                tenant_id=tenant,
-                expected_write=await claim(store, tenant, user),
-            )
+            await _bind_fresh_password(store, tenant, user)
             old = await claim(store, tenant, user)
             if change == "unbind":
                 await store.unbind_password(user, "oa", tenant_id=tenant)
             else:
-                await store.bind_password(
-                    user,
-                    "oa",
-                    password(),
-                    tenant_id=tenant,
-                    expected_write=await claim(store, tenant, user),
-                )
+                await _bind_fresh_password(store, tenant, user)
             current = await state(factory, tenant, user)
             with pytest.raises(StaleCredentialWrite):
                 if writer == "session":
@@ -178,13 +176,7 @@ def test_every_late_completion_is_fenced_after_binding_change(
 def test_session_receipt_is_required_for_following_poll_metadata(migrated_database_url):
     async def exercise():
         async with isolated(migrated_database_url) as (_, factory, store, tenant, user):
-            await store.bind_password(
-                user,
-                "oa",
-                password(),
-                tenant_id=tenant,
-                expected_write=await claim(store, tenant, user),
-            )
+            await _bind_fresh_password(store, tenant, user)
             old = await claim(store, tenant, user)
             receipt = await store.store(
                 user,
@@ -268,13 +260,7 @@ def test_advisory_connection_loss_requires_new_epoch_before_write(migrated_datab
 def test_active_browser_refresh_without_resource_subject_proof_is_closed(migrated_database_url):
     async def exercise():
         async with isolated(migrated_database_url) as (_, factory, store, tenant, user):
-            await store.bind_password(
-                user,
-                "oa",
-                password(),
-                tenant_id=tenant,
-                expected_write=await claim(store, tenant, user),
-            )
+            await _bind_fresh_password(store, tenant, user)
             async with factory() as session:
                 await session.execute(
                     text(

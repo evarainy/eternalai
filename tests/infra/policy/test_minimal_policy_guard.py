@@ -98,6 +98,10 @@ def test_admin_role_allows_only_registry_and_mutation_actions(
     assert result == PolicyDecision(decision="allow")
 
 
+def _audit_read_decision(capability_id: str, role: str) -> PolicyDecision:
+    return _decide(capability_id=capability_id, arguments={}, roles=[role], management_plane=True)
+
+
 @pytest.mark.parametrize(
     "capability_id",
     sorted(ADMIN_AUDIT_READ_POLICY_CAPABILITY_IDS),
@@ -105,12 +109,7 @@ def test_admin_role_allows_only_registry_and_mutation_actions(
 def test_audit_reader_role_alone_allows_only_evidence_actions(
     capability_id: str,
 ) -> None:
-    result = _decide(
-        capability_id=capability_id,
-        arguments={},
-        roles=[AUDIT_READER_ROLE],
-        management_plane=True,
-    )
+    result = _audit_read_decision(capability_id, AUDIT_READER_ROLE)
 
     assert result == PolicyDecision(decision="allow")
 
@@ -120,12 +119,7 @@ def test_audit_reader_role_alone_allows_only_evidence_actions(
     sorted(ADMIN_AUDIT_READ_POLICY_CAPABILITY_IDS),
 )
 def test_admin_role_alone_cannot_read_audit_evidence(capability_id: str) -> None:
-    result = _decide(
-        capability_id=capability_id,
-        arguments={},
-        roles=["admin"],
-        management_plane=True,
-    )
+    result = _audit_read_decision(capability_id, "admin")
 
     assert result == PolicyDecision(decision="deny", reason_code="role_not_allowed")
 

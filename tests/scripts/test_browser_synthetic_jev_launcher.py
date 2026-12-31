@@ -24,13 +24,40 @@ def _key() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _capture_launch(
+    monkeypatch: pytest.MonkeyPatch, *, private_phrase: str | None = None,
+) -> tuple[list[tuple[list[str], dict]], list[bytes]]:
+    calls: list[tuple[list[str], dict]] = []
+    frames: list[bytes] = []
+
+    class Process:
+        returncode = 0
+
+        def __init__(self, arguments: list[str], **kwargs: object) -> None:
+            calls.append((arguments, kwargs))
+            if private_phrase is not None:
+                assert kwargs["stdin"] is subprocess.PIPE
+                assert private_phrase not in repr(arguments) and private_phrase not in repr(kwargs)
+
+        def __enter__(self) -> Process:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def communicate(self, *, input: bytes) -> None:
+            frames.append(input)
+
+    monkeypatch.setattr(entry.subprocess, "Popen", Process)
+    return calls, frames
+
+
 @pytest.mark.parametrize("operation", ["refresh", "submit", "inspect", "deactivate"])
 @pytest.mark.parametrize("trial_id", ["diagnostic-2", "visible-complete"])
 def test_diagnostic_recipients_are_fixed_and_phrase_only(
     operation: str, monkeypatch: pytest.MonkeyPatch, trial_id: str,
 ) -> None:
     phrase = secrets.token_urlsafe(32)
-    captured: dict = {}
     monkeypatch.setattr(entry, "_preflight", Mock())
     monkeypatch.setattr(entry, "_check_image", Mock())
     monkeypatch.setattr(entry, "_check_refresh_script", Mock())
@@ -39,19 +66,7 @@ def test_diagnostic_recipients_are_fixed_and_phrase_only(
     monkeypatch.setattr(entry, "_read_exact_field", reader)
     monkeypatch.setattr(entry, "read_exact_jev_key", key)
 
-    class Process:
-        returncode = 0
-        def __init__(self, arguments, **kwargs):
-            captured["arguments"] = arguments
-            captured["kwargs"] = kwargs
-        def __enter__(self):
-            return self
-        def __exit__(self, *_args):
-            pass
-        def communicate(self, *, input):
-            captured["frame"] = input
-
-    monkeypatch.setattr(entry.subprocess, "Popen", Process)
+    calls, frames = _capture_launch(monkeypatch)
     options = {"refresh_script_sha256": "c" * 64} if operation == "refresh" else {}
     assert (
         entry.launch(
@@ -66,16 +81,16 @@ def test_diagnostic_recipients_are_fixed_and_phrase_only(
     )
     reader.assert_called_once_with(b"jev-passport")
     key.assert_not_called()
-    arguments = captured["arguments"]
+    arguments, kwargs = calls[-1]
     assert (
         arguments[arguments.index("--name") + 1] == entry._recipient(operation, trial_id)[1]
     )
     assert arguments[arguments.index("--trial-id") + 1] == trial_id
-    assert json.loads(captured["frame"]) == {
+    assert json.loads(frames[-1]) == {
         "version": entry._FRAME_VERSION,
         "vault_passphrase": phrase,
     }
-    assert phrase not in repr(arguments) and phrase not in repr(captured["kwargs"])
+    assert phrase not in repr(arguments) and phrase not in repr(kwargs)
     if operation == "refresh":
         assert str(entry._REFRESH_SCRIPT) + ":" + entry._REFRESH_TARGET + ":ro" in arguments
         assert arguments[arguments.index("--entrypoint") + 1] == "python"
@@ -199,8 +214,6 @@ def test_one_fixed_recipient_receives_secrets_only_on_anonymous_stdin(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     key, phrase = _key(), secrets.token_urlsafe(48)
-    calls: list[tuple[list[str], dict]] = []
-    frames: list[bytes] = []
     events: list[str] = []
     monkeypatch.setattr(entry.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(entry.sys, "stderr", SimpleNamespace(isatty=lambda: True))
@@ -211,22 +224,7 @@ def test_one_fixed_recipient_receives_secrets_only_on_anonymous_stdin(
     monkeypatch.setenv("JEV_KEY", key)
     monkeypatch.setenv("UNRELATED_SECRET", phrase)
 
-    class Process:
-        returncode = 0
-
-        def __init__(self, arguments: list[str], **kwargs: object) -> None:
-            calls.append((arguments, kwargs))
-
-        def __enter__(self) -> Process:
-            return self
-
-        def __exit__(self, *_: object) -> None:
-            pass
-
-        def communicate(self, *, input: bytes) -> None:
-            frames.append(input)
-
-    monkeypatch.setattr(entry.subprocess, "Popen", Process)
+    calls, frames = _capture_launch(monkeypatch)
     assert entry.launch(operation, approved_deadline_utc=_future(),
                         expected_image_id="sha256:" + "a" * 64) == 0
     assert events == ["preflight", "key", "phrase", "image_recheck"]
@@ -331,8 +329,6 @@ def test_automatic_cleanup_sends_phrase_only_without_prompt_or_key(
 ) -> None:
     phrase = secrets.token_urlsafe(32)
     reads: list[bytes] = []
-    frames: list[bytes] = []
-    arguments: list[list[str]] = []
     monkeypatch.setattr(entry.sys, "stdin", SimpleNamespace(isatty=lambda: False))
     monkeypatch.setattr(entry.sys, "stderr", SimpleNamespace(isatty=lambda: False))
     monkeypatch.setattr(entry, "_preflight", lambda *_: None)
@@ -341,31 +337,16 @@ def test_automatic_cleanup_sends_phrase_only_without_prompt_or_key(
     monkeypatch.setattr(entry, "read_exact_jev_key", Mock(side_effect=AssertionError("key read")))
     monkeypatch.setattr(entry, "_prompt_phrase", Mock(side_effect=AssertionError("prompt")))
 
-    class Process:
-        returncode = 0
-        def __init__(self, args: list[str], **kwargs: object) -> None:
-            arguments.append(args)
-            assert kwargs["stdin"] is subprocess.PIPE
-            assert phrase not in repr(args) and phrase not in repr(kwargs)
-        def __enter__(self):
-            return self
-        def __exit__(self, *_: object) -> None:
-            pass
-        def communicate(self, *, input: bytes) -> None:
-            frames.append(input)
-
-    monkeypatch.setattr(entry.subprocess, "Popen", Process)
+    calls, frames = _capture_launch(monkeypatch, private_phrase=phrase)
     assert entry.launch(operation, approved_deadline_utc=_future(),
                         expected_image_id="sha256:"+"a"*64, phrase_from_exact_field=True) == 0
     assert reads == [b"jev-passport"]
-    assert len(arguments) == len(frames) == 1
-    assert arguments[0][-2:] == ["--operation", operation]
+    assert len(calls) == len(frames) == 1
+    assert calls[0][0][-2:] == ["--operation", operation]
     assert json.loads(frames[0]) == {"version": entry._FRAME_VERSION, "vault_passphrase": phrase}
 
 
-def test_preflight_uses_only_filtered_metadata_and_quiet_compose(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _prepare_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     worktree = Path(entry.__file__).resolve().parent.parent
     empty, seccomp = tmp_path / "empty.env", tmp_path / "profile.json"
     empty.write_bytes(b"")
@@ -375,6 +356,12 @@ def test_preflight_uses_only_filtered_metadata_and_quiet_compose(
     monkeypatch.setattr(entry, "_SECCOMP", seccomp)
     monkeypatch.setattr(entry, "_SECCOMP_SHA256", entry.hashlib.sha256(b"{}").hexdigest())
     monkeypatch.chdir(worktree)
+
+
+def test_preflight_uses_only_filtered_metadata_and_quiet_compose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _prepare_preflight(tmp_path, monkeypatch)
     image_id = "sha256:" + "a" * 64
     calls: list[tuple[list[str], dict]] = []
 
@@ -398,15 +385,7 @@ def test_preflight_uses_only_filtered_metadata_and_quiet_compose(
 def test_preflight_failures_stop_before_secret_read_or_dispatch(
     failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    worktree = Path(entry.__file__).resolve().parent.parent
-    empty, seccomp = tmp_path / "empty.env", tmp_path / "profile.json"
-    empty.write_bytes(b"")
-    seccomp.write_bytes(b"{}")
-    monkeypatch.setattr(entry, "_WORKTREE", worktree)
-    monkeypatch.setattr(entry, "_EMPTY_ENV", empty)
-    monkeypatch.setattr(entry, "_SECCOMP", seccomp)
-    monkeypatch.setattr(entry, "_SECCOMP_SHA256", entry.hashlib.sha256(b"{}").hexdigest())
-    monkeypatch.chdir(worktree)
+    _prepare_preflight(tmp_path, monkeypatch)
     monkeypatch.setattr(entry.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr(entry.sys, "stderr", SimpleNamespace(isatty=lambda: True))
     image_id = "sha256:" + "a" * 64
@@ -455,25 +434,7 @@ def test_passport_input_routes_preserve_same_synthetic_value(
     key_reader = Mock(side_effect=AssertionError("provider key forbidden"))
     monkeypatch.setattr(entry, "_read_exact_field", field_reader)
     monkeypatch.setattr(entry, "read_exact_jev_key", key_reader)
-    captured: list[bytes] = []
-
-    class Process:
-        returncode = 0
-
-        def __init__(self, arguments, **kwargs):
-            assert kwargs["stdin"] is subprocess.PIPE
-            assert phrase not in repr(arguments) and phrase not in repr(kwargs)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            return False
-
-        def communicate(self, *, input):
-            captured.append(input)
-
-    monkeypatch.setattr(entry.subprocess, "Popen", Process)
+    _, captured = _capture_launch(monkeypatch, private_phrase=phrase)
     assert entry.launch("refresh", approved_deadline_utc=_future(),
                         expected_image_id="sha256:" + "a" * 64, trial_id="observe-only",
                         attempt_id="b" * 32, identity_attempt_id="a" * 32,

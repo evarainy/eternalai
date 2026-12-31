@@ -33,18 +33,36 @@ class Session:
         return SimpleNamespace(scalar_one_or_none=lambda: self.operation_id)
 
 
+def _workflow_store(operation_id: str) -> tuple[Session, PostgreSQLWorkflowStore]:
+    session = Session(operation_id)
+    store = SimpleNamespace(
+        sessions=SimpleNamespace(begin=lambda: session),
+        encrypt=lambda payload, aad: json.dumps(payload).encode(),
+        decrypt=lambda payload, aad: json.loads(payload),
+    )
+    return session, PostgreSQLWorkflowStore(store)
+
+
+def _persisted_row(
+    repository: PostgreSQLWorkflowStore, session: Session, operation: WorkflowOperation,
+) -> dict[str, object]:
+    sql_values = session.statements[0]
+    return {
+        **repository._aad(operation),
+        "encrypted_payload": sql_values["encrypted_payload"],
+        "state": operation.state, "revision": operation.revision,
+        "send_started": operation.send_started, "attempt_id": operation.attempt_id,
+        "expires_at": sql_values["expires_at"],
+        "checkpoint": session.statements[1]["checkpoint"],
+    }
+
+
 @pytest.mark.parametrize("state", ["WAITING_LOCAL_CONFIRM", "READY"])
 @pytest.mark.parametrize("error_code", get_args(ErrorCode))
 def test_presend_failure_serializes_and_reloads_without_schema_change(state, error_code):
     async def run():
         h = await fixture()
-        session = Session(h.op.operation_id)
-        store = SimpleNamespace(
-            sessions=SimpleNamespace(begin=lambda: session),
-            encrypt=lambda payload, aad: json.dumps(payload).encode(),
-            decrypt=lambda payload, aad: json.loads(payload),
-        )
-        repository = PostgreSQLWorkflowStore(store)
+        session, repository = _workflow_store(h.op.operation_id)
         op = h.op.model_copy(update={"state": state})
         with pytest.raises(McpFailure, match="mcp_operation_transition_invalid"):
             await repository.transition(op, state="FAILED")
@@ -55,15 +73,7 @@ def test_presend_failure_serializes_and_reloads_without_schema_change(state, err
         assert failed.state == "FAILED" and not failed.send_started
         assert failed.confirmation_error_code == error_code and failed.public_result is None
         assert ErrorCode is SharedErrorCode
-        sql_values = session.statements[0]
-        row = {
-            **repository._aad(failed),
-            "encrypted_payload": sql_values["encrypted_payload"],
-            "state": failed.state, "revision": failed.revision,
-            "send_started": failed.send_started, "attempt_id": failed.attempt_id,
-            "expires_at": sql_values["expires_at"],
-            "checkpoint": session.statements[1]["checkpoint"],
-        }
+        row = _persisted_row(repository, session, failed)
         reloaded = repository._decode(row)
         assert reloaded == failed
         assert h.operations.result(reloaded, "synthetic-trace").error_code == error_code
@@ -123,13 +133,7 @@ def test_presend_failure_marker_cannot_retire_started_or_terminal_operations(sta
 def test_real_transition_keeps_public_output_separate_and_checkpoint_expiry_exact():
     async def run():
         h = await fixture()
-        session = Session(h.op.operation_id)
-        store = SimpleNamespace(
-            sessions=SimpleNamespace(begin=lambda: session),
-            encrypt=lambda payload, aad: json.dumps(payload).encode(),
-            decrypt=lambda payload, aad: json.loads(payload),
-        )
-        repository = PostgreSQLWorkflowStore(store)
+        session, repository = _workflow_store(h.op.operation_id)
         op = h.op.model_copy(update={"state": "SENDING", "send_started": True})
         visible = {"artifactId": "a" * 32, "payloadHash": "b" * 64}
         completed = await repository.transition(
@@ -142,16 +146,7 @@ def test_real_transition_keeps_public_output_separate_and_checkpoint_expiry_exac
         sql_values = session.statements[0]
         serialized = json.loads(sql_values["encrypted_payload"])
         assert serialized["public_result"] == visible
-        row = {
-            **repository._aad(completed),
-            "encrypted_payload": sql_values["encrypted_payload"],
-            "state": completed.state,
-            "revision": completed.revision,
-            "send_started": completed.send_started,
-            "attempt_id": completed.attempt_id,
-            "expires_at": sql_values["expires_at"],
-            "checkpoint": session.statements[1]["checkpoint"],
-        }
+        row = _persisted_row(repository, session, completed)
         assert repository._decode(row) == completed
         with pytest.raises(McpFailure, match="mcp_checkpoint_inconsistent"):
             repository._decode({**row, "expires_at": completed.expires_at + timedelta(seconds=1)})

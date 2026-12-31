@@ -82,20 +82,14 @@ class _StructuralReadVisitor(ast.NodeVisitor):
         self.method_name = method_name
         self.violations: list[str] = []
 
-    def visit_ListComp(self, node: ast.ListComp) -> None:
+    def _visit_comprehension(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> None:
         if any(generator.ifs for generator in node.generators):
             self.violations.append("conditional collection filtering")
         self.generic_visit(node)
 
-    def visit_SetComp(self, node: ast.SetComp) -> None:
-        if any(generator.ifs for generator in node.generators):
-            self.violations.append("conditional collection filtering")
-        self.generic_visit(node)
-
-    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-        if any(generator.ifs for generator in node.generators):
-            self.violations.append("conditional collection filtering")
-        self.generic_visit(node)
+    visit_ListComp = _visit_comprehension
+    visit_SetComp = _visit_comprehension
+    visit_GeneratorExp = _visit_comprehension
 
     def visit_Call(self, node: ast.Call) -> None:
         if isinstance(node.func, ast.Name) and node.func.id == "filter":
@@ -117,17 +111,13 @@ class _StructuralReadVisitor(ast.NodeVisitor):
             self.violations.append("conditional return branch")
         self.generic_visit(node)
 
-    def visit_For(self, node: ast.For) -> None:
+    def _visit_loop(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
         self.violations.append("imperative row filtering")
         self.generic_visit(node)
 
-    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        self.violations.append("imperative row filtering")
-        self.generic_visit(node)
-
-    def visit_While(self, node: ast.While) -> None:
-        self.violations.append("imperative row filtering")
-        self.generic_visit(node)
+    visit_For = _visit_loop
+    visit_AsyncFor = _visit_loop
+    visit_While = _visit_loop
 
 
 def _structural_read_violations(source: str) -> list[str]:

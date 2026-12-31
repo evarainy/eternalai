@@ -1,9 +1,11 @@
 """Synthetic neutral fixtures; no business material or credential values."""
 
 import time
+from typing import Any
 
 from app.browser_skill.models import (
     BrowserOwner,
+    BrowserSkill,
     Coverage,
     DecisionCallContext,
     DecisionCandidate,
@@ -117,3 +119,34 @@ def projection() -> VisibleProjection:
             for c in req.candidates
         ),
     )
+
+
+def fill_approvals(skill: BrowserSkill) -> list[dict[str, Any]]:
+    from app.browser_skill.trajectory import ParameterApproval
+
+    return [
+        ParameterApproval(name=name, purpose="fill_value", format="text").model_dump(mode="json")
+        for name in skill.parameters
+    ]
+
+
+def draft_data(
+    skill: BrowserSkill, base: dict[str, Any], approvals: list[dict[str, Any]], /, **changes: Any
+) -> dict[str, Any]:
+    from app.browser_skill.registry import canonical_digest
+
+    data = dict(
+        schema_version="skill_draft.v1",
+        draft_id="draft",
+        base_revision=4,
+        draft_revision=1,
+        base_publication=base,
+        parameter_whitelist=approvals,
+        skill=skill.model_dump(mode="json"),
+        state="draft",
+        validation_digest=None,
+        rejection=None,
+    )
+    data.update(changes)
+    data["digest"] = canonical_digest("skill_draft.v1", data)
+    return data

@@ -1,7 +1,9 @@
 import { assertLogoutCache, trackAuthGenerations } from '../../test/logoutCache';
+import { JsonResponse } from '../../test/jsonResponse';
+import { createTestQueryClient as makeClient } from '../../test/queryClient';
 import { MemoryRouter } from 'react-router-dom';
 import WorkDispatchPage from '../../features/work-dispatch/WorkDispatchPage';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
 import { App as AntApp, ConfigProvider } from 'antd';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -37,9 +39,6 @@ vi.mock('../../generated/work-objects/work-objects', async (importOriginal) => (
   syncWorkObjectsApiV1WorkObjectsSyncPost: apiMocks.syncWorkObjects,
 }));
 
-class JsonResponse extends Response {
-  constructor(body: BodyInit | null, init: ResponseInit = {}) { super(body, { ...init, headers: { 'Content-Type': 'application/json', ...Object.fromEntries(new Headers(init.headers)) } }); }
-}
 vi.mock('../../features/work-dispatch/workObjectLifecycleApi', async (original) => ({
   ...await original<typeof import('../../features/work-dispatch/workObjectLifecycleApi')>(),
   readWorkQueue: async () => listResponse({ items: [] }),
@@ -129,15 +128,6 @@ function listResponse(
   };
 }
 
-function makeClient() {
-  return new QueryClient({
-    defaultOptions: {
-      mutations: { retry: false },
-      queries: { retry: false },
-    },
-  });
-}
-
 function renderPage(
   queryClient = makeClient(),
   { withDock = false }: { withDock?: boolean } = {},
@@ -160,19 +150,23 @@ function AuthenticatedWorkObjects() {
   return <><AuthenticationEffects />{status === 'authenticated' ? <MemoryRouter><WorkObjectsPage /></MemoryRouter> : <p>合成退出状态</p>}</>;
 }
 
+function resetAIDockStore() {
+  useAIDockStore.setState({
+    contextNotice: null,
+    draft: '',
+    lastOpenMode: 'drawer',
+    mode: 'closed',
+    pageContextDeclaration: null,
+    sessionContextMode: 'page',
+    sessionId: null,
+    transcript: [],
+  });
+}
+
 describe('WorkObjectsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    useAIDockStore.setState({
-      contextNotice: null,
-      draft: '',
-      lastOpenMode: 'drawer',
-      mode: 'closed',
-      pageContextDeclaration: null,
-      sessionContextMode: 'page',
-      sessionId: null,
-      transcript: [],
-    });
+    resetAIDockStore();
     useAuthStore.setState({ generation: 1, status: 'authenticated' });
     apiMocks.historyWorkObjects.mockReset().mockResolvedValue(listResponse({ items: [] }));
     apiMocks.completedWorkObjects.mockReset().mockResolvedValue(listResponse({ items: [] }));
@@ -1369,16 +1363,7 @@ describe('completed work-object version merge', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    useAIDockStore.setState({
-      contextNotice: null,
-      draft: '',
-      lastOpenMode: 'drawer',
-      mode: 'closed',
-      pageContextDeclaration: null,
-      sessionContextMode: 'page',
-      sessionId: null,
-      transcript: [],
-    });
+    resetAIDockStore();
     useAuthStore.setState({ generation: GENERATION, status: 'authenticated' });
     apiMocks.getWorkObject.mockResolvedValue(ACTIVE);
     apiMocks.setHandlingMark.mockResolvedValue(ACTIVE);

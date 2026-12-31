@@ -30,6 +30,7 @@ from app.ports.auth import (
 )
 from app.ports.human_gate import (
     HumanGateDecisionRecord,
+    HumanGateRequest,
     VersionBinding,
     build_task_version_binding_manifest,
 )
@@ -201,6 +202,20 @@ def test_gate_await_crossing_deadline_never_publishes_expired_wait(monkeypatch, 
     asyncio.run(run())
 
 
+def _confirmed_decision(gate: HumanGateRequest) -> HumanGateDecisionRecord:
+    return HumanGateDecisionRecord(
+        request_id=gate.request_id,
+        task_id=gate.task_id,
+        decided_by_ai_user_id=gate.requested_for_ai_user_id,
+        decided_session_id=gate.requested_session_id,
+        decided_tenant_id=gate.requested_tenant_id,
+        decision="confirmed",
+        request_digest=gate.request_digest,
+        binding_manifest_digest=gate.binding_manifest_digest,
+        decided_at=gate.requested_at,
+    )
+
+
 def test_coordinator_persists_adapter_public_result_before_delivery():
     from app.ports.capability_gateway import ExecutionResult
     from app.ports.mcp import McpValidatedOutcome
@@ -210,19 +225,7 @@ def test_coordinator_persists_adapter_public_result_before_delivery():
         token = authenticated_session.set(h.session)
         gate = await h.operations._gate(h.op, h.op.context, h.op.action_digest, h.op.expires_at)
         h.store.op = h.op = h.op.model_copy(update={"gate_request_id": gate.request_id})
-        await h.gates.record_decision(
-            HumanGateDecisionRecord(
-                request_id=gate.request_id,
-                task_id=gate.task_id,
-                decided_by_ai_user_id=gate.requested_for_ai_user_id,
-                decided_session_id=gate.requested_session_id,
-                decided_tenant_id=gate.requested_tenant_id,
-                decision="confirmed",
-                request_digest=gate.request_digest,
-                binding_manifest_digest=gate.binding_manifest_digest,
-                decided_at=gate.requested_at,
-            )
-        )
+        await h.gates.record_decision(_confirmed_decision(gate))
         visible = {"artifactId": "a" * 32, "payloadHash": "b" * 64}
 
         async def owned(op):
@@ -345,9 +348,8 @@ async def fixture():
     return SimpleNamespace(op=op, store=store, gates=gates, operations=operations, session=session)
 
 
-def test_public_result_requires_three_approved_projections_and_closed_schema():
-    data = {"artifactId": "a" * 32, "payloadHash": "b" * 64, "internal": 7}
-    contract = OutputContract(
+def _preview_contract_args():
+    return (
         "synthetic",
         {
             "type": "object",
@@ -362,8 +364,12 @@ def test_public_result_requires_three_approved_projections_and_closed_schema():
         ("artifactId", "payloadHash"),
         ("artifactId", "payloadHash"),
         ("artifactId", "payloadHash", "internal"),
-        "isolated synthetic",
     )
+
+
+def test_public_result_requires_three_approved_projections_and_closed_schema():
+    data = {"artifactId": "a" * 32, "payloadHash": "b" * 64, "internal": 7}
+    contract = OutputContract(*_preview_contract_args(), approval_evidence="isolated synthetic")
     assert contract.public_result(data) == {"artifactId": "a" * 32, "payloadHash": "b" * 64}
     with serving(Peer("2025-11-25")) as profile:
         specs, _ = catalog(profile, {"clothing_plan_preview": contract})
@@ -694,21 +700,8 @@ def test_real_adapter_preview_result_survives_operation_json_and_response_projec
 
     data = {"artifactId": "a" * 32, "payloadHash": "b" * 64, "internal": 7}
     contract = OutputContract(
-        "synthetic",
-        {
-            "type": "object",
-            "properties": {
-                "artifactId": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
-                "payloadHash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-                "internal": {"type": "integer"},
-            },
-            "required": ["artifactId", "payloadHash"],
-            "additionalProperties": False,
-        },
-        ("artifactId", "payloadHash"),
-        ("artifactId", "payloadHash"),
-        ("artifactId", "payloadHash", "internal"),
-        "synthetic",
+        *_preview_contract_args(),
+        approval_evidence="synthetic",
         postcondition=lambda value: value == data,
     )
 
@@ -1001,19 +994,7 @@ def test_rebind_rejections_leave_op_and_gates_unchanged(case, code):
             h.op = h.store.op = h.op.model_copy(update=op_changes)
         if case == "gate_decided":
             gate = h.original_gate
-            await h.gates.record_decision(
-                HumanGateDecisionRecord(
-                    request_id=gate.request_id,
-                    task_id=gate.task_id,
-                    decided_by_ai_user_id=gate.requested_for_ai_user_id,
-                    decided_session_id=gate.requested_session_id,
-                    decided_tenant_id=gate.requested_tenant_id,
-                    decision="confirmed",
-                    request_digest=gate.request_digest,
-                    binding_manifest_digest=gate.binding_manifest_digest,
-                    decided_at=gate.requested_at,
-                )
-            )
+            await h.gates.record_decision(_confirmed_decision(gate))
         session = h.new_login
         if case == "other_account":
             session = AuthenticatedSessionContext(

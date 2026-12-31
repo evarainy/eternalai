@@ -161,6 +161,14 @@ class RejectBusinessIO:
         return "pending"
 
 
+def _run_recovery(store: RecordingStore, execution: RejectBusinessIO) -> RunSnapshot | None:
+    worker = BrowserReadWorker(
+        cast(BrowserRunStorePort, store), cast(BrowserReadExecutionPort, execution),
+        cast(BrowserProfileStorePort, object()), worker_id="recovery", enabled=True,
+    )
+    return asyncio.run(worker.run_next(store.run.owner))
+
+
 @pytest.mark.parametrize("phase,effect", [
     ("running", "not_sent"), ("verifying", "not_sent"), ("waiting_user", "not_sent"),
     ("acquiring", "unknown"), ("acquiring", "acknowledged"), ("queued", "unknown"),
@@ -170,11 +178,7 @@ def test_recovered_started_or_uncertain_run_fails_without_business_io(
 ) -> None:
     store = RecordingStore(persisted_run(phase=phase, effect=effect))
     execution = RejectBusinessIO()
-    worker = BrowserReadWorker(
-        cast(BrowserRunStorePort, store), cast(BrowserReadExecutionPort, execution),
-        cast(BrowserProfileStorePort, object()), worker_id="recovery", enabled=True,
-    )
-    result = asyncio.run(worker.run_next(store.run.owner))
+    result = _run_recovery(store, execution)
     assert result is not None
     assert (result.status, result.effect, result.error_code, result.dispatch_failure_code) == (
         "failed", "unknown", "browser_effect_unknown", "effect_unknown",
@@ -196,11 +200,7 @@ def test_recovered_verified_result_completes_without_business_io() -> None:
         protected_result=protected, capture_operation_id="capture", capture_status="failed",
     )
     store, execution = RecordingStore(persisted), RejectBusinessIO()
-    worker = BrowserReadWorker(
-        cast(BrowserRunStorePort, store), cast(BrowserReadExecutionPort, execution),
-        cast(BrowserProfileStorePort, object()), worker_id="recovery", enabled=True,
-    )
-    result = asyncio.run(worker.run_next(persisted.owner))
+    result = _run_recovery(store, execution)
     assert result is not None
     assert (result.status, result.verification, result.error_code) == (
         "completed", "verified", None,
@@ -214,9 +214,7 @@ def test_recovered_verified_result_completes_without_business_io() -> None:
 
 
 def test_cancel_racing_the_seal_refresh_is_cancelled_inside_the_claim() -> None:
-    """The same pre-seal cancel race was missed twice (Sol M3 S1/S2 and S5 P1).
-
-    An owner cancel commits between the seal refresh's unlocked read and its
+    """An owner cancel commits between the seal refresh's unlocked read and its
     lock. Without the bounded re-decision the stale escapes, nothing is
     sealed, the active claim is abandoned and a re-claim can no longer stop
     the filled window.
@@ -256,11 +254,7 @@ def test_cancel_racing_the_seal_refresh_is_cancelled_inside_the_claim() -> None:
             self.calls.append("stop")
 
     store, execution = SealRaceStore(persisted_run(phase="acquiring")), FillThenStop()
-    worker = BrowserReadWorker(
-        cast(BrowserRunStorePort, store), cast(BrowserReadExecutionPort, execution),
-        cast(BrowserProfileStorePort, object()), worker_id="recovery", enabled=True,
-    )
-    result = asyncio.run(worker.run_next(store.run.owner))
+    result = _run_recovery(store, execution)
     assert result is not None
     assert (result.status, result.effect, result.error_code) == (
         "cancelled", "acknowledged", "browser_cancelled",

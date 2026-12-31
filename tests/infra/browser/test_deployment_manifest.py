@@ -53,21 +53,7 @@ def test_capability_evidence_cannot_cross_deployment_or_transport() -> None:
 
 
 def test_local_offline_manifest_checks_exact_registered_files(tmp_path: Path) -> None:
-    assets = []
-    for role in ("node", "chromium", "playwright", "helper"):
-        name = role + ".bin"
-        content = ("fictitious-" + role).encode()
-        (tmp_path / name).write_bytes(content)
-        assets.append({
-            "asset_id": role, "role": role, "relative_path": name,
-            "sha256": hashlib.sha256(content).hexdigest(), "license_ref": "fixture_license",
-        })
-    body = {"deployment_id": "fixture", "assets": tuple(assets)}
-    body["manifest_digest"] = hashlib.sha256((
-        "browser.local.offline.v1\n"
-        + json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    ).encode("ascii")).hexdigest()
-    manifest = LocalOfflineManifest.model_validate(body)
+    manifest, _ = _installed_manifest(tmp_path, node_path="node.bin")
     verify_local_offline_assets(tmp_path, manifest)
     with pytest.raises(ValueError, match="offline_lock_incomplete"):
         manifest.require_registered_site_lock()
@@ -148,9 +134,11 @@ def test_local_offline_asset_rejects_unsafe_venv_paths(relative_path: str) -> No
         })
 
 
-def _installed_venv_manifest(root: Path) -> tuple[LocalOfflineManifest, Path]:
+def _installed_manifest(
+    root: Path, *, node_path: str = "runtime/.venv/driver/node.bin",
+) -> tuple[LocalOfflineManifest, Path]:
     assets = []
-    node = root / "runtime/.venv/driver/node.bin"
+    node = root / node_path
     for role in ("node", "chromium", "playwright", "helper"):
         path = node if role == "node" else root / (role + ".bin")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,7 +160,7 @@ def _installed_venv_manifest(root: Path) -> tuple[LocalOfflineManifest, Path]:
 def test_installed_venv_assets_verify_actual_bytes_and_reject_changed_digest(
     tmp_path: Path,
 ) -> None:
-    manifest, node = _installed_venv_manifest(tmp_path)
+    manifest, node = _installed_manifest(tmp_path)
     verify_local_offline_assets(tmp_path, manifest)
     assert node.read_bytes() == b"fictitious-node"
     node.write_bytes(b"changed")
@@ -184,7 +172,7 @@ def test_installed_venv_assets_reject_resolved_path_outside_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = tmp_path / "assets"
-    manifest, node = _installed_venv_manifest(root)
+    manifest, node = _installed_manifest(root)
     outside = tmp_path / "outside.bin"
     outside.write_bytes(node.read_bytes())
     original_resolve = Path.resolve

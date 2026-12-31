@@ -6,11 +6,11 @@ import asyncio
 from typing import Any, cast
 
 from app.infra.gateway.capability_gateway import CapabilityGateway
-from app.ports.adapter import AdapterResult
 from app.ports.capability_gateway import ExecutionResult, RequestOrgContext
 from app.ports.capability_registry import CapabilitySpec
 from app.ports.identity_mapping import IdentityCheckResult
 from app.ports.policy_guard import PolicyDecision
+from tests.infra.gateway.gateway_fakes import SentinelAdapter
 
 
 class FakeRegistry:
@@ -106,20 +106,6 @@ class FakeTrace:
     **_owner: Any,
     ) -> None:
         self.finalizes.append({"status": status, "error_code": error_code})
-
-
-class SentinelAdapter:
-    def __init__(self) -> None:
-        self.call_count = 0
-
-    async def execute(
-        self,
-        capability_id: str,
-        arguments: dict[str, Any],
-        execution_context: dict[str, Any],
-    ) -> AdapterResult:
-        self.call_count += 1
-        raise AssertionError("adapter must not be called on short-circuit path")
 
 
 def _capability_spec() -> CapabilitySpec:

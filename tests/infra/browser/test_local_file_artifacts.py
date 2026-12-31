@@ -137,11 +137,12 @@ async def test_login_html_cannot_be_sealed_as_download(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.anyio
-async def test_expired_file_is_unreadable_then_removed(tmp_path: Path) -> None:
+async def _expired_download(
+    tmp_path: Path, authority_type: type[_Authority],
+) -> tuple[_Authority, LocalFileArtifacts, StoredFileArtifact]:
     source = tmp_path / "source"
     source.write_bytes(b"synthetic text")
-    authority = _Authority(tmp_path / "private")
+    authority = authority_type(tmp_path / "private")
     authority.allowed = _owner()
     files = LocalFileArtifacts(tmp_path / "private", authority)
     artifact = await files.seal_download(
@@ -150,6 +151,12 @@ async def test_expired_file_is_unreadable_then_removed(tmp_path: Path) -> None:
     authority.records[artifact.reference] = replace(
         artifact, expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
     )
+    return authority, files, artifact
+
+
+@pytest.mark.anyio
+async def test_expired_file_is_unreadable_then_removed(tmp_path: Path) -> None:
+    authority, files, artifact = await _expired_download(tmp_path, _Authority)
     with pytest.raises(LocalFileArtifactError) as error:
         await files.read(artifact.reference, authority.allowed)
     assert error.value.code == "browser_file_access_denied"
@@ -165,17 +172,7 @@ async def test_cleanup_reports_confirmation_failure_and_keeps_record(tmp_path: P
         async def confirm_removed(self, artifact: StoredFileArtifact) -> None:
             raise RuntimeError("database unavailable")
 
-    source = tmp_path / "source"
-    source.write_bytes(b"synthetic text")
-    authority = FailingConfirmation(tmp_path / "private")
-    authority.allowed = _owner()
-    files = LocalFileArtifacts(tmp_path / "private", authority)
-    artifact = await files.seal_download(
-        source, authority.allowed, media_type="text/plain", ttl_seconds=60,
-    )
-    authority.records[artifact.reference] = replace(
-        artifact, expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
-    )
+    authority, files, artifact = await _expired_download(tmp_path, FailingConfirmation)
     with pytest.raises(LocalFileArtifactError) as caught:
         await files.cleanup_expired()
     assert caught.value.code == "browser_file_cleanup_incomplete"

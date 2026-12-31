@@ -22,6 +22,15 @@ from app.ports.capability_gateway import CapabilityGatewayPort
 from app.ports.work_object import OAPendingWorkSnapshot
 from app.ports.work_object_scope import AuthorizedWorkObjectScope
 from app.ports.work_object_search import SEARCH_WHITESPACE
+from tests.api.test_work_object_dispatch import (
+    NOW,
+    assert_created,
+    assert_error,
+    insert_synthetic_row,
+    manual_row,
+    request_body,
+    run,
+)
 from tests.api.test_work_object_dispatch import dispatch_db as dispatch_db
 from tests.runtime.registry_fakes import StaticCapabilityRegistry
 
@@ -72,6 +81,23 @@ def _assert_list_sql_orders_before_limit(statement: str) -> None:
     assert collapsed.index(_STABLE_LIST_ORDER_BY) < upper.index("LIMIT")
 
 
+def _search_service(store: PostgreSQLWorkObjectStore) -> WorkObjectService:
+    return WorkObjectService(
+        store=store,
+        gateway=cast(CapabilityGatewayPort, object()),
+        capability_registry=StaticCapabilityRegistry(),
+    )
+
+
+def _search_principal(user: str, display_name: str, tenant: str) -> Principal:
+    return Principal(
+        ai_user_id=user,
+        display_name=display_name,
+        roles=(),
+        org_ctx=PrincipalOrgContext(tenant_id=tenant),
+    )
+
+
 def test_postgresql_store_is_idempotent_user_isolated_and_preserves_marks() -> None:
     database_url = _require_db()
     user_a = f"tenant-a-work-object-user-{uuid4().hex}"
@@ -120,23 +146,9 @@ def test_postgresql_store_is_idempotent_user_isolated_and_preserves_marks() -> N
             assert len(user_a_records) == len(user_b_records) == 1
             assert user_a_records[0].work_object_id != user_b_records[0].work_object_id
 
-            service = WorkObjectService(
-                store=store,
-                gateway=cast(CapabilityGatewayPort, object()),
-                capability_registry=StaticCapabilityRegistry(),
-            )
-            tenant_a_principal = Principal(
-                ai_user_id=user_a,
-                display_name="User A",
-                roles=(),
-                org_ctx=PrincipalOrgContext(tenant_id="tenant-a"),
-            )
-            tenant_b_principal = Principal(
-                ai_user_id=user_b,
-                display_name="User B",
-                roles=(),
-                org_ctx=PrincipalOrgContext(tenant_id="tenant-b"),
-            )
+            service = _search_service(store)
+            tenant_a_principal = _search_principal(user_a, "User A", "tenant-a")
+            tenant_b_principal = _search_principal(user_b, "User B", "tenant-b")
             for tenant_b_query in (
                 "other tenant",
                 " TENANT-B-ONLY-TODO ",
@@ -275,23 +287,9 @@ def test_postgresql_search_matches_approved_fields_and_literal_wildcards() -> No
                 ],
                 fetched_at=fetched_at,
             )
-            service = WorkObjectService(
-                store=store,
-                gateway=cast(CapabilityGatewayPort, object()),
-                capability_registry=StaticCapabilityRegistry(),
-            )
-            tenant_a_principal = Principal(
-                ai_user_id=user_a,
-                display_name="Li Ming",
-                roles=(),
-                org_ctx=PrincipalOrgContext(tenant_id="tenant-a"),
-            )
-            tenant_b_principal = Principal(
-                ai_user_id=user_b,
-                display_name="User B",
-                roles=(),
-                org_ctx=PrincipalOrgContext(tenant_id="tenant-b"),
-            )
+            service = _search_service(store)
+            tenant_a_principal = _search_principal(user_a, "Li Ming", "tenant-a")
+            tenant_b_principal = _search_principal(user_b, "User B", "tenant-b")
 
             async def refs(principal: Principal, term: str) -> set[str | None]:
                 response = await service.list_for_principal(
@@ -342,17 +340,8 @@ async def _search_store() -> AsyncIterator[
             statements.append(statement)
 
     event.listen(engine.sync_engine, "before_cursor_execute", capture)
-    principal = Principal(
-        ai_user_id=user_a,
-        display_name="Synthetic owner",
-        roles=(),
-        org_ctx=PrincipalOrgContext(tenant_id="synthetic-a"),
-    )
-    service = WorkObjectService(
-        store=store,
-        gateway=cast(CapabilityGatewayPort, object()),
-        capability_registry=StaticCapabilityRegistry(),
-    )
+    principal = _search_principal(user_a, "Synthetic owner", "synthetic-a")
+    service = _search_service(store)
     try:
         yield store, service, principal, user_b, statements
     finally:
@@ -529,12 +518,24 @@ def _scope(actor: str) -> AuthorizedWorkObjectScope:
     )
 
 
+def _legacy_task_row(oa: dict, item_id: str) -> dict:
+    return {
+        **oa,
+        "work_object_id": item_id,
+        "state_authority": "internal",
+        "source_system": "eternalai",
+        "source_kind": "internal_task",
+        "source_ref": None,
+        "source_title": None,
+        "source_status": None,
+        "source_received_at": None,
+        "source_created_at": None,
+        "source_workflow_type_id": None,
+        "source_fetched_at": None,
+    }
+
+
 def test_no_job_keeps_only_existing_visibility(dispatch_db) -> None:
-    from tests.api.test_work_object_dispatch import (
-        assert_created,
-        insert_synthetic_row,
-        manual_row,
-    )
     from tests.api.test_work_objects import _record
     from tests.auth_fakes import TEST_CSRF_HEADERS
 
@@ -558,24 +559,7 @@ def test_no_job_keeps_only_existing_visibility(dispatch_db) -> None:
     for user in ("ai-sender", "ai-other"):
         oa = _record(owner=user).model_dump(exclude={"oa_observation"})
         insert_synthetic_row(db, oa)
-        legacy = {
-            **oa,
-            "work_object_id": "legacy-" + user,
-            "state_authority": "internal",
-            "source_system": "eternalai",
-            "source_kind": "internal_task",
-        }
-        for field in (
-            "source_ref",
-            "source_title",
-            "source_status",
-            "source_received_at",
-            "source_created_at",
-            "source_workflow_type_id",
-            "source_fetched_at",
-        ):
-            legacy[field] = None
-        insert_synthetic_row(db, legacy)
+        insert_synthetic_row(db, _legacy_task_row(oa, "legacy-" + user))
     db.actor("sender", "office-a", None)
     expected = {own_outgoing, "work-ai-sender-1", "legacy-ai-sender"}
     response = db.client.get("/api/v1/work-objects")
@@ -617,13 +601,6 @@ def test_internal_scope_consumes_department_and_initiator_before_limit(
     dispatch_db, monkeypatch
 ) -> None:
     from app.ports import work_object_scope as policy
-    from tests.api.test_work_object_dispatch import (
-        assert_created,
-        insert_synthetic_row,
-        manual_row,
-        request_body,
-        run,
-    )
 
     monkeypatch.setattr(policy, "_CROSS_DEPARTMENT_DISPATCH_ALLOWED_IDS", frozenset({"office-a"}))
     db = dispatch_db
@@ -704,13 +681,6 @@ def test_private_legacy_and_oa_rows_do_not_gain_department_visibility(
     dispatch_db, monkeypatch
 ) -> None:
     from app.ports import work_object_scope as policy
-    from tests.api.test_work_object_dispatch import (
-        assert_created,
-        insert_synthetic_row,
-        manual_row,
-        request_body,
-        run,
-    )
     from tests.api.test_work_objects import _record
 
     monkeypatch.setattr(policy, "_CROSS_DEPARTMENT_DISPATCH_ALLOWED_IDS", frozenset({"office-a"}))
@@ -720,24 +690,7 @@ def test_private_legacy_and_oa_rows_do_not_gain_department_visibility(
     )
     oa = _record(owner="ai-private-owner").model_dump(exclude={"oa_observation"})
     insert_synthetic_row(db, oa)
-    legacy = {
-        **oa,
-        "work_object_id": "legacy-private",
-        "state_authority": "internal",
-        "source_system": "eternalai",
-        "source_kind": "internal_task",
-    }
-    for field in (
-        "source_ref",
-        "source_title",
-        "source_status",
-        "source_received_at",
-        "source_created_at",
-        "source_workflow_type_id",
-        "source_fetched_at",
-    ):
-        legacy[field] = None
-    insert_synthetic_row(db, legacy)
+    insert_synthetic_row(db, _legacy_task_row(oa, "legacy-private"))
     private = AuthorizedWorkObjectScope(
         principal_tenant_id="default",
         principal_ai_user_id="ai-private-owner",
@@ -776,13 +729,6 @@ def test_private_legacy_and_oa_rows_do_not_gain_department_visibility(
 
 @pytest.mark.parametrize("query", ["mIxEd", "\u3000mixed   100%_ready\ufeff", "%_", "100%_READY"])
 def test_internal_search_filters_scope_and_title_before_limit(dispatch_db, query) -> None:
-    from tests.api.test_work_object_dispatch import (
-        assert_created,
-        insert_synthetic_row,
-        manual_row,
-        run,
-    )
-
     db = dispatch_db
     assert_created(db, db.post())
     base = manual_row(db)
@@ -833,7 +779,6 @@ def test_internal_search_filters_scope_and_title_before_limit(dispatch_db, query
 
 def test_dispatch_concurrent_idempotency_and_restart_replay(dispatch_db, monkeypatch) -> None:
     from app.api.v1.work_objects import DispatchWorkObjectsRequest, DispatchWorkObjectsResponse
-    from tests.api.test_work_object_dispatch import request_body, run
 
     db = dispatch_db
     key = uuid4()
@@ -888,7 +833,6 @@ def test_dispatch_concurrent_idempotency_and_restart_replay(dispatch_db, monkeyp
 
 def test_dispatch_batch_failure_rolls_back_objects_and_receipt(dispatch_db, monkeypatch) -> None:
     from app.ports import work_object_scope as policy
-    from tests.api.test_work_object_dispatch import assert_error, request_body
 
     monkeypatch.setattr(policy, "_CROSS_DEPARTMENT_DISPATCH_ALLOWED_IDS", frozenset({"office-a"}))
     db = dispatch_db
@@ -929,7 +873,6 @@ def test_dispatch_trace_failure_recovers_concurrent_receipt(
 ) -> None:
     from app.api.v1.work_objects import DispatchWorkObjectsRequest, WorkObjectService
     from app.ports.work_object_dispatch import WorkDispatchError
-    from tests.api.test_work_object_dispatch import request_body, run
 
     db = dispatch_db
     principal = db.tokens.principal
@@ -1023,8 +966,6 @@ def _row_ids(rows) -> list[str]:
 
 
 def _prepare_sorter(db):
-    from tests.api.test_work_object_dispatch import manual_row, request_body, run
-
     response = db.post(
         request_body(targets=[{"kind": "department", "department_id": "office-a"}])
     )
@@ -1050,7 +991,6 @@ def _insert_sorted_row(
     kind: str,
     **extra: object,
 ) -> None:
-    from tests.api.test_work_object_dispatch import insert_synthetic_row
     from tests.api.test_work_objects import _record
 
     if kind == "manual":
@@ -1084,23 +1024,7 @@ def _insert_sorted_row(
         }
     )
     if kind == "legacy":
-        row.update(
-            {
-                "state_authority": "internal",
-                "source_system": "eternalai",
-                "source_kind": "internal_task",
-            }
-        )
-        for field in (
-            "source_ref",
-            "source_title",
-            "source_status",
-            "source_received_at",
-            "source_created_at",
-            "source_workflow_type_id",
-            "source_fetched_at",
-        ):
-            row[field] = None
+        row = _legacy_task_row(row, item_id)
     insert_synthetic_row(db, row)
 
 
@@ -1121,8 +1045,6 @@ def _capture_list_sql(db) -> list[str]:
 
 
 def _service_list(db, *, search_term: str | None = None):
-    from tests.api.test_work_object_dispatch import run
-
     response = run(
         db.service.list_for_principal(db.tokens.principal, search_term=search_term)
     )
@@ -1130,8 +1052,6 @@ def _service_list(db, *, search_term: str | None = None):
 
 
 def test_bounded_list_orders_mixed_authorities_before_limit(dispatch_db) -> None:
-    from tests.api.test_work_object_dispatch import run
-
     db = dispatch_db
     statements = _capture_list_sql(db)
     _seed_id, scope, base = _prepare_sorter(db)
@@ -1162,8 +1082,6 @@ def test_bounded_list_orders_mixed_authorities_before_limit(dispatch_db) -> None
 
 
 def test_bounded_list_ties_use_created_at_and_c_collated_id(dispatch_db) -> None:
-    from tests.api.test_work_object_dispatch import run
-
     db = dispatch_db
     statements = _capture_list_sql(db)
     _seed_id, scope, base = _prepare_sorter(db)
@@ -1213,8 +1131,6 @@ def test_bounded_list_ties_use_created_at_and_c_collated_id(dispatch_db) -> None
 
 @pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 205])
 def test_bounded_list_limit_and_overflow_edges(dispatch_db, count: int) -> None:
-    from tests.api.test_work_object_dispatch import run
-
     db = dispatch_db
     _seed_id, scope, base = _prepare_sorter(db)
     expected = [f"row-{index:03d}" for index in range(count)]
@@ -1243,8 +1159,6 @@ def test_bounded_list_limit_and_overflow_edges(dispatch_db, count: int) -> None:
 
 
 def test_search_orders_matching_subset_before_limit(dispatch_db) -> None:
-    from tests.api.test_work_object_dispatch import run
-
     db = dispatch_db
     statements = _capture_list_sql(db)
     _seed_id, scope, base = _prepare_sorter(db)
@@ -1309,7 +1223,6 @@ def test_search_orders_matching_subset_before_limit(dispatch_db) -> None:
 
 
 def test_ordering_preserves_scope_before_limit(dispatch_db) -> None:
-    from tests.api.test_work_object_dispatch import insert_synthetic_row, run
     from tests.api.test_work_objects import _record
 
     db = dispatch_db
@@ -1338,24 +1251,7 @@ def test_ordering_preserves_scope_before_limit(dispatch_db) -> None:
         }
     )
     insert_synthetic_row(db, other_oa)
-    other_legacy = {
-        **other_oa,
-        "work_object_id": "hid-legacy",
-        "state_authority": "internal",
-        "source_system": "eternalai",
-        "source_kind": "internal_task",
-    }
-    for field in (
-        "source_ref",
-        "source_title",
-        "source_status",
-        "source_received_at",
-        "source_created_at",
-        "source_workflow_type_id",
-        "source_fetched_at",
-    ):
-        other_legacy[field] = None
-    insert_synthetic_row(db, other_legacy)
+    insert_synthetic_row(db, _legacy_task_row(other_oa, "hid-legacy"))
     insert_synthetic_row(
         db,
         {
@@ -1408,8 +1304,6 @@ def test_ordering_preserves_scope_before_limit(dispatch_db) -> None:
 
 
 def test_non_sort_updates_preserve_order_and_new_rows_reselect(dispatch_db) -> None:
-    from tests.api.test_work_object_dispatch import run
-
     db = dispatch_db
     _seed_id, scope, base = _prepare_sorter(db)
     for index in range(201):
@@ -1521,7 +1415,6 @@ def _oa_rows(db, table):
 
 
 def test_complete_empty_snapshot_reconciles_all_existing_oa_rows(dispatch_db) -> None:
-    from tests.api.test_work_object_dispatch import NOW, insert_synthetic_row, run
     from tests.db.test_internal_work_object_dispatch_migration import _legacy_row
 
     db = dispatch_db
@@ -1562,8 +1455,6 @@ def test_complete_empty_snapshot_reconciles_all_existing_oa_rows(dispatch_db) ->
 
 
 def test_nonempty_snapshot_marks_only_missing_refs_and_reappearance_preserves_identity(dispatch_db):
-    from tests.api.test_work_object_dispatch import NOW, run
-
     db = dispatch_db
 
     async def exercise():
@@ -1600,8 +1491,6 @@ def test_nonempty_snapshot_marks_only_missing_refs_and_reappearance_preserves_id
 
 @pytest.mark.parametrize("failure_point", ["second_upsert", "observations", "success"])
 def test_apply_failure_rolls_back_rows_observations_and_success_marker(dispatch_db, failure_point):
-    from tests.api.test_work_object_dispatch import NOW, run
-
     db = dispatch_db
 
     async def exercise():
@@ -1647,8 +1536,6 @@ def test_apply_failure_rolls_back_rows_observations_and_success_marker(dispatch_
 
 @pytest.mark.parametrize("newer_fails", [False, True])
 def test_newer_attempt_supersedes_late_success_and_late_failure(dispatch_db, newer_fails):
-    from tests.api.test_work_object_dispatch import NOW, run
-
     db = dispatch_db
 
     async def exercise():
@@ -1696,7 +1583,6 @@ def test_newer_attempt_supersedes_late_success_and_late_failure(dispatch_db, new
 
 def test_clock_rollback_reports_failure_without_rewriting_snapshot_time(dispatch_db):
     from app.ports.work_object import OASyncClockInvalid
-    from tests.api.test_work_object_dispatch import NOW, run
 
     db = dispatch_db
 
@@ -1719,8 +1605,6 @@ def test_clock_rollback_reports_failure_without_rewriting_snapshot_time(dispatch
 
 
 def test_read_batch_is_one_database_snapshot(dispatch_db, monkeypatch):
-    from tests.api.test_work_object_dispatch import NOW, run
-
     db = dispatch_db
 
     async def exercise():
@@ -1742,8 +1626,6 @@ def test_read_batch_is_one_database_snapshot(dispatch_db, monkeypatch):
 
 
 def test_view_filter_precedes_limit_and_search_preserves_history(dispatch_db):
-    from tests.api.test_work_object_dispatch import NOW, run
-
     db = dispatch_db
 
     async def exercise():
@@ -1768,8 +1650,6 @@ def test_view_filter_precedes_limit_and_search_preserves_history(dispatch_db):
 
 
 def test_reconciliation_rejects_foreign_observation_ownership(dispatch_db):
-    from tests.api.test_work_object_dispatch import NOW, run
-
     db = dispatch_db
 
     async def exercise():
@@ -1789,7 +1669,6 @@ def test_reconciliation_rejects_foreign_observation_ownership(dispatch_db):
 
 def test_legacy_future_time_blocks_first_reconciliation(dispatch_db):
     from app.ports.work_object import OASyncClockInvalid
-    from tests.api.test_work_object_dispatch import NOW, run
 
     db = dispatch_db
 

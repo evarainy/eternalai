@@ -202,7 +202,7 @@ def _temporary_relation_repo(
     repo = _initialize_temporary_git_repo(temporary_root, relation)
     base_commit = _commit_temporary_git(repo, temporary_root, "base")
 
-    if relation == "same":
+    if relation in {"same", "ahead"}:
         _run_temporary_git(
             temporary_root,
             repo,
@@ -211,16 +211,8 @@ def _temporary_relation_repo(
             "phase0/main",
             base_commit,
         )
-    elif relation == "ahead":
-        _run_temporary_git(
-            temporary_root,
-            repo,
-            "branch",
-            "--force",
-            "phase0/main",
-            base_commit,
-        )
-        _commit_temporary_git(repo, temporary_root, "target-ahead")
+        if relation == "ahead":
+            _commit_temporary_git(repo, temporary_root, "target-ahead")
     else:
         _run_temporary_git(temporary_root, repo, "branch", target_branch, base_commit)
         _commit_temporary_git(repo, temporary_root, "known-main-ahead")
@@ -893,6 +885,30 @@ def test_source_freshness_classifies_same_ahead_behind_and_diverged(
         assert len(result.known_main_commit) == 12
 
 
+def _patch_freshness_warning_handler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    relation: Literal["behind", "unknown", "diverged"],
+    handler_result: int,
+) -> list[str]:
+    layout = SimpleNamespace(repo_root=tmp_path / "runtime-source")
+    observed: list[str] = []
+
+    def command_handler(*_args: object, **_kwargs: object) -> int:
+        observed.append(command)
+        return handler_result
+
+    monkeypatch.setattr(smoke_runner, "_resolve_layout", lambda: layout)
+    monkeypatch.setattr(
+        smoke_runner,
+        "inspect_source_freshness",
+        lambda _repo_root: _source_freshness_result(relation),
+    )
+    monkeypatch.setattr(smoke_runner, f"_command_{command}", command_handler)
+    return observed
+
+
 @pytest.mark.parametrize("command", ["prepare", "rehearse", "start", "verify"])
 def test_known_behind_warns_and_continues_to_all_command_handlers(
     tmp_path: Path,
@@ -900,20 +916,7 @@ def test_known_behind_warns_and_continues_to_all_command_handlers(
     capsys: pytest.CaptureFixture[str],
     command: str,
 ) -> None:
-    layout = SimpleNamespace(repo_root=tmp_path / "runtime-source")
-    observed: list[str] = []
-
-    def command_handler(*_args: object, **_kwargs: object) -> int:
-        observed.append(command)
-        return 17
-
-    monkeypatch.setattr(smoke_runner, "_resolve_layout", lambda: layout)
-    monkeypatch.setattr(
-        smoke_runner,
-        "inspect_source_freshness",
-        lambda _repo_root: _source_freshness_result("behind"),
-    )
-    monkeypatch.setattr(smoke_runner, f"_command_{command}", command_handler)
+    observed = _patch_freshness_warning_handler(tmp_path, monkeypatch, command, "behind", 17)
 
     assert smoke_runner.main([command]) == 17
 
@@ -952,20 +955,7 @@ def test_unknown_and_diverged_freshness_warn_and_continue_to_all_command_handler
     relation: Literal["unknown", "diverged"],
     expected_warning: str,
 ) -> None:
-    layout = SimpleNamespace(repo_root=tmp_path / "runtime-source")
-    observed: list[str] = []
-
-    def command_handler(*_args: object, **_kwargs: object) -> int:
-        observed.append(command)
-        return 29
-
-    monkeypatch.setattr(smoke_runner, "_resolve_layout", lambda: layout)
-    monkeypatch.setattr(
-        smoke_runner,
-        "inspect_source_freshness",
-        lambda _repo_root: _source_freshness_result(relation),
-    )
-    monkeypatch.setattr(smoke_runner, f"_command_{command}", command_handler)
+    observed = _patch_freshness_warning_handler(tmp_path, monkeypatch, command, relation, 29)
 
     assert smoke_runner.main([command]) == 29
 

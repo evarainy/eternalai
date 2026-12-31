@@ -17,6 +17,15 @@ from app.runtime.models import IntentOutput
 from tests.runtime.test_runtime_capability_selection import _capability, _run_runtime
 
 
+def _run_json_decision(raw: str):
+    return _run_runtime(
+        "oa.list_pending_workflows",
+        [_capability("oa.list_pending_workflows")],
+        llm_completion=LLMCompletionResponse(content=raw),
+        structured_output_override=JSONStructuredOutputProvider(),
+    )
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -43,12 +52,7 @@ def test_invalid_decision_is_schema_invalid_and_never_no_match(payload: dict) ->
     assert result.failure_reason == "schema_invalid"
     assert result.structured_output_error_code == "validation_error"
 
-    envelope, store, trace, gateway, registry = _run_runtime(
-        "oa.list_pending_workflows",
-        [_capability("oa.list_pending_workflows")],
-        llm_completion=LLMCompletionResponse(content=raw),
-        structured_output_override=JSONStructuredOutputProvider(),
-    )
+    envelope, store, trace, gateway, registry = _run_json_decision(raw)
     assert envelope.status == "failed"
     assert store.status_updates[-1][1:] == ("failed", "internal_error")
     assert gateway.calls == []
@@ -71,12 +75,7 @@ def test_explicit_no_match_is_successful_parse_and_no_capability_terminal() -> N
     assert result.structured_output_error_code is None
     assert result.capability_ref is None
 
-    envelope, store, trace, gateway, registry = _run_runtime(
-        "oa.list_pending_workflows",
-        [_capability("oa.list_pending_workflows")],
-        llm_completion=LLMCompletionResponse(content=raw),
-        structured_output_override=JSONStructuredOutputProvider(),
-    )
+    envelope, store, trace, gateway, registry = _run_json_decision(raw)
     assert envelope.status == "no_capability_found"
     assert store.status_updates[-1][1:] == ("no_capability_found", "capability_not_found")
     assert envelope.data is None
@@ -100,12 +99,7 @@ def test_explicit_no_match_is_successful_parse_and_no_capability_terminal() -> N
 
 def test_matching_decision_keeps_executable_reference_and_gateway_routing() -> None:
     raw = '{"match":"capability","capability_id":"oa.list_pending_workflows"}'
-    envelope, store, trace, gateway, _ = _run_runtime(
-        "oa.list_pending_workflows",
-        [_capability("oa.list_pending_workflows")],
-        llm_completion=LLMCompletionResponse(content=raw),
-        structured_output_override=JSONStructuredOutputProvider(),
-    )
+    envelope, store, trace, gateway, _ = _run_json_decision(raw)
     assert envelope.status == "completed"
     assert store.status_updates[-1][1:] == ("completed", None)
     assert gateway.calls[0]["capability_id"] == "oa.list_pending_workflows"

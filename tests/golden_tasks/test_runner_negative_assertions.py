@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 import pytest
 
 from scripts.check_weak_tests import check_source
+from tests.golden_tasks.runner_fakes import CanaryValue as _OpaqueCredentialLeaf
+from tests.golden_tasks.runner_fakes import CountingDump as _DumpValue
 
 if TYPE_CHECKING:
 
@@ -39,31 +41,6 @@ else:
         assert_trace_sequence_contains,
         judge_assertions,
     )
-
-
-class _OpaqueCredentialLeaf:
-    def __init__(self, marker: str) -> None:
-        self.marker = marker
-        self.str_calls = 0
-        self.repr_calls = 0
-
-    def __str__(self) -> str:
-        self.str_calls += 1
-        return self.marker
-
-    def __repr__(self) -> str:
-        self.repr_calls += 1
-        return self.marker
-
-
-class _DumpValue:
-    def __init__(self, value: Any) -> None:
-        self.value = value
-        self.call_count = 0
-
-    def model_dump(self) -> Any:
-        self.call_count += 1
-        return self.value
 
 
 class _NeverConsumedIterable:
@@ -236,15 +213,19 @@ def test_forbidden_credential_value_patterns_raise_assertion_error(
     assert credential_text == envelope["message"]
 
 
-def test_structured_credential_failure_does_not_echo_canary() -> None:
-    field_name = "sessionkey"
-    credential_value = _synthetic_credential_value(f"safe-reason-{field_name}")
-    envelope = {
+def _completed_envelope(data: Any) -> dict[str, Any]:
+    return {
         "status": "completed",
         "message": "操作完成",
         "ui": {"component_type": "none", "action": "none"},
-        "data": {field_name: credential_value},
+        "data": data,
     }
+
+
+def test_structured_credential_failure_does_not_echo_canary() -> None:
+    field_name = "sessionkey"
+    credential_value = _synthetic_credential_value(f"safe-reason-{field_name}")
+    envelope = _completed_envelope({field_name: credential_value})
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -297,12 +278,7 @@ def test_non_string_credential_mapping_is_rejected_without_value_echo(
     credential_data: Any = {field_name: field_value}
     if serialized:
         credential_data = json.dumps(credential_data, separators=(",", ":"))
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": credential_data,
-    }
+    envelope = _completed_envelope(credential_data)
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -318,12 +294,7 @@ def test_non_string_credential_mapping_is_rejected_without_value_echo(
 
 def test_non_empty_bytes_credential_mapping_is_rejected_without_value_echo() -> None:
     credential_value = b"synthetic-non-empty-bytes-canary"
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": {"password": credential_value},
-    }
+    envelope = _completed_envelope({"password": credential_value})
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -338,12 +309,7 @@ def test_non_empty_bytes_credential_mapping_is_rejected_without_value_echo() -> 
 
 def test_direct_opaque_credential_is_rejected_without_value_echo() -> None:
     credential_value = Decimal("482909.01")
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": {"password": credential_value},
-    }
+    envelope = _completed_envelope({"password": credential_value})
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -394,12 +360,7 @@ def test_comma_prefixed_credential_value_remains_rejected(
             separators=(",", ":"),
             sort_keys=True,
         )
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": credential_data,
-    }
+    envelope = _completed_envelope(credential_data)
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -421,12 +382,7 @@ def test_structured_mapping_preserves_legacy_key_value_detection(
     field_name: str,
     field_value: str,
 ) -> None:
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": {field_name: field_value},
-    }
+    envelope = _completed_envelope({field_name: field_value})
 
     with pytest.raises(AssertionError, match="credential"):
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -521,12 +477,7 @@ def test_credential_scan_depth_limit_fails_closed_without_payload_echo() -> None
     nested: Any = payload_marker
     for _index in range(70):
         nested = {"ordinary": nested}
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": nested,
-    }
+    envelope = _completed_envelope(nested)
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -539,12 +490,7 @@ def test_credential_scan_depth_limit_fails_closed_without_payload_echo() -> None
 
 def test_credential_scan_node_limit_fails_closed_without_payload_echo() -> None:
     payload_marker = _synthetic_credential_value("node-limit-payload")
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": [None] * 10_001 + [payload_marker],
-    }
+    envelope = _completed_envelope([None] * 10_001 + [payload_marker])
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -576,12 +522,7 @@ def test_credential_scan_single_string_limit_fails_closed() -> None:
 def test_credential_scan_total_string_limit_fails_closed() -> None:
     payload_marker = _synthetic_credential_value("total-limit-payload")
     bounded_chunk = f"{payload_marker}{'x' * 899_930}"
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": [bounded_chunk] * 9,
-    }
+    envelope = _completed_envelope([bounded_chunk] * 9)
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -764,12 +705,7 @@ def test_adapter_assertion_inputs_are_credential_preflighted(
 
 def test_forbidden_sessionkey_field_name_in_envelope_data_raises() -> None:
     credential_value = _synthetic_credential_value("envelope-sessionkey")
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": {"sessionkey": credential_value},
-    }
+    envelope = _completed_envelope({"sessionkey": credential_value})
 
     with pytest.raises(AssertionError, match="credential"):
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -806,12 +742,7 @@ def test_forbidden_sessionkey_field_name_in_deep_trace_attributes_raises() -> No
 @pytest.mark.parametrize("field_name", ("dataKey", "DATAKEY"))
 def test_forbidden_datakey_field_name_is_case_insensitive(field_name: str) -> None:
     credential_value = _synthetic_credential_value(field_name)
-    envelope = {
-        "status": "completed",
-        "message": "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": {field_name: credential_value},
-    }
+    envelope = _completed_envelope({field_name: credential_value})
 
     with pytest.raises(AssertionError, match="credential"):
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})

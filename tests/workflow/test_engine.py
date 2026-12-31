@@ -123,13 +123,12 @@ class RecordingTrace:
         error_code: str | None = None,
         attributes: dict[str, Any] | None = None,
     ) -> None:
-        sid = session_id
         self.owners.append((tenant_id, ai_user_id))
         self.steps.append(
             {
                 "trace_id": trace_id,
                 "task_id": task_id,
-                "session_id": sid,
+                "session_id": session_id,
                 "event_type": event_type,
                 "status": status,
                 "capability_id": capability_id,

@@ -26,12 +26,16 @@ BASE_ATTRIBUTES = {
 }
 
 
-def test_diagnostic_uses_only_fixed_attributes_and_original_run_reference() -> None:
-    writer = AsyncMock()
-    execution = VerifiedBrowserReadExecution(
+def _diagnostic_execution(writer: AsyncMock) -> VerifiedBrowserReadExecution:
+    return VerifiedBrowserReadExecution(
         Mock(), Mock(), Mock(), Mock(), result_digest_key=b"d" * 32,
         record_diagnostic=writer,
     )
+
+
+def test_diagnostic_uses_only_fixed_attributes_and_original_run_reference() -> None:
+    writer = AsyncMock()
+    execution = _diagnostic_execution(writer)
     run = Mock()
     asyncio.run(execution._record_failure_diagnostic(run, ("target_observation", 51, "timeout")))
     assert writer.await_args_list == [call(run, {
@@ -46,10 +50,7 @@ def test_diagnostic_writer_failure_preserves_fixed_warning_without_exception_tex
 ) -> None:
     marker = secrets.token_urlsafe(32)
     writer = AsyncMock(side_effect=RuntimeError(marker))
-    execution = VerifiedBrowserReadExecution(
-        Mock(), Mock(), Mock(), Mock(), result_digest_key=b"d" * 32,
-        record_diagnostic=writer,
-    )
+    execution = _diagnostic_execution(writer)
     asyncio.run(execution._record_failure_diagnostic(Mock(), ("confirmation", 10, "timeout")))
     assert writer.await_count == 1
     assert len(caplog.records) == 1
@@ -59,10 +60,7 @@ def test_diagnostic_writer_failure_preserves_fixed_warning_without_exception_tex
 
 def test_success_writes_one_bounded_adapter_summary() -> None:
     writer = AsyncMock()
-    execution = VerifiedBrowserReadExecution(
-        Mock(), Mock(), Mock(), Mock(), result_digest_key=b"d" * 32,
-        record_diagnostic=writer,
-    )
+    execution = _diagnostic_execution(writer)
     run = Mock()
     asyncio.run(execution._record_failure_diagnostic(run, None, verified=True))
     assert writer.await_args_list == [call(run, {
@@ -92,9 +90,7 @@ def test_success_writes_one_bounded_adapter_summary() -> None:
 ])
 def test_http_summary_projects_only_closed_transport_fields(diagnostic, projected) -> None:
     writer = AsyncMock()
-    execution = VerifiedBrowserReadExecution(
-        Mock(), Mock(), Mock(), Mock(), result_digest_key=b"d" * 32, record_diagnostic=writer,
-    )
+    execution = _diagnostic_execution(writer)
     run = Mock()
     asyncio.run(execution._record_failure_diagnostic(run, None, http_diagnostic=diagnostic))
     assert writer.await_args_list == [call(run, {**BASE_ATTRIBUTES, **projected})]
@@ -159,10 +155,7 @@ def test_observe_timeout_records_actual_wait_and_clears_stale_timing(
         assert world.dom_sends == []
 
         writer = AsyncMock()
-        bridge = VerifiedBrowserReadExecution(
-            Mock(), Mock(), Mock(), Mock(), result_digest_key=b"d" * 32,
-            record_diagnostic=writer,
-        )
+        bridge = _diagnostic_execution(writer)
         run = Mock()
         await bridge._record_failure_diagnostic(
             run, ("target_observation", 200, "timeout"),

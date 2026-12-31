@@ -6,11 +6,7 @@ import type { CredentialBindingView } from '../../generated/credential-bindings/
 import { useAuthStore } from '../../stores/authStore';
 import OACredentialBindingCard from '../OACredentialBindingCard';
 
-/*
- * 2026-09-03：工作事项页按画板去掉了页面内的凭证卡，这张卡改挂在「账号绑定」页上。
- * 原来写在 `pages/__tests__/WorkObjectsPage.test.tsx` 里的两条凭证断言原样搬到这里——
- * 明文清除与终态提示是这张卡自己的合同，不该跟着宿主页面走。
- */
+// 明文清除与终态提示是这张卡自己的合同，独立于宿主页面（当前挂在 `pages/admin/BindingsPage.tsx`）验证。
 const apiMocks = vi.hoisted(() => ({
   bindPassword: vi.fn(),
   getBinding: vi.fn(),

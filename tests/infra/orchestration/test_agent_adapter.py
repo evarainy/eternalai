@@ -355,6 +355,15 @@ def _workflow_result(status: str, error: str | None) -> WorkflowRunResult:
     )
 
 
+def _expected_workflow_output(mapped: str, error: str | None) -> dict[str, Any]:
+    return {
+        "status": mapped,
+        "data": {"result": "synthetic-output"} if mapped == "completed" else None,
+        "error_code": error,
+        "trace_id": "workflow-trace",
+    }
+
+
 @pytest.mark.parametrize(("status", "mapped", "error"), _WORKFLOW_CASES)
 def test_execute_workflow_forwards_and_maps_every_status(
     status: str, mapped: str, error: str | None
@@ -386,12 +395,7 @@ def test_execute_workflow_forwards_and_maps_every_status(
             request_context=context,
         )
     ]
-    assert result.model_dump() == {
-        "status": mapped,
-        "data": {"result": "synthetic-output"} if mapped == "completed" else None,
-        "error_code": error,
-        "trace_id": "workflow-trace",
-    }
+    assert result.model_dump() == _expected_workflow_output(mapped, error)
     assert gateway.mock_calls == registry.mock_calls == []
 
 
@@ -441,12 +445,7 @@ def test_resume_forwards_digest_and_maps_every_status(
             expected_action_digest=digest,
         )
     ]
-    assert result.model_dump() == {
-        "status": mapped,
-        "data": {"result": "synthetic-output"} if mapped == "completed" else None,
-        "error_code": error,
-        "trace_id": "workflow-trace",
-    }
+    assert result.model_dump() == _expected_workflow_output(mapped, error)
     assert engine.discard_checkpoint.call_args_list == []
     assert gateway.mock_calls == registry.mock_calls == []
 

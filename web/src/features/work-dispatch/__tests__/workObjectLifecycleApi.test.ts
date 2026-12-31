@@ -2,14 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useAuthStore } from '../../../stores/authStore';
 import { readLifecycle, sendLifecycleCommand, lifecycleErrorText } from '../workObjectLifecycleApi';
 import { ApiError } from '../../../api/mutator';
+import { JsonResponse } from '../../../test/jsonResponse';
 
 const etag = `"wolc-${'a'.repeat(64)}"`;
 const view = { work_object_id: 'internal-one', status: 'assigned', version: 1, accepted_at: null,
   completed_at: null, title: '合成事项', requirement: '', receipt_requirement: '', due_at: null,
   dispatch_mode: 'independent', completion_mode: 'submit_completes', frozen: false, relations: [], available_commands: [], unavailable_reason: null };
-class JsonResponse extends Response {
-  constructor(body: BodyInit | null, init: ResponseInit = {}) { super(body, { ...init, headers: { 'Content-Type': 'application/json', ...Object.fromEntries(new Headers(init.headers)) } }); }
-}
 afterEach(() => vi.unstubAllGlobals());
 
 describe('lifecycle transport', () => {

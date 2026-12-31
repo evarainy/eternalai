@@ -160,11 +160,7 @@ def test_dispatch_prerequisite_errors_do_not_expose_targets(
     elif state == "actor-ambiguous":
         db.membership("sender", "office-c", "75")
     elif state == "directory-missing":
-        db.execute(
-            "UPDATE organization_directory_sync_state SET snapshot_version=0, "
-            "source_fetched_at=NULL, last_success_at=NULL, last_attempt_started_at=NULL, "
-            "last_attempt_finished_at=NULL, last_attempt_status='never', last_error_code=NULL"
-        )
+        db.reset_directory_sync()
     else:
         async def unavailable():
             raise RuntimeError("synthetic directory failure")
@@ -434,12 +430,7 @@ def test_remaining_error_paths_match_exact_wire_contract(
     elif case == "ambiguous-actor":
         db.membership("sender", "office-b", "75")
     elif case == "missing-directory":
-        db.execute(
-            "UPDATE organization_directory_sync_state SET snapshot_version=0,"
-            "source_fetched_at=NULL,"
-            "last_success_at=NULL,last_attempt_started_at=NULL,last_attempt_finished_at=NULL,"
-            "last_attempt_status='never',last_error_code=NULL"
-        )
+        db.reset_directory_sync()
     elif case == "query-error":
 
         async def failed():

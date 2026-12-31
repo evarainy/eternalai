@@ -664,7 +664,6 @@ def _live_provider(
     page_size: int = 20,
     max_pages: int = 50,
     max_records: int = 5_000,
-    system_category_id: str = "202",
 ) -> LiveOAReadProvider:
     return LiveOAReadProvider(
         base_url="https://oa.synthetic.invalid",
@@ -678,7 +677,7 @@ def _live_provider(
         pending_workflows_offical_type="todo-offical-type",
         pending_workflows_view_scope="todo-view-scope",
         pending_workflows_sort_params="todo-sort",
-        system_messages_category_id=system_category_id,
+        system_messages_category_id="202",
         system_messages_bizstate="system-business-state",
         system_messages_select_state="system-selection-state",
         timeout_seconds=2.0,
@@ -779,9 +778,8 @@ def _pending_opener(
     records: list[dict[str, Any]],
     *,
     authoritative_count: int | None = None,
-    sessionkey: str | None = None,
 ) -> tuple[SequencedOpener, str]:
-    generated_sessionkey = sessionkey or _session_key()
+    generated_sessionkey = _session_key()
     count = len(records) if authoritative_count is None else authoritative_count
     opener = SequencedOpener(
         FakeHTTPResponse(_pending_split_payload(generated_sessionkey)),
@@ -824,7 +822,7 @@ def _assert_anonymous_node_paths(
     *,
     root_path: str,
     expected_count: int,
-) -> list[str]:
+) -> None:
     paths = [
         node.path if hasattr(node, "path") else node["path"]
         for node in nodes
@@ -835,7 +833,6 @@ def _assert_anonymous_node_paths(
     assert len(paths) == expected_count
     assert len(set(paths)) == expected_count
     assert all(pattern.fullmatch(path) for path in paths)
-    return paths
 
 
 def _assert_wire_node_paths(
@@ -3013,17 +3010,6 @@ class ExplodingCredentialProvider:
         raise RuntimeError(secret)
 
 
-class ExplodingProvider:
-    requires_credential = False
-
-    async def list_pending_workflows(
-        self,
-        credential: OASessionCredential | None = None,
-    ) -> OAPendingWorkflowCollection:
-        del credential
-        raise RuntimeError("SECRET-CANARY-12345")
-
-
 class RaisingProvider:
     requires_credential = False
 
@@ -3271,7 +3257,7 @@ def test_unexpected_failure_preserves_gateway_response_and_trace(
     trace_logger = logging.getLogger("tests.oa.adapter_error_trace")
     caplog.set_level(logging.DEBUG, logger=trace_logger.name)
     gateway = CapabilityGateway(
-        adapter=OAReadAdapter(ExplodingProvider()),
+        adapter=OAReadAdapter(RaisingProvider(RuntimeError("SECRET-CANARY-12345"))),
         trace_port=NoopTraceWriter(logger=trace_logger),
         tenant_id="default",
     )

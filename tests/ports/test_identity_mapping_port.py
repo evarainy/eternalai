@@ -303,27 +303,34 @@ def test_resolve_execution_identity_signature_matches_spec_8_6_8() -> None:
     assert inspect.iscoroutinefunction(IdentityMappingPort.resolve_execution_identity)
 
 
-def test_get_mapping_signature_supports_scope_filters() -> None:
-    hints = get_type_hints(IdentityMappingPort.get_mapping)
-    signature = inspect.signature(IdentityMappingPort.get_mapping)
+_MAPPING_PARAMETERS = (
+    "self",
+    "ai_user_id",
+    "target_system",
+    "binding_scope",
+    "account_set_id",
+    "device_domain_id",
+    "tenant_id",
+)
 
-    assert list(signature.parameters) == [
-        "self",
-        "ai_user_id",
-        "target_system",
-        "binding_scope",
-        "account_set_id",
-        "device_domain_id",
-        "tenant_id",
-    ]
-    assert hints["ai_user_id"] is str
-    assert hints["target_system"] is TargetSystem
+
+def _assert_mapping_scope_filters(signature: inspect.Signature, hints: dict[str, object]) -> None:
     assert hints["binding_scope"] == str | None
     assert hints["account_set_id"] == str | None
     assert hints["tenant_id"] is str
     assert signature.parameters["tenant_id"].kind is inspect.Parameter.KEYWORD_ONLY
     assert signature.parameters["tenant_id"].default is inspect.Parameter.empty
     assert hints["device_domain_id"] == str | None
+
+
+def test_get_mapping_signature_supports_scope_filters() -> None:
+    hints = get_type_hints(IdentityMappingPort.get_mapping)
+    signature = inspect.signature(IdentityMappingPort.get_mapping)
+
+    assert list(signature.parameters) == list(_MAPPING_PARAMETERS)
+    assert hints["ai_user_id"] is str
+    assert hints["target_system"] is TargetSystem
+    _assert_mapping_scope_filters(signature, hints)
     assert hints["return"] == IdentityCheckResult | None
 
 
@@ -331,23 +338,10 @@ def test_list_mappings_signature_supports_scope_filters() -> None:
     hints = get_type_hints(IdentityMappingPort.list_mappings)
     signature = inspect.signature(IdentityMappingPort.list_mappings)
 
-    assert list(signature.parameters) == [
-        "self",
-        "ai_user_id",
-        "target_system",
-        "binding_scope",
-        "account_set_id",
-        "device_domain_id",
-        "tenant_id",
-    ]
+    assert list(signature.parameters) == list(_MAPPING_PARAMETERS)
     assert hints["ai_user_id"] is str
     assert hints["target_system"] == TargetSystem | None
-    assert hints["binding_scope"] == str | None
-    assert hints["account_set_id"] == str | None
-    assert hints["tenant_id"] is str
-    assert signature.parameters["tenant_id"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert signature.parameters["tenant_id"].default is inspect.Parameter.empty
-    assert hints["device_domain_id"] == str | None
+    _assert_mapping_scope_filters(signature, hints)
     assert hints["return"] == list[IdentityCheckResult]
 
 

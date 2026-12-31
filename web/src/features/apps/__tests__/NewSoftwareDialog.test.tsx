@@ -10,6 +10,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { identityQueryKey } from '../../../app/identity';
 import { REAUTH_STORAGE_KEY, discardReauthSnapshot, useReauthRestore } from '../../../app/reauthRestore';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FORBIDDEN_INTERNAL_TERMS, collectDocumentCopyWithLabels } from '../../../test/uiCopy';
 import { NewSoftwareDialog } from '../NewSoftwareDialog';
 import {
   EMPTY_NEW_SOFTWARE_DRAFT,
@@ -23,18 +24,6 @@ import {
 function readSource(relativePath: string): string {
   return readFileSync(fileURLToPath(new URL(relativePath, import.meta.url).href), 'utf8');
 }
-
-/** 2026-08-27 §九：前台不得出现这些内部对象名。 */
-const FORBIDDEN_INTERNAL_TERMS = [
-  'Skill',
-  'Capability',
-  'App',
-  'capability_id',
-  'input_schema',
-  'intent_tags',
-  'WorkCandidate',
-  'Work Object',
-];
 
 /** 画板 `AppNew.dc.html` 的九类字段，一个不少。 */
 const CANVAS_FIELD_LABELS = [
@@ -231,10 +220,7 @@ describe('NewSoftwareDialog draft-only outcome', () => {
     renderDialog();
 
     const checkCopy = () => {
-      const text = [document.body.textContent, ...Array.from(
-        document.body.querySelectorAll('[aria-label], [title]'),
-        (node) => `${node.getAttribute('aria-label') ?? ''} ${node.getAttribute('title') ?? ''}`,
-      )].join(' ');
+      const text = collectDocumentCopyWithLabels();
       expect(text.length).toBeGreaterThan(0);
       for (const term of FORBIDDEN_INTERNAL_TERMS) expect(text).not.toContain(term);
     };

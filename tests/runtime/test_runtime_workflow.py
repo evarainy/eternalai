@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pytest
@@ -18,6 +18,7 @@ from app.ports.capability_gateway import ExecutionResult, RequestOrgContext
 from app.ports.capability_registry import CapabilitySpec
 from app.ports.task_store import SessionRecord, TaskEventRecord, TaskRecord
 from app.runtime.models import IntentOutput, MatchedIntent
+from app.runtime.runtime import RuntimeImpl
 from app.version_binding import workflow_confirmation_action_digest
 from app.workflow.engine import WorkflowEngine
 from app.workflow.models import WorkflowDefinition, WorkflowInputRef, WorkflowStep
@@ -219,6 +220,43 @@ class BlockingConfirmationGateway(Gateway):
         )
 
 
+@dataclass
+class _WorkflowWiring:
+    registry: Registry
+    gateway: Gateway
+    task_store: TaskStore
+    trace: Trace
+
+    def build_engine(self, definitions: dict[str, WorkflowDefinition]) -> WorkflowEngine:
+        return WorkflowEngine(
+            definitions=definitions,
+            capability_registry=self.registry,
+            gateway=self.gateway,
+            task_store=self.task_store,
+            trace_port=self.trace,
+        )
+
+    def build_runtime(
+        self,
+        engine: WorkflowEngine,
+        structured_output: MockStructuredOutputProvider,
+        *,
+        gate: InMemoryHumanGate | None = None,
+    ) -> RuntimeImpl:
+        return build_runtime(
+            task_store=self.task_store,
+            session_store=SessionStore(),
+            capability_registry=self.registry,
+            gateway=self.gateway,
+            trace_port=self.trace,
+            llm_provider=MockLLMProvider(),
+            structured_output=structured_output,
+            intent_model="test-intent-model",
+            workflow_engine=engine,
+            human_gate_port=gate,
+        )
+
+
 def test_runtime_executes_registered_workflow_without_calling_workflow_as_adapter() -> None:
     async def exercise() -> tuple[Any, Gateway, TaskStore]:
         definition = WorkflowDefinition(
@@ -253,13 +291,8 @@ def test_runtime_executes_registered_workflow_without_calling_workflow_as_adapte
         task_store = TaskStore()
         trace = Trace()
         gateway = Gateway()
-        engine = WorkflowEngine(
-            definitions={definition.workflow_id: definition},
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine({definition.workflow_id: definition})
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "check document",
@@ -271,17 +304,7 @@ def test_runtime_executes_registered_workflow_without_calling_workflow_as_adapte
                 capability_type="workflow",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-        )
+        runtime = wiring.build_runtime(engine, structured_output)
 
         sid = "session-1"
         envelope = await runtime.handle_user_message(
@@ -382,13 +405,8 @@ def test_runtime_maps_workflow_policy_terminal_to_existing_envelope(
         task_store = TaskStore()
         trace = Trace()
         gateway = Gateway({"oa.document.lookup": step_result})
-        engine = WorkflowEngine(
-            definitions={definition.workflow_id: definition},
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine({definition.workflow_id: definition})
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "policy terminal workflow",
@@ -403,17 +421,7 @@ def test_runtime_maps_workflow_policy_terminal_to_existing_envelope(
                 capability_type="workflow",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-        )
+        runtime = wiring.build_runtime(engine, structured_output)
 
         envelope = await runtime.handle_user_message(
             channel="mock",
@@ -572,13 +580,8 @@ def test_runtime_confirm_message_resumes_only_for_original_session_and_user() ->
                 ),
             }
         )
-        engine = WorkflowEngine(
-            definitions=definitions,
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine(definitions)
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "submit workflow",
@@ -593,17 +596,7 @@ def test_runtime_confirm_message_resumes_only_for_original_session_and_user() ->
                 capability_type="workflow",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-        )
+        runtime = wiring.build_runtime(engine, structured_output)
 
         waiting = await runtime.handle_user_message(
             channel="mock",
@@ -731,13 +724,8 @@ def test_confirmation_prefixed_new_request_falls_through_to_intent_routing() -> 
         )
         task_store = TaskStore()
         trace = Trace()
-        engine = WorkflowEngine(
-            definitions={definition.workflow_id: definition},
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine({definition.workflow_id: definition})
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "submit leave",
@@ -758,17 +746,7 @@ def test_confirmation_prefixed_new_request_falls_through_to_intent_routing() -> 
                 capability_type="query",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-        )
+        runtime = wiring.build_runtime(engine, structured_output)
 
         waiting = await runtime.handle_user_message(
             channel="mock",
@@ -841,13 +819,8 @@ def test_v1_confirmation_never_executes_drifted_or_disabled_capability(
         task_store = TaskStore()
         trace = Trace()
         gate = InMemoryHumanGate()
-        engine = WorkflowEngine(
-            definitions={definition.workflow_id: definition},
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine({definition.workflow_id: definition})
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "approve with locked version",
@@ -858,18 +831,7 @@ def test_v1_confirmation_never_executes_drifted_or_disabled_capability(
                 capability_type="workflow",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-            human_gate_port=gate,
-        )
+        runtime = wiring.build_runtime(engine, structured_output, gate=gate)
 
         waiting = await runtime.handle_user_message(
             channel="mock",
@@ -967,13 +929,8 @@ def test_concurrent_duplicate_confirmation_executes_current_request_once() -> No
         task_store = TaskStore()
         trace = Trace()
         gate = InMemoryHumanGate()
-        engine = WorkflowEngine(
-            definitions={definition.workflow_id: definition},
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine({definition.workflow_id: definition})
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "approve concurrently",
@@ -984,18 +941,7 @@ def test_concurrent_duplicate_confirmation_executes_current_request_once() -> No
                 capability_type="workflow",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-            human_gate_port=gate,
-        )
+        runtime = wiring.build_runtime(engine, structured_output, gate=gate)
 
         waiting = await runtime.handle_user_message(
             channel="mock",
@@ -1159,13 +1105,8 @@ def test_each_waiting_action_gets_a_fresh_action_bound_request() -> None:
         task_store = TaskStore()
         trace = Trace()
         gate = InMemoryHumanGate()
-        engine = WorkflowEngine(
-            definitions={definition.workflow_id: definition},
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine({definition.workflow_id: definition})
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "run two confirmations",
@@ -1176,18 +1117,7 @@ def test_each_waiting_action_gets_a_fresh_action_bound_request() -> None:
                 capability_type="workflow",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-            human_gate_port=gate,
-        )
+        runtime = wiring.build_runtime(engine, structured_output, gate=gate)
 
         first = await runtime.handle_user_message(
             channel="mock",
@@ -1295,13 +1225,8 @@ def test_runtime_preserves_workflow_terminal_error_without_reporting_completed(
         gateway = Gateway({"oa.failure": step_result})
         task_store = TaskStore()
         trace = Trace()
-        engine = WorkflowEngine(
-            definitions={definition.workflow_id: definition},
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine({definition.workflow_id: definition})
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "run failing workflow",
@@ -1313,17 +1238,7 @@ def test_runtime_preserves_workflow_terminal_error_without_reporting_completed(
                 capability_type="workflow",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-        )
+        runtime = wiring.build_runtime(engine, structured_output)
         envelope = await runtime.handle_user_message(
             channel="mock",
             principal=runtime_principal("user-failure"),
@@ -1399,13 +1314,8 @@ def test_failed_resume_clears_engine_checkpoint_and_runtime_pending() -> None:
         )
         task_store = TaskStore()
         trace = Trace()
-        engine = WorkflowEngine(
-            definitions={definition.workflow_id: definition},
-            capability_registry=registry,
-            gateway=gateway,
-            task_store=task_store,
-            trace_port=trace,
-        )
+        wiring = _WorkflowWiring(registry, gateway, task_store, trace)
+        engine = wiring.build_engine({definition.workflow_id: definition})
         structured_output = MockStructuredOutputProvider()
         structured_output.register(
             "start resumable failure",
@@ -1417,17 +1327,7 @@ def test_failed_resume_clears_engine_checkpoint_and_runtime_pending() -> None:
                 capability_type="workflow",
             ),
         )
-        runtime = build_runtime(
-            task_store=task_store,
-            session_store=SessionStore(),
-            capability_registry=registry,
-            gateway=gateway,
-            trace_port=trace,
-            llm_provider=MockLLMProvider(),
-            structured_output=structured_output,
-            intent_model="test-intent-model",
-            workflow_engine=engine,
-        )
+        runtime = wiring.build_runtime(engine, structured_output)
         waiting = await runtime.handle_user_message(
             channel="mock",
             principal=runtime_principal("user-resume-failure"),

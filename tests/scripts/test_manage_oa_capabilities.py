@@ -353,45 +353,28 @@ def test_plan_accepts_only_exact_pending_canonical_predecessor_update() -> None:
         {manager._legacy_exact_capability_fingerprint(predecessor)}
     )
 
-    ready = manager._plan_registry_management(
-        (predecessor, system_messages),
-        authorized_legacy_fingerprints=frozenset(),
-        known_disabled_fingerprints=frozenset(),
-        known_unchanged_fingerprints=frozenset(),
-        pending_predecessor_fingerprints=predecessor_fingerprints,
+    def plan(catalog: tuple[CapabilitySpec, ...]) -> manager.RegistryManagementPlan:
+        return manager._plan_registry_management(
+            catalog,
+            authorized_legacy_fingerprints=frozenset(),
+            known_disabled_fingerprints=frozenset(),
+            known_unchanged_fingerprints=frozenset(),
+            pending_predecessor_fingerprints=predecessor_fingerprints,
+        )
+
+    ready = plan((predecessor, system_messages))
+    pending_drift = plan(
+        (predecessor.model_copy(update={"owner": "drifted-owner"}), system_messages)
     )
-    pending_drift = manager._plan_registry_management(
-        (
-            predecessor.model_copy(update={"owner": "drifted-owner"}),
-            system_messages,
-        ),
-        authorized_legacy_fingerprints=frozenset(),
-        known_disabled_fingerprints=frozenset(),
-        known_unchanged_fingerprints=frozenset(),
-        pending_predecessor_fingerprints=predecessor_fingerprints,
+    system_drift = plan(
+        (predecessor, system_messages.model_copy(update={"owner": "drifted-owner"}))
     )
-    system_drift = manager._plan_registry_management(
-        (
-            predecessor,
-            system_messages.model_copy(update={"owner": "drifted-owner"}),
-        ),
-        authorized_legacy_fingerprints=frozenset(),
-        known_disabled_fingerprints=frozenset(),
-        known_unchanged_fingerprints=frozenset(),
-        pending_predecessor_fingerprints=predecessor_fingerprints,
-    )
-    extra = manager._plan_registry_management(
+    extra = plan(
         (
             predecessor,
             system_messages,
-            predecessor.model_copy(
-                update={"capability_id": "oa.unexpected_extra"}
-            ),
-        ),
-        authorized_legacy_fingerprints=frozenset(),
-        known_disabled_fingerprints=frozenset(),
-        known_unchanged_fingerprints=frozenset(),
-        pending_predecessor_fingerprints=predecessor_fingerprints,
+            predecessor.model_copy(update={"capability_id": "oa.unexpected_extra"}),
+        )
     )
 
     assert ready.state == "ready_canonical_update"

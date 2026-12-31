@@ -361,27 +361,9 @@ def test_full_chain_main_maps_unclassified_exception_to_unknown_error(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(
-        full_chain_module,
-        "_read_login_credential",
-        lambda: SimpleNamespace(),
+    result = _run_child_main_with_check_error(
+        monkeypatch, RuntimeError("sensitive-unclassified-detail")
     )
-    monkeypatch.setattr(
-        full_chain_module.ProductionSettings,
-        "from_environment",
-        lambda: SimpleNamespace(oa_read_adapter_mode="live"),
-    )
-
-    async def fail_unclassified(*_args: Any, **_kwargs: Any) -> FullChainOutcome:
-        raise RuntimeError("sensitive-unclassified-detail")
-
-    monkeypatch.setattr(
-        full_chain_module,
-        "run_full_chain_check",
-        fail_unclassified,
-    )
-
-    result = full_chain_module.main([])
 
     assert result == 1
     assert json.loads(capsys.readouterr().out) == {

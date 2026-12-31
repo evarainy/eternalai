@@ -25,7 +25,7 @@ from app.main import create_app
 from app.ports.adapter import AdapterResult
 from app.ports.capability_gateway import ExecutionResult, RequestOrgContext
 from app.ports.response_envelope import ResponseEnvelope
-from app.ports.task_store import SessionRecord, TaskEventRecord, TaskRecord
+from app.ports.task_store import TaskEventRecord, TaskRecord
 from app.runtime.models import IntentOutput, MatchedIntent
 from app.runtime.runtime import RuntimeImpl
 from tests.auth_fakes import (
@@ -39,6 +39,7 @@ from tests.auth_fakes import (
 )
 from tests.runtime.principal_fakes import runtime_principal
 from tests.runtime.registry_fakes import StaticCapabilityRegistry
+from tests.runtime.runtime_fakes import ExistingSessionStore
 
 
 class SpyTaskStore:
@@ -85,14 +86,6 @@ class SpyTaskStore:
 
     async def list_events(self, task_id: str) -> list[TaskEventRecord]:
         return []
-
-
-class ExistingSessionStore:
-    async def create_session(self, record: SessionRecord) -> SessionRecord:
-        return record
-
-    async def get_session(self, session_id: str, *, tenant_id: str) -> SessionRecord | None:
-        return SessionRecord(session_id=session_id, tenant_id=tenant_id)
 
 
 class SpyTracePort:

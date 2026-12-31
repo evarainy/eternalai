@@ -123,8 +123,9 @@ class DispatchHarness:
             clock=lambda: NOW,
         )
         self.tokens = StaticSessionTokens(roles=("user",))
+        # Keep the successful sync in the past even if the database clock briefly steps back.
         self.execute(
-            "WITH moment AS (SELECT clock_timestamp() AS now) "
+            "WITH moment AS (SELECT clock_timestamp() - interval '1 minute' AS now) "
             "UPDATE organization_directory_sync_state SET snapshot_version=1, "
             "source_fetched_at=moment.now,last_success_at=moment.now,"
             "last_attempt_started_at=moment.now,last_attempt_finished_at=moment.now,"
@@ -148,6 +149,13 @@ class DispatchHarness:
     def execute(self, statement: str, **parameters: Any) -> None:
         with self.sql.begin() as connection:
             connection.execute(text(statement), parameters)
+
+    def reset_directory_sync(self) -> None:
+        self.execute(
+            "UPDATE organization_directory_sync_state SET snapshot_version=0, "
+            "source_fetched_at=NULL, last_success_at=NULL, last_attempt_started_at=NULL, "
+            "last_attempt_finished_at=NULL, last_attempt_status='never', last_error_code=NULL"
+        )
 
     def rows(self, table: str) -> list[dict[str, Any]]:
         assert table in {"work_objects", "work_object_dispatch_receipts", "trace_events"}
@@ -1030,9 +1038,7 @@ def test_manual_projection_and_post_invariants_precede_commit(dispatch_db, monke
     assert first[field] is not None
     assert first["handling_action"] == "view_only" and first["handling_capability_id"] is None
     body = request_body()
-    if field in {"title", "requirement", "receipt_requirement", "kind", "reminder_choices"}:
-        body[field] = None
-    elif field == "owner_department_id":
+    if field == "owner_department_id":
         body["targets"][0]["department_id"] = None
     elif field == "target_kind":
         body["targets"][0]["kind"] = None
@@ -1376,11 +1382,7 @@ def test_freshness_and_identity_guards_precede_allowlist(
     body = request_body(targets=[{"kind": "department", "department_id": "office-b"}])
     assert_created(db, db.post(body, key=key))
     if case == "missing":
-        db.execute(
-            "UPDATE organization_directory_sync_state SET snapshot_version=0, "
-            "source_fetched_at=NULL, last_success_at=NULL, last_attempt_started_at=NULL, "
-            "last_attempt_finished_at=NULL, last_attempt_status='never', last_error_code=NULL"
-        )
+        db.reset_directory_sync()
     elif case == "bad-metadata":
         original = db.directory.read_view
 

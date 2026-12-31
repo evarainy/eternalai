@@ -32,6 +32,19 @@ from app.ports.response_envelope import (
     UIComponent as PortUIComponent,
 )
 
+_UI_ACTIONS = ("confirm", "bind_required", "clarify_scope", "none")
+_TARGET_SYSTEMS = ("oa", "u8", "hikvision_ivms", "business_platform", "zhyw", "menjin", "zhzx")
+_ENVELOPE_STATUSES = (
+    "running",
+    "completed",
+    "blocked",
+    "waiting_user",
+    "failed",
+    "no_capability_found",
+    "cancelled",
+    "confirmation_invalidated",
+)
+
 
 def _literal_values(annotation: object) -> tuple[object, ...]:
     assert get_origin(annotation) is Literal
@@ -65,32 +78,10 @@ def _extra_forbidden_locations(error: ValidationError) -> set[tuple[str, ...]]:
 
 
 def test_type_alias_literals_match_phase0_response_envelope_contract() -> None:
-    assert _literal_values(UIAction) == (
-        "confirm",
-        "bind_required",
-        "clarify_scope",
-        "none",
-    )
-    assert _literal_values(TargetSystem) == (
-        "oa",
-        "u8",
-        "hikvision_ivms",
-        "business_platform",
-        "zhyw",
-        "menjin",
-        "zhzx",
-    )
+    assert _literal_values(UIAction) == _UI_ACTIONS
+    assert _literal_values(TargetSystem) == _TARGET_SYSTEMS
     assert TargetSystem is CapabilityTargetSystem
-    assert _literal_values(ResponseEnvelopeStatus) == (
-        "running",
-        "completed",
-        "blocked",
-        "waiting_user",
-        "failed",
-        "no_capability_found",
-        "cancelled",
-        "confirmation_invalidated",
-    )
+    assert _literal_values(ResponseEnvelopeStatus) == _ENVELOPE_STATUSES
 
 
 def test_ui_component_fields_types_defaults_and_extra_forbid_are_exact() -> None:
@@ -110,21 +101,8 @@ def test_ui_component_fields_types_defaults_and_extra_forbid_are_exact() -> None
         "operator_handback_card",
         "binding_required_card",
     )
-    assert _optional_literal_values(hints["action"]) == (
-        "confirm",
-        "bind_required",
-        "clarify_scope",
-        "none",
-    )
-    assert _optional_literal_values(hints["target_system"]) == (
-        "oa",
-        "u8",
-        "hikvision_ivms",
-        "business_platform",
-        "zhyw",
-        "menjin",
-        "zhzx",
-    )
+    assert _optional_literal_values(hints["action"]) == _UI_ACTIONS
+    assert _optional_literal_values(hints["target_system"]) == _TARGET_SYSTEMS
     assert _optional_type_args(hints["reason_code"]) == (str, NoneType)
     assert _dict_args(hints["payload"]) == (str, Any)
 
@@ -198,16 +176,7 @@ def test_response_envelope_fields_types_defaults_and_required_shape_are_exact() 
     assert hints["response_id"] is str
     assert hints["task_id"] is str
     assert hints["session_id"] is str
-    assert _literal_values(hints["status"]) == (
-        "running",
-        "completed",
-        "blocked",
-        "waiting_user",
-        "failed",
-        "no_capability_found",
-        "cancelled",
-        "confirmation_invalidated",
-    )
+    assert _literal_values(hints["status"]) == _ENVELOPE_STATUSES
     assert hints["message"] is str
     assert hints["fallback_text"] is str
     ui_union, ui_discriminator = get_args(hints["ui"])
@@ -293,16 +262,7 @@ def test_response_envelope_json_schema_is_producible_for_static_schema_contract(
     required = schema["required"]
 
     assert properties["schema_version"]["default"] == "phase0.sdui.v1"
-    assert properties["status"]["enum"] == [
-        "running",
-        "completed",
-        "blocked",
-        "waiting_user",
-        "failed",
-        "no_capability_found",
-        "cancelled",
-        "confirmation_invalidated",
-    ]
+    assert properties["status"]["enum"] == list(_ENVELOPE_STATUSES)
     assert set(required) == {
         "response_id",
         "task_id",

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
@@ -131,7 +130,7 @@ def test_openrouter_metadata_does_not_expand_direct_typesafe_response_contract()
     ],
 )
 def test_invalid_openrouter_response_never_selects(change: str) -> None:
-    body = deepcopy(_response())
+    body = _response()
     answer = body["answers"]["select_target"]
     if change == "wrong_provider":
         body["provider"] = "OtherProvider"

@@ -161,10 +161,7 @@ class Handle:
             return IdentityHandle(self.node, self.world, arg["region"].node,
                                   closest(self.node, arg["selector"]) if arg["selector"] else None)
         if "closest(selector)" in script:
-            current: Node | None = self.node
-            while (current is not None and current.selector != arg
-                   and arg not in current.also_matches):
-                current = current.parent
+            current = closest(self.node, arg)
             return Handle(current or Node(selector="__null__", connected=False), self.world)
         assert script == "el => el"
         return Handle(self.node, self.world)
@@ -492,14 +489,18 @@ class World(FakeWorld):
                 (("state", DOMValue(".state")),),
             ),
         )
-        self.adapter = PlaywrightWebAdapter(
-            registry=self,
-            observer=self.observer,
-            site=self.site,
-            rules=(self.rules,),
-            executions=(
-                RegisteredExecution(self.session, self.context, self.confirmed.business_key),
-            ),
+        self.adapter = self._make_adapter()
+
+    def _make_adapter(
+        self, *, rules: RegisteredDOMRules | None = None, operation_authority: Any = None,
+    ) -> PlaywrightWebAdapter:
+        return PlaywrightWebAdapter(
+            registry=self, observer=self.observer, site=self.site,
+            rules=(self.rules if rules is None else rules,),
+            executions=(RegisteredExecution(
+                self.session, self.context, self.confirmed.business_key,
+                operation_authority=operation_authority,
+            ),),
         )
 
     async def assert_business_authority(self, session: Any, source: Any) -> Any:
@@ -612,10 +613,7 @@ def test_wait_rechecks_target_without_entering_send_state() -> None:
             yield DispatchPermit(w.context.execution_id, command, lambda: sends.append("begin"))
 
         w.context = replace(w.context, dispatch_barrier=barrier)
-        w.adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter()
         receipt = await w.adapter.execute(w.session, await w.command(), w.context)
         assert receipt.state == "acknowledged" and sends == [] and w.dom_sends == []
 
@@ -672,10 +670,7 @@ def test_read_action_rechecks_selected_row_inside_dispatch_barrier() -> None:
             yield DispatchPermit(w.context.execution_id, current_command, lambda: None)
 
         w.context = replace(w.context, dispatch_barrier=barrier)
-        w.adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter()
         with pytest.raises(BrowserOperationError) as caught:
             await w.adapter.execute(w.session, command, w.context)
         assert caught.value.failure.code == "stale"
@@ -876,10 +871,7 @@ def test_repair_candidate_uses_fresh_approved_selector_without_dispatch(kind: st
         rules = replace(w.rules, repair_targets=(
             DOMRepairTarget("open", hint, "#replacement"),
         ))
-        w.adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter(rules=rules)
         assert await w.adapter.target_candidates(
             w.session, w.skill.steps[0], w.view, w.context,
         ) == ()
@@ -915,10 +907,7 @@ def test_repair_candidate_rejects_unregistered_hint_and_changed_owner() -> None:
         with pytest.raises(ValueError, match="browser_dom_registration_invalid"):
             replace(w.rules, repair_targets=(DOMRepairTarget("open", hint, "#control"),))
         rules = replace(w.rules, repair_targets=(DOMRepairTarget("open", hint, "#new"),))
-        w.adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter(rules=rules)
         w.business = False
         with pytest.raises(BrowserOperationError) as denied:
             await w.adapter.repair_target_candidates(
@@ -949,10 +938,7 @@ def test_repair_label_cannot_drop_original_business_row_key() -> None:
             )
 
         w.context = replace(w.context, resolve_parameter=resolve)
-        w.adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter(rules=rules)
         assert len(await w.adapter.repair_target_candidates(
             w.session, w.skill.steps[0], hint, w.view, w.context,
         )) == 1
@@ -1062,13 +1048,7 @@ def test_final_barrier_mutations_fail_before_real_send(mutation: str) -> None:
             )
 
         w.context = replace(w.context, dispatch_barrier=barrier)
-        w.adapter = PlaywrightWebAdapter(
-            registry=w,
-            observer=w.observer,
-            site=w.site,
-            rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter()
         with pytest.raises(BrowserOperationError) as caught:
             await w.adapter.execute(w.session, await w.command(), w.context)
         assert caught.value.failure.code in {"stale", "cancelled", "denied"}
@@ -1091,13 +1071,7 @@ def test_begin_send_immediately_precedes_real_action() -> None:
 
         w.sent = sent
         w.context = replace(w.context, dispatch_barrier=barrier)
-        w.adapter = PlaywrightWebAdapter(
-            registry=w,
-            observer=w.observer,
-            site=w.site,
-            rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter()
         receipt = await w.adapter.execute(w.session, await w.command(), w.context)
         assert receipt.state == "acknowledged" and sequence == ["begin", "fill"]
         private_reached_renderer = w.control.value == w._inputs["input"]
@@ -1161,10 +1135,7 @@ def test_write_send_requires_final_reservation_before_browser_action(operation: 
         w.send_error = None
 
         sequence.clear()
-        w.adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter()
         with pytest.raises(BrowserOperationError) as caught:
             await w.adapter.execute(w.session, await w.command(), w.context)
         assert caught.value.failure.code == "denied" and sequence == []
@@ -1303,13 +1274,7 @@ def test_registered_context_deadline_stops_before_subject_or_browser_calls() -> 
     async def run():
         w = World()
         w.context = replace(w.context, deadline_monotonic=time.monotonic() - 1)
-        w.adapter = PlaywrightWebAdapter(
-            registry=w,
-            observer=w.observer,
-            site=w.site,
-            rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter()
         with pytest.raises(BrowserOperationError) as caught:
             await w.adapter.observe(w.session, ObservationRequest(region_id="inbox"), w.plan.policy)
         assert caught.value.failure.code == "timeout" and w.authority_calls == 0
@@ -1383,13 +1348,7 @@ def test_business_key_locator_matches_private_actual_row_within_region(scenario:
         rules = replace(
             w.rules, steps=(DOMStep(step.step_id, "#control", ".record", DOMValue(".key")),)
         )
-        w.adapter = PlaywrightWebAdapter(
-            registry=w,
-            observer=w.observer,
-            site=w.site,
-            rules=(rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key),),
-        )
+        w.adapter = w._make_adapter(rules=rules)
         if scenario == "outside_region":
             with pytest.raises(BrowserOperationError) as caught:
                 await w.adapter.target_candidates(w.session, step, w.view, w.context)
@@ -1439,11 +1398,7 @@ def test_installed_operation_authority_is_exclusive_and_rechecked_after_cold_rou
 
         w = World()
         callback = AsyncMock(return_value=w.live)
-        adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key,
-                                            operation_authority=callback),),
-        )
+        adapter = w._make_adapter(operation_authority=callback)
         await adapter._authority(w.session, w.context)
         assert callback.await_count == 2  # Before and after the awaited route installation.
         assert w.authority_calls == 0
@@ -1486,11 +1441,7 @@ def test_route_installation_await_cannot_reuse_preinstall_operation_authority(mo
 
         monkeypatch.setattr(w.live.context, "route", install)
         callback = AsyncMock(side_effect=operation)
-        adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key,
-                                            operation_authority=callback),),
-        )
+        adapter = w._make_adapter(operation_authority=callback)
         with pytest.raises(BrowserOperationError) as denied:
             await adapter._authority(w.session, w.context)
         assert denied.value.failure.code == "denied"
@@ -1508,11 +1459,7 @@ def test_failed_cold_route_cancels_execution_without_committing_guard(monkeypatc
         callback = AsyncMock(return_value=w.live)
         error = asyncio.CancelledError() if cancel else RuntimeError("synthetic route failure")
         monkeypatch.setattr(w.live.context, "route", AsyncMock(side_effect=error))
-        adapter = PlaywrightWebAdapter(
-            registry=w, observer=w.observer, site=w.site, rules=(w.rules,),
-            executions=(RegisteredExecution(w.session, w.context, w.confirmed.business_key,
-                                            operation_authority=callback),),
-        )
+        adapter = w._make_adapter(operation_authority=callback)
         with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
             await adapter._authority(w.session, w.context)
         assert w.context.cancellation.is_set()

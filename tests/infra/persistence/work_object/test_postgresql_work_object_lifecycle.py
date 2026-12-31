@@ -148,6 +148,15 @@ def test_concurrent_same_key_and_restart_replay_are_one_event(dispatch_db):
     assert counts(db, object_id) == (("in_progress", 2, "ai-b"), 1)
 
 
+async def _lock_work_object(blocker, object_id):
+    blocker_pid = (await blocker.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+    await blocker.execute(
+        text("SELECT work_object_id FROM work_objects WHERE work_object_id=:id FOR UPDATE"),
+        {"id": object_id},
+    )
+    return blocker_pid
+
+
 @pytest.mark.parametrize("first", ["feedback", "complete"])
 def test_feedback_and_complete_conflict_without_post_terminal_write(dispatch_db, first):
     db = dispatch_db
@@ -161,14 +170,7 @@ def test_feedback_and_complete_conflict_without_post_terminal_write(dispatch_db,
         before, after = (feedback, complete) if first == "feedback" else (complete, feedback)
         async with db.factory() as blocker:
             async with blocker.begin():
-                blocker_pid = (await blocker.execute(text("SELECT pg_backend_pid()"))).scalar_one()
-                await blocker.execute(
-                    text(
-                        "SELECT work_object_id FROM work_objects "
-                        "WHERE work_object_id=:id FOR UPDATE"
-                    ),
-                    {"id": object_id},
-                )
+                blocker_pid = await _lock_work_object(blocker, object_id)
                 tasks = []
                 for request in (before, after):
                     tasks.append(asyncio.create_task(write(db, object_id, request)))
@@ -254,16 +256,7 @@ def test_row_lock_wait_respects_only_explicit_scope_expiry(
         request_scope = scope(who).model_copy(update={"valid_until": valid_until})
         async with db.factory() as blocker:
             async with blocker.begin():
-                blocker_pid = (await blocker.execute(text("SELECT pg_backend_pid()"))).scalar_one()
-                await blocker.execute(
-                    text(
-                        (
-                            "SELECT work_object_id FROM work_objects WHERE work_object_id=:id"
-                            " FOR UPDATE"
-                        )
-                    ),
-                    {"id": object_id},
-                )
+                blocker_pid = await _lock_work_object(blocker, object_id)
                 task = asyncio.create_task(
                     db.store.apply_lifecycle_command_for_scope(object_id, request_scope, **args)
                 )

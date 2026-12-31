@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pickle
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -85,7 +86,7 @@ class SyntheticRepair:
             approved_hints=self.approved_hints,
         )
 
-    def propose(self, **changes: Any) -> LocatorProposal:
+    def propose(self, *, draft: SkillDraft | None = None, **changes: Any) -> LocatorProposal:
         args = dict(
             binding=self.teaching.binding,
             publication=self.teaching.publication,
@@ -98,7 +99,7 @@ class SyntheticRepair:
             context=self.context(),
         )
         args.update(changes)
-        return propose_locator(self.source, self.draft, **args)
+        return propose_locator(self.source, self.draft if draft is None else draft, **args)
 
     def validate(self, proposal: LocatorProposal, **changes: Any) -> None:
         args = dict(
@@ -171,15 +172,7 @@ def test_changed_draft_head_and_failure_evidence_reject_replay() -> None:
     with pytest.raises(RepairError, match="repair_draft_stale"):
         repair.validate(proposal)
     repair.draft_digest = repair.draft.manifest.digest
-    repair.evidence = FailedStepEvidence(
-        trajectory_id=repair.evidence.trajectory_id,
-        event_id=repair.evidence.event_id,
-        binding=repair.evidence.binding,
-        publication=repair.evidence.publication,
-        scope=repair.evidence.scope,
-        reason=repair.evidence.reason,
-        evidence_digest="b" * 64,
-    )
+    repair.evidence = replace(repair.evidence, evidence_digest="b" * 64)
     with pytest.raises(RepairError, match="repair_proposal_stale"):
         repair.validate(proposal)
 
@@ -210,15 +203,7 @@ def test_failed_scope_must_match_full_frame_path_and_owner() -> None:
     changed_scope = repair.event.scope.model_copy(
         update={"frame_path": (FrameHop(frame_id="other", frame_epoch=1),)}
     )
-    repair.evidence = FailedStepEvidence(
-        trajectory_id=repair.evidence.trajectory_id,
-        event_id=repair.evidence.event_id,
-        binding=repair.evidence.binding,
-        publication=repair.evidence.publication,
-        scope=changed_scope,
-        reason=repair.evidence.reason,
-        evidence_digest=repair.evidence.evidence_digest,
-    )
+    repair.evidence = replace(repair.evidence, scope=changed_scope)
     with pytest.raises(RepairError, match="repair_failure_scope_mismatch"):
         repair.propose()
     repair = SyntheticRepair()
@@ -262,18 +247,11 @@ def test_changed_operation_parameter_and_reordering_are_rejected() -> None:
     changed = reseal_draft(repair.draft, steps=steps)
     repair.draft_digest = changed.manifest.digest
     with pytest.raises(RepairError, match="repair_fixed_step_changed"):
-        propose_locator(
-            repair.source,
-            changed,
-            binding=repair.teaching.binding,
-            publication=repair.teaching.publication,
+        repair.propose(
+            draft=changed,
             base_revision=4,
             expected_source_revision=2,
             expected_draft_revision=1,
-            event_id=repair.event.event_id,
-            replacement=repair.hint,
-            site=repair.teaching.site,
-            context=repair.context(),
         )
     reordered = reseal_draft(
         repair.draft,
@@ -283,18 +261,11 @@ def test_changed_operation_parameter_and_reordering_are_rejected() -> None:
     )
     repair.draft_digest = reordered.manifest.digest
     with pytest.raises(RepairError, match="repair_fixed_step_changed"):
-        propose_locator(
-            repair.source,
-            reordered,
-            binding=repair.teaching.binding,
-            publication=repair.teaching.publication,
+        repair.propose(
+            draft=reordered,
             base_revision=4,
             expected_source_revision=2,
             expected_draft_revision=1,
-            event_id=repair.event.event_id,
-            replacement=repair.hint,
-            site=repair.teaching.site,
-            context=repair.context(),
         )
 
 
@@ -326,18 +297,11 @@ def test_validated_draft_remains_review_only_and_cannot_expand_hint_scope() -> N
         draft_updates={"state": "validated", "validation_digest": "d" * 64},
     )
     repair.draft_digest = validated.manifest.digest
-    proposal = propose_locator(
-        repair.source,
-        validated,
-        binding=repair.teaching.binding,
-        publication=repair.teaching.publication,
+    proposal = repair.propose(
+        draft=validated,
         base_revision=4,
         expected_source_revision=1,
         expected_draft_revision=1,
-        event_id=repair.event.event_id,
-        replacement=repair.hint,
-        site=repair.teaching.site,
-        context=repair.context(),
     )
     assert proposal.draft_digest == validated.manifest.digest
     assert not hasattr(validated, "publish")

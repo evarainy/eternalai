@@ -46,12 +46,10 @@ def _frame(**changes: object) -> bytes:
                        "jev_key": secrets.token_urlsafe(32), **changes}).encode("ascii")
 
 
-def _stdin(monkeypatch: pytest.MonkeyPatch, payload: bytes, *, tty: bool = False) -> io.BytesIO:
-    stream = io.BytesIO(payload)
+def _stdin(monkeypatch: pytest.MonkeyPatch, payload: bytes) -> None:
     monkeypatch.setattr(private, "sys", SimpleNamespace(
-        stdin=SimpleNamespace(isatty=lambda: tty, buffer=stream),
+        stdin=SimpleNamespace(isatty=lambda: False, buffer=io.BytesIO(payload)),
     ))
-    return stream
 
 
 def test_valid_frame_unlocks_fixed_operator_and_returns_secretstr_without_echo(
@@ -226,21 +224,22 @@ def test_shared_ciphertext_reader_retains_metadata_and_nofollow_guards(
         file_io.open.assert_called_once_with(path, 0x20000 | 0x80000)
 
 
-@pytest.mark.parametrize("operation", ["prepare", "activate"])
-@pytest.mark.parametrize("private_stdin", [False, True])
-def test_publication_real_entry_wires_exact_bundle_and_key(
-    operation: str, private_stdin: bool, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _operator_inputs(
+    monkeypatch: pytest.MonkeyPatch, entrypoint: object,
+) -> tuple[SyntheticOperatorBundle, SecretStr, Mock, Mock, Mock]:
     bundle = SyntheticOperatorBundle.model_validate(_document())
     key = SecretStr(secrets.token_urlsafe(32))
     reader = Mock(return_value=(bundle, key))
     prompt_bundle, prompt_key = Mock(return_value=bundle), Mock(return_value=key)
-    monkeypatch.setattr(publication, "read_private_operator_input", reader)
-    monkeypatch.setattr(publication, "prompt_operator_bundle", prompt_bundle)
-    monkeypatch.setattr(publication, "prompt_openrouter_key", prompt_key)
-    components = SimpleNamespace(publication_owner=object(), vertical=SimpleNamespace(
-        prepare_seed=AsyncMock(), activate_seed=AsyncMock(),
-    ))
+    monkeypatch.setattr(entrypoint, "read_private_operator_input", reader)
+    monkeypatch.setattr(entrypoint, "prompt_operator_bundle", prompt_bundle)
+    monkeypatch.setattr(entrypoint, "prompt_openrouter_key", prompt_key)
+    return bundle, key, reader, prompt_bundle, prompt_key
+
+
+def _capture_operator(
+    monkeypatch: pytest.MonkeyPatch, entrypoint: object, components: object,
+) -> list[tuple]:
     opened: list[tuple] = []
 
     @asynccontextmanager
@@ -248,7 +247,20 @@ def test_publication_real_entry_wires_exact_bundle_and_key(
         opened.append((actual, kwargs))
         yield components
 
-    monkeypatch.setattr(publication, "open_synthetic_operator", operator)
+    monkeypatch.setattr(entrypoint, "open_synthetic_operator", operator)
+    return opened
+
+
+@pytest.mark.parametrize("operation", ["prepare", "activate"])
+@pytest.mark.parametrize("private_stdin", [False, True])
+def test_publication_real_entry_wires_exact_bundle_and_key(
+    operation: str, private_stdin: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle, key, reader, prompt_bundle, prompt_key = _operator_inputs(monkeypatch, publication)
+    components = SimpleNamespace(publication_owner=object(), vertical=SimpleNamespace(
+        prepare_seed=AsyncMock(), activate_seed=AsyncMock(),
+    ))
+    opened = _capture_operator(monkeypatch, publication, components)
     asyncio.run(publication._operate(
         operation, input_mode="structured", private_stdin=private_stdin,
     ))
@@ -330,25 +342,12 @@ def test_deactivation_private_frame_uses_only_original_cleanup_bundle(
 def test_api_real_entry_wires_exact_input_and_existing_server(
     private_stdin: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bundle = SyntheticOperatorBundle.model_validate(_document())
-    key = SecretStr(secrets.token_urlsafe(32))
-    reader = Mock(return_value=(bundle, key))
-    prompt_bundle, prompt_key = Mock(return_value=bundle), Mock(return_value=key)
-    monkeypatch.setattr(api, "read_private_operator_input", reader)
-    monkeypatch.setattr(api, "prompt_operator_bundle", prompt_bundle)
-    monkeypatch.setattr(api, "prompt_openrouter_key", prompt_key)
+    bundle, key, reader, prompt_bundle, prompt_key = _operator_inputs(monkeypatch, api)
     components, application = object(), object()
-    opened: list[tuple] = []
-
-    @asynccontextmanager
-    async def operator(actual: object, **kwargs: object):
-        opened.append((actual, kwargs))
-        yield components
-
     create = Mock(return_value=application)
     config = Mock(return_value=object())
     serve = AsyncMock()
-    monkeypatch.setattr(api, "open_synthetic_operator", operator)
+    opened = _capture_operator(monkeypatch, api, components)
     monkeypatch.setattr(api, "create_synthetic_api", create)
     monkeypatch.setattr(api.uvicorn, "Config", config)
     monkeypatch.setattr(api.uvicorn, "Server", Mock(return_value=SimpleNamespace(serve=serve)))
@@ -375,13 +374,7 @@ def test_once_real_entry_preserves_single_attempt_guard_and_receipt(
     private_stdin: bool, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    bundle = SyntheticOperatorBundle.model_validate(_document())
-    key = SecretStr(secrets.token_urlsafe(32))
-    reader = Mock(return_value=(bundle, key))
-    prompt_bundle, prompt_key = Mock(return_value=bundle), Mock(return_value=key)
-    monkeypatch.setattr(once, "read_private_operator_input", reader)
-    monkeypatch.setattr(once, "prompt_operator_bundle", prompt_bundle)
-    monkeypatch.setattr(once, "prompt_openrouter_key", prompt_key)
+    bundle, key, reader, prompt_bundle, prompt_key = _operator_inputs(monkeypatch, once)
     reference = {"task_id": "generated_task", "run_id": "generated_run"}
     receipt = Mock(return_value=reference)
     monkeypatch.setattr(once, "read_trial_file", receipt)
@@ -389,12 +382,6 @@ def test_once_real_entry_preserves_single_attempt_guard_and_receipt(
     construct_budget = Mock(return_value=budget)
     monkeypatch.setattr(once, "SingleJevAttempt", construct_budget)
     components = object()
-    opened: list[tuple] = []
-
-    @asynccontextmanager
-    async def operator(actual: object, **kwargs: object):
-        opened.append((actual, kwargs))
-        yield components
 
     async def execute(
         actual: object, expected: object, *,
@@ -406,7 +393,7 @@ def test_once_real_entry_preserves_single_attempt_guard_and_receipt(
         budget.request_count = 1
         return True
 
-    monkeypatch.setattr(once, "open_synthetic_operator", operator)
+    opened = _capture_operator(monkeypatch, once, components)
     monkeypatch.setattr(once, "execute_once", execute)
     assert asyncio.run(once._run("0.01", private_stdin=private_stdin)) is True
     construct_budget.assert_called_once_with(

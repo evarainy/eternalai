@@ -9,35 +9,31 @@ from sqlalchemy.exc import IntegrityError
 from tests.api.test_work_object_dispatch import dispatch_db as dispatch_db
 from tests.api.test_work_object_dispatch import insert_synthetic_row, request_body
 from tests.db.test_internal_work_object_dispatch_migration import (
-    _apply_revision,
     _historical_schema,
     _legacy_row,
+    _lifecycle,
     _publish_legacy,
 )
 
 NEW_COLUMNS = {"accepted_by_ai_user_id", "accepted_at", "completed_by_ai_user_id", "completed_at"}
 
 
-def apply(db, direction):
-    _apply_revision(db, "20260920_120000", direction)
-
-
 def test_upgrade_preserves_oa_legacy_dispatch_and_receipt(dispatch_db):
     db = dispatch_db
     _historical_schema(db)
-    apply(db, "downgrade")
+    _lifecycle(db, "downgrade")
     for external in (True, False):
         insert_synthetic_row(db, _legacy_row(external=external))
     # Historical row/receipt facts are created at the revision being tested, not via the v2 API.
-    apply(db, "upgrade")
+    _lifecycle(db, "upgrade")
     assert len(_publish_legacy(db)) == 1
     before = db.rows("work_objects")
     receipts = db.rows("work_object_dispatch_receipts")
-    apply(db, "downgrade")
+    _lifecycle(db, "downgrade")
     assert not NEW_COLUMNS.intersection(
         column["name"] for column in inspect(db.sql).get_columns("work_objects", schema=db.schema)
     )
-    apply(db, "upgrade")
+    _lifecycle(db, "upgrade")
     assert db.rows("work_objects") == before
     assert db.rows("work_object_dispatch_receipts") == receipts
     with db.sql.connect() as connection:
@@ -92,7 +88,7 @@ def test_empty_downgrade_roundtrip_and_populated_refusal(dispatch_db, completed)
     with pytest.raises(
         RuntimeError, match="^Lifecycle data exists; downgrade is refused without data changes\\.$"
     ):
-        apply(db, "downgrade")
+        _lifecycle(db, "downgrade")
     assert db.rows("work_objects") == before
     with db.sql.connect() as connection:
         assert (
@@ -119,8 +115,8 @@ def test_empty_downgrade_roundtrip_and_populated_refusal(dispatch_db, completed)
             {"id": object_id},
         )
     receipts = db.rows("work_object_dispatch_receipts")
-    apply(db, "downgrade")
-    apply(db, "upgrade")
+    _lifecycle(db, "downgrade")
+    _lifecycle(db, "upgrade")
     assert db.rows("work_object_dispatch_receipts") == receipts
     assert db.rows("work_objects")[0]["status"] == "assigned"
 

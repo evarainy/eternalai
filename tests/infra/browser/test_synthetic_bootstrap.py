@@ -16,7 +16,6 @@ from unittest.mock import Mock
 import pytest
 from pydantic import SecretStr
 
-from app.browser_skill.models import ModelManifest
 from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder
 from app.infra.browser import synthetic_bootstrap as bootstrap
 from app.infra.browser import synthetic_vault as vault
@@ -31,12 +30,8 @@ from app.infra.browser.synthetic_configuration import (
 )
 
 
-def _manifest() -> ModelManifest:
-    return synthetic_jev_manifest()
-
-
 def test_generated_bundle_has_eight_independent_keys_and_exact_actor_scopes() -> None:
-    documents, sessions = bootstrap._material(_manifest())
+    documents, sessions = bootstrap._material(synthetic_jev_manifest())
     operator = SyntheticOperatorBundle.model_validate(documents[vault.OPERATOR_FILE])
     keys = (
         operator.session_signing_key,
@@ -331,7 +326,7 @@ def test_ciphertext_and_directory_sync_precede_database_commit(
         {name: {} for name in files}, tuple(secrets.token_urlsafe(24) for _ in range(3)),
     ))
     monkeypatch.setattr(bootstrap, "_register", register)
-    asyncio.run(bootstrap.initialize_synthetic_bootstrap(_manifest(), enabled=True))
+    asyncio.run(bootstrap.initialize_synthetic_bootstrap(synthetic_jev_manifest(), enabled=True))
 
     assert events.count("file_flush") == events.count("file_sync") == 3
     assert events.index("task_mkdir") < events.index("parent_sync")
@@ -410,7 +405,9 @@ def test_identity_mismatch_stops_before_key_generation_and_registration(
     monkeypatch.setattr(bootstrap, "_material", generator)
     monkeypatch.setattr(bootstrap, "write_encrypted_files", writer)
     with pytest.raises(ValueError, match="browser_bootstrap_database_identity_invalid"):
-        asyncio.run(bootstrap.initialize_synthetic_bootstrap(_manifest(), enabled=True))
+        asyncio.run(bootstrap.initialize_synthetic_bootstrap(
+            synthetic_jev_manifest(), enabled=True,
+        ))
     generator.assert_not_called()
     writer.assert_not_called()
     assert not any("INSERT" in sql for sql in connection.statements)
@@ -428,7 +425,8 @@ def test_invalid_model_pin_stops_before_database_or_generation(
     monkeypatch.setattr(bootstrap, "_material", generator)
     with pytest.raises(ValueError, match="browser_bootstrap_manifest_invalid"):
         asyncio.run(bootstrap.initialize_synthetic_bootstrap(
-            _manifest().model_copy(update={"deployment_model": deployment}), enabled=True,
+            synthetic_jev_manifest().model_copy(update={"deployment_model": deployment}),
+            enabled=True,
         ))
     database.assert_not_called()
     generator.assert_not_called()
@@ -441,7 +439,7 @@ def test_matching_models_with_different_digest_stop_before_database_or_generatio
     generator = Mock(side_effect=AssertionError("generation reached"))
     monkeypatch.setattr(bootstrap, "create_async_engine", database)
     monkeypatch.setattr(bootstrap, "_material", generator)
-    trusted = _manifest()
+    trusted = synthetic_jev_manifest()
     altered_prefix = "0" if trusted.manifest_digest[0] != "0" else "1"
     mismatch = trusted.model_copy(update={
         "manifest_digest": altered_prefix + trusted.manifest_digest[1:],
@@ -455,7 +453,7 @@ def test_matching_models_with_different_digest_stop_before_database_or_generatio
 def test_registration_uses_metadata_only_binding_and_two_capacity_rows() -> None:
     connection = _Connection()
     session_ids = tuple(secrets.token_urlsafe(32) for _ in range(3))
-    asyncio.run(bootstrap._register(connection, _manifest(), session_ids))
+    asyncio.run(bootstrap._register(connection, synthetic_jev_manifest(), session_ids))
     statements = connection.statements
     assert sum("INSERT INTO sessions" in sql for sql in statements) == 3
     assert sum("INSERT INTO principal_roles" in sql for sql in statements) == 2
@@ -472,7 +470,7 @@ def test_exact_global_capability_is_reused_without_an_insert() -> None:
     assert asyncio.run(bootstrap._empty_initial_state(connection)) is True
     session_ids = tuple(secrets.token_urlsafe(32) for _ in range(3))
     asyncio.run(bootstrap._register(
-        connection, _manifest(), session_ids, capability_reused=True,
+        connection, synthetic_jev_manifest(), session_ids, capability_reused=True,
     ))
     assert not any("INSERT INTO capabilities" in sql for sql in connection.statements)
 

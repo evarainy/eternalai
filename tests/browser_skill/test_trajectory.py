@@ -28,7 +28,7 @@ from app.browser_skill.trajectory import (
     TrajectoryManifest,
     TrajectoryRecorder,
 )
-from tests.browser_skill.factories import DIGEST, binding, policy, scope
+from tests.browser_skill.factories import DIGEST, binding, draft_data, fill_approvals, policy, scope
 
 
 class SyntheticCapture:
@@ -113,14 +113,14 @@ class SyntheticCapture:
             self.current_targets,
         )
 
-    def recorder(self) -> TrajectoryRecorder:
+    def recorder(self, *, context: RecordingContext | None = None) -> TrajectoryRecorder:
         return TrajectoryRecorder(
             trajectory_id="synthetic_trajectory",
             source_ref="synthetic_source",
             binding=self.expected,
             publication=self.publication,
             base_revision=4,
-            context=self.context(),
+            context=self.context() if context is None else context,
         )
 
     def event(self, sequence: int = 1) -> TrajectoryEvent:
@@ -154,26 +154,9 @@ def changed_owner(original: ScopeBinding, field: str) -> ScopeBinding:
 
 def draft_manifest(capture: SyntheticCapture, **changes: Any) -> DraftManifest:
     skill = capture.publication.skill
-    approvals = [
-        ParameterApproval(name=name, purpose="fill_value", format="text").model_dump(mode="json")
-        for name in skill.parameters
-    ]
-    data = dict(
-        schema_version="skill_draft.v1",
-        draft_id="draft",
-        base_revision=4,
-        draft_revision=1,
-        base_publication=PublicationReference.from_publication(capture.publication).model_dump(
-            mode="json"
-        ),
-        parameter_whitelist=approvals,
-        skill=skill.model_dump(mode="json"),
-        state="draft",
-        validation_digest=None,
-        rejection=None,
-    )
-    data.update(changes)
-    data["digest"] = canonical_digest("skill_draft.v1", data)
+    approvals = fill_approvals(skill)
+    base = PublicationReference.from_publication(capture.publication).model_dump(mode="json")
+    data = draft_data(skill, base, approvals, **changes)
     return DraftManifest.model_validate_json(json.dumps(data))
 
 
@@ -491,14 +474,7 @@ def test_authorization_callbacks_are_required_and_errors_do_not_expose_payload()
 
     context = replace(capture.context(), current_binding=broken)
     with pytest.raises(TrajectoryError, match="^trajectory_authorization_unavailable$") as error:
-        TrajectoryRecorder(
-            trajectory_id="synthetic_trajectory",
-            source_ref="synthetic_source",
-            binding=capture.expected,
-            publication=capture.publication,
-            base_revision=4,
-            context=context,
-        )
+        capture.recorder(context=context)
     assert "synthetic_provider_detail" not in str(error.value)
 
 
@@ -600,14 +576,7 @@ def test_authorization_change_during_scope_checks_cannot_append() -> None:
         return capture.targets
 
     context = replace(capture.context(), current_targets=revoke_while_observing)
-    recorder = TrajectoryRecorder(
-        trajectory_id="synthetic_trajectory",
-        source_ref="synthetic_source",
-        binding=capture.expected,
-        publication=capture.publication,
-        base_revision=4,
-        context=context,
-    )
+    recorder = capture.recorder(context=context)
     with pytest.raises(TrajectoryError, match="trajectory_binding_stale"):
         recorder.append(capture.event(), binding=capture.expected, expected_revision=0)
     capture.current = capture.expected

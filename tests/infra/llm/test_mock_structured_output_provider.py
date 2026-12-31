@@ -6,6 +6,9 @@ from typing import Any, get_args
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
+    MockStructuredOutputProvider,
+)
 from app.ports.structured_output import (
     StructuredOutputError,
     StructuredOutputErrorCode,
@@ -24,10 +27,6 @@ def anyio_backend() -> str:
 
 
 def test_mock_provider_satisfies_structured_output_port() -> None:
-    from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
-        MockStructuredOutputProvider,
-    )
-
     provider = MockStructuredOutputProvider()
 
     assert hasattr(provider, "parse_to_schema")
@@ -44,10 +43,6 @@ def test_mock_provider_satisfies_structured_output_port() -> None:
 
 @pytest.mark.anyio
 async def test_registered_input_returns_expected_result() -> None:
-    from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
-        MockStructuredOutputProvider,
-    )
-
     expected = SampleOutput(intent="query_pending", value=42)
     provider = MockStructuredOutputProvider()
     provider.register("RAW_QUERY_PENDING", SampleOutput, expected)
@@ -70,10 +65,6 @@ async def test_registered_input_returns_expected_result() -> None:
 
 @pytest.mark.anyio
 async def test_registered_input_is_deterministic() -> None:
-    from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
-        MockStructuredOutputProvider,
-    )
-
     expected = SampleOutput(intent="stable", value=1)
     provider = MockStructuredOutputProvider()
     provider.register("STABLE_INPUT", SampleOutput, expected)
@@ -86,10 +77,6 @@ async def test_registered_input_is_deterministic() -> None:
 
 @pytest.mark.anyio
 async def test_unknown_input_returns_error_not_first_registered() -> None:
-    from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
-        MockStructuredOutputProvider,
-    )
-
     provider = MockStructuredOutputProvider()
     provider.register("KNOWN_INPUT", SampleOutput, SampleOutput(intent="known", value=1))
 
@@ -106,10 +93,6 @@ async def test_unknown_input_returns_error_not_first_registered() -> None:
 
 @pytest.mark.anyio
 async def test_unknown_input_error_code_is_valid_literal() -> None:
-    from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
-        MockStructuredOutputProvider,
-    )
-
     provider = MockStructuredOutputProvider()
 
     result = await provider.parse_to_schema("TOTALLY_UNKNOWN", SampleOutput)
@@ -121,10 +104,6 @@ async def test_unknown_input_error_code_is_valid_literal() -> None:
 
 @pytest.mark.anyio
 async def test_malformed_model_output_returns_error_not_raises() -> None:
-    from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
-        MockStructuredOutputProvider,
-    )
-
     provider = MockStructuredOutputProvider()
     provider.register_malformed("MALFORMED_SENTINEL", SampleOutput)
 
@@ -142,10 +121,6 @@ async def test_malformed_model_output_returns_error_not_raises() -> None:
 @pytest.mark.anyio
 async def test_malformed_model_output_no_exception_propagation() -> None:
     """Calling with malformed sentinel must not raise any exception."""
-    from app.infra.llm.mock_structured_output.mock_structured_output_provider import (
-        MockStructuredOutputProvider,
-    )
-
     provider = MockStructuredOutputProvider()
     provider.register_malformed("MALFORMED_SENTINEL2", SampleOutput)
 

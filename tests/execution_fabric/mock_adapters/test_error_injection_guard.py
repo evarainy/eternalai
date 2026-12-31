@@ -12,15 +12,18 @@ from app.api.v1.mock_control import router, should_register
 from app.ports.adapter import MockErrorMode
 
 
+def _mock_control_app() -> FastAPI:
+    app = FastAPI()
+    if should_register():
+        app.include_router(router)
+    return app
+
+
 def test_mock_control_endpoint_enabled_by_phase0_mock_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PHASE0_MOCK_MODE", "true")
     monkeypatch.delenv("ENV", raising=False)
 
-    app = FastAPI()
-    if should_register():
-        app.include_router(router)
-
-    response = TestClient(app).post(
+    response = TestClient(_mock_control_app()).post(
         "/mock/oa.query/inject",
         json={"error_mode": "timeout", "duration": "next_1_call"},
     )
@@ -44,11 +47,7 @@ def test_mock_control_endpoint_absent_outside_testing(monkeypatch: pytest.Monkey
 
 def test_invalid_error_mode_returns_422(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PHASE0_MOCK_MODE", "true")
-    app = FastAPI()
-    if should_register():
-        app.include_router(router)
-
-    response = TestClient(app).post(
+    response = TestClient(_mock_control_app()).post(
         "/mock/oa.query/inject",
         json={"error_mode": "random_failure", "duration": "next_1_call"},
     )
@@ -62,11 +61,7 @@ def test_all_mock_error_modes_are_accepted(mode: str, monkeypatch: pytest.Monkey
     modes = get_args(MockErrorMode)
     assert len(modes) == 6
 
-    app = FastAPI()
-    if should_register():
-        app.include_router(router)
-
-    response = TestClient(app).post(
+    response = TestClient(_mock_control_app()).post(
         "/mock/oa.query/inject",
         json={"error_mode": mode, "duration": "next_1_call"},
     )
@@ -77,11 +72,7 @@ def test_all_mock_error_modes_are_accepted(mode: str, monkeypatch: pytest.Monkey
 
 def test_error_injection_request_extra_field_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PHASE0_MOCK_MODE", "true")
-    app = FastAPI()
-    if should_register():
-        app.include_router(router)
-
-    response = TestClient(app).post(
+    response = TestClient(_mock_control_app()).post(
         "/mock/oa.query/inject",
         json={
             "error_mode": "timeout",
@@ -95,11 +86,7 @@ def test_error_injection_request_extra_field_rejected(monkeypatch: pytest.Monkey
 
 def test_error_detail_arbitrary_string_round_trips(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PHASE0_MOCK_MODE", "true")
-    app = FastAPI()
-    if should_register():
-        app.include_router(router)
-
-    response = TestClient(app).post(
+    response = TestClient(_mock_control_app()).post(
         "/mock/oa.query/inject",
         json={
             "error_mode": "timeout",

@@ -275,30 +275,28 @@ def test_list_user_memberships_returns_complete_set_across_organization_values(
     asyncio.run(exercise())
 
 
-def test_incomplete_snapshot_is_rejected_before_database_use() -> None:
+def _directory_without_database(reason: str) -> PostgreSQLOrganizationDirectory:
     def forbidden_factory():
-        raise AssertionError("incomplete snapshot must not access database")
+        raise AssertionError(f"{reason} must not access database")
 
-    directory = PostgreSQLOrganizationDirectory(forbidden_factory)  # type: ignore[arg-type]
+    return PostgreSQLOrganizationDirectory(forbidden_factory)  # type: ignore[arg-type]
+
+
+def test_incomplete_snapshot_is_rejected_before_database_use() -> None:
+    directory = _directory_without_database("incomplete snapshot")
     with pytest.raises(OrganizationDirectoryError, match="incomplete"):
         asyncio.run(directory.replace_snapshot(_snapshot(complete=False)))
 
 
 def test_declared_complete_snapshot_must_match_actual_membership_rows() -> None:
-    def forbidden_factory():
-        raise AssertionError("count mismatch must not access database")
-
     inconsistent_page = _snapshot().user_pages[0].model_copy(update={"memberships": ()})
     inconsistent = _snapshot().model_copy(update={"user_pages": (inconsistent_page,)})
-    directory = PostgreSQLOrganizationDirectory(forbidden_factory)  # type: ignore[arg-type]
+    directory = _directory_without_database("count mismatch")
     with pytest.raises(OrganizationDirectoryError, match="incomplete"):
         asyncio.run(directory.replace_snapshot(inconsistent))
 
 
 def test_cyclic_snapshot_is_rejected_before_database_use() -> None:
-    def forbidden_factory():
-        raise AssertionError("cyclic snapshot must not access database")
-
     cyclic = _snapshot().model_copy(
         update={
             "departments": (
@@ -315,7 +313,7 @@ def test_cyclic_snapshot_is_rejected_before_database_use() -> None:
             )
         }
     )
-    directory = PostgreSQLOrganizationDirectory(forbidden_factory)  # type: ignore[arg-type]
+    directory = _directory_without_database("cyclic snapshot")
     with pytest.raises(OrganizationDirectoryError, match="cycle"):
         asyncio.run(directory.replace_snapshot(cyclic))
 

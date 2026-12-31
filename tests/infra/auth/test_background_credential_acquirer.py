@@ -136,19 +136,18 @@ def _acquirer(
     session: FakeSession,
     *,
     authentication: FakeAuthentication | None = None,
-    reader: FakePasswordReader | None = None,
 ) -> tuple[OAPasswordCredentialAcquirer, FakeAuthentication, FakePasswordReader]:
     resolved_authentication = authentication or FakeAuthentication()
-    resolved_reader = reader or FakePasswordReader()
+    reader = FakePasswordReader()
     return (
         OAPasswordCredentialAcquirer(
             session_factory=lambda: session,
             authentication=resolved_authentication,
-            binding_store=resolved_reader,
+            binding_store=reader,
             tenant_id="default",
         ),
         resolved_authentication,
-        resolved_reader,
+        reader,
     )
 
 

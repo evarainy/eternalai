@@ -1,10 +1,11 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../api/mutator';
 import { identityQueryKey } from '../../app/identity';
 import { useAuthStore } from '../../stores/authStore';
+import { createTestQueryClient } from '../../test/queryClient';
 import LoginPage from '../LoginPage';
 
 const authMocks = vi.hoisted(() => ({
@@ -26,12 +27,7 @@ const identity = {
 };
 
 function renderLogin(state?: { from: string }) {
-  const client = new QueryClient({
-    defaultOptions: {
-      mutations: { retry: false },
-      queries: { retry: false },
-    },
-  });
+  const client = createTestQueryClient();
   const rendered = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[{ pathname: '/login', state }]}>

@@ -15,6 +15,7 @@ import pytest
 from scripts import run_golden_tasks
 from scripts.golden_task_assertions import judge_assertions
 from scripts.golden_task_evaluator import GoldenTaskResult, build_summary
+from tests.golden_tasks.runner_fakes import CanaryValue as _CanaryValue
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED_MODULES = (
@@ -23,21 +24,6 @@ SHARED_MODULES = (
     REPO_ROOT / "scripts" / "golden_task_fixture_support.py",
     REPO_ROOT / "scripts" / "golden_task_evaluator.py",
 )
-
-
-class _CanaryValue:
-    def __init__(self, marker: str) -> None:
-        self.marker = marker
-        self.str_calls = 0
-        self.repr_calls = 0
-
-    def __str__(self) -> str:
-        self.str_calls += 1
-        return self.marker
-
-    def __repr__(self) -> str:
-        self.repr_calls += 1
-        return self.marker
 
 
 class _CanaryAssertionError(_CanaryValue, AssertionError):
@@ -146,6 +132,47 @@ runpy.run_path(script_path, run_name="__main__")
     assert "Traceback" not in completed.stderr
 
 
+def _run_negative_cli(
+    monkeypatch: Any,
+    capsys: Any,
+    *,
+    envelope: Any,
+    expected_status: str,
+    golden_task_id: str,
+) -> tuple[int, Any, dict[str, Any]]:
+    def evaluate() -> list[GoldenTaskResult]:
+        judgement = judge_assertions(
+            envelope=envelope,
+            expected_response={"status": expected_status},
+            trace_steps=[],
+            expected_trace={"event_sequence": []},
+            forbidden_items=[],
+            adapter_assertion={
+                "must_be_called": False,
+                "must_not_be_called": False,
+            },
+            adapter_calls={},
+        )
+        return [
+            GoldenTaskResult(
+                golden_task_id=golden_task_id,
+                category="negative",
+                status=judgement.status,
+                reasons=judgement.reasons,
+            )
+        ]
+
+    monkeypatch.setattr(
+        run_golden_tasks,
+        "_load_runner",
+        lambda: (evaluate, build_summary),
+    )
+
+    exit_code = run_golden_tasks.main(["--gate"])
+    captured = capsys.readouterr()
+    return exit_code, captured, json.loads(captured.out)
+
+
 @pytest.mark.parametrize("mode", ("stateful", "assertion_error", "value_error"))
 def test_cli_dynamic_model_is_evaluated_once_without_canary_echo(
     monkeypatch: Any,
@@ -185,37 +212,13 @@ def test_cli_dynamic_model_is_evaluated_once_without_canary_echo(
             "rule=model_dump_error; location=actual.envelope"
         )
 
-    def evaluate() -> list[GoldenTaskResult]:
-        judgement = judge_assertions(
-            envelope=envelope,
-            expected_response={"status": expected_status},
-            trace_steps=[],
-            expected_trace={"event_sequence": []},
-            forbidden_items=[],
-            adapter_assertion={
-                "must_be_called": False,
-                "must_not_be_called": False,
-            },
-            adapter_calls={},
-        )
-        return [
-            GoldenTaskResult(
-                golden_task_id="GT-SYNTHETIC-CLI-DYNAMIC",
-                category="negative",
-                status=judgement.status,
-                reasons=judgement.reasons,
-            )
-        ]
-
-    monkeypatch.setattr(
-        run_golden_tasks,
-        "_load_runner",
-        lambda: (evaluate, build_summary),
+    exit_code, captured, summary = _run_negative_cli(
+        monkeypatch,
+        capsys,
+        envelope=envelope,
+        expected_status=expected_status,
+        golden_task_id="GT-SYNTHETIC-CLI-DYNAMIC",
     )
-
-    exit_code = run_golden_tasks.main(["--gate"])
-    captured = capsys.readouterr()
-    summary = json.loads(captured.out)
 
     assert exit_code == 1
     assert summary["failed"] == 1
@@ -244,37 +247,13 @@ def test_cli_isolates_model_dump_system_exit_without_canary_echo(
         "data": {"password": model},
     }
 
-    def evaluate() -> list[GoldenTaskResult]:
-        judgement = judge_assertions(
-            envelope=envelope,
-            expected_response={"status": "completed"},
-            trace_steps=[],
-            expected_trace={"event_sequence": []},
-            forbidden_items=[],
-            adapter_assertion={
-                "must_be_called": False,
-                "must_not_be_called": False,
-            },
-            adapter_calls={},
-        )
-        return [
-            GoldenTaskResult(
-                golden_task_id="GT-SYNTHETIC-CLI-SYSTEM-EXIT",
-                category="negative",
-                status=judgement.status,
-                reasons=judgement.reasons,
-            )
-        ]
-
-    monkeypatch.setattr(
-        run_golden_tasks,
-        "_load_runner",
-        lambda: (evaluate, build_summary),
+    exit_code, captured, summary = _run_negative_cli(
+        monkeypatch,
+        capsys,
+        envelope=envelope,
+        expected_status="completed",
+        golden_task_id="GT-SYNTHETIC-CLI-SYSTEM-EXIT",
     )
-
-    exit_code = run_golden_tasks.main(["--gate"])
-    captured = capsys.readouterr()
-    summary = json.loads(captured.out)
 
     assert exit_code == 1
     assert summary["results"][0]["reasons"] == [
