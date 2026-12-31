@@ -5,7 +5,7 @@ import type { IconName } from './Icon';
 import styles from './PlaceholderPage.module.css';
 
 /**
- * 尚未开发的页面的统一写法：**一个图标 + 一句标题 + 一到两句说明 + 一排动作按钮**，形态照定稿画板
+ * 占位页统一采用**一个图标 + 一句标题 + 一到两句说明 + 一排动作按钮**，形态照定稿画板
  * `_scratch/design/glass/Empty.dc.html`。
  *
  * 2026-08-27「前端信息架构与终态导航」§四 的「空状态统一规范」要求说明**为什么为空**以及**用户下一步

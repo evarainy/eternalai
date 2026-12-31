@@ -7,10 +7,7 @@
   min-width: 0;
 }
 
-/*
- * 玻璃硬约束：本页**一处 `backdrop-filter` 都不声明**（2026-09-04 起内容面板不买模糊）；`.hero` 与 `.scopeCard` 是坐落
- * 在底图上的扁平玻璃卡，不自带模糊、不填固定色。
- */
+/* 全页不使用背景模糊，结果正文采用实底。 */
 .hero {
   overflow: hidden;
   color: var(--workbench-text);
@@ -20,7 +17,6 @@
   box-shadow: var(--workbench-lift), var(--workbench-sheen);
 }
 
-/* 标题收到 26px；层级靠字重与留白，不靠字号。正文仍是 19px。 */
 .title {
   margin: 0 0 8px !important;
   color: var(--workbench-text) !important;
@@ -60,10 +56,6 @@
   font-size: var(--workbench-font-auxiliary);
 }
 
-/*
- * 正文面板保持实底且不叠模糊。结果面板随文档流滚动，若叠加模糊会让浏览器逐帧重采样
- * 整块区域并影响滚动性能。
- */
 .results {
   min-width: 0;
   overflow: hidden;
