@@ -592,21 +592,15 @@ def test_resume_uses_saved_projection_without_registry_lookup(
         await _start(h)
         first_pending = _pending(h)
         snapshot = first_pending.projection_snapshot
-        if with_gate:
-            h.registry.items[h.capability.capability_id] = h.capability.model_copy(
-                update={
-                    "output_schema": {"type": "object", "properties": {"new": {"type": "string"}}}
-                },
-                deep=True,
-            )
-            result = await _confirm(h)
-            assert result.data["action_outcome"] == "action_version_conflict"
-            assert h.engine.resume_calls == _business_count(h) == 0
-            return
         h.registry.items[h.capability.capability_id] = h.capability.model_copy(
             update={"output_schema": {"type": "object", "properties": {"new": {"type": "string"}}}},
             deep=True,
         )
+        if with_gate:
+            result = await _confirm(h)
+            assert result.data["action_outcome"] == "action_version_conflict"
+            assert h.engine.resume_calls == _business_count(h) == 0
+            return
         original_build = h.runtime._orchestration.build_response
         get = AsyncMock(wraps=h.registry.get)
         listing = AsyncMock(wraps=h.registry.list)

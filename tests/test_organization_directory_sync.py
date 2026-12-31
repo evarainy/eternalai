@@ -171,6 +171,15 @@ def test_stop_before_publish_and_drain_started_commit():
         state = State()
         entered, release = asyncio.Event(), asyncio.Event()
 
+        async def stop_while_blocked(scheduler: OrganizationDirectoryScheduler) -> None:
+            await scheduler.start()
+            await entered.wait()
+            stopping = asyncio.create_task(scheduler.stop())
+            await asyncio.sleep(0)
+            assert not stopping.done()
+            release.set()
+            await stopping
+
         async def waiting_reader(source, fetched_at):
             entered.set()
             await release.wait()
@@ -180,13 +189,7 @@ def test_stop_before_publish_and_drain_started_commit():
             store=state, reader=waiting_reader, source_opener=opener
         )
         scheduler = OrganizationDirectoryScheduler(instance)
-        await scheduler.start()
-        await entered.wait()
-        stopping = asyncio.create_task(scheduler.stop())
-        await asyncio.sleep(0)
-        assert not stopping.done()
-        release.set()
-        await stopping
+        await stop_while_blocked(scheduler)
         assert state.publishes == 0
         assert state.value.last_error_code == "sync_interrupted"
         assert state.locked is False
@@ -203,13 +206,7 @@ def test_stop_before_publish_and_drain_started_commit():
 
         state.replace_snapshot = waiting_publish
         scheduler = OrganizationDirectoryScheduler(service(state))
-        await scheduler.start()
-        await entered.wait()
-        stopping = asyncio.create_task(scheduler.stop())
-        await asyncio.sleep(0)
-        assert not stopping.done()
-        release.set()
-        await stopping
+        await stop_while_blocked(scheduler)
         assert state.publishes == 1
         assert state.value.last_attempt_status == "succeeded"
         assert state.locked is False

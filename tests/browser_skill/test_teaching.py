@@ -77,7 +77,6 @@ from app.ports.browser_publication_store import BrowserPublicationStorePort
 from app.ports.browser_run_store import (
     ProtectedRunEnvelope,
     RunAdmission,
-    RunEffect,
     RunSnapshot,
 )
 from tests.browser_skill.factories import binding, scope
@@ -92,8 +91,9 @@ def _base() -> BrowserPublicationManifest:
     return build_fixed_synthetic_query_source(model).manifest
 
 
-def _run(publication_digest: str, *, task_id: str = "task_source",
-         run_id: str = "run_source", effect: RunEffect = "acknowledged") -> RunSnapshot:
+def _run(
+    publication_digest: str, *, task_id: str = "task_source", run_id: str = "run_source",
+) -> RunSnapshot:
     owner = binding().owner
     expiry = datetime.now(UTC) + timedelta(minutes=5)
     admission = RunAdmission(
@@ -112,7 +112,7 @@ def _run(publication_digest: str, *, task_id: str = "task_source",
         provider_key=None, provider_manifest_digest=None, lease_epoch=None,
         profile_generation_id=None, capture_operation_id=None,
         capture_status="not_requested", cancel_requested=False,
-        cancel_acknowledged=False, effect=effect, verification="verified",
+        cancel_acknowledged=False, effect="acknowledged", verification="verified",
         verification_evidence_digest=b"v" * 32, cleanup="released",
         error_code=None, dispatch_failure_code=None, terminal_revision=9,
         terminal_event_id="terminal", result_digest=None, protected_result=None,
@@ -254,6 +254,10 @@ def test_missing_current_grant_unknown_effect_and_old_flow_fail_closed() -> None
         )
 
 
+async def _yes(*_args: object) -> bool:
+    return True
+
+
 def test_heldout_replay_requires_same_subject_and_real_verified_run_fact() -> None:
     sample = SyntheticRunTeaching()
     draft = sample.draft()
@@ -261,9 +265,6 @@ def test_heldout_replay_requires_same_subject_and_real_verified_run_fact() -> No
         draft.publication.digest, task_id="task_replay", run_id="run_replay",
     )
     stored: list[TeachingReplayProof] = []
-
-    async def yes(*_args: object) -> bool:
-        return True
 
     async def execute(*_args: object) -> tuple[str, str]:
         return "task_replay", "run_replay"
@@ -277,8 +278,8 @@ def test_heldout_replay_requires_same_subject_and_real_verified_run_fact() -> No
 
     authority = TeachingReplayAuthority(
         compiler=sample.compiler_authority(), current_binding=binding,
-        authorize_replay=yes, heldout_set=yes, execute_draft=execute,
-        read_run=read, same_subject=yes, record_proof=record,
+        authorize_replay=_yes, heldout_set=_yes, execute_draft=execute,
+        read_run=read, same_subject=_yes, record_proof=record,
         deadline_monotonic=10, clock=lambda: 0,
     )
     with pytest.raises(ReplayError, match="teaching_replay_not_heldout"):
@@ -346,9 +347,6 @@ def test_reviewed_publication_reads_approval_and_switches_pg_head() -> None:
             )
             return active
 
-    async def yes(*_args: object) -> bool:
-        return True
-
     async def review(*_args: object) -> TeachingReviewFact:
         return TeachingReviewFact(
             owner, draft.digest, replay_digest, draft.publication.digest,
@@ -356,7 +354,7 @@ def test_reviewed_publication_reads_approval_and_switches_pg_head() -> None:
         )
 
     authority = ReviewedPublicationAuthority(
-        store=cast(BrowserPublicationStorePort, Store()), authorize=yes, replay_current=yes,
+        store=cast(BrowserPublicationStorePort, Store()), authorize=_yes, replay_current=_yes,
         review_fact=review,
     )
     result = asyncio.run(publish_reviewed_candidate(
@@ -434,9 +432,6 @@ def test_rollback_publishes_new_version_with_expected_head() -> None:
             )
             return head
 
-    async def yes(*_args: object) -> bool:
-        return True
-
     async def review(*_args: object) -> TeachingReviewFact:
         return TeachingReviewFact(
             owner, "d" * 64, "b" * 64, expected.digest,
@@ -444,8 +439,8 @@ def test_rollback_publishes_new_version_with_expected_head() -> None:
         )
 
     authority = ReviewedPublicationAuthority(
-        store=cast(BrowserPublicationStorePort, Store()), authorize=yes,
-        replay_current=yes, review_fact=review,
+        store=cast(BrowserPublicationStorePort, Store()), authorize=_yes,
+        replay_current=_yes, review_fact=review,
     )
     result = asyncio.run(rollback_reviewed_publication(
         owner, source.digest, skill_version="restored_v3",
@@ -474,9 +469,6 @@ def test_rollback_publishes_new_version_with_expected_head() -> None:
 def test_exploration_suggestions_are_registered_read_only_and_bounded() -> None:
     sample = SyntheticRunTeaching()
     emitted: list[str] = []
-
-    async def yes(*_args: object) -> bool:
-        return True
 
     async def suggest(
         _run: str, prior: tuple[str, ...], feedback: ExplorationFeedback,
@@ -509,7 +501,7 @@ def test_exploration_suggestions_are_registered_read_only_and_bounded() -> None:
         return sample.steps[1]
 
     authority = ReadOnlyExplorationAuthority(
-        current_binding=binding, authorize=yes,
+        current_binding=binding, authorize=_yes,
         registered_rule=lambda primitive, _base: sample.rules.get(primitive),
         suggest_next=suggest, observe_current=observe, execute_step=dispatch,
         clock=lambda: 0, deadline_monotonic=10,

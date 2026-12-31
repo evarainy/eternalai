@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   IDENTITY_FALLBACK_LINES,
@@ -9,13 +7,7 @@ import {
   USER_MENU_WIDTH,
   singleLineTextWidth,
 } from '../shellLayout';
-
-function readSource(relativePath: string): string {
-  return readFileSync(
-    fileURLToPath(new URL(relativePath, import.meta.url)),
-    'utf-8',
-  );
-}
+import { readSource } from './layoutHelpers';
 
 describe('AppShell fixed rail and settings menu sizing', () => {
   it('keeps every fail-closed identity line on a single line of the user menu', () => {

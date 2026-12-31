@@ -214,19 +214,22 @@ def test_non_empty_historical_tasks_survive_upgrade_downgrade_upgrade(
     expected_snapshot = _task_snapshot(connection)
     assert expected_snapshot == (SYNTHETIC_TASK_COUNT, expected_ids)
 
+    def assert_upgraded_tasks() -> None:
+        _assert_tenant_schema(connection)
+        assert _task_snapshot(connection) == expected_snapshot
+        assert (
+            connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM tasks"
+                    " WHERE task_id = ANY(:task_ids) AND tenant_id IS NULL"
+                ),
+                {"task_ids": sorted(expected_ids)},
+            ).scalar_one()
+            == SYNTHETIC_TASK_COUNT
+        )
+
     migration.upgrade()
-    _assert_tenant_schema(connection)
-    assert _task_snapshot(connection) == expected_snapshot
-    assert (
-        connection.execute(
-            text(
-                "SELECT COUNT(*) FROM tasks"
-                " WHERE task_id = ANY(:task_ids) AND tenant_id IS NULL"
-            ),
-            {"task_ids": sorted(expected_ids)},
-        ).scalar_one()
-        == SYNTHETIC_TASK_COUNT
-    )
+    assert_upgraded_tasks()
 
     migration.downgrade()
     assert "tenant_id" not in {
@@ -235,18 +238,7 @@ def test_non_empty_historical_tasks_survive_upgrade_downgrade_upgrade(
     assert _task_snapshot(connection) == expected_snapshot
 
     migration.upgrade()
-    _assert_tenant_schema(connection)
-    assert _task_snapshot(connection) == expected_snapshot
-    assert (
-        connection.execute(
-            text(
-                "SELECT COUNT(*) FROM tasks"
-                " WHERE task_id = ANY(:task_ids) AND tenant_id IS NULL"
-            ),
-            {"task_ids": sorted(expected_ids)},
-        ).scalar_one()
-        == SYNTHETIC_TASK_COUNT
-    )
+    assert_upgraded_tasks()
 
 
 def test_migration_source_has_no_task_backfill_or_row_deletion() -> None:

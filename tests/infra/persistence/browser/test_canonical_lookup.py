@@ -14,6 +14,17 @@ from app.ports.browser_run_store import BrowserRunStoreError
 from app.ports.credential_vault import BrowserAuthorizationError
 
 
+def _run_store(session: Mock, authority: Mock) -> PostgreSQLBrowserRunStore:
+    @asynccontextmanager
+    async def sessions():
+        yield session
+
+    return PostgreSQLBrowserRunStore(
+        session_factory=sessions, authority=authority,
+        digest_keys={"fixture": b"k" * 32}, active_digest_key_id="fixture",
+    )
+
+
 @pytest.mark.parametrize("case", ["match", "changed_input", "revoked", "missing"])
 def test_lookup_does_not_claim_parse_abandon_or_execute(case) -> None:
     async def scenario() -> None:
@@ -24,27 +35,18 @@ def test_lookup_does_not_claim_parse_abandon_or_execute(case) -> None:
         authority.check_owner = AsyncMock()
         authority.check_run = AsyncMock()
 
-        @asynccontextmanager
-        async def sessions():
-            yield session
-
-        store = PostgreSQLBrowserRunStore(
-            session_factory=sessions, authority=authority,
-            digest_keys={"fixture": b"k" * 32}, active_digest_key_id="fixture",
-        )
+        store = _run_store(session, authority)
         semantic = b'{"skill_version":"v1","arguments":{"business_key":"CASE_1"}}'
+        # Obtain the durable schema from the actual producer's module constant,
+        # so this test targets input MAC/authority behavior rather than a spelling.
         row = {
             "task_id": "task", "trace_id": "trace", "client_request_id": "request",
-            "request_schema_version": "browser.request.v1",
+            "request_schema_version": _REQUEST_VERSION,
             "request_digest_key_id": "fixture",
             "request_digest": store._digest(owner, "request", semantic, "fixture"),
             "processing_owner": None, "processing_deadline": None,
             "status": "running", "error_code": None,
         }
-        # Obtain the durable schema from the actual producer's module constant,
-        # so this test targets input MAC/authority behavior rather than a spelling.
-        from app.infra.persistence.browser.runs import _REQUEST_VERSION
-        row["request_schema_version"] = _REQUEST_VERSION
         result.mappings.return_value.one_or_none.return_value = None if case == "missing" else row
         run = Mock()
         store._task_run = AsyncMock(return_value=run)
@@ -87,14 +89,7 @@ def test_pre_run_settlement_fails_only_expired_original_claim_and_never_reclaims
         session = Mock()
         session.begin.return_value = MagicMock()
 
-        @asynccontextmanager
-        async def sessions():
-            yield session
-
-        store = PostgreSQLBrowserRunStore(
-            session_factory=sessions, authority=authority,
-            digest_keys={"fixture": b"k" * 32}, active_digest_key_id="fixture",
-        )
+        store = _run_store(session, authority)
         semantic = b'{"skill_version":"v1","arguments":{"business_key":"CASE_1"}}'
         row = {
             "task_id": "original_task", "trace_id": "original_trace",
@@ -207,14 +202,7 @@ def test_replay_source_reader_is_current_read_only_and_never_falls_back(case) ->
         authority.check_owner = AsyncMock()
         authority.check_run = AsyncMock()
 
-        @asynccontextmanager
-        async def sessions():
-            yield session
-
-        store = PostgreSQLBrowserRunStore(
-            session_factory=sessions, authority=authority,
-            digest_keys={"fixture": b"k" * 32}, active_digest_key_id="fixture",
-        )
+        store = _run_store(session, authority)
         reader = AsyncMock()
         if case != "default":
             store.install_replay_source_reader(reader)

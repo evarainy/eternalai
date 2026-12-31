@@ -9,9 +9,19 @@ from typing import Literal
 import pytest
 
 from app.infra.persistence.browser.payload_crypto import BrowserRunCryptoIdentity
-from app.ports.browser_run_store import CanonicalRequest
+from app.ports.browser_run_store import CanonicalRequest, RunAdmission
 from app.ports.credential_vault import BrowserAuthorizationError
 from tests.infra.persistence.browser.test_runs_postgresql import RunHarness
+
+
+def _admission(h: RunHarness) -> RunAdmission:
+    request = CanonicalRequest(
+        owner=h.owner, task_id="synthetic_task", trace_id=None,
+        client_request_id="synthetic_request", request_digest_key_id="synthetic",
+        request_digest=b"d" * 32, processing_owner="parser", processing_deadline=None,
+        parse_winner=True, task_status="parsing", error_code=None, run=None,
+    )
+    return h.admission(request)
 
 
 @pytest.mark.parametrize("channel", ["web", "cli", "api", "mock"])
@@ -21,13 +31,7 @@ def test_v2_decodes_exact_channel_without_assuming_web(
     h = RunHarness("postgresql://browser_v42_test@127.0.0.1:15432/eternalai_test")
     try:
         h.channel = channel
-        request = CanonicalRequest(
-            owner=h.owner, task_id="synthetic_task", trace_id=None,
-            client_request_id="synthetic_request", request_digest_key_id="synthetic",
-            request_digest=b"d" * 32, processing_owner="parser", processing_deadline=None,
-            parse_winner=True, task_status="parsing", error_code=None, run=None,
-        )
-        admission = h.admission(request)
+        admission = _admission(h)
         assert h.cipher.decrypt_input(admission)["schema_version"] == "browser.request.input.v2"
         decoded = h.auth.input(admission)
         assert decoded.channel == channel
@@ -44,13 +48,7 @@ def test_v2_decodes_exact_channel_without_assuming_web(
 def test_unverifiable_channel_fails_closed(case: str) -> None:
     h = RunHarness("postgresql://browser_v42_test@127.0.0.1:15432/eternalai_test")
     try:
-        request = CanonicalRequest(
-            owner=h.owner, task_id="synthetic_task", trace_id=None,
-            client_request_id="synthetic_request", request_digest_key_id="synthetic",
-            request_digest=b"d" * 32, processing_owner="parser", processing_deadline=None,
-            parse_winner=True, task_status="parsing", error_code=None, run=None,
-        )
-        admission = h.admission(request)
+        admission = _admission(h)
         payload = h.cipher.decrypt_input(admission)
         if case in {"v1", "v1_with_channel"}:
             payload["schema_version"] = "browser.request.input.v1"

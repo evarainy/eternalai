@@ -1,25 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { workObjectsPageContext } from '../test/workObjectsContext';
 import { useAIDockStore } from './aiDockStore';
 
 function validPageContext() {
-  return {
-    surface_id: 'work-objects',
-    organization_scope: null,
-    work_object_refs: [{ work_object_id: 'work-1' }],
-    source_refs: [{ source_system: 'oa', source_ref: 'OA-WF-001' }],
-    filters: [
-      {
-        field: 'view',
-        operator: 'equals',
-        value: 'today',
-        source: 'visible_control',
-      },
-    ],
-    selected_metric: null,
-    allowed_capabilities: ['oa.work.read'],
-    freshness: { state: 'reported', observed_at: '2026-08-30T09:00:00Z' },
-    visibility: 'principal',
-  };
+  return workObjectsPageContext(['oa.work.read']);
 }
 
 describe('temporary AI Dock state', () => {

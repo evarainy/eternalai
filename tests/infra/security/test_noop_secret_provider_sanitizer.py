@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from typing import Any
 
+from app.infra.security.noop_secret_provider.noop_secret_provider import (
+    make_credential_sanitizer,
+)
 from app.ports.trace import SanitizerHookFn
 
 # =====================================================================
@@ -13,18 +15,9 @@ from app.ports.trace import SanitizerHookFn
 # =====================================================================
 
 
-def build_credential_sanitizer() -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Create a sanitizer hook that redacts token-like values."""
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        make_credential_sanitizer,
-    )
-
-    return make_credential_sanitizer()
-
-
 def test_sanitizer_redacts_bearer_token() -> None:
     """Sanitizer must remove Bearer token value from dict -- raw substring absent."""
-    sanitizer = build_credential_sanitizer()
+    sanitizer = make_credential_sanitizer()
     auth_header = "Authorization"
     raw_value = "Bearer " + "interceptor-test-value-abc"
     payload = {
@@ -38,7 +31,7 @@ def test_sanitizer_redacts_bearer_token() -> None:
 
 
 def test_sanitizer_redacts_sessionid() -> None:
-    sanitizer = build_credential_sanitizer()
+    sanitizer = make_credential_sanitizer()
     session_key = "session_" + "id"
     payload = {session_key: "sess-" + "interceptor-test-xyz", "data": "ok"}
     result = sanitizer(payload)
@@ -48,7 +41,7 @@ def test_sanitizer_redacts_sessionid() -> None:
 
 
 def test_sanitizer_redacts_access_token() -> None:
-    sanitizer = build_credential_sanitizer()
+    sanitizer = make_credential_sanitizer()
     credential_field = "access_" + "token"
     payload = {credential_field: "tok-" + "interceptor-test-abc123", "user": "alice"}
     result = sanitizer(payload)
@@ -58,7 +51,7 @@ def test_sanitizer_redacts_access_token() -> None:
 
 
 def test_sanitizer_redacts_refresh_token() -> None:
-    sanitizer = build_credential_sanitizer()
+    sanitizer = make_credential_sanitizer()
     refresh_key = "refresh_" + "token"
     payload = {refresh_key: "ref-" + "interceptor-test-xyz789"}
     result = sanitizer(payload)
@@ -68,10 +61,6 @@ def test_sanitizer_redacts_refresh_token() -> None:
 
 def test_sanitizer_compatible_with_trace_port_set_sanitizer() -> None:
     """Sanitizer hook must be compatible with TracePort.set_sanitizer signature."""
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        make_credential_sanitizer,
-    )
-
     hook: SanitizerHookFn = make_credential_sanitizer()
     test_input: dict[str, Any] = {"key": "value"}
     result = hook(test_input)
@@ -82,7 +71,7 @@ def test_sanitizer_compatible_with_trace_port_set_sanitizer() -> None:
 
 def test_sanitizer_passes_through_safe_data() -> None:
     """Sanitizer must not corrupt data that has no token-like patterns."""
-    sanitizer = build_credential_sanitizer()
+    sanitizer = make_credential_sanitizer()
     payload = {
         "capability_id": "oa.query_pending_workflows",
         "tenant_id": "default",

@@ -15,13 +15,14 @@ from app.execution_fabric.mock_adapters.oa.mock_oa_adapter import MockOAAdapter
 from app.execution_fabric.mock_adapters.u8.mock_u8_adapter import MockU8Adapter
 from app.infra.gateway.capability_gateway import CapabilityGateway
 from app.infra.human_gate.in_memory import InMemoryHumanGate
-from app.ports.adapter import AdapterResult
+from app.ports.adapter import AdapterPort, AdapterResult
 from app.ports.capability_gateway import ExecutionResult, RequestOrgContext
 from app.ports.capability_registry import CapabilitySpec
 from app.ports.human_gate import build_task_version_binding_manifest
 from app.ports.identity_mapping import IdentityCheckResult
 from app.ports.policy_guard import PolicyDecision
 from app.version_binding import capability_version_bindings
+from tests.infra.gateway.gateway_fakes import SentinelAdapter
 
 
 def _execute_gateway(
@@ -287,20 +288,6 @@ class FakeTrace:
         }
 
 
-class SentinelAdapter:
-    def __init__(self) -> None:
-        self.call_count = 0
-
-    async def execute(
-        self,
-        capability_id: str,
-        arguments: dict[str, Any],
-        execution_context: dict[str, Any],
-    ) -> AdapterResult:
-        self.call_count += 1
-        raise AssertionError("adapter must not be called on short-circuit path")
-
-
 class FakeAdapter:
     def __init__(
         self,
@@ -499,20 +486,20 @@ def test_capability_registry_missing_short_circuits_without_adapter_and_records_
     _assert_trace_not_finalized(trace)
 
 
+def _no_arguments_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
 def test_registry_input_schema_rejects_extra_argument_before_identity_and_policy(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     canary = "must-not-enter-trace-log-or-result"
-    registry = FakeRegistry(
-        _capability_spec(
-            input_schema={
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": False,
-            }
-        )
-    )
+    registry = FakeRegistry(_capability_spec(input_schema=_no_arguments_schema()))
     identity_mapping = FakeIdentityMapping(_identity_result("active"))
     policy_guard = FakePolicyGuard(PolicyDecision(decision="allow"))
     adapter = SentinelAdapter()
@@ -585,16 +572,7 @@ def test_registry_input_schema_defers_missing_required_argument_until_identity()
 def test_invalid_argument_answer_is_identical_with_and_without_a_binding(
     bind_status: str,
 ) -> None:
-    registry = FakeRegistry(
-        _capability_spec(
-            input_schema={
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": False,
-            }
-        )
-    )
+    registry = FakeRegistry(_capability_spec(input_schema=_no_arguments_schema()))
     identity_mapping = FakeIdentityMapping(_identity_result(bind_status))
     policy_guard = FakePolicyGuard(PolicyDecision(decision="allow"))
     adapter = SentinelAdapter()
@@ -622,15 +600,7 @@ def test_invalid_argument_answer_is_identical_with_and_without_a_binding(
 
 def test_registry_input_schema_accepts_empty_arguments_through_existing_path() -> None:
     registry = FakeRegistry(
-        _capability_spec(
-            target_system=None,
-            input_schema={
-                "type": "object",
-                "properties": {},
-                "required": [],
-                "additionalProperties": False,
-            },
-        )
+        _capability_spec(target_system=None, input_schema=_no_arguments_schema())
     )
     policy_guard = FakePolicyGuard(PolicyDecision(decision="allow"))
     adapter = FakeAdapter()
@@ -652,17 +622,22 @@ def test_registry_input_schema_accepts_empty_arguments_through_existing_path() -
     )
 
 
-def test_identity_unbound_short_circuits_without_adapter_and_records_trace() -> None:
+def _execute_identity_short_circuit(
+    bind_status: str,
+) -> tuple[ExecutionResult, SentinelAdapter, FakeTrace, FakePolicyGuard]:
     registry = FakeRegistry(_capability_spec())
-    identity_mapping = FakeIdentityMapping(_identity_result("unbound"))
+    identity_mapping = FakeIdentityMapping(_identity_result(bind_status))
     policy_guard = FakePolicyGuard(PolicyDecision(decision="allow"))
     trace = FakeTrace()
     adapter = SentinelAdapter()
     gateway = CapabilityGateway(
         adapter, registry, identity_mapping, policy_guard, trace, tenant_id="default"
     )
+    return _execute_gateway_with_ports(gateway), adapter, trace, policy_guard
 
-    result = _execute_gateway_with_ports(gateway)
+
+def test_identity_unbound_short_circuits_without_adapter_and_records_trace() -> None:
+    result, adapter, trace, policy_guard = _execute_identity_short_circuit("unbound")
 
     assert result.status == "binding_required"
     assert result.error_code == "identity_unbound"
@@ -674,16 +649,7 @@ def test_identity_unbound_short_circuits_without_adapter_and_records_trace() -> 
 
 
 def test_identity_expired_short_circuits_without_adapter_and_records_trace() -> None:
-    registry = FakeRegistry(_capability_spec())
-    identity_mapping = FakeIdentityMapping(_identity_result("expired"))
-    policy_guard = FakePolicyGuard(PolicyDecision(decision="allow"))
-    trace = FakeTrace()
-    adapter = SentinelAdapter()
-    gateway = CapabilityGateway(
-        adapter, registry, identity_mapping, policy_guard, trace, tenant_id="default"
-    )
-
-    result = _execute_gateway_with_ports(gateway)
+    result, adapter, trace, policy_guard = _execute_identity_short_circuit("expired")
 
     assert result.status == "binding_required"
     assert result.error_code == "identity_expired"
@@ -695,16 +661,7 @@ def test_identity_expired_short_circuits_without_adapter_and_records_trace() -> 
 
 
 def test_identity_revoked_short_circuits_without_adapter_and_records_trace() -> None:
-    registry = FakeRegistry(_capability_spec())
-    identity_mapping = FakeIdentityMapping(_identity_result("revoked"))
-    policy_guard = FakePolicyGuard(PolicyDecision(decision="allow"))
-    trace = FakeTrace()
-    adapter = SentinelAdapter()
-    gateway = CapabilityGateway(
-        adapter, registry, identity_mapping, policy_guard, trace, tenant_id="default"
-    )
-
-    result = _execute_gateway_with_ports(gateway)
+    result, adapter, trace, policy_guard = _execute_identity_short_circuit("revoked")
 
     assert result.status == "binding_required"
     assert result.error_code == "identity_revoked"
@@ -717,16 +674,7 @@ def test_identity_revoked_short_circuits_without_adapter_and_records_trace() -> 
 
 def test_identity_needs_binding_scope_short_circuits_without_adapter_and_records_trace(
 ) -> None:
-    registry = FakeRegistry(_capability_spec())
-    identity_mapping = FakeIdentityMapping(_identity_result("needs_binding_scope"))
-    policy_guard = FakePolicyGuard(PolicyDecision(decision="allow"))
-    trace = FakeTrace()
-    adapter = SentinelAdapter()
-    gateway = CapabilityGateway(
-        adapter, registry, identity_mapping, policy_guard, trace, tenant_id="default"
-    )
-
-    result = _execute_gateway_with_ports(gateway)
+    result, adapter, trace, policy_guard = _execute_identity_short_circuit("needs_binding_scope")
 
     assert result.status == "binding_required"
     assert result.error_code == "needs_binding_scope"
@@ -738,16 +686,7 @@ def test_identity_needs_binding_scope_short_circuits_without_adapter_and_records
 
 
 def test_identity_verification_failed_maps_to_identity_unbound_and_records_trace() -> None:
-    registry = FakeRegistry(_capability_spec())
-    identity_mapping = FakeIdentityMapping(_identity_result("verification_failed"))
-    policy_guard = FakePolicyGuard(PolicyDecision(decision="allow"))
-    trace = FakeTrace()
-    adapter = SentinelAdapter()
-    gateway = CapabilityGateway(
-        adapter, registry, identity_mapping, policy_guard, trace, tenant_id="default"
-    )
-
-    result = _execute_gateway_with_ports(gateway)
+    result, adapter, trace, policy_guard = _execute_identity_short_circuit("verification_failed")
 
     assert result.status == "binding_required"
     assert result.error_code == "identity_unbound"
@@ -957,26 +896,35 @@ def test_target_system_none_skips_identity_mapping_and_continues_to_policy_and_a
     assert result.status == "completed"
 
 
-def test_adapters_path_dispatches_oa_target_to_oa_adapter() -> None:
-    registry = FakeRegistry(_capability_spec(target_system="oa"))
-    oa_adapter = MockOAAdapter()
-    u8_sentinel = SentinelAdapter()
-    hik_sentinel = SentinelAdapter()
+def _execute_routed_capability(
+    registry: FakeRegistry,
+    adapters: dict[str, AdapterPort],
+    *,
+    capability_id: str,
+    request_id: str,
+) -> ExecutionResult:
     gateway = CapabilityGateway(
-        adapters={"oa": oa_adapter, "u8": u8_sentinel, "hikvision_ivms": hik_sentinel},
-        capability_registry=registry,
-        tenant_id="default",
+        adapters=adapters, capability_registry=registry, tenant_id="default"
     )
-
-    result = asyncio.run(
+    return asyncio.run(
         gateway.execute_capability(
             "task-1",
             "session-1",
             "ai-1",
-            "oa.workflow_status.get",
+            capability_id,
             {},
-            RequestOrgContext(request_id="t-oa-1", tenant_id="default"),
+            RequestOrgContext(request_id=request_id, tenant_id="default"),
         )
+    )
+
+
+def test_adapters_path_dispatches_oa_target_to_oa_adapter() -> None:
+    registry = FakeRegistry(_capability_spec(target_system="oa"))
+    result = _execute_routed_capability(
+        registry,
+        {"oa": MockOAAdapter(), "u8": SentinelAdapter(), "hikvision_ivms": SentinelAdapter()},
+        capability_id="oa.workflow_status.get",
+        request_id="t-oa-1",
     )
 
     assert result.status == "completed"
@@ -988,24 +936,11 @@ def test_adapters_path_dispatches_oa_target_to_oa_adapter() -> None:
 
 def test_adapters_path_dispatches_u8_target_to_u8_adapter() -> None:
     registry = FakeRegistry(_capability_spec_for_system("u8"))
-    oa_sentinel = SentinelAdapter()
-    u8_adapter = MockU8Adapter()
-    hik_sentinel = SentinelAdapter()
-    gateway = CapabilityGateway(
-        adapters={"oa": oa_sentinel, "u8": u8_adapter, "hikvision_ivms": hik_sentinel},
-        capability_registry=registry,
-        tenant_id="default",
-    )
-
-    result = asyncio.run(
-        gateway.execute_capability(
-            "task-1",
-            "session-1",
-            "ai-1",
-            "u8.document.get",
-            {},
-            RequestOrgContext(request_id="t-u8-1", tenant_id="default"),
-        )
+    result = _execute_routed_capability(
+        registry,
+        {"oa": SentinelAdapter(), "u8": MockU8Adapter(), "hikvision_ivms": SentinelAdapter()},
+        capability_id="u8.document.get",
+        request_id="t-u8-1",
     )
 
     assert result.status == "completed"
@@ -1016,24 +951,15 @@ def test_adapters_path_dispatches_u8_target_to_u8_adapter() -> None:
 
 def test_adapters_path_dispatches_hikvision_target_to_hikvision_adapter() -> None:
     registry = FakeRegistry(_capability_spec_for_system("hikvision_ivms"))
-    oa_sentinel = SentinelAdapter()
-    u8_sentinel = SentinelAdapter()
-    hik_adapter = MockHikvisionIVMSAdapter()
-    gateway = CapabilityGateway(
-        adapters={"oa": oa_sentinel, "u8": u8_sentinel, "hikvision_ivms": hik_adapter},
-        capability_registry=registry,
-        tenant_id="default",
-    )
-
-    result = asyncio.run(
-        gateway.execute_capability(
-            "task-1",
-            "session-1",
-            "ai-1",
-            "hik.device.status",
-            {},
-            RequestOrgContext(request_id="t-hik-1", tenant_id="default"),
-        )
+    result = _execute_routed_capability(
+        registry,
+        {
+            "oa": SentinelAdapter(),
+            "u8": SentinelAdapter(),
+            "hikvision_ivms": MockHikvisionIVMSAdapter(),
+        },
+        capability_id="hik.device.status",
+        request_id="t-hik-1",
     )
 
     assert result.status == "completed"

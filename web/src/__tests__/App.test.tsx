@@ -133,10 +133,13 @@ describe('application authentication boundary', () => {
       useAuthStore.setState({ generation: 0, status: 'unknown' });
     });
 
-    it('neither renders protected content nor redirects while the answer is pending', () => {
-      apiMocks.readMe.mockReturnValue(new Promise(() => {}));
-      render(
-        <QueryClientProvider client={new QueryClient()}>
+    function renderProtectedStartup(options?: { retry?: false }) {
+      const client =
+        options?.retry === false
+          ? new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          : new QueryClient();
+      return render(
+        <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={['/admin/example']}>
             <AuthenticationEffects />
             <Routes>
@@ -148,6 +151,11 @@ describe('application authentication boundary', () => {
           </MemoryRouter>
         </QueryClientProvider>,
       );
+    }
+
+    it('neither renders protected content nor redirects while the answer is pending', () => {
+      apiMocks.readMe.mockReturnValue(new Promise(() => {}));
+      renderProtectedStartup();
 
       expect(screen.getByTestId('boot-gate')).toBeInTheDocument();
       expect(screen.queryByText('受保护内容')).not.toBeInTheDocument();
@@ -177,19 +185,7 @@ describe('application authentication boundary', () => {
 
     it('restores the session from the backend answer rather than from stored state', async () => {
       const setItem = vi.spyOn(Storage.prototype, 'setItem');
-      render(
-        <QueryClientProvider client={new QueryClient()}>
-          <MemoryRouter initialEntries={['/admin/example']}>
-            <AuthenticationEffects />
-            <Routes>
-              <Route path="/login" element={<div>登录页</div>} />
-              <Route element={<ProtectedRoute />}>
-                <Route path="/admin/example" element={<div>受保护内容</div>} />
-              </Route>
-            </Routes>
-          </MemoryRouter>
-        </QueryClientProvider>,
-      );
+      renderProtectedStartup();
 
       expect(await screen.findByText('受保护内容')).toBeInTheDocument();
       expect(useAuthStore.getState().status).toBe('authenticated');
@@ -206,21 +202,7 @@ describe('application authentication boundary', () => {
         useAuthStore.getState().markUnauthenticated(0);
         throw new ApiError(401, 'authentication_required', 'Authentication is required.');
       });
-      render(
-        <QueryClientProvider
-          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-        >
-          <MemoryRouter initialEntries={['/admin/example']}>
-            <AuthenticationEffects />
-            <Routes>
-              <Route path="/login" element={<div>登录页</div>} />
-              <Route element={<ProtectedRoute />}>
-                <Route path="/admin/example" element={<div>受保护内容</div>} />
-              </Route>
-            </Routes>
-          </MemoryRouter>
-        </QueryClientProvider>,
-      );
+      renderProtectedStartup({ retry: false });
 
       expect(await screen.findByText('登录页')).toBeInTheDocument();
       expect(screen.queryByText('受保护内容')).not.toBeInTheDocument();
@@ -228,21 +210,7 @@ describe('application authentication boundary', () => {
 
     it('stays put when the backend cannot be reached instead of asking for the password again', async () => {
       apiMocks.readMe.mockRejectedValue(new TypeError('Failed to fetch'));
-      render(
-        <QueryClientProvider
-          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-        >
-          <MemoryRouter initialEntries={['/admin/example']}>
-            <AuthenticationEffects />
-            <Routes>
-              <Route path="/login" element={<div>登录页</div>} />
-              <Route element={<ProtectedRoute />}>
-                <Route path="/admin/example" element={<div>受保护内容</div>} />
-              </Route>
-            </Routes>
-          </MemoryRouter>
-        </QueryClientProvider>,
-      );
+      renderProtectedStartup({ retry: false });
 
       /*
        * 把「连不上后端」翻译成「你没登录」会在每次网络抖动时把用户推到登录页，训练他们在异常状态下
@@ -299,12 +267,9 @@ describe('application authentication boundary', () => {
   );
 
   it('keeps chat protected and returns there after authentication', async () => {
-    function RouteOutlet() {
-      return <Outlet />;
-    }
     const routes = {
       ...lazyRouteComponents,
-      LazyAuthenticatedAppShell: RouteOutlet,
+      LazyAuthenticatedAppShell: Outlet,
       LazyChatPage: () => <h1>AI 助手</h1>,
       LazyLoginPage: () => <h1>欢迎回来</h1>,
     };
@@ -522,12 +487,9 @@ describe('application authentication boundary', () => {
           releaseChat = resolve;
         }),
     );
-    function RouteOutlet() {
-      return <Outlet />;
-    }
     const routes = {
       ...lazyRouteComponents,
-      LazyAuthenticatedAppShell: RouteOutlet,
+      LazyAuthenticatedAppShell: Outlet,
       LazyChatPage: ControlledChatPage,
     };
 
@@ -556,12 +518,9 @@ describe('application authentication boundary', () => {
       loaderCalls += 1;
       return Promise.resolve({ default: () => <h1>受保护的延迟页面</h1> });
     });
-    function RouteOutlet() {
-      return <Outlet />;
-    }
     const routes = {
       ...lazyRouteComponents,
-      LazyAuthenticatedAppShell: RouteOutlet,
+      LazyAuthenticatedAppShell: Outlet,
       LazyChatPage: ProtectedPage,
     };
 
@@ -585,12 +544,9 @@ describe('application authentication boundary', () => {
           releaseChat = resolve;
         }),
     );
-    function RouteOutlet() {
-      return <Outlet />;
-    }
     const routes = {
       ...lazyRouteComponents,
-      LazyAuthenticatedAppShell: RouteOutlet,
+      LazyAuthenticatedAppShell: Outlet,
       LazyChatPage: LateChatPage,
     };
 
@@ -645,12 +601,9 @@ describe('application authentication boundary', () => {
       loaderCalls += 1;
       return Promise.reject(new Error('Synthetic route module failure'));
     });
-    function RouteOutlet() {
-      return <Outlet />;
-    }
     const routes = {
       ...lazyRouteComponents,
-      LazyAuthenticatedAppShell: RouteOutlet,
+      LazyAuthenticatedAppShell: Outlet,
       LazyChatPage: FailedPage,
     };
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);

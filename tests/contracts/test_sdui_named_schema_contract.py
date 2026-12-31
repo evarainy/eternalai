@@ -12,6 +12,14 @@ from app.contracts.sdui.models import ConfirmCardPayload, ResponseEnvelope, Targ
 from app.main import create_app
 from app.ports.capability_registry import CapabilityTargetSystem
 
+_CONFIRM_PAYLOAD_FIELDS = (
+    "capability_id",
+    "operation_summary",
+    "target_system",
+    "field_names",
+    "displayed_argument_values",
+)
+
 
 def _confirm_payload(**updates: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -55,13 +63,7 @@ def test_confirm_card_payload_is_named_exact_pydantic_contract() -> None:
     schema = ConfirmCardPayload.model_json_schema()
 
     assert schema["additionalProperties"] is False
-    assert schema["required"] == [
-        "capability_id",
-        "operation_summary",
-        "target_system",
-        "field_names",
-        "displayed_argument_values",
-    ]
+    assert schema["required"] == list(_CONFIRM_PAYLOAD_FIELDS)
     assert schema["properties"]["displayed_argument_values"]["additionalProperties"] == {
         "type": "string"
     }
@@ -124,20 +126,8 @@ def test_runtime_openapi_wires_named_action_and_confirm_contracts() -> None:
 
     confirm_payload = schemas["ConfirmCardPayload"]
     assert confirm_payload["additionalProperties"] is False
-    assert list(confirm_payload["properties"]) == [
-        "capability_id",
-        "operation_summary",
-        "target_system",
-        "field_names",
-        "displayed_argument_values",
-    ]
-    assert confirm_payload["required"] == [
-        "capability_id",
-        "operation_summary",
-        "target_system",
-        "field_names",
-        "displayed_argument_values",
-    ]
+    assert list(confirm_payload["properties"]) == list(_CONFIRM_PAYLOAD_FIELDS)
+    assert confirm_payload["required"] == list(_CONFIRM_PAYLOAD_FIELDS)
     assert confirm_payload["properties"]["displayed_argument_values"]["additionalProperties"] == {
         "type": "string"
     }

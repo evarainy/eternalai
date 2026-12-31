@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import importlib
 import inspect
 import re
-from collections.abc import Awaitable
+from asyncio import run as _run
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -23,13 +22,8 @@ from app.ports.identity_mapping import (
 REPO_ROOT = Path(__file__).resolve().parents[3]
 IMPLEMENTATION_SOURCE = REPO_ROOT / "app" / "infra" / "identity" / "mock_identity_mapping.py"
 
-T = TypeVar("T")
 AI_USER_ID = "usr_v1_" + "a" * 43
 BINDING_ID = f"oa-session-v1:{AI_USER_ID}"
-
-
-def _run(awaitable: Awaitable[T]) -> T:
-    return asyncio.run(awaitable)
 
 
 def _mock_class() -> type[Any]:

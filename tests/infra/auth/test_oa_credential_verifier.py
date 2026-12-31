@@ -51,6 +51,7 @@ from app.ports.credential_binding import (
     PasswordBindingCredential,
 )
 from scripts.reset_test_db import is_fixed_test_database_name
+from tests.infra.auth.session_fakes import CaptchaNotRequiredSession
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
@@ -627,27 +628,6 @@ def test_oa_http_authentication_denial_is_terminal_after_one_request(
         ),
     )
 
-    class _NoCaptchaSession:
-        async def get_json(
-            self,
-            path: str,
-            params: dict[str, str],
-        ) -> dict[str, Any]:
-            del path, params
-            raise AssertionError("captcha preflight must use post_form")
-
-        async def post_form(
-            self,
-            path: str,
-            fields: dict[str, str],
-        ) -> dict[str, Any]:
-            assert path == "/api/hrm/login/getLoginForm"
-            assert fields == {}
-            return {"loginSetting": {"hasValidateCode": False}}
-
-        def cookies(self) -> dict[str, str]:
-            return {}
-
     class _PasswordReader:
         async def load_password_for_poll(
             self,
@@ -744,7 +724,7 @@ def test_oa_http_authentication_denial_is_terminal_after_one_request(
 
     polling_store = _PollingStore()
     acquirer = OAPasswordCredentialAcquirer(
-        session_factory=_NoCaptchaSession,
+        session_factory=CaptchaNotRequiredSession,
         authentication=verifier,
         binding_store=_PasswordReader(),
         tenant_id="default",
@@ -823,6 +803,17 @@ def test_failed_oa_login_preserves_existing_revocation_timestamp() -> None:
     ai_user_id = identity_surrogate(loginid, key=identity_hmac_key)
     revoked_at = datetime(2026, 7, 23, 12, 34, 56, 123456, tzinfo=UTC)
 
+    async def read_revocation(session: Any) -> Any:
+        return (
+            await session.execute(
+                text(
+                    "SELECT revoked_at FROM oa_session_credentials"
+                    " WHERE ai_user_id = :ai_user_id"
+                ),
+                {"ai_user_id": ai_user_id},
+            )
+        ).one()
+
     async def exercise() -> None:
         engine = make_async_engine(database_url)
         factory = make_async_session_factory(engine)
@@ -854,15 +845,7 @@ def test_failed_oa_login_preserves_existing_revocation_timestamp() -> None:
                     {"ai_user_id": ai_user_id, "revoked_at": revoked_at},
                 )
                 await session.commit()
-                before = (
-                    await session.execute(
-                        text(
-                            "SELECT revoked_at FROM oa_session_credentials"
-                            " WHERE ai_user_id = :ai_user_id"
-                        ),
-                        {"ai_user_id": ai_user_id},
-                    )
-                ).one()
+                before = await read_revocation(session)
 
             assert before.revoked_at == revoked_at
             verifier, _, openers, credential = _fixture(
@@ -875,15 +858,7 @@ def test_failed_oa_login_preserves_existing_revocation_timestamp() -> None:
                 await verifier.authenticate(credential)
 
             async with factory() as session:
-                after = (
-                    await session.execute(
-                        text(
-                            "SELECT revoked_at FROM oa_session_credentials"
-                            " WHERE ai_user_id = :ai_user_id"
-                        ),
-                        {"ai_user_id": ai_user_id},
-                    )
-                ).one()
+                after = await read_revocation(session)
 
             assert after.revoked_at == revoked_at
             assert openers[0].check_login_calls == 1

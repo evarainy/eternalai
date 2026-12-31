@@ -18,10 +18,6 @@ from app.ports.response_envelope import (
 RAW_MARKER = "eyABC123opaque"
 
 
-def _builder() -> ResponseEnvelopeBuilder:
-    return ResponseEnvelopeBuilder()
-
-
 def _confirm_payload() -> dict[str, Any]:
     return {
         "capability_id": "oa.synthetic.approve",
@@ -64,13 +60,13 @@ def _serialized(envelope: ResponseEnvelope) -> dict[str, Any]:
 
 
 def test_build_message_json_contains_all_required_fields() -> None:
-    envelope = _builder().build_message(
+    envelope = ResponseEnvelopeBuilder().build_message(
         *_message_args(),
         data={"result": "ok"},
         trace_summary="trace summary",
     )
 
-    payload = json.loads(_builder().serialize(envelope))
+    payload = json.loads(ResponseEnvelopeBuilder().serialize(envelope))
 
     assert list(payload) == [
         "schema_version",
@@ -105,7 +101,7 @@ def test_build_message_json_contains_all_required_fields() -> None:
 
 
 def test_build_confirm_card_action_confirm() -> None:
-    envelope = _builder().build_confirm_card(
+    envelope = ResponseEnvelopeBuilder().build_confirm_card(
         *_message_args(),
         payload=_confirm_payload(),
     )
@@ -121,11 +117,11 @@ def test_build_confirm_card_requires_keyword_payload() -> None:
     assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
     assert parameter.default is inspect.Parameter.empty
     with pytest.raises(TypeError, match="payload"):
-        _builder().build_confirm_card(*_message_args())
+        ResponseEnvelopeBuilder().build_confirm_card(*_message_args())
 
 
 def test_non_confirm_builder_paths_keep_exact_serialized_bytes() -> None:
-    builder = _builder()
+    builder = ResponseEnvelopeBuilder()
     args = _message_args()
     envelopes = {
         "message": builder.build_message(*args),
@@ -157,7 +153,7 @@ def test_non_confirm_builder_paths_keep_exact_serialized_bytes() -> None:
 
 
 def test_build_binding_required_uses_binding_required_card() -> None:
-    envelope = _builder().build_binding_required(
+    envelope = ResponseEnvelopeBuilder().build_binding_required(
         *_message_args(),
         target_system="oa",
     )
@@ -169,7 +165,7 @@ def test_build_binding_required_uses_binding_required_card() -> None:
 
 
 def test_build_operator_handback_uses_clarify_scope() -> None:
-    envelope = _builder().build_operator_handback(*_message_args())
+    envelope = ResponseEnvelopeBuilder().build_operator_handback(*_message_args())
 
     assert envelope.ui.component_type == "operator_handback_card"
     assert envelope.ui.action == "clarify_scope"
@@ -177,13 +173,8 @@ def test_build_operator_handback_uses_clarify_scope() -> None:
 
 
 def test_build_failed_fallback_text_non_empty() -> None:
-    envelope = _builder().build_failed(
-        "resp-001",
-        "task-001",
-        "sid-001",
-        "Failed.",
-        "",
-        "trace-001",
+    envelope = ResponseEnvelopeBuilder().build_failed(
+        *_message_args(message="Failed.", fallback_text=""),
     )
 
     assert envelope.status == "failed"
@@ -191,11 +182,11 @@ def test_build_failed_fallback_text_non_empty() -> None:
 
 
 def test_sanitizer_redacts_credential_in_message() -> None:
-    envelope = _builder().build_message(
+    envelope = ResponseEnvelopeBuilder().build_message(
         *_message_args(message=f"Bearer {RAW_MARKER}"),
     )
 
-    serialized = _builder().serialize(envelope)
+    serialized = ResponseEnvelopeBuilder().serialize(envelope)
 
     assert "[REDACTED]" in serialized
     assert RAW_MARKER not in serialized
@@ -211,7 +202,7 @@ def test_sanitizer_runs_before_envelope_construction(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(ResponseEnvelope, "__init__", spy)
 
-    envelope = _builder().build_message(
+    envelope = ResponseEnvelopeBuilder().build_message(
         *_message_args(message=f"Authorization bearer {RAW_MARKER}"),
         data={"details": {"access_token": RAW_MARKER}},
         trace_summary=f"Bearer {RAW_MARKER}",
@@ -226,7 +217,7 @@ def test_sanitizer_runs_before_envelope_construction(monkeypatch: pytest.MonkeyP
 
 
 def test_sanitizer_credential_under_innocuous_key() -> None:
-    envelope = _builder().build_message(
+    envelope = ResponseEnvelopeBuilder().build_message(
         *_message_args(),
         data={"result": f"Bearer {RAW_MARKER}"},
     )
@@ -234,14 +225,14 @@ def test_sanitizer_credential_under_innocuous_key() -> None:
     payload = _serialized(envelope)
 
     assert payload["data"] == {"result": "[REDACTED]"}
-    assert RAW_MARKER not in _builder().serialize(envelope)
+    assert RAW_MARKER not in ResponseEnvelopeBuilder().serialize(envelope)
 
 
 def test_build_message_redacts_credential_semantic_mapping_key_and_value() -> None:
     credential_key = "SYNTHETIC_password_key_canary"
     credential_value = "SYNTHETIC_builder_value_canary"
 
-    envelope = _builder().build_message(
+    envelope = ResponseEnvelopeBuilder().build_message(
         *_message_args(),
         data={credential_key: credential_value},
     )
@@ -253,7 +244,7 @@ def test_build_message_redacts_credential_semantic_mapping_key_and_value() -> No
 
 
 def test_invalid_input_returns_failed_envelope() -> None:
-    envelope = _builder().build_message(
+    envelope = ResponseEnvelopeBuilder().build_message(
         *_message_args(),
         status="in_progress",
     )
@@ -264,7 +255,7 @@ def test_invalid_input_returns_failed_envelope() -> None:
 
 
 def test_fallback_text_non_empty_all_paths() -> None:
-    builder = _builder()
+    builder = ResponseEnvelopeBuilder()
     envelopes = (
         builder.build_message(*_message_args()),
         builder.build_confirm_card(*_message_args(), payload=_confirm_payload()),
@@ -277,7 +268,7 @@ def test_fallback_text_non_empty_all_paths() -> None:
 
 
 def test_data_null_for_blocked_waiting_user_no_capability_found() -> None:
-    builder = _builder()
+    builder = ResponseEnvelopeBuilder()
 
     for status in ("blocked", "waiting_user", "no_capability_found"):
         envelope = builder.build_message(*_message_args(), status=status)
@@ -288,7 +279,7 @@ def test_data_null_for_blocked_waiting_user_no_capability_found() -> None:
 
 
 def test_all_response_envelope_status_values() -> None:
-    builder = _builder()
+    builder = ResponseEnvelopeBuilder()
 
     for status in (
         "completed",
@@ -303,7 +294,7 @@ def test_all_response_envelope_status_values() -> None:
 
 
 def test_all_ui_component_types() -> None:
-    builder = _builder()
+    builder = ResponseEnvelopeBuilder()
     envelopes = (
         builder.build_message(*_message_args()),
         builder.build_confirm_card(*_message_args(), payload=_confirm_payload()),
@@ -320,7 +311,7 @@ def test_all_ui_component_types() -> None:
 
 
 def test_open_str_fields() -> None:
-    envelope = _builder().build_message(
+    envelope = ResponseEnvelopeBuilder().build_message(
         "resp:open/123",
         "task:open/123",
         "sid:open/123",
@@ -338,7 +329,7 @@ def test_open_str_fields() -> None:
 
 
 def test_isinstance_response_envelope() -> None:
-    envelope = _builder().build_message(*_message_args())
+    envelope = ResponseEnvelopeBuilder().build_message(*_message_args())
 
     assert isinstance(envelope, ResponseEnvelope)
 
@@ -365,7 +356,7 @@ def test_envelope_extra_field_raises() -> None:
 
 
 def test_all_target_system_values_in_binding_required() -> None:
-    builder = _builder()
+    builder = ResponseEnvelopeBuilder()
 
     for target in ("oa", "u8", "hikvision_ivms"):
         envelope = builder.build_binding_required(
@@ -384,7 +375,7 @@ def test_invalid_target_system_raises() -> None:
 
 @pytest.mark.parametrize("terminal", ["cancelled", "confirmation_invalidated"])
 def test_confirmation_terminals_keep_safe_two_key_data(terminal: str) -> None:
-    response = _builder().build_message(
+    response = ResponseEnvelopeBuilder().build_message(
         *_message_args(),
         status=terminal,
         data={"action_outcome": terminal, "result": None},

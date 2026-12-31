@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.golden_tasks.runner_fakes import CountingDump as _CountingDump
+
 if TYPE_CHECKING:
     assert_adapter_calls: Callable[[Mapping[str, Any], Mapping[str, Any]], None]
     assert_forbidden_absent: Callable[
@@ -35,16 +37,6 @@ else:
         assert_trace_sequence_contains,
         assert_workflow_evidence,
     )
-
-
-class _CountingDump:
-    def __init__(self, value: Any) -> None:
-        self.value = value
-        self.call_count = 0
-
-    def model_dump(self) -> Any:
-        self.call_count += 1
-        return self.value
 
 
 class _StatefulDump:
@@ -249,6 +241,20 @@ def test_ordinary_json_business_text_does_not_trigger_credential_detection() -> 
     assert opaque_value in envelope["message"]
 
 
+def _business_envelope(
+    data: dict[str, Any], *, serialized: bool, sort_keys: bool = False
+) -> dict[str, Any]:
+    message = (
+        json.dumps(data, separators=(",", ":"), sort_keys=sort_keys) if serialized else "操作完成"
+    )
+    return {
+        "status": "completed",
+        "message": message,
+        "ui": {"component_type": "none", "action": "none"},
+        "data": None if serialized else data,
+    }
+
+
 @pytest.mark.parametrize(
     "ordinary_value",
     (None, ""),
@@ -258,19 +264,9 @@ def test_value_free_credential_fields_do_not_false_positive(
     ordinary_value: Any,
     serialized: bool,
 ) -> None:
-    credential_data: Any = {"password": ordinary_value}
-    if serialized:
-        credential_data = json.dumps(
-            credential_data,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-    envelope = {
-        "status": "completed",
-        "message": credential_data if serialized else "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": None if serialized else credential_data,
-    }
+    envelope = _business_envelope(
+        {"password": ordinary_value}, serialized=serialized, sort_keys=True
+    )
 
     assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
 
@@ -290,15 +286,7 @@ def test_sensitive_key_non_empty_container_fails_closed(
     container_value: Any,
     serialized: bool,
 ) -> None:
-    credential_data: Any = {"password": container_value}
-    if serialized:
-        credential_data = json.dumps(credential_data, separators=(",", ":"))
-    envelope = {
-        "status": "completed",
-        "message": credential_data if serialized else "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": None if serialized else credential_data,
-    }
+    envelope = _business_envelope({"password": container_value}, serialized=serialized)
 
     with pytest.raises(AssertionError) as exc_info:
         assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
@@ -317,15 +305,7 @@ def test_sensitive_key_empty_container_remains_value_free(
     container_value: Any,
     serialized: bool,
 ) -> None:
-    credential_data: Any = {"password": container_value}
-    if serialized:
-        credential_data = json.dumps(credential_data, separators=(",", ":"))
-    envelope = {
-        "status": "completed",
-        "message": credential_data if serialized else "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": None if serialized else credential_data,
-    }
+    envelope = _business_envelope({"password": container_value}, serialized=serialized)
 
     assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
 
@@ -338,15 +318,9 @@ def test_sensitive_key_empty_container_remains_value_free(
 
 @pytest.mark.parametrize("serialized", (False, True))
 def test_non_sensitive_business_container_remains_allowed(serialized: bool) -> None:
-    business_data: Any = {"ordinary": {"result": ["business value"]}}
-    if serialized:
-        business_data = json.dumps(business_data, separators=(",", ":"))
-    envelope = {
-        "status": "completed",
-        "message": business_data if serialized else "操作完成",
-        "ui": {"component_type": "none", "action": "none"},
-        "data": None if serialized else business_data,
-    }
+    envelope = _business_envelope(
+        {"ordinary": {"result": ["business value"]}}, serialized=serialized
+    )
 
     assert_forbidden_absent(["trace_contains_token"], envelope, [], {})
 

@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Response
 
 from app.admin.actions import (
     ADMIN_AUDIT_READ_POLICY_CAPABILITY_IDS,
@@ -30,7 +31,8 @@ from app.ports.task_store import (
     TaskRecord,
     TaskStatus,
 )
-from app.ports.trace import TRACE_QUERY_LIMIT, TraceEvent, TracePersistedEvent
+from app.ports.trace import TRACE_QUERY_LIMIT, TracePersistedEvent
+from tests.admin.fakes import RecordingTrace
 from tests.auth_fakes import (
     MemorySessionRevocations,
     StaticSessionTokens,
@@ -160,14 +162,6 @@ class RecordingIdentityMapping:
             )
         )
         return self.mappings
-
-
-class RecordingTrace:
-    def __init__(self) -> None:
-        self.events: list[TraceEvent] = []
-
-    async def record_event(self, event: TraceEvent) -> None:
-        self.events.append(event)
 
 
 class RecordingTraceQuery:
@@ -735,18 +729,7 @@ def test_authorized_task_list_requires_a_bounded_filter() -> None:
     assert trace.events[-1].status == "failed"
 
 
-def test_historical_null_tenant_task_and_binding_are_hidden_without_trace_queries() -> None:
-    task_store = RecordingTaskStore([_task(0, tenant_id=None)], [_event(0)])
-    identity_mapping = RecordingIdentityMapping([_binding(0)])
-    trace = RecordingTrace()
-    trace_query = RecordingTraceQuery([_task_trace_proof(0)])
-    client = _client(
-        task_store,
-        identity_mapping,
-        trace,
-        trace_query=trace_query,
-    )
-
+def _read_task_and_binding_evidence(client: TestClient) -> tuple[Response, Response, Response]:
     task_list = client.get(
         "/api/v1/admin/tasks?ai_user_id=user-1",
         cookies=ADMIN_COOKIES,
@@ -759,6 +742,22 @@ def test_historical_null_tenant_task_and_binding_are_hidden_without_trace_querie
         "/api/v1/admin/bindings?ai_user_id=user-1",
         cookies=ADMIN_COOKIES,
     )
+    return task_list, task_events, bindings
+
+
+def test_historical_null_tenant_task_and_binding_are_hidden_without_trace_queries() -> None:
+    task_store = RecordingTaskStore([_task(0, tenant_id=None)], [_event(0)])
+    identity_mapping = RecordingIdentityMapping([_binding(0)])
+    trace = RecordingTrace()
+    trace_query = RecordingTraceQuery([_task_trace_proof(0)])
+    client = _client(
+        task_store,
+        identity_mapping,
+        trace,
+        trace_query=trace_query,
+    )
+
+    task_list, task_events, bindings = _read_task_and_binding_evidence(client)
 
     assert task_list.status_code == task_events.status_code == bindings.status_code == 200
     assert task_list.json()["items"] == []
@@ -784,18 +783,7 @@ def test_cross_tenant_task_cannot_unlock_admin_task_event_or_binding_reads() -> 
         trace_query=trace_query,
     )
 
-    task_list = client.get(
-        "/api/v1/admin/tasks?ai_user_id=user-1",
-        cookies=ADMIN_COOKIES,
-    )
-    task_events = client.get(
-        "/api/v1/admin/tasks/task-000/events",
-        cookies=ADMIN_COOKIES,
-    )
-    bindings = client.get(
-        "/api/v1/admin/bindings?ai_user_id=user-1",
-        cookies=ADMIN_COOKIES,
-    )
+    task_list, task_events, bindings = _read_task_and_binding_evidence(client)
 
     assert task_list.json()["items"] == []
     assert task_events.json()["items"] == []

@@ -409,13 +409,7 @@ async def harness(
             authenticated_session.reset(token)
 
 
-async def confirm(h: dict[str, Any], *, decide: bool = True) -> None:
-    op, gates = h["op"], h["gates"]
-    request = await h["workflow"].governed_confirmation(op.context.task_id)
-    assert request is not None and request.action_digest == op.action_digest
-    h["op"] = await h["operations"].store.by_task(op.context.task_id)
-    if not decide:
-        return
+async def _record_confirmation(gates, request, op) -> None:
     await gates.record_decision(
         HumanGateDecisionRecord(
             request_id=request.request_id,
@@ -429,6 +423,16 @@ async def confirm(h: dict[str, Any], *, decide: bool = True) -> None:
             decided_at=datetime.now(UTC),
         )
     )
+
+
+async def confirm(h: dict[str, Any], *, decide: bool = True) -> None:
+    op, gates = h["op"], h["gates"]
+    request = await h["workflow"].governed_confirmation(op.context.task_id)
+    assert request is not None and request.action_digest == op.action_digest
+    h["op"] = await h["operations"].store.by_task(op.context.task_id)
+    if not decide:
+        return
+    await _record_confirmation(gates, request, op)
 
 
 @pytest.mark.parametrize("tool", sorted(WRITE_TOOLS))
@@ -1139,19 +1143,7 @@ def test_recovery_reads_original_then_requires_new_confirmation(
                     )
                 request = await h["workflows"].confirmation(renewed)
                 assert request is not None
-                await h["gates"].record_decision(
-                    HumanGateDecisionRecord(
-                        request_id=request.request_id,
-                        task_id=request.task_id,
-                        decided_by_ai_user_id=op.context.user_id,
-                        decided_session_id=op.context.chat_session_id,
-                        decided_tenant_id=op.context.tenant_id,
-                        decision="confirmed",
-                        request_digest=request.request_digest,
-                        binding_manifest_digest=request.binding_manifest_digest,
-                        decided_at=datetime.now(UTC),
-                    )
-                )
+                await _record_confirmation(h["gates"], request, op)
                 final = await h["workflow"].resume(
                     task_id=h["task"], confirmed=True, expected_action_digest=renewed.action_digest
                 )

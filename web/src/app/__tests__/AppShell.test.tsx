@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ConfigProvider } from 'antd';
 import {
@@ -18,7 +16,6 @@ import {
   useLocation,
 } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PageContextDeclaration } from '../../contracts/pageContext';
 import type { CredentialBindingView } from '../../generated/credential-bindings/credential-bindings.schemas';
 import type { MeResponse } from '../../generated/me/me.schemas';
 import { useAIDockStore } from '../../stores/aiDockStore';
@@ -32,17 +29,8 @@ import {
 } from '../shellLayout';
 import { workbenchTheme } from '../theme';
 import { usePageContextRegistration } from '../usePageContextRegistration';
-
-/*
- * 样式表原文；用来核对画板给的尺寸真的写进了 CSS，而不是只写在注释里。`new URL()` 在这一屏里解析出的
- * 是 jsdom 的 URL 实例，`fileURLToPath` 不认，所以先取 `.href` 交给它自己解析。
- */
-function readSource(relativePath: string): string {
-  return readFileSync(
-    fileURLToPath(new URL(relativePath, import.meta.url).href),
-    'utf-8',
-  );
-}
+import { workObjectsPageContext } from '../../test/workObjectsContext';
+import { readSource, shellElement } from './layoutHelpers';
 
 const apiMocks = vi.hoisted(() => ({
   imConfiguration: vi.fn(),
@@ -91,27 +79,6 @@ function binding(
     target_system: 'oa',
     updated_at: null,
     ...overrides,
-  };
-}
-
-function workObjectsPageContext(): PageContextDeclaration {
-  return {
-    surface_id: 'work-objects',
-    organization_scope: null,
-    work_object_refs: [{ work_object_id: 'work-1' }],
-    source_refs: [{ source_system: 'oa', source_ref: 'OA-WF-001' }],
-    filters: [
-      {
-        field: 'view',
-        operator: 'equals',
-        value: 'today',
-        source: 'visible_control',
-      },
-    ],
-    selected_metric: null,
-    allowed_capabilities: [],
-    freshness: { state: 'reported', observed_at: '2026-08-30T09:00:00Z' },
-    visibility: 'principal',
   };
 }
 
@@ -186,14 +153,6 @@ async function settleLazyDock(): Promise<void> {
   await act(async () => {
     await vi.dynamicImportSettled();
   });
-}
-
-function shellElement(): HTMLElement {
-  const shell = screen.getByTestId('app-main').parentElement;
-  if (shell === null) {
-    throw new Error('AppShell root element is missing.');
-  }
-  return shell;
 }
 
 function resetStores(): void {

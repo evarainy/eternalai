@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
-from typing import Iterator
+from typing import Iterator, Literal
 from uuid import uuid4
 
 import pytest
@@ -21,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from alembic import command
 from app.db.config import normalize_database_url
 from scripts.reset_test_db import reset_xdist_worker_database
+from tests.db.migration_helpers import load_migration
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REVOCATION_PARENT_REVISION = "20260724_090000"
@@ -262,27 +262,19 @@ def _safe_credential_row_signature(
 
 
 def _load_work_object_model_migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
+    return load_migration(
         "internal_work_object_model_migration",
         WORK_OBJECT_MODEL_MIGRATION_PATH,
+        "Work Object model migration must be importable",
     )
-    if spec is None or spec.loader is None:
-        raise AssertionError("Work Object model migration must be importable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _load_capability_automation_migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
+    return load_migration(
         "capability_automation_migration",
         CAPABILITY_AUTOMATION_MIGRATION_PATH,
+        "Capability automation migration must be importable",
     )
-    if spec is None or spec.loader is None:
-        raise AssertionError("Capability automation migration must be importable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _run_capability_automation_upgrade(connection: Connection) -> None:
@@ -335,30 +327,28 @@ def capability_migration_connection() -> Iterator[Connection]:
         engine.dispose()
 
 
-def _work_object_column_names(connection: Connection) -> frozenset[str]:
-    return frozenset(
-        str(name)
-        for name in connection.execute(
-            text(
-                "SELECT attname FROM pg_attribute "
-                "WHERE attrelid = 'work_objects'::regclass "
-                "AND attnum > 0 AND NOT attisdropped"
-            )
-        ).scalars()
+def _column_names(
+    connection: Connection,
+    table: Literal["work_objects", "capabilities"],
+    *,
+    not_null: bool = False,
+) -> Iterator[str]:
+    query = (
+        "SELECT attname FROM pg_attribute "
+        f"WHERE attrelid = '{table}'::regclass "
+        "AND attnum > 0 AND NOT attisdropped"
     )
+    if not_null:
+        query += " AND attnotnull"
+    return (str(name) for name in connection.execute(text(query)).scalars())
+
+
+def _work_object_column_names(connection: Connection) -> frozenset[str]:
+    return frozenset(_column_names(connection, "work_objects"))
 
 
 def _work_object_not_null_columns(connection: Connection) -> frozenset[str]:
-    return frozenset(
-        str(name)
-        for name in connection.execute(
-            text(
-                "SELECT attname FROM pg_attribute "
-                "WHERE attrelid = 'work_objects'::regclass "
-                "AND attnum > 0 AND NOT attisdropped AND attnotnull"
-            )
-        ).scalars()
-    )
+    return frozenset(_column_names(connection, "work_objects", not_null=True))
 
 
 def _work_object_constraint_names(connection: Connection) -> frozenset[str]:
@@ -373,12 +363,29 @@ def _work_object_constraint_names(connection: Connection) -> frozenset[str]:
     )
 
 
+def _oa_snapshot_fields() -> dict[str, object]:
+    now = datetime(2026, 8, 27, 1, 2, 3, tzinfo=UTC)
+    return {
+        "source_ref": "OA-REF-001",
+        "assignee_ai_user_id": "user-oa",
+        "assignee_display_name": "OA User",
+        "source_title": "Original OA title",
+        "source_status": "OA_PENDING",
+        "source_received_at": "2026-08-26 09:00:00",
+        "source_created_at": "2026-08-26 08:00:00",
+        "source_workflow_type_id": "workflow-type-1",
+        "source_fetched_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
 def _insert_oa_work_object(
     connection: Connection,
     *,
     work_object_id: str = "work-oa",
 ) -> None:
-    now = datetime(2026, 8, 27, 1, 2, 3, tzinfo=UTC)
+    snapshot = _oa_snapshot_fields()
     connection.execute(
         text(_INSERT_WORK_OBJECT_SQL),
         {
@@ -386,23 +393,13 @@ def _insert_oa_work_object(
             "state_authority": "external_snapshot",
             "source_system": "oa",
             "source_kind": "pending_workflow",
-            "source_ref": "OA-REF-001",
-            "assignee_ai_user_id": "user-oa",
-            "assignee_display_name": "OA User",
-            "source_title": "Original OA title",
-            "source_status": "OA_PENDING",
-            "source_received_at": "2026-08-26 09:00:00",
-            "source_created_at": "2026-08-26 08:00:00",
-            "source_workflow_type_id": "workflow-type-1",
-            "source_fetched_at": now,
-            "created_at": now,
-            "updated_at": now,
+            **snapshot,
         },
     )
 
 
 def _insert_parent_oa_work_object(connection: Connection) -> None:
-    now = datetime(2026, 8, 27, 1, 2, 3, tzinfo=UTC)
+    snapshot = _oa_snapshot_fields()
     connection.execute(
         text(
             "INSERT INTO work_objects ("
@@ -422,17 +419,7 @@ def _insert_parent_oa_work_object(connection: Connection) -> None:
         ),
         {
             "work_object_id": "work-oa",
-            "source_ref": "OA-REF-001",
-            "assignee_ai_user_id": "user-oa",
-            "assignee_display_name": "OA User",
-            "source_title": "Original OA title",
-            "source_status": "OA_PENDING",
-            "source_received_at": "2026-08-26 09:00:00",
-            "source_created_at": "2026-08-26 08:00:00",
-            "source_workflow_type_id": "workflow-type-1",
-            "source_fetched_at": now,
-            "created_at": now,
-            "updated_at": now,
+            **snapshot,
         },
     )
 
@@ -608,36 +595,28 @@ def test_capability_automation_upgrade_preserves_existing_row_with_defaults(
 ) -> None:
     monkeypatch.delenv("ALLOW_DESTRUCTIVE_DOWNGRADE", raising=False)
     capability_migration_connection.execute(text(_INSERT_PARENT_CAPABILITY_SQL))
-    before = dict(
-        capability_migration_connection.execute(
-            text("SELECT * FROM capabilities WHERE capability_id = 'oa.test.capability'")
+
+    def capability_row() -> dict[str, object]:
+        return dict(
+            capability_migration_connection.execute(
+                text("SELECT * FROM capabilities WHERE capability_id = 'oa.test.capability'")
+            )
+            .mappings()
+            .one()
         )
-        .mappings()
-        .one()
-    )
+
+    before = capability_row()
 
     _run_capability_automation_upgrade(capability_migration_connection)
 
-    after = dict(
-        capability_migration_connection.execute(
-            text("SELECT * FROM capabilities WHERE capability_id = 'oa.test.capability'")
-        )
-        .mappings()
-        .one()
-    )
+    after = capability_row()
     assert {key: after[key] for key in before} == before
     assert after["automation_level"] == "manual"
     assert after["displayable_argument_fields"] == []
     assert after["handles_work_objects"] == []
 
     _run_capability_automation_downgrade(capability_migration_connection)
-    downgraded = dict(
-        capability_migration_connection.execute(
-            text("SELECT * FROM capabilities WHERE capability_id = 'oa.test.capability'")
-        )
-        .mappings()
-        .one()
-    )
+    downgraded = capability_row()
     assert downgraded == before
 
 
@@ -716,16 +695,7 @@ def test_capability_automation_downgrade_allows_declarations_with_guard(
 
     _run_capability_automation_downgrade(capability_migration_connection)
 
-    remaining_columns = {
-        str(name)
-        for name in capability_migration_connection.execute(
-            text(
-                "SELECT attname FROM pg_attribute "
-                "WHERE attrelid = 'capabilities'::regclass "
-                "AND attnum > 0 AND NOT attisdropped"
-            )
-        ).scalars()
-    }
+    remaining_columns = set(_column_names(capability_migration_connection, "capabilities"))
     assert "automation_level" not in remaining_columns
     assert capability_migration_connection.execute(
         text("SELECT count(*) FROM capabilities")

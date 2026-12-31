@@ -24,7 +24,9 @@ from app.ports.identity_mapping import (
     IdentityMappingPort,
 )
 from app.ports.task_store import TaskStorePort
-from app.ports.trace import TraceEvent, TracePort, TraceQueryPort
+from app.ports.trace import TracePort, TraceQueryPort
+from tests.admin.fakes import RecordingMutationPort as APIMutationPort
+from tests.admin.fakes import RecordingTrace
 from tests.api.test_work_object_dispatch import dispatch_db as dispatch_db
 from tests.auth_fakes import (
     TEST_CSRF_ALLOWED_ORIGINS,
@@ -38,42 +40,6 @@ from tests.auth_fakes import (
 TARGET_AI_USER_ID = "usr_v1_" + ("c" * 43)
 BINDING_ID = f"oa-session-v1:{TARGET_AI_USER_ID}"
 ADMIN_COOKIES = auth_cookies()
-
-
-class APIMutationPort:
-    def __init__(
-        self,
-        outcome: IdentityMappingMutationResult
-        | IdentityMappingMutationError
-        | None,
-    ) -> None:
-        self.outcome = outcome
-        self.calls: list[tuple[str, str]] = []
-
-    async def revoke_mapping(
-        self, binding_id: str, *, tenant_id: str
-    ) -> IdentityMappingMutationResult | None:
-        self.calls.append(("revoke", binding_id))
-        return self._result()
-
-    async def reset_mapping(
-        self, binding_id: str, *, tenant_id: str
-    ) -> IdentityMappingMutationResult | None:
-        self.calls.append(("reset", binding_id))
-        return self._result()
-
-    def _result(self) -> IdentityMappingMutationResult | None:
-        if isinstance(self.outcome, IdentityMappingMutationError):
-            raise self.outcome
-        return self.outcome
-
-
-class RecordingTrace:
-    def __init__(self) -> None:
-        self.events: list[TraceEvent] = []
-
-    async def record_event(self, event: TraceEvent) -> None:
-        self.events.append(event)
 
 
 def _outcome(*, changed: bool = True) -> IdentityMappingMutationResult:

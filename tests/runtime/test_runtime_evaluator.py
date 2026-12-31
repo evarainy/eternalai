@@ -19,21 +19,17 @@ from app.infra.llm.mock_structured_output.mock_structured_output_provider import
 from app.infra.orchestration.agent_adapter import AgentOrchestrationAdapter
 from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
-from app.ports.capability_gateway import (
-    ErrorCode,
-    ExecutionResult,
-    ExecutionStatus,
-    RequestOrgContext,
-)
+from app.ports.capability_gateway import ErrorCode, ExecutionResult, ExecutionStatus
 from app.ports.capability_registry import CapabilitySpec
 from app.ports.response_envelope import ResponseEnvelope
-from app.ports.task_store import SessionRecord, TaskEventRecord, TaskRecord
+from app.ports.task_store import TaskEventRecord, TaskRecord
 from app.runtime.models import IntentOutput, MatchedIntent
 from app.runtime.runtime import RuntimeImpl
 from app.workflow.engine import WorkflowEngine
 from app.workflow.models import WorkflowRunResult, WorkflowRunStatus
 from tests.runtime.principal_fakes import runtime_principal
 from tests.runtime.registry_fakes import active_capability
+from tests.runtime.runtime_fakes import CountingGateway, ExistingSessionStore
 
 MESSAGE = "evaluate terminal request"
 
@@ -76,14 +72,6 @@ class TaskStore:
         return []
 
 
-class SessionStore:
-    async def create_session(self, record: SessionRecord) -> SessionRecord:
-        return record
-
-    async def get_session(self, session_id: str, *, tenant_id: str) -> SessionRecord | None:
-        return SessionRecord(session_id=session_id, tenant_id=tenant_id)
-
-
 class Registry:
     def __init__(self, capability_type: str = "query") -> None:
         self.capability = active_capability("synthetic.evaluate").model_copy(
@@ -106,24 +94,6 @@ class Registry:
         if status is not None and status != self.capability.status:
             return []
         return [self.capability]
-
-
-class Gateway:
-    def __init__(self, result: ExecutionResult) -> None:
-        self.result = result
-        self.calls = 0
-
-    async def execute_capability(
-        self,
-        task_id: str,
-        session_id: str,
-        ai_user_id: str,
-        capability_id: str,
-        arguments: dict[str, Any],
-        request_context: RequestOrgContext,
-    ) -> ExecutionResult:
-        self.calls += 1
-        return self.result
 
 
 class Trace:
@@ -274,10 +244,10 @@ def _runtime(
     capability_type: str = "query",
     workflow: WaitingWorkflow | None = None,
     malformed_intent: bool = False,
-) -> tuple[RuntimeImpl, TaskStore, Trace, Gateway]:
+) -> tuple[RuntimeImpl, TaskStore, Trace, CountingGateway]:
     task_store = TaskStore()
     trace = Trace()
-    gateway = Gateway(result)
+    gateway = CountingGateway(result)
     structured_output = MockStructuredOutputProvider()
     if malformed_intent:
         structured_output.register_malformed(MESSAGE, IntentOutput)
@@ -298,7 +268,7 @@ def _runtime(
     runtime = RuntimeImpl(
         candidate_policy=MinimalPolicyGuard(),
         task_store=task_store,
-        session_store=SessionStore(),
+        session_store=ExistingSessionStore(),
         capability_registry=orchestration_registry,
         orchestration=AgentOrchestrationAdapter(
             capability_registry=orchestration_registry,
@@ -331,6 +301,20 @@ def _handle(runtime: RuntimeImpl, message: str = MESSAGE) -> ResponseEnvelope:
 
 def _evaluation_events(trace: Trace) -> list[dict[str, Any]]:
     return [step for step in trace.steps if step["event_type"] == "evaluation_recorded"]
+
+
+def _unconfigured_verification() -> dict[str, Any]:
+    return {
+        "rule_id": None,
+        "result": "not_evaluated",
+        "structure_result": "not_checked",
+        "reason": "rule_not_configured",
+        "checks": {
+            "source_binding": "not_checked",
+            "pending_preserved": "not_checked",
+            "messages_preserved": "not_checked",
+        },
+    }
 
 
 @pytest.mark.parametrize(
@@ -392,13 +376,7 @@ def test_main_chain_records_one_distinct_evaluation_for_every_terminal_status(
         "evaluation_scope": "terminal_status",
         "execution_status": business_status,
         "execution_error_code": error_code,
-        "business_verification": {
-            "rule_id": None, "result": "not_evaluated",
-            "structure_result": "not_checked", "reason": "rule_not_configured",
-            "checks": {"source_binding": "not_checked",
-                       "pending_preserved": "not_checked",
-                       "messages_preserved": "not_checked"},
-        },
+        "business_verification": _unconfigured_verification(),
         "evaluation_result": expected_evaluation_result,
         "reason": (
             "business_completed"
@@ -453,13 +431,7 @@ def test_evaluator_exception_does_not_change_business_terminal_state(
         "evaluation_scope": "terminal_status",
         "execution_status": business_status,
         "execution_error_code": error_code,
-        "business_verification": {
-            "rule_id": None, "result": "not_evaluated",
-            "structure_result": "not_checked", "reason": "rule_not_configured",
-            "checks": {"source_binding": "not_checked",
-                       "pending_preserved": "not_checked",
-                       "messages_preserved": "not_checked"},
-        },
+        "business_verification": _unconfigured_verification(),
         "evaluation_result": "error",
         "reason": "evaluator_error",
     }
@@ -488,13 +460,7 @@ def test_intent_failure_terminal_path_records_exactly_one_failed_evaluation() ->
         "evaluation_scope": "terminal_status",
         "execution_status": "failed",
         "execution_error_code": "internal_error",
-        "business_verification": {
-            "rule_id": None, "result": "not_evaluated",
-            "structure_result": "not_checked", "reason": "rule_not_configured",
-            "checks": {"source_binding": "not_checked",
-                       "pending_preserved": "not_checked",
-                       "messages_preserved": "not_checked"},
-        },
+        "business_verification": _unconfigured_verification(),
         "evaluation_result": "failed",
         "reason": "business_not_completed",
     }
@@ -552,13 +518,7 @@ def test_workflow_waiting_has_no_evaluation_then_resume_records_exact_terminal(
         "evaluation_scope": "terminal_status",
         "execution_status": resume_status,
         "execution_error_code": error_code,
-        "business_verification": {
-            "rule_id": None, "result": "not_evaluated",
-            "structure_result": "not_checked", "reason": "rule_not_configured",
-            "checks": {"source_binding": "not_checked",
-                       "pending_preserved": "not_checked",
-                       "messages_preserved": "not_checked"},
-        },
+        "business_verification": _unconfigured_verification(),
         "evaluation_result": expected_evaluation_result,
         "reason": (
             "business_completed"

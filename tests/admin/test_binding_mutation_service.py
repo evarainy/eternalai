@@ -24,44 +24,11 @@ from app.ports.identity_mapping import (
     IdentityMappingPort,
 )
 from app.ports.trace import TraceEvent, TracePort
+from tests.admin.fakes import RecordingMutationPort, RecordingTrace
 
 ADMIN_AI_USER_ID = "usr_v1_" + ("a" * 43)
 TARGET_AI_USER_ID = "usr_v1_" + ("b" * 43)
 BINDING_ID = f"oa-session-v1:{TARGET_AI_USER_ID}"
-
-
-class RecordingMutationPort:
-    def __init__(
-        self,
-        outcome: IdentityMappingMutationResult | IdentityMappingMutationError | None,
-    ) -> None:
-        self.outcome = outcome
-        self.calls: list[tuple[str, str]] = []
-
-    async def revoke_mapping(
-        self, binding_id: str, *, tenant_id: str
-    ) -> IdentityMappingMutationResult | None:
-        self.calls.append(("revoke", binding_id))
-        return self._result()
-
-    async def reset_mapping(
-        self, binding_id: str, *, tenant_id: str
-    ) -> IdentityMappingMutationResult | None:
-        self.calls.append(("reset", binding_id))
-        return self._result()
-
-    def _result(self) -> IdentityMappingMutationResult | None:
-        if isinstance(self.outcome, IdentityMappingMutationError):
-            raise self.outcome
-        return self.outcome
-
-
-class RecordingTrace:
-    def __init__(self) -> None:
-        self.events: list[TraceEvent] = []
-
-    async def record_event(self, event: TraceEvent) -> None:
-        self.events.append(event)
 
 
 def _context(*roles: str) -> AdminRequestContext:

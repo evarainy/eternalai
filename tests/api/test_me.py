@@ -318,15 +318,8 @@ CACHEABLE_DIRECTIVES = frozenset(
 def test_identity_answers_are_never_stored_by_the_browser(path: str) -> None:
     """Neither route may leave a copy behind on a shared workstation.
 
-    Both URLs are constants, so a cache entry has no user in its key, and there
-    is no server-side logout that could evict one: A signs out, B signs in
-    within the freshness window and the browser answers B with A's photo.
-    ``Vary: Cookie`` would not close this -- the session cookie need not change
-    between the two people -- so the answer is ``no-store``.
-
-    This assertion is the only gate on that header.  Relax it back to any
-    cacheable value (``private, max-age=300`` included) and nothing else in the
-    suite goes red.
+    Both URLs are fixed. Signing out does not guarantee that the browser
+    evicts a cached profile or avatar before the next user signs in.
     """
     profile = StubUserProfile(
         {ALICE_ID: ok_snapshot(ALICE_DEPARTMENT)},

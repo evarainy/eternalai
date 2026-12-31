@@ -473,51 +473,25 @@ def test_oa_read_modes_preserve_explicit_safe_configuration(
 
     assert settings.oa_read_adapter_mode == mode
     assert settings.oa_read_contract_pack_dir == contract_pack
-    assert settings.oa_pending_workflows_contract_pack_dir == (
-        tmp_path / "pending" if mode == "live" else None
-    )
-    assert settings.oa_system_messages_contract_pack_dir == (
-        tmp_path / "ecology9-system-messages-v1" if mode == "live" else None
-    )
-    assert settings.oa_message_center_path == (
-        "/api/message-center/list" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_split_page_key_path == (
-        "/api/table/split" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_counts_path == (
-        "/api/table/counts" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_datas_path == (
-        "/api/table/datas" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_actiontype == (
-        "synthetic-action" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_hide_no_data_tab == (
-        "synthetic-hide-flag" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_method == (
-        "synthetic-method" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_offical_type == (
-        "synthetic-offical-type" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_view_scope == (
-        "synthetic-view-scope" if mode == "live" else None
-    )
-    assert settings.oa_pending_workflows_sort_params == (
-        "synthetic-sort" if mode == "live" else None
-    )
-    assert settings.oa_system_messages_category_id == (
-        "202" if mode == "live" else None
-    )
-    assert settings.oa_system_messages_bizstate == (
-        "system-business-state" if mode == "live" else None
-    )
-    assert settings.oa_system_messages_select_state == (
-        "system-selection-state" if mode == "live" else None
-    )
+    live_values = {
+        "oa_pending_workflows_contract_pack_dir": tmp_path / "pending",
+        "oa_system_messages_contract_pack_dir": tmp_path / "ecology9-system-messages-v1",
+        "oa_message_center_path": "/api/message-center/list",
+        "oa_pending_workflows_split_page_key_path": "/api/table/split",
+        "oa_pending_workflows_counts_path": "/api/table/counts",
+        "oa_pending_workflows_datas_path": "/api/table/datas",
+        "oa_pending_workflows_actiontype": "synthetic-action",
+        "oa_pending_workflows_hide_no_data_tab": "synthetic-hide-flag",
+        "oa_pending_workflows_method": "synthetic-method",
+        "oa_pending_workflows_offical_type": "synthetic-offical-type",
+        "oa_pending_workflows_view_scope": "synthetic-view-scope",
+        "oa_pending_workflows_sort_params": "synthetic-sort",
+        "oa_system_messages_category_id": "202",
+        "oa_system_messages_bizstate": "system-business-state",
+        "oa_system_messages_select_state": "system-selection-state",
+    }
+    for field, live_value in live_values.items():
+        assert getattr(settings, field) == (live_value if mode == "live" else None), field
     assert settings.oa_message_center_page_size == (40 if mode == "live" else 20)
 
 
@@ -528,14 +502,7 @@ def test_live_explicit_pending_pack_takes_priority_over_legacy_alias(
     pending_pack = tmp_path / "pending"
     system_pack = tmp_path / "messages"
     environment = _live_environment(tmp_path)
-    environment.update(
-        {
-            "OA_READ_ADAPTER_MODE": "live",
-            "OA_READ_CONTRACT_PACK_DIR": str(legacy_pack),
-            "OA_PENDING_WORKFLOWS_CONTRACT_PACK_DIR": str(pending_pack),
-            "OA_SYSTEM_MESSAGES_CONTRACT_PACK_DIR": str(system_pack),
-        }
-    )
+    environment["OA_READ_CONTRACT_PACK_DIR"] = str(legacy_pack)
 
     settings = ProductionSettings.from_environment(environment)
 

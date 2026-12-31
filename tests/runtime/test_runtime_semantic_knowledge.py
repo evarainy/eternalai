@@ -344,30 +344,21 @@ def test_runtime_refreshes_registry_knowledge_on_every_request() -> None:
         response_builder=orchestration_builder,
     )
 
+    async def request(message: str) -> None:
+        await runtime.handle_user_message(
+            channel="mock",
+            principal=runtime_principal("ai-user-1"),
+            session_id="session-1",
+            message=message,
+            client_capabilities={},
+        )
+
     async def exercise() -> None:
-        await runtime.handle_user_message(
-            channel="mock",
-            principal=runtime_principal("ai-user-1"),
-            session_id="session-1",
-            message="first request",
-            client_capabilities={},
-        )
+        await request("first request")
         registry.capabilities = [first_disabled]
-        await runtime.handle_user_message(
-            channel="mock",
-            principal=runtime_principal("ai-user-1"),
-            session_id="session-1",
-            message="second request",
-            client_capabilities={},
-        )
+        await request("second request")
         registry.capabilities = [replacement]
-        await runtime.handle_user_message(
-            channel="mock",
-            principal=runtime_principal("ai-user-1"),
-            session_id="session-1",
-            message="third request",
-            client_capabilities={},
-        )
+        await request("third request")
 
     asyncio.run(exercise())
 

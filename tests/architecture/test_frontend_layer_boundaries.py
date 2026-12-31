@@ -177,30 +177,9 @@ def _find_new_flat_directory_files(web_src: Path) -> list[str]:
     guard that can be dodged by naming is worse than no guard — it manufactures
     false confidence.
 
-    This function instead implements a **strictly stricter** rule than the
-    decision's literal wording: any .ts/.tsx file appearing anywhere under
-    these two flat directories that is not in `_GRANDFATHERED_FLAT_FILES` is a
-    violation, full stop — no attempt is made to classify "is this a page" at
-    all. Three reasons, in order of weight:
-
-    1. Fully decidable: no heuristic, no naming-based bypass surface.
-    2. The same decision paragraph already commits to the migration direction
-       "old code stays put, new feature work goes to features/<name>/" — these
-       two directories are the stranded legacy pool that direction is
-       retiring, so freezing their membership matches where the codebase is
-       headed anyway.
-    3. The grandfather list is itself the escape hatch: a genuinely justified
-       new file in one of these directories requires the change author to add
-       a literal line to `_GRANDFATHERED_FLAT_FILES`, which shows up in the
-       diff for review — that is exactly how a grandfather clause is meant to
-       work.
-
-    Because this bans *any* new file rather than only new *page* code, it is
-    stricter than the decision's literal text (which only names page code).
-    That gap is a deliberate trade for decidability, not a misreading of the
-    decision; if GOV-SYNC judges it overly strict (e.g. wants to allow new
-    non-page shared components into web/src/components/), it can be narrowed
-    in a follow-up without needing to touch DECISIONS.md's substance.
+    To avoid guessing which files define pages, this guard deliberately goes
+    beyond the decision and covers every .ts/.tsx file under both directories.
+    Exceptions require an explicit, reviewable entry in `_GRANDFATHERED_FLAT_FILES`.
     """
     violations: list[str] = []
     for directory_name in _FLAT_LEGACY_DIRECTORIES:

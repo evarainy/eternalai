@@ -20,7 +20,8 @@ from app.ports.identity_mapping import (
     IdentityMappingPort,
 )
 from app.ports.task_store import TaskStorePort
-from app.ports.trace import TraceEvent, TracePort, TraceQueryPort
+from app.ports.trace import TracePort, TraceQueryPort
+from tests.admin.fakes import RecordingTrace
 
 TARGET_AI_USER_ID = "usr_v1_" + ("d" * 43)
 BINDING_ID = f"oa-session-v1:{TARGET_AI_USER_ID}"
@@ -55,14 +56,6 @@ class MutationPort:
             previous_bind_status="active",
             changed=True,
         )
-
-
-class RecordingTrace:
-    def __init__(self) -> None:
-        self.events: list[TraceEvent] = []
-
-    async def record_event(self, event: TraceEvent) -> None:
-        self.events.append(event)
 
 
 @pytest.mark.anyio

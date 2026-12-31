@@ -51,6 +51,7 @@ from tests.runtime.registry_fakes import (
     runtime_output_schema,
     schema_digest,
 )
+from tests.runtime.runtime_fakes import valid_handle_body as _valid_body
 from tests.runtime.test_production_workflow import pg_workflow_factory as pg_workflow_factory
 from tests.runtime.test_runtime_capability_selection import (
     ExistingSessionStore,
@@ -133,15 +134,6 @@ def _client(runtime: FakeRuntime | None = None) -> TestClient:
     client = TestClient(app, base_url="https://testserver")
     client.cookies.update(auth_cookies())
     return client
-
-
-def _valid_body() -> dict[str, Any]:
-    return {
-        "channel": "web",
-        "session_id": "session-1",
-        "message": "hello",
-        "client_capabilities": {},
-    }
 
 
 def _valid_action_body() -> dict[str, Any]:

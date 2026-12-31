@@ -180,14 +180,12 @@ def test_mismatched_department_lookup_does_not_grant_office_authority() -> None:
 
 @pytest.mark.parametrize("job_title", ["75", "380", "1405", "1701", "1999"])
 def test_unlisted_resolved_head_can_dispatch_department_targets(job_title):
-    for target, expected in (("new-unregistered", "allow"), ("572", "allow")):
+    for target in ("new-unregistered", "572"):
         decision = _decision(department_id="new-unregistered", job_title=job_title, target=target)
         assert decision.dispatcher_department_type == "office"
         assert decision.matched_rule == "department_not_allowlisted"
-        assert decision.decision == expected
-        assert decision.reason_code == (
-            None if expected == "allow" else "cross_department_dispatch_denied"
-        )
+        assert decision.decision == "allow"
+        assert decision.reason_code is None
 
 
 def test_unknown_join_key_denies_dispatch_and_alerts() -> None:

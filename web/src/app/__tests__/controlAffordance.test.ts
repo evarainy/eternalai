@@ -1,50 +1,10 @@
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-
 import { describe, expect, it } from 'vitest';
 
+import { channels, contrastRatio } from '../../test/colorContrast';
 import { workbenchTheme, workbenchTokens } from '../theme';
+import { readSource } from './layoutHelpers';
 
 // 保留可辨边界与焦点可见性；已移除的 antd 全局玻璃覆盖不再作为样式合同。
-
-function readSource(relativePath: string): string {
-  return readFileSync(
-    fileURLToPath(new URL(relativePath, import.meta.url).href),
-    'utf-8',
-  );
-}
-
-function channels(hex: string): [number, number, number] {
-  const parsed = hex
-    .slice(1)
-    .match(/.{2}/g)
-    ?.map((channel) => Number.parseInt(channel, 16));
-  const [red, green, blue] = parsed ?? [];
-  if (red === undefined || green === undefined || blue === undefined) {
-    throw new Error(`invalid_hex_color:${hex}`);
-  }
-  return [red, green, blue];
-}
-
-function luminance(hex: string): number {
-  const linear = channels(hex).map((channel) => {
-    const scaled = channel / 255;
-    return scaled <= 0.03928
-      ? scaled / 12.92
-      : ((scaled + 0.055) / 1.055) ** 2.4;
-  });
-  const [red, green, blue] = linear;
-  if (red === undefined || green === undefined || blue === undefined) {
-    throw new Error(`invalid_hex_color:${hex}`);
-  }
-  return red * 0.2126 + green * 0.7152 + blue * 0.0722;
-}
-
-function contrastRatio(foreground: string, background: string): number {
-  const first = luminance(foreground);
-  const second = luminance(background);
-  return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
-}
 
 /**
  * 把一层描边按 source-over 合成到相邻底色上。边界的对比度必须按**合成后**的颜色算：

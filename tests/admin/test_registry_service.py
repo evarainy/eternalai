@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
 
 import pytest
 
@@ -22,98 +21,8 @@ from app.infra.identity.mock_identity_mapping import MockIdentityMapping
 from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.ports.auth import PrincipalOrgContext
 from app.ports.capability_registry import CapabilitySpec
-from app.ports.task_store import TaskEventRecord, TaskRecord
 from app.ports.trace import TraceEvent
-
-
-class RecordingRegistry:
-    def __init__(self, items: list[CapabilitySpec] | None = None) -> None:
-        self.items = {item.capability_id: item for item in items or []}
-        self.calls: list[tuple[str, str | None]] = []
-
-    async def create(self, capability: CapabilitySpec) -> CapabilitySpec:
-        self.calls.append(("create", capability.capability_id))
-        self.items[capability.capability_id] = capability
-        return capability
-
-    async def get(self, capability_id: str) -> CapabilitySpec | None:
-        self.calls.append(("get", capability_id))
-        return self.items.get(capability_id)
-
-    async def list(
-        self,
-        target_system: str | None = None,
-        type: str | None = None,
-        status: str | None = None,
-    ) -> list[CapabilitySpec]:
-        self.calls.append(("list", None))
-        return list(self.items.values())
-
-    async def update(
-        self,
-        capability_id: str,
-        patch: dict[str, Any],
-    ) -> CapabilitySpec:
-        self.calls.append(("update", capability_id))
-        updated = self.items[capability_id].model_copy(update=patch)
-        self.items[capability_id] = updated
-        return updated
-
-    async def disable(self, capability_id: str) -> CapabilitySpec:
-        self.calls.append(("disable", capability_id))
-        disabled = self.items[capability_id].model_copy(update={"status": "disabled"})
-        self.items[capability_id] = disabled
-        return disabled
-
-
-class RecordingTrace:
-    def __init__(self) -> None:
-        self.events: list[TraceEvent] = []
-
-    async def record_event(self, event: TraceEvent) -> None:
-        self.events.append(event)
-
-
-class EmptyTaskStore:
-    async def create_task(self, record: TaskRecord) -> TaskRecord:
-        return record
-
-    async def get_task(self, task_id: str) -> TaskRecord | None:
-        return None
-
-    async def update_status(
-        self,
-        task_id: str,
-        status: str,
-        error_code: str | None = None,
-    ) -> TaskRecord:
-        raise AssertionError("Registry tests must not update Tasks")
-
-    async def append_event(self, task_id: str, event: TaskEventRecord) -> None:
-        raise AssertionError("Registry tests must not append Task events")
-
-    async def list_tasks(
-        self,
-        *,
-        session_id: str | None = None,
-        ai_user_id: str | None = None,
-        tenant_id: str | None = None,
-    ) -> list[TaskRecord]:
-        return []
-
-    async def list_events(self, task_id: str) -> list[TaskEventRecord]:
-        return []
-
-
-class EmptyTraceQuery:
-    async def list_events_by_trace(self, *args: Any, **kwargs: Any) -> list[Any]:
-        return []
-
-    async def list_events_by_task(self, *args: Any, **kwargs: Any) -> list[Any]:
-        return []
-
-    async def list_events_by_session(self, *args: Any, **kwargs: Any) -> list[Any]:
-        return []
+from tests.admin.fakes import EmptyTaskStore, EmptyTraceQuery, RecordingRegistry, RecordingTrace
 
 
 def _capability(
@@ -164,7 +73,7 @@ def _service(
 ) -> AdminRegistryService:
     return AdminRegistryService(
         capability_registry=registry,
-        task_store=EmptyTaskStore(),
+        task_store=EmptyTaskStore("Registry tests"),
         identity_mapping=MockIdentityMapping(rows=[], tenant_id="default"),
         policy_guard=MinimalPolicyGuard(
             admin_capability_ids=ADMIN_LITE_POLICY_CAPABILITY_IDS,
@@ -180,7 +89,7 @@ def test_management_builder_injects_the_closed_admin_action_allowlist() -> None:
     trace = RecordingTrace()
     service = build_admin_registry_service(
         capability_registry=registry,
-        task_store=EmptyTaskStore(),
+        task_store=EmptyTaskStore("Registry tests"),
         identity_mapping=MockIdentityMapping(rows=[], tenant_id="default"),
         trace_port=trace,
         trace_query=EmptyTraceQuery(),

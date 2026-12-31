@@ -21,6 +21,7 @@ from app.ports.trace import (
     TRACE_QUERY_LIMIT,
     TraceEvent,
     TraceEventType,
+    TracePersistedEvent,
 )
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
@@ -47,6 +48,30 @@ def _make_factory(engine: Any) -> Any:
     from app.db.session import make_async_session_factory
 
     return make_async_session_factory(engine)
+
+
+async def _read_by_trace_task_and_session(
+    reader: PostgreSQLTraceReader, trace_id: str, task_id: str, session_id: str
+) -> tuple[list[TracePersistedEvent], list[TracePersistedEvent], list[TracePersistedEvent]]:
+    by_trace = await reader.list_events_by_trace(
+        trace_id,
+        tenant_id=TENANT_ID,
+        task_id=task_id,
+        session_id=session_id,
+    )
+    by_task = await reader.list_events_by_task(
+        task_id,
+        tenant_id=TENANT_ID,
+        trace_id=trace_id,
+        session_id=session_id,
+    )
+    by_session = await reader.list_events_by_session(
+        session_id,
+        tenant_id=TENANT_ID,
+        trace_id=trace_id,
+        task_id=task_id,
+    )
+    return by_trace, by_task, by_session
 
 
 @pytest.mark.usefixtures("migrated_database_url")
@@ -210,23 +235,8 @@ def test_reader_hides_historical_null_owned_row_from_any_tenant_query() -> None:
                 await session.commit()
 
             reader = PostgreSQLTraceReader(factory)
-            by_trace = await reader.list_events_by_trace(
-                trace_id,
-                tenant_id=TENANT_ID,
-                task_id=task_id,
-                session_id=session_id,
-            )
-            by_task = await reader.list_events_by_task(
-                task_id,
-                tenant_id=TENANT_ID,
-                trace_id=trace_id,
-                session_id=session_id,
-            )
-            by_session = await reader.list_events_by_session(
-                session_id,
-                tenant_id=TENANT_ID,
-                trace_id=trace_id,
-                task_id=task_id,
+            by_trace, by_task, by_session = await _read_by_trace_task_and_session(
+                reader, trace_id, task_id, session_id
             )
 
             assert [event.event_id for event in by_trace] == [owned_event_id]
@@ -556,23 +566,8 @@ def test_reader_filters_sorting_and_cross_session_isolation() -> None:
                 await session.commit()
 
             reader = PostgreSQLTraceReader(factory)
-            by_trace = await reader.list_events_by_trace(
-                trace_id,
-                tenant_id=TENANT_ID,
-                task_id=task_id,
-                session_id=session_id,
-            )
-            by_task = await reader.list_events_by_task(
-                task_id,
-                tenant_id=TENANT_ID,
-                trace_id=trace_id,
-                session_id=session_id,
-            )
-            by_session = await reader.list_events_by_session(
-                session_id,
-                tenant_id=TENANT_ID,
-                trace_id=trace_id,
-                task_id=task_id,
+            by_trace, by_task, by_session = await _read_by_trace_task_and_session(
+                reader, trace_id, task_id, session_id
             )
             other_session = await reader.list_events_by_session(
                 other_session_id,

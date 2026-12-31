@@ -739,16 +739,18 @@ def test_runtime_response_trace_commit_retry_is_idempotent(migrated_database_url
                 monkeypatch.setattr(h["trace"], "record_event_once", lost_ack)
                 with pytest.raises(RuntimeError, match="^injected_response_commit_ack$"):
                     await chat.runtime._record_governed_response(pending)
+
+                async def response_events(session):
+                    return await session.execute(
+                        sa.text(
+                            "SELECT event_id, created_at FROM trace_events WHERE task_id=:task "
+                            "AND event_type='response_envelope_created'"
+                        ),
+                        {"task": h["task"]},
+                    )
+
                 async with h["store"].sessions() as session:
-                    first = (
-                        await session.execute(
-                            sa.text(
-                                "SELECT event_id, created_at FROM trace_events WHERE task_id=:task "
-                                "AND event_type='response_envelope_created'"
-                            ),
-                            {"task": h["task"]},
-                        )
-                    ).one()
+                    first = (await response_events(session)).one()
                 await asyncio.gather(
                     chat.runtime._record_governed_response(pending),
                     chat.runtime._record_governed_response(pending),
@@ -757,15 +759,7 @@ def test_runtime_response_trace_commit_retry_is_idempotent(migrated_database_url
                 with pytest.raises(TraceSanitizationError, match="^trace idempotency conflict$"):
                     await record(event.model_copy(update={"ai_user_id": "other-user"}), key)
                 async with h["store"].sessions() as session:
-                    rows = (
-                        await session.execute(
-                            sa.text(
-                                "SELECT event_id, created_at FROM trace_events WHERE task_id=:task "
-                                "AND event_type='response_envelope_created'"
-                            ),
-                            {"task": h["task"]},
-                        )
-                    ).all()
+                    rows = (await response_events(session)).all()
                 assert rows == [first]
                 assert len(captured) == 3
 

@@ -21,7 +21,7 @@ from app.ports.capability_registry import CapabilitySpec
 from app.ports.identity_mapping import IdentityCheckResult
 from app.ports.policy_guard import PolicyDecision
 from app.ports.response_envelope import ResponseEnvelope
-from app.ports.task_store import SessionRecord, TaskEventRecord, TaskRecord
+from app.ports.task_store import TaskEventRecord, TaskRecord
 from app.runtime.models import IntentOutput, MatchedIntent
 from app.runtime.runtime import RuntimeImpl
 from tests.runtime.principal_fakes import runtime_principal
@@ -30,6 +30,7 @@ from tests.runtime.registry_fakes import (
     runtime_output_schema,
     schema_digest,
 )
+from tests.runtime.runtime_fakes import ExistingSessionStore
 
 
 class SpyTaskStore:
@@ -76,14 +77,6 @@ class SpyTaskStore:
 
     async def list_events(self, task_id: str) -> list[TaskEventRecord]:
         return []
-
-
-class ExistingSessionStore:
-    async def create_session(self, record: SessionRecord) -> SessionRecord:
-        return record
-
-    async def get_session(self, session_id: str, *, tenant_id: str) -> SessionRecord | None:
-        return SessionRecord(session_id=session_id, tenant_id=tenant_id)
 
 
 class SpyTracePort:
@@ -535,38 +528,32 @@ def test_b3_negative_prechecks_close_runtime_task_trace_and_sdui_loop(
 
 def test_runtime_terminal_events_follow_execution_status_not_envelope_status() -> None:
     cases = (
-        (ExecutionResult(status="waiting_user", trace_id="tr-wait"), set(), False),
-        (
-            ExecutionResult(status="denied", error_code="policy_denied", trace_id="tr-deny"),
-            {"task_failed"},
-            True,
-        ),
-        (
-            ExecutionResult(
-                status="binding_required",
-                error_code="identity_unbound",
-                trace_id="tr-bind",
-            ),
-            {"task_failed"},
-            True,
+        ExecutionResult(status="waiting_user", trace_id="tr-wait"),
+        ExecutionResult(status="denied", error_code="policy_denied", trace_id="tr-deny"),
+        ExecutionResult(
+            status="binding_required",
+            error_code="identity_unbound",
+            trace_id="tr-bind",
         ),
     )
 
-    for exec_result, required_events, forbids_completed in cases:
+    for exec_result in cases:
+        expected_status = exec_result.status
+        message = f"message {expected_status}"
         trace_port = SpyTracePort()
         _run_runtime(
             gateway=SpyGateway(exec_result),
             trace_port=trace_port,
-            structured_output=_structured_output(f"message {exec_result.status}"),
-            message=f"message {exec_result.status}",
+            structured_output=_structured_output(message),
+            message=message,
         )
         events = set(_events(trace_port))
 
-        assert required_events.issubset(events)
-        assert "task_completed" not in events if forbids_completed else True
-        if exec_result.status == "waiting_user":
+        if expected_status == "waiting_user":
             assert "task_completed" not in events
             assert "task_failed" not in events
             assert "evaluation_recorded" not in events
         else:
+            assert "task_failed" in events
+            assert "task_completed" not in events
             assert "evaluation_recorded" in events

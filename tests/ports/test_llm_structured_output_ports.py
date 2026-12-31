@@ -24,6 +24,8 @@ from app.ports.structured_output import (
     StructuredOutputResult,
 )
 
+_FORBIDDEN_PROVIDER_TERMS = ("openai", "instructor", "pydantic_ai", "dashscope", "vllm")
+
 
 class _MockLLMProviderPort:
     async def complete(
@@ -496,13 +498,13 @@ def test_concrete_mock_structured_output_parse_error_path() -> None:
 
 def test_phase1_baseline_preserved_no_sdk_imports_in_llm_provider() -> None:
     source = Path("app/ports/llm_provider.py").read_text(encoding="utf-8")
-    for term in ("openai", "instructor", "pydantic_ai", "dashscope", "vllm"):
+    for term in _FORBIDDEN_PROVIDER_TERMS:
         assert term not in source, f"Forbidden provider term: {term!r}"
 
 
 def test_phase1_baseline_preserved_no_sdk_imports_in_structured_output() -> None:
     source = Path("app/ports/structured_output.py").read_text(encoding="utf-8")
-    for term in ("openai", "instructor", "pydantic_ai", "dashscope", "vllm"):
+    for term in _FORBIDDEN_PROVIDER_TERMS:
         assert term not in source, f"Forbidden provider term: {term!r}"
 
 

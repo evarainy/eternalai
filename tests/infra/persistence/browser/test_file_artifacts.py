@@ -136,17 +136,22 @@ async def test_foreign_scope_cannot_be_scanned_or_confirmed_even_if_returned_by_
     assert len(session.calls) == calls and len(session.rows) == 1
 
 
-@pytest.mark.anyio
-async def test_same_scope_expired_ack_is_mac_bound_to_exact_stored_artifact(monkeypatch) -> None:
-    authority, session = _authority()
-    artifact = _artifact()
-    session.rows = [{"payload": _payload(authority, artifact)}]
+def _record_owned_events(monkeypatch):
     events = []
 
     async def append(session, **kwargs):
         events.append(kwargs["event"])
 
     monkeypatch.setattr(module, "append_owned_event", append)
+    return events
+
+
+@pytest.mark.anyio
+async def test_same_scope_expired_ack_is_mac_bound_to_exact_stored_artifact(monkeypatch) -> None:
+    authority, session = _authority()
+    artifact = _artifact()
+    session.rows = [{"payload": _payload(authority, artifact)}]
+    events = _record_owned_events(monkeypatch)
     await authority.confirm_removed(artifact)
     assert len(events) == 1 and events[0].event_type == module._REMOVED
     removed = authority._decode(events[0].payload, module._REMOVED)
@@ -168,12 +173,7 @@ async def test_cleanup_ack_retains_exact_owner_binding(field, monkeypatch) -> No
     stored = _artifact()
     session.rows = [{"payload": _payload(authority, stored)}]
     wrong = replace(stored, owner=replace(stored.owner, **{field: "other"}))
-    events = []
-
-    async def append(session, **kwargs):
-        events.append(kwargs["event"])
-
-    monkeypatch.setattr(module, "append_owned_event", append)
+    events = _record_owned_events(monkeypatch)
     with pytest.raises(LocalFileArtifactError) as caught:
         await authority.confirm_removed(wrong)
     assert caught.value.code == "browser_file_access_denied"

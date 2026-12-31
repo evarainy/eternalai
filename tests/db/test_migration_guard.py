@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 from types import ModuleType
 
 import sqlalchemy as sa
+
+from tests.db.migration_helpers import load_migration
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERSIONS_DIR = REPO_ROOT / "alembic" / "versions"
@@ -38,15 +39,11 @@ def files_with_autogenerate_marker() -> list[Path]:
 
 
 def load_revocation_migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
+    return load_migration(
         "credential_revocation_migration",
         REVOCATION_MIGRATION,
+        "revocation migration must be importable",
     )
-    if spec is None or spec.loader is None:
-        raise AssertionError("revocation migration must be importable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def test_migrations_do_not_contain_alembic_autogenerate_comments() -> None:

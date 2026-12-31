@@ -11,6 +11,7 @@ import { act, fireEvent, render, renderHook, screen, within, waitFor } from '@te
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WORKBENCH_BUTTON_CONFIG } from '../../../app/theme';
+import { FORBIDDEN_INTERNAL_TERMS, collectDocumentCopyWithLabels } from '../../../test/uiCopy';
 import { DRAFT_STORAGE_KEY, loadDraft, saveDraft, parseDraft } from '../dispatchDraft';
 import WorkDispatchPage from '../WorkDispatchPage';
 import styles from '../WorkDispatchPage.module.css';
@@ -22,18 +23,6 @@ function readSource(relativePath: string): string {
     'utf8',
   );
 }
-
-/** 2026-08-27 §九：前台不得出现这些内部对象名。 */
-const FORBIDDEN_INTERNAL_TERMS = [
-  'Skill',
-  'Capability',
-  'App',
-  'capability_id',
-  'input_schema',
-  'intent_tags',
-  'WorkCandidate',
-  'Work Object',
-];
 
 function renderPage(client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(
@@ -247,10 +236,7 @@ describe('WorkDispatchPage form', () => {
     renderPage();
 
     const checkCopy = () => {
-      const text = [document.body.textContent, ...Array.from(
-        document.body.querySelectorAll('[aria-label], [title]'),
-        (node) => `${node.getAttribute('aria-label') ?? ''} ${node.getAttribute('title') ?? ''}`,
-      )].join(' ');
+      const text = collectDocumentCopyWithLabels();
       expect(text.length).toBeGreaterThan(0);
       for (const term of FORBIDDEN_INTERNAL_TERMS) expect(text).not.toContain(term);
     };

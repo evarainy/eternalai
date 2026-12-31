@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 from pydantic import ValidationError
 
-from app.browser_skill.models import ModelManifest
+from app.browser_skill.models import DecisionCallContext, ModelManifest
 from app.infra.browser.decision_adapters import LocalChoiceCodec
 from services.decision.protocol import (
     ChoiceRequest,
@@ -19,8 +19,8 @@ from tests.browser_skill.factories import context, request
 from tests.services.decision.test_manifest import projection_policy
 
 
-def wire() -> bytes:
-    call = replace(
+def _synthetic_context() -> DecisionCallContext:
+    return replace(
         context(),
         manifest=ModelManifest(
             request_model="test",
@@ -28,6 +28,10 @@ def wire() -> bytes:
             manifest_digest="a" * 64,
         ),
     )
+
+
+def wire() -> bytes:
+    call = _synthetic_context()
     return LocalChoiceCodec().encode(request(), call)
 
 
@@ -59,14 +63,7 @@ def test_exact_local_codec_round_trip_and_minimal_projection() -> None:
         "column_label",
     }
     output = encode_response(parsed, selected(), minimum_confidence=0.9, maximum_bytes=65_536)
-    call = replace(
-        context(),
-        manifest=ModelManifest(
-            request_model="test",
-            deployment_model="synthetic-decision-test-v1",
-            manifest_digest="a" * 64,
-        ),
-    )
+    call = _synthetic_context()
     result = LocalChoiceCodec().decode(output, request(), call)
     assert result.status == "selected"
     assert result.selected == request().candidates[0].ref

@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -38,37 +39,32 @@ ALLOWED_SELECTOR_APP_MODULES = {
 }
 
 
+def _imported_modules(nodes: Iterable[ast.AST]) -> list[str]:
+    modules: list[str] = []
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            modules.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            modules.append(node.module)
+    return modules
+
+
 def _module_level_imports(tree: ast.Module) -> list[str]:
-    modules: list[str] = []
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            modules.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            modules.append(node.module)
-    return modules
-
-
-def _all_imports(tree: ast.Module) -> list[str]:
-    modules: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            modules.append(node.module)
-    return modules
+    return _imported_modules(tree.body)
 
 
 def test_selection_has_no_infra_network_or_free_text_prompt_bypass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     selector_tree = ast.parse(SELECTOR_PATH.read_text(encoding="utf-8"))
-    selector_imports = _all_imports(selector_tree)
+    selector_imports = _imported_modules(ast.walk(selector_tree))
     assert {module.split(".")[0] for module in selector_imports} <= ALLOWED_SELECTOR_IMPORT_ROOTS
     assert {
         module for module in selector_imports if module.startswith("app.")
     } == ALLOWED_SELECTOR_APP_MODULES
 
-    policy_imports = _all_imports(ast.parse(POLICY_PORT_PATH.read_text(encoding="utf-8")))
+    policy_tree = ast.parse(POLICY_PORT_PATH.read_text(encoding="utf-8"))
+    policy_imports = _imported_modules(ast.walk(policy_tree))
     assert all(not module.startswith("app.infra") for module in policy_imports)
 
     # BasicKnowledge may reach the selector only through a local (or typing-only)

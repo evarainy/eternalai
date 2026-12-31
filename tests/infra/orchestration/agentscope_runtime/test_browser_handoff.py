@@ -193,7 +193,7 @@ class ToolBindings(Orchestration):
 
 
 class Handoff:
-    def __init__(self, store: CollectionStore | None = None) -> None:
+    def __init__(self, store: CollectionStore) -> None:
         self.commits = 0
         self.fail_calls = 0
         self.store = store
@@ -204,8 +204,7 @@ class Handoff:
 
     async def commit(self, invocation: Any, admission: Any) -> None:
         self.commits += 1
-        if self.store is not None:
-            self.store.hand_off(invocation.task_id, admission)
+        self.store.hand_off(invocation.task_id, admission)
 
     async def fail_if_open(self, scope: BrowserRequestScope, error_code: str) -> str:
         self.fail_calls += 1
@@ -229,11 +228,8 @@ def _orchestration(
     return orchestration
 
 
-def _completed() -> Callable[[], Awaitable[ExecutionResult]]:
-    async def execute() -> ExecutionResult:
-        return ExecutionResult(status="completed", trace_id="t", data={"items": []})
-
-    return execute
+async def _completed() -> ExecutionResult:
+    return ExecutionResult(status="completed", trace_id="t", data={"items": []})
 
 
 class BrowserHarness:
@@ -251,7 +247,7 @@ class BrowserHarness:
         base = self.base
         browser = _d_form_capability() if fill_stop else _browser_capability()
         base.registry.items = {item.capability_id: item for item in (_query(), browser)}
-        base.orchestration = _orchestration(base, _completed())
+        base.orchestration = _orchestration(base, _completed)
         self.browser = _orchestration(base, browser_execute or self._admitted)
         deps = base.runtime._deps
         object.__setattr__(deps, "orchestration", base.orchestration)
@@ -426,7 +422,7 @@ def test_cancellation_during_the_turn_close_of_a_browser_result_closes_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def exercise() -> tuple[BrowserHarness, bool, bool]:
-        harness = BrowserHarness(_browser_steps({"keyword": "报修"}), browser_execute=_completed())
+        harness = BrowserHarness(_browser_steps({"keyword": "报修"}), browser_execute=_completed)
         tasks = harness.base.tasks
         original = tasks.update_status
         closing, gate = asyncio.Event(), asyncio.Event()
@@ -556,13 +552,7 @@ def test_collection_reply_never_opens_or_closes_a_task() -> None:
         harness.open_scope()
         card = await harness.base.send("三楼东侧监控坏了")
         await _settle()
-        assert card.data is not None and card.data["d_form_collection"] is not None
-        reference = card.data["d_form_collection"]
-        d_form_collection_reference.set(DFormCollectionReference(**reference))
-        harness.open_scope()
-        reply = await harness.base.send("先这样")
-        await _settle()
-        return harness, card, reply
+        return harness, card, await _reply(harness, card, "先这样")
 
     harness, card, reply = asyncio.run(exercise())
     assert card.status == "waiting_user" and card.data is not None

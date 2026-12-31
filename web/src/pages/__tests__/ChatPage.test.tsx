@@ -1,5 +1,6 @@
 import { assertLogoutCache, trackAuthGenerations } from '../../test/logoutCache';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { createTestQueryClient as makeClient } from '../../test/queryClient';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { ConfigProvider } from 'antd';
 import {
   act,
@@ -260,15 +261,6 @@ function systemMessagesData(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function makeClient() {
-  return new QueryClient({
-    defaultOptions: {
-      mutations: { retry: false },
-      queries: { retry: false },
-    },
-  });
-}
-
 /*
  * 按钮配置必须和 `App.tsx` 用同一份：antd 默认会给两个汉字的按钮文案中间插一个空格（「发送」→
  * 「发 送」），应用侧用 `WORKBENCH_BUTTON_CONFIG` 关掉了这个行为。测试里不带它，可及名称就和实机
@@ -431,6 +423,13 @@ beforeEach(() => {
   });
 });
 
+function resetChatSessionMocks() {
+  runtimeMock.action.mockClear();
+  runtimeMock.handle.mockClear();
+  useAuthStore.setState({ generation: 1, status: 'authenticated' });
+  vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(SESSION_A);
+}
+
 describe('ChatPage request boundary', () => {
   beforeEach(() => {
     runtimeMock.action.mockClear();
@@ -512,9 +511,7 @@ describe('ChatPage request boundary', () => {
     expect(useAIDockStore.getState().transcript.filter((item) => item.role === 'assistant')).toEqual([]);
   });
 
-  it('hides a verified value and clears accepted IDs after a cross-tab owner switch', async () => {
-    identityMock.readMe.mockResolvedValueOnce(browserMe('owner_a'))
-      .mockResolvedValueOnce(browserMe('owner_b'));
+  async function startVerifiedBrowserRead() {
     const fetchMock = vi.fn((url: string) => (url === '/api/v1/me'
       // App-wide revalidation reads /me through the request layer; serve the same identity mock.
       ? Promise.resolve(identityMock.readMe()).then((me: unknown) => response(me))
@@ -527,6 +524,13 @@ describe('ChatPage request boundary', () => {
     renderChat(makeClient(), { revalidation: true });
     fireEvent.click(await screen.findByRole('checkbox', { name: '使用浏览器只读技能' }));
     await sendMessage('synthetic read');
+    return fetchMock;
+  }
+
+  it('hides a verified value and clears accepted IDs after a cross-tab owner switch', async () => {
+    identityMock.readMe.mockResolvedValueOnce(browserMe('owner_a'))
+      .mockResolvedValueOnce(browserMe('owner_b'));
+    const fetchMock = await startVerifiedBrowserRead();
     expect(await screen.findByRole('region', { name: '浏览器结果' }))
       .toHaveTextContent('visible_to_owner_a');
     expect(sessionStorage.getItem(BROWSER_STORAGE_KEY)).not.toBeNull();
@@ -541,18 +545,7 @@ describe('ChatPage request boundary', () => {
   it('keeps a verified value hidden while fresh identity is unavailable', async () => {
     identityMock.readMe.mockResolvedValueOnce(browserMe('owner_a'))
       .mockRejectedValueOnce(new Error('synthetic_identity_unavailable'));
-    const fetchMock = vi.fn((url: string) => (url === '/api/v1/me'
-      // App-wide revalidation reads /me through the request layer; serve the same identity mock.
-      ? Promise.resolve(identityMock.readMe()).then((me: unknown) => response(me))
-      : Promise.resolve(response(
-        url === '/api/v1/runtime/handle' ? acceptedBrowserEnvelope()
-          : { run: verifiedBrowserRun(), value: { synthetic_value: 'visible_to_owner_a' } },
-      ))));
-    vi.stubGlobal('fetch', fetchMock);
-    // Focus revalidation is app-wide; the page follows its result.
-    renderChat(makeClient(), { revalidation: true });
-    fireEvent.click(await screen.findByRole('checkbox', { name: '使用浏览器只读技能' }));
-    await sendMessage('synthetic read');
+    const fetchMock = await startVerifiedBrowserRead();
     expect(await screen.findByRole('region', { name: '浏览器结果' }))
       .toHaveTextContent('visible_to_owner_a');
 
@@ -669,12 +662,7 @@ describe('ChatPage request boundary', () => {
 });
 
 describe('ChatPage response projection', () => {
-  beforeEach(() => {
-    runtimeMock.action.mockClear();
-    runtimeMock.handle.mockClear();
-    useAuthStore.setState({ generation: 1, status: 'authenticated' });
-    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(SESSION_A);
-  });
+  beforeEach(resetChatSessionMocks);
 
   it.each([
     ['completed', 'none', '业务已完成', '办理完成'],
@@ -1517,12 +1505,7 @@ describe('ChatPage response projection', () => {
 });
 
 describe('ChatPage HTTP failures', () => {
-  beforeEach(() => {
-    runtimeMock.action.mockClear();
-    runtimeMock.handle.mockClear();
-    useAuthStore.setState({ generation: 1, status: 'authenticated' });
-    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(SESSION_A);
-  });
+  beforeEach(resetChatSessionMocks);
 
   it('uses the unified 401 reauthentication chain without a chat error bubble', async () => {
     const generations = trackAuthGenerations(useAuthStore);
@@ -1838,12 +1821,7 @@ describe('ChatPage assistant surfaces', () => {
 });
 
 describe('confirmation terminal cards', () => {
-  beforeEach(() => {
-    runtimeMock.action.mockClear();
-    runtimeMock.handle.mockClear();
-    useAuthStore.setState({ generation: 1, status: 'authenticated' });
-    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(SESSION_A);
-  });
+  beforeEach(resetChatSessionMocks);
   it.each(['cancelled', 'confirmation_invalidated'] as const)(
     'retires only the original card after %s and keeps a later card usable', async (status) => {
       let resolveAction!: (value: Response) => void;
@@ -1895,9 +1873,7 @@ describe('confirmation terminal cards', () => {
 
 describe('confirmation response routing', () => {
   beforeEach(() => {
-    runtimeMock.action.mockClear(); runtimeMock.handle.mockClear();
-    useAuthStore.setState({ generation: 1, status: 'authenticated' });
-    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue(SESSION_A);
+    resetChatSessionMocks();
     useAIDockStore.setState({ sessionId: SESSION_A, transcript: [projectResponse(confirmEnvelope())] });
   });
   it.each(['action', 'text'] as const)('ignores a late %s result after a new conversation starts', async (kind) => {

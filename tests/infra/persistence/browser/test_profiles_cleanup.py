@@ -31,13 +31,9 @@ def _context() -> SimpleNamespace:
                            task_id="task", run_id="run")
 
 
-@pytest.mark.anyio
-async def test_cleanup_candidate_refuses_recent_head_and_live_run(
-) -> None:
-    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    row = {"disposition": "retired", "disposition_changed_at": None,
-           "created_at": now - timedelta(days=3),
-           "lease_epoch": 2}
+def _candidate_store(
+    row: dict[str, object], now: datetime,
+) -> tuple[module.PostgreSQLBrowserProfileStore, Mock]:
     store = object.__new__(module.PostgreSQLBrowserProfileStore)
     store._retention_seconds = 86_400
     store._get_cleanup_row = AsyncMock(return_value=row)
@@ -45,6 +41,23 @@ async def test_cleanup_candidate_refuses_recent_head_and_live_run(
     clock = Mock()
     clock.scalar_one.return_value = now
     session.execute = AsyncMock(return_value=clock)
+    return store, session
+
+
+def _with_references(session: Mock, references: list[tuple[str]]) -> None:
+    runs = Mock()
+    runs.all.return_value = references
+    session.execute.side_effect = [session.execute.return_value, runs]
+
+
+@pytest.mark.anyio
+async def test_cleanup_candidate_refuses_recent_head_and_live_run(
+) -> None:
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    row = {"disposition": "retired", "disposition_changed_at": None,
+           "created_at": now - timedelta(days=3),
+           "lease_epoch": 2}
+    store, session = _candidate_store(row, now)
     with pytest.raises(BrowserProfileError) as pending:
         await store._cleanup_candidate(
             session, _context(), "generation",
@@ -54,11 +67,7 @@ async def test_cleanup_candidate_refuses_recent_head_and_live_run(
     assert session.execute.await_count == 1
 
     session.execute.reset_mock()
-    result_now = Mock()
-    result_now.scalar_one.return_value = now
-    result_runs = Mock()
-    result_runs.all.return_value = [("run",)]
-    session.execute.side_effect = [result_now, result_runs]
+    _with_references(session, [("run",)])
     old = now - timedelta(days=3)
     with pytest.raises(BrowserProfileError) as referenced:
         await store._cleanup_candidate(
@@ -78,16 +87,10 @@ async def test_cleanup_candidate_refuses_recent_head_and_live_run(
 @pytest.mark.anyio
 async def test_cleanup_candidate_never_accepts_orphan_without_transition_time() -> None:
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    store = object.__new__(module.PostgreSQLBrowserProfileStore)
-    store._retention_seconds = 86_400
-    store._get_cleanup_row = AsyncMock(return_value={
+    store, session = _candidate_store({
         "disposition": "orphan", "disposition_changed_at": None,
         "created_at": now - timedelta(days=3),
-    })
-    session = Mock()
-    clock = Mock()
-    clock.scalar_one.return_value = now
-    session.execute = AsyncMock(return_value=clock)
+    }, now)
     with pytest.raises(BrowserProfileError) as pending:
         await store._cleanup_candidate(
             session, _context(), "generation",
@@ -103,15 +106,8 @@ async def test_retired_unreferenced_candidate_is_prepared_only() -> None:
     old = now - timedelta(days=3)
     row = {"disposition": "retired", "disposition_changed_at": old,
            "created_at": old, "lease_epoch": 2}
-    store = object.__new__(module.PostgreSQLBrowserProfileStore)
-    store._retention_seconds = 86_400
-    store._get_cleanup_row = AsyncMock(return_value=row)
-    session = Mock()
-    clock = Mock()
-    clock.scalar_one.return_value = now
-    references = Mock()
-    references.all.return_value = []
-    session.execute = AsyncMock(side_effect=[clock, references])
+    store, session = _candidate_store(row, now)
+    _with_references(session, [])
     prepared = await store._cleanup_candidate(
         session, _context(), "generation",
         {"active_generation_id": None, "updated_at": old},
@@ -125,18 +121,11 @@ async def test_retired_unreferenced_candidate_is_prepared_only() -> None:
 async def test_orphan_with_database_transition_time_can_be_candidate() -> None:
     now = datetime.now(timezone.utc)
     old = now - timedelta(days=3)
-    store = object.__new__(module.PostgreSQLBrowserProfileStore)
-    store._retention_seconds = 86_400
-    store._get_cleanup_row = AsyncMock(return_value={
+    store, session = _candidate_store({
         "disposition": "orphan", "disposition_changed_at": old,
         "created_at": old, "lease_epoch": 2,
-    })
-    session = Mock()
-    clock = Mock()
-    clock.scalar_one.return_value = now
-    references = Mock()
-    references.all.return_value = []
-    session.execute = AsyncMock(side_effect=[clock, references])
+    }, now)
+    _with_references(session, [])
     await store._cleanup_candidate(
         session, _context(), "generation", None, {"capacity_held": False},
     )
@@ -322,13 +311,18 @@ async def test_record_provider_release_rejects_conflicting_existing_receipt() ->
     assert refused.value.code == "browser_profile_cleanup_receipt_conflict"
 
 
-@pytest.mark.anyio
-async def test_cleanup_requires_durable_receipt_before_any_state_change() -> None:
+def _cleanup_store(execute: AsyncMock) -> tuple[module.PostgreSQLBrowserProfileStore, Mock]:
     store = object.__new__(module.PostgreSQLBrowserProfileStore)
     store._cleanup_candidate = AsyncMock(return_value=_cleanup_row())
     session = Mock()
-    session.execute = AsyncMock(return_value=_mapped_result(None))
+    session.execute = execute
     store._locked = _locked_session(session)
+    return store, session
+
+
+@pytest.mark.anyio
+async def test_cleanup_requires_durable_receipt_before_any_state_change() -> None:
+    store, session = _cleanup_store(AsyncMock(return_value=_mapped_result(None)))
     with pytest.raises(BrowserProfileError) as refused:
         await store.cleanup(_context(), "generation")
     assert refused.value.code == "browser_profile_cleanup_proof_missing"
@@ -337,13 +331,9 @@ async def test_cleanup_requires_durable_receipt_before_any_state_change() -> Non
 
 @pytest.mark.anyio
 async def test_cleanup_rejects_receipt_for_different_capture() -> None:
-    store = object.__new__(module.PostgreSQLBrowserProfileStore)
-    store._cleanup_candidate = AsyncMock(return_value=_cleanup_row())
-    session = Mock()
-    session.execute = AsyncMock(return_value=_mapped_result({
+    store, session = _cleanup_store(AsyncMock(return_value=_mapped_result({
         **_cleanup_receipt(), "capture_operation_id": "other-capture",
-    }))
-    store._locked = _locked_session(session)
+    })))
     with pytest.raises(BrowserProfileError) as refused:
         await store.cleanup(_context(), "generation")
     assert refused.value.code == "browser_profile_cleanup_receipt_conflict"
@@ -352,14 +342,10 @@ async def test_cleanup_rejects_receipt_for_different_capture() -> None:
 
 @pytest.mark.anyio
 async def test_cleanup_uses_exact_receipt_and_removes_payload_in_one_transaction() -> None:
-    store = object.__new__(module.PostgreSQLBrowserProfileStore)
-    store._cleanup_candidate = AsyncMock(return_value=_cleanup_row())
-    session = Mock()
-    session.execute = AsyncMock(side_effect=[
+    store, session = _cleanup_store(AsyncMock(side_effect=[
         _mapped_result(_cleanup_receipt()), _scalar_result("generation"),
         _scalar_result("generation"), _scalar_result(None),
-    ])
-    store._locked = _locked_session(session)
+    ]))
     await store.cleanup(_context(), "generation")
     assert store._cleanup_candidate.await_count == 1
     assert "SELECT * FROM browser_profile_cleanup_receipts" in str(
@@ -389,14 +375,10 @@ async def test_cleanup_rejects_live_reference_before_receipt_lookup() -> None:
 
 @pytest.mark.anyio
 async def test_cleanup_refuses_missing_payload_after_state_update() -> None:
-    store = object.__new__(module.PostgreSQLBrowserProfileStore)
-    store._cleanup_candidate = AsyncMock(return_value=_cleanup_row())
-    session = Mock()
-    session.execute = AsyncMock(side_effect=[
+    store, session = _cleanup_store(AsyncMock(side_effect=[
         _mapped_result(_cleanup_receipt()), _scalar_result("generation"),
         _scalar_result(None),
-    ])
-    store._locked = _locked_session(session)
+    ]))
     with pytest.raises(BrowserProfileError) as refused:
         await store.cleanup(_context(), "generation")
     assert refused.value.code == "browser_profile_payload_missing"

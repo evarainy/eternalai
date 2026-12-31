@@ -65,25 +65,29 @@ def lifecycle_http(dispatch_db):
     client.close()
 
 
-def publish(client, *, department=False, key=None):
+def _publication_body(*, department=False):
     target = (
         {"kind": "department", "department_id": "office-a"}
         if department
         else {"kind": "user", "directory_user_id": "local-recipient", "department_id": "office-a"}
     )
+    return {
+        "kind": "工作任务",
+        "title": "Synthetic lifecycle",
+        "requirement": "",
+        "receipt_requirement": "Synthetic evidence",
+        "due_at": None,
+        "reminder_choices": [],
+        "targets": [target],
+        "dispatch_mode": "independent",
+        "completion_mode": "submit_completes",
+    }
+
+
+def publish(client, *, department=False, key=None):
     response = client.post(
         "/api/v1/work-objects/dispatch",
-        json={
-            "kind": "工作任务",
-            "title": "Synthetic lifecycle",
-            "requirement": "",
-            "receipt_requirement": "Synthetic evidence",
-            "due_at": None,
-            "reminder_choices": [],
-            "targets": [target],
-            "dispatch_mode": "independent",
-            "completion_mode": "submit_completes",
-        },
+        json=_publication_body(department=department),
         headers={**TEST_CSRF_HEADERS, "Idempotency-Key": key or str(uuid4())},
     )
     assert response.status_code == 201
@@ -96,16 +100,10 @@ def command(client, object_id, operation, *, message=None, key=None, etag=None, 
     if etag is None:
         etag = view.headers["etag"] if view.status_code == 200 else '"wolc-' + "0" * 64 + '"'
     body = {"operation": operation}
-    if (
-        operation in {"accept", "feedback", "submit", "assign", "department_review"}
-        and view.status_code == 200
-    ):
-        body["handling_relation_id"] = view.json()["relations"][0]["relation_id"]
-    if (
-        operation in {"accept", "feedback", "submit", "assign", "department_review"}
-        and "handling_relation_id" not in body
-    ):
-        body["handling_relation_id"] = str(uuid4())
+    if operation in {"accept", "feedback", "submit", "assign", "department_review"}:
+        body["handling_relation_id"] = (
+            view.json()["relations"][0]["relation_id"] if view.status_code == 200 else str(uuid4())
+        )
     body.update(details)
     if message is not None:
         body["text"] = message
@@ -277,6 +275,12 @@ def test_logout_replay_of_original_key_cannot_read_event(lifecycle_http):
     assert command(client, object_id, "accept", key=key, etag=etag).json()["replayed"] is True
 
 
+def _lifecycle_event_count(connection):
+    return connection.execute(
+        text("SELECT count(*) FROM work_object_lifecycle_events")
+    ).scalar_one()
+
+
 def test_event_insert_failure_returns_503_and_rolls_back(lifecycle_http):
     db, client, actor, _clock = lifecycle_http
     object_id = publish(client)["items"][0]["work_object_id"]
@@ -294,20 +298,10 @@ def test_event_insert_failure_returns_503_and_rolls_back(lifecycle_http):
         event.remove(db.engine.sync_engine, "before_cursor_execute", reject_event)
     assert db.rows("work_objects") == before
     with db.sql.connect() as connection:
-        assert (
-            connection.execute(
-                text("SELECT count(*) FROM work_object_lifecycle_events")
-            ).scalar_one()
-            == 0
-        )
+        assert _lifecycle_event_count(connection) == 0
     assert command(client, object_id, "accept").status_code == 200
     with db.sql.connect() as connection:
-        assert (
-            connection.execute(
-                text("SELECT count(*) FROM work_object_lifecycle_events")
-            ).scalar_one()
-            == 1
-        )
+        assert _lifecycle_event_count(connection) == 1
 
 
 def test_real_http_publish_accept_feedback_complete_and_initiator_readback(lifecycle_http):
@@ -382,25 +376,12 @@ def test_real_http_publish_accept_feedback_complete_and_initiator_readback(lifec
     assert detail.json()["status"] == "completed"
     assert "accepted_by_ai_user_id" not in detail.json()
     assert "completed_by_ai_user_id" not in detail.json()
+    replay_body = _publication_body()
+    # Replay with targets after the mode fields to vary the JSON key order.
+    replay_body["targets"] = replay_body.pop("targets")
     replay_publication = client.post(
         "/api/v1/work-objects/dispatch",
-        json={
-            "kind": "工作任务",
-            "title": "Synthetic lifecycle",
-            "requirement": "",
-            "receipt_requirement": "Synthetic evidence",
-            "due_at": None,
-            "reminder_choices": [],
-            "dispatch_mode": "independent",
-            "completion_mode": "submit_completes",
-            "targets": [
-                {
-                    "kind": "user",
-                    "directory_user_id": "local-recipient",
-                    "department_id": "office-a",
-                }
-            ],
-        },
+        json=replay_body,
         headers={**TEST_CSRF_HEADERS, "Idempotency-Key": publication_key},
     )
     assert replay_publication.status_code == 200
@@ -467,12 +448,7 @@ def test_user_target_only_named_recipient_may_accept(lifecycle_http):
     actor("coworker")
     assert_error(command(client, object_id, "feedback", message="No"), 404, "work_object_not_found")
     with db.sql.connect() as connection:
-        assert (
-            connection.execute(
-                text("SELECT count(*) FROM work_object_lifecycle_events")
-            ).scalar_one()
-            == 1
-        )
+        assert _lifecycle_event_count(connection) == 1
 
 
 def test_department_claim_has_one_current_handler(lifecycle_http):
@@ -603,12 +579,7 @@ def test_headers_body_errors_are_closed_and_do_not_echo_input(lifecycle_http, ca
     assert command(client, object_id, "accept").status_code == 200
     assert command(client, object_id, "feedback", message="x" * 2000).status_code == 200
     with db.sql.connect() as connection:
-        assert (
-            connection.execute(
-                text("SELECT count(*) FROM work_object_lifecycle_events")
-            ).scalar_one()
-            == 2
-        )
+        assert _lifecycle_event_count(connection) == 2
 
 
 def test_invisible_missing_cross_tenant_and_external_boundaries(lifecycle_http):
@@ -822,14 +793,7 @@ def test_freshness_membership_and_no_token_department_fallback(
     )
     tag = client.get(base).headers["etag"]
     if mode == "missing":
-        db.execute(
-            (
-                "UPDATE organization_directory_sync_state SET snapshot_version=0,"
-                "source_fetched_at=NULL,last_success_at=NULL,last_attempt_status="
-                "'never',last_attempt_started_at=NULL,last_attempt_finished_at=NU"
-                "LL,last_error_code=NULL"
-            )
-        )
+        db.reset_directory_sync()
     elif mode == "zero":
         db.execute("DELETE FROM organization_user_memberships WHERE user_id='sender'")
     elif mode == "multiple":

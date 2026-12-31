@@ -22,6 +22,7 @@ import {
 } from '../../test/blurLayers';
 import { AppShell } from '../AppShell';
 import { BLUR_LAYER_BUDGET } from '../theme';
+import { shellElement } from './layoutHelpers';
 
 const apiMocks = vi.hoisted(() => ({
   getBinding: vi.fn(),
@@ -121,6 +122,7 @@ function renderScreen(initialPath: string) {
         <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={[initialPath]}>
             <Routes>
+              <Route path="/login" element={<LoginPage />} />
               <Route element={<AppShell />}>
                 <Route path="/chat" element={<ChatPage />} />
                 <Route path="/work-objects" element={<WorkObjectsPage />} />
@@ -140,35 +142,12 @@ function renderScreen(initialPath: string) {
  * 单独按这一屏计算。
  */
 function renderLoginScreen(): HTMLElement {
-  const client = new QueryClient({
-    defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
-  });
-  const { container } = render(
-    <ConfigProvider>
-      <AntApp>
-        <QueryClientProvider client={client}>
-          <MemoryRouter initialEntries={['/login']}>
-            <Routes>
-              <Route path="/login" element={<LoginPage />} />
-            </Routes>
-          </MemoryRouter>
-        </QueryClientProvider>
-      </AntApp>
-    </ConfigProvider>,
-  );
+  const { container } = renderScreen('/login');
   const screenRoot = container.firstElementChild;
   if (!(screenRoot instanceof HTMLElement)) {
     throw new Error('LoginPage root element is missing.');
   }
   return screenRoot;
-}
-
-function shellElement(): HTMLElement {
-  const shell = screen.getByTestId('app-main').parentElement;
-  if (shell === null) {
-    throw new Error('AppShell root element is missing.');
-  }
-  return shell;
 }
 
 beforeEach(() => {

@@ -82,21 +82,9 @@ def _install_execute_guard(
         # are accepted by the guard without being sent to a database.
         return _EmptyRegistryResult()
 
-    async def isolated_driver_sql(
-        _connection: object,
-        statement: str,
-        *_args: object,
-        **_kwargs: object,
-    ) -> object:
-        return await isolated_execute(_connection, statement)
-
     monkeypatch.setattr(AsyncSession, "execute", isolated_execute)
     monkeypatch.setattr(AsyncConnection, "execute", isolated_execute)
-    monkeypatch.setattr(
-        AsyncConnection,
-        "exec_driver_sql",
-        isolated_driver_sql,
-    )
+    monkeypatch.setattr(AsyncConnection, "exec_driver_sql", isolated_execute)
     return violations
 
 

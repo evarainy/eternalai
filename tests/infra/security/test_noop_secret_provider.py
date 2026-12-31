@@ -8,6 +8,9 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
+from app.infra.security.noop_secret_provider.noop_secret_provider import (
+    NoopSecretProvider,
+)
 from app.ports.secret_provider import (
     CredentialNotFoundError,
     SecretInjectionResult,
@@ -20,10 +23,6 @@ from app.ports.secret_provider import (
 
 
 def test_noop_secret_provider_satisfies_secret_provider_port() -> None:
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        NoopSecretProvider,
-    )
-
     provider = NoopSecretProvider()
     assert hasattr(provider, "resolve_secret_ref")
     assert hasattr(provider, "inject_execution_secret")
@@ -42,10 +41,6 @@ def test_noop_secret_provider_satisfies_secret_provider_port() -> None:
 
 @pytest.mark.anyio
 async def test_noop_secret_provider_always_rejects_oa_session_resolution() -> None:
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        NoopSecretProvider,
-    )
-
     provider = NoopSecretProvider()
     sensitive_marker = "synthetic-" + uuid4().hex
 
@@ -67,10 +62,6 @@ async def test_noop_secret_provider_always_rejects_oa_session_resolution() -> No
 
 @pytest.mark.anyio
 async def test_resolve_secret_ref_returns_credential_ref_and_redacted_placeholder() -> None:
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        NoopSecretProvider,
-    )
-
     provider = NoopSecretProvider()
     result = await provider.resolve_secret_ref(
         credential_ref="oa_service_account",
@@ -86,10 +77,6 @@ async def test_resolve_secret_ref_returns_credential_ref_and_redacted_placeholde
 @pytest.mark.anyio
 async def test_resolve_secret_ref_result_equals_model_dump() -> None:
     """Return must equal SecretResolutionResult(...).model_dump()."""
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        NoopSecretProvider,
-    )
-
     provider = NoopSecretProvider()
     result = await provider.resolve_secret_ref("my_cred", "t1", "cap1")
     expected = SecretResolutionResult(credential_ref="my_cred").model_dump()
@@ -106,10 +93,6 @@ async def test_resolve_secret_ref_result_equals_model_dump() -> None:
 @pytest.mark.anyio
 async def test_inject_execution_secret_returns_both_fields() -> None:
     """Must return BOTH credential_ref AND mock_secret_injected=True."""
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        NoopSecretProvider,
-    )
-
     provider = NoopSecretProvider()
     result = await provider.inject_execution_secret(
         execution_context={"task_type": "query"},
@@ -126,10 +109,6 @@ async def test_inject_execution_secret_returns_both_fields() -> None:
 @pytest.mark.anyio
 async def test_inject_execution_secret_result_equals_model_dump() -> None:
     """Return must equal SecretInjectionResult(credential_ref=...).model_dump()."""
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        NoopSecretProvider,
-    )
-
     provider = NoopSecretProvider()
     result = await provider.inject_execution_secret({}, "my_cred")
     expected = SecretInjectionResult(credential_ref="my_cred").model_dump()
@@ -142,10 +121,6 @@ async def test_inject_execution_secret_does_not_leak_execution_context() -> None
 
     HARD MANDATE: explicit negative-content assertion using json.dumps.
     """
-    from app.infra.security.noop_secret_provider.noop_secret_provider import (
-        NoopSecretProvider,
-    )
-
     provider = NoopSecretProvider()
     context_value = "some-context-value-that-must-not-leak"
     session_value = "sess-abc123"

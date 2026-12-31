@@ -14,6 +14,7 @@ from app.ports.organization_directory import (
     OrganizationDepartment,
     OrganizationDirectoryError,
     OrganizationDirectoryPage,
+    OrganizationDirectorySnapshot,
 )
 
 FETCHED_AT = datetime(2026, 8, 31, tzinfo=UTC)
@@ -28,11 +29,7 @@ def test_projects_only_raw_lastname() -> None:
 @pytest.mark.parametrize("name", [None, "", "   ", "\u2003"])
 def test_missing_name_preserves_membership_and_count(name: object) -> None:
     page = _page(user_rows=[_user(lastname=name)])
-    snapshot = build_directory_snapshot(
-        departments=build_directory_departments(_departments()), user_pages=[page],
-        authoritative_user_count_before=1, authoritative_user_count_after=1,
-        fetched_at=FETCHED_AT,
-    )
+    snapshot = _snapshot(page, count=1)
     assert snapshot.is_complete is True
     assert snapshot.returned_user_count == 1
     assert [(m.user_id, m.display_name) for m in snapshot.memberships] == [("user-a", None)]
@@ -128,14 +125,20 @@ def _page(
     )
 
 
-def test_builds_complete_structural_snapshot() -> None:
-    snapshot = build_directory_snapshot(
+def _snapshot(
+    page: OrganizationDirectoryPage | None = None, *, count: int,
+) -> OrganizationDirectorySnapshot:
+    return build_directory_snapshot(
         departments=build_directory_departments(_departments()),
-        user_pages=[_page()],
-        authoritative_user_count_before=1,
-        authoritative_user_count_after=1,
+        user_pages=[_page() if page is None else page],
+        authoritative_user_count_before=count,
+        authoritative_user_count_after=count,
         fetched_at=FETCHED_AT,
     )
+
+
+def test_builds_complete_structural_snapshot() -> None:
+    snapshot = _snapshot(count=1)
 
     assert snapshot.is_complete is True
     assert snapshot.returned_user_count == 1
@@ -147,13 +150,7 @@ def test_builds_complete_structural_snapshot() -> None:
 
 
 def test_count_mismatch_marks_snapshot_incomplete() -> None:
-    snapshot = build_directory_snapshot(
-        departments=build_directory_departments(_departments()),
-        user_pages=[_page()],
-        authoritative_user_count_before=2,
-        authoritative_user_count_after=2,
-        fetched_at=FETCHED_AT,
-    )
+    snapshot = _snapshot(count=2)
 
     assert snapshot.is_complete is False
     assert snapshot.returned_user_count == 1
@@ -171,10 +168,7 @@ def test_department_cycle_fails_closed() -> None:
 
 
 def test_all_rendered_span_and_query_credential_fields_are_excluded() -> None:
-    page = build_directory_page(
-        current_page=1,
-        next_page=None,
-        is_end=True,
+    page = _page(
         user_rows=[
             _user(
                 idspan="<span>synthetic user</span>",
@@ -185,13 +179,7 @@ def test_all_rendered_span_and_query_credential_fields_are_excluded() -> None:
             )
         ],
     )
-    snapshot = build_directory_snapshot(
-        departments=build_directory_departments(_departments()),
-        user_pages=[page],
-        authoritative_user_count_before=1,
-        authoritative_user_count_after=1,
-        fetched_at=FETCHED_AT,
-    )
+    snapshot = _snapshot(page, count=1)
 
     rendered = snapshot.model_dump_json()
     assert "span" not in rendered.casefold()
@@ -205,12 +193,7 @@ def test_snapshot_repr_and_error_do_not_contain_query_credentials(
 ) -> None:
     credential = "synthetic-secret-not-for-output"
     with pytest.raises(OrganizationDirectoryError) as exc_info:
-        build_directory_page(
-            current_page=1,
-            next_page=None,
-            is_end=True,
-            user_rows=[_user(dataKey=credential, departmentid="")],
-        )
+        _page(user_rows=[_user(dataKey=credential, departmentid="")])
 
     rendered = repr(exc_info.value) + caplog.text
     assert credential not in rendered

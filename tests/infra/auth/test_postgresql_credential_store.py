@@ -414,10 +414,6 @@ def test_revocation_check_precedes_decryption_without_a_session_exit_gap() -> No
             events.append("revocation_check")
             return RowResult()
 
-    class SessionFactory:
-        def __call__(self) -> Session:
-            return Session()
-
     class OrderingCipher:
         def decrypt(self, *_args: object, **_kwargs: object) -> bytes:
             assert revocation_committed is False
@@ -431,7 +427,7 @@ def test_revocation_check_precedes_decryption_without_a_session_exit_gap() -> No
 
     async def exercise() -> None:
         store = PostgreSQLCredentialStore(
-            session_factory=cast(Any, SessionFactory()),
+            session_factory=cast(Any, Session),
             encryption_key=bytes(range(32)),
         )
         setattr(store, "_cipher", OrderingCipher())

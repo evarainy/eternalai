@@ -1,21 +1,13 @@
 """Forwarding guard for `WorkflowEngineAdapter` (P2-PORT-SEAM-001 monitor finding).
 
-An earlier candidate wired the seam — `WorkflowEnginePort` + adapter +
-`RuntimeImpl` depending on the Port — but nothing asserted that each
-delegating method actually forwards its arguments and return value: turning
-`discard_checkpoint` into a no-op left the full suite (2877 tests) fully
-green. These tests exercise every one of `WorkflowEngineAdapter`'s six
-methods directly against a spy `WorkflowEngine` stand-in, so a delegate that
-drops arguments, swallows a call, or discards/mutates a return value is
-caught here rather than nowhere.
+An earlier candidate passed the suite even when `discard_checkpoint` did
+nothing. The spy checks calls, arguments, and return values, including
+governed confirmation, finalization, and retirement. The original PR's
+mutation evidence covers the six delegates at that time.
 
-Each method's forwarding is proven with a real mutation of
-`app/infra/workflow/engine_adapter.py` (turning the delegate call into a
-no-op / wrong-value stub), re-run in isolation against this file only — see
-the PR body for the six exit-code/failing-test records. `version_bindings`
-additionally asserts the private `_WorkflowVersionBindingsSnapshot` ->
-public `WorkflowVersionBindings` conversion carries every field across
-unchanged.
+For `version_bindings`, conversion from the private
+`_WorkflowVersionBindingsSnapshot` to the public `WorkflowVersionBindings`
+must preserve both fields and the order of the bindings.
 """
 
 from __future__ import annotations

@@ -24,6 +24,24 @@ async def _stop_resources() -> None:
     return None
 
 
+def _supervisor_stub(run_ready: object, events: list[str]) -> type:
+    class Supervisor:
+        def __init__(
+            self, callback: object, *, cleanup_ready: object,
+            start_resources: object, stop_resources: object,
+        ) -> None:
+            assert callback == run_ready
+            assert cleanup_ready == _cleanup_ready
+            assert start_resources == _start_resources
+            assert stop_resources == _stop_resources
+            self._run_ready = callback
+
+        async def stop(self) -> None:
+            events.append("stop")
+
+    return Supervisor
+
+
 def test_worker_reuses_supervisor_and_stops_after_stop_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -35,24 +53,12 @@ def test_worker_reuses_supervisor_and_stops_after_stop_event(
     async def execute() -> None:
         stop = asyncio.Event()
 
-        class FakeSupervisor:
+        class FakeSupervisor(_supervisor_stub(run_ready, events)):
             last_pass_failed = False
-
-            def __init__(
-                self, callback: object, *, cleanup_ready: object,
-                start_resources: object, stop_resources: object,
-            ) -> None:
-                assert callback == run_ready
-                assert cleanup_ready == _cleanup_ready
-                assert start_resources == _start_resources
-                assert stop_resources == _stop_resources
 
             async def start(self) -> None:
                 events.append("start")
                 stop.set()
-
-            async def stop(self) -> None:
-                events.append("stop")
 
         monkeypatch.setattr(entry, "BrowserWorkerSupervisor", FakeSupervisor)
         await entry.run_worker(SimpleNamespace(
@@ -69,18 +75,11 @@ def test_worker_does_not_report_success_after_failed_supervisor_pass(
 ) -> None:
     events: list[str] = []
 
-    class FailedPassSupervisor:
-        last_pass_failed = False
+    async def run_ready() -> object:
+        raise RuntimeError("synthetic failed pass")
 
-        def __init__(
-            self, callback: object, *, cleanup_ready: object,
-            start_resources: object, stop_resources: object,
-        ) -> None:
-            assert callback == run_ready
-            assert cleanup_ready == _cleanup_ready
-            assert start_resources == _start_resources
-            assert stop_resources == _stop_resources
-            self._run_ready = callback
+    class FailedPassSupervisor(_supervisor_stub(run_ready, events)):
+        last_pass_failed = False
 
         async def start(self) -> None:
             events.append("start")
@@ -88,12 +87,6 @@ def test_worker_does_not_report_success_after_failed_supervisor_pass(
                 await self._run_ready()
             except RuntimeError:
                 self.last_pass_failed = True
-
-        async def stop(self) -> None:
-            events.append("stop")
-
-    async def run_ready() -> object:
-        raise RuntimeError("synthetic failed pass")
 
     async def execute() -> None:
         stop = asyncio.Event()
@@ -112,25 +105,13 @@ def test_worker_does_not_report_success_after_failed_supervisor_pass(
 def test_worker_stops_supervisor_when_start_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[str] = []
 
-    class FailingSupervisor:
-        def __init__(
-            self, callback: object, *, cleanup_ready: object,
-            start_resources: object, stop_resources: object,
-        ) -> None:
-            assert callback == run_ready
-            assert cleanup_ready == _cleanup_ready
-            assert start_resources == _start_resources
-            assert stop_resources == _stop_resources
+    async def run_ready() -> object:
+        return ()
 
+    class FailingSupervisor(_supervisor_stub(run_ready, events)):
         async def start(self) -> None:
             events.append("start")
             raise RuntimeError("synthetic start failure")
-
-        async def stop(self) -> None:
-            events.append("stop")
-
-    async def run_ready() -> object:
-        return ()
 
     monkeypatch.setattr(entry, "BrowserWorkerSupervisor", FailingSupervisor)
     with pytest.raises(RuntimeError, match="synthetic start failure"):
@@ -150,24 +131,12 @@ def test_worker_stops_supervisor_on_cancellation(monkeypatch: pytest.MonkeyPatch
     async def execute() -> None:
         started = asyncio.Event()
 
-        class FakeSupervisor:
+        class FakeSupervisor(_supervisor_stub(run_ready, events)):
             last_pass_failed = False
-
-            def __init__(
-                self, callback: object, *, cleanup_ready: object,
-                start_resources: object, stop_resources: object,
-            ) -> None:
-                assert callback == run_ready
-                assert cleanup_ready == _cleanup_ready
-                assert start_resources == _start_resources
-                assert stop_resources == _stop_resources
 
             async def start(self) -> None:
                 events.append("start")
                 started.set()
-
-            async def stop(self) -> None:
-                events.append("stop")
 
         monkeypatch.setattr(entry, "BrowserWorkerSupervisor", FakeSupervisor)
         task = asyncio.create_task(
