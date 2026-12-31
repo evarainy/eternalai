@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
+
+
+class CapturingTraceLogger:
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    def debug(self, _message: str, *, extra: dict[str, Any]) -> None:
+        self.events.append(cast(dict[str, Any], extra["trace_event"]))
 
 
 class SpyTracePort:

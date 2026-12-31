@@ -56,7 +56,6 @@ _WHERE = "tenant_id=:tenant AND ai_user_id=:user AND target_system='oa' AND bind
 class SyntheticAuthority:
     def __init__(self) -> None:
         self.revoked = False
-        self.wrong_subject = False
         self.outcome = "acquired"
         self.mismatch = False
         self.resource = b"synthetic-pg-resource"
@@ -75,7 +74,7 @@ class SyntheticAuthority:
             raise BrowserAuthorizationError("browser_recovery_denied")
 
     async def check_subject(self, claim: BrowserLeaseClaim, resource: bytes) -> None:
-        if self.wrong_subject or resource != self.resource:
+        if resource != self.resource:
             raise BrowserAuthorizationError("browser_subject_mismatch")
 
     async def verify(

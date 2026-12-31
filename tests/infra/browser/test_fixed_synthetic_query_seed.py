@@ -228,14 +228,18 @@ def _fixed_query_failure_diagnostic(
     return f"stage={stage} code={code} phase={phase} type={failure_type}"
 
 
+async def _run_query(w: World) -> tuple[BrowserExecutor, ExecutionOutcome]:
+    verifier = IndependentVerifier(w.adapter, w.site, w.read_spec)
+    executor = BrowserExecutor(
+        w.adapter, w.decision, verifier, w.site, w.read_spec, w.decision_context,
+    )
+    return executor, await executor.run(w.session, w.context)
+
+
 def test_query_two_candidates_use_actual_executor_decision_and_live_target() -> None:
     async def run() -> None:
         w, decoy_ref, real_ref = _query_world()
-        verifier = IndependentVerifier(w.adapter, w.site, w.read_spec)
-        executor = BrowserExecutor(
-            w.adapter, w.decision, verifier, w.site, w.read_spec, w.decision_context,
-        )
-        result = await executor.run(w.session, w.context)
+        executor, result = await _run_query(w)
         assert result.sequence == "completed" and result.failure is None, (
             _fixed_query_failure_diagnostic(executor, result)
         )
@@ -289,10 +293,7 @@ def test_query_two_candidate_wrong_target_or_actual_record_fails(
             w.row.values["#fixture-user"] = "other_user"
         else:
             w.row.values["#fixture-object-type"] = "other_type"
-        verifier = IndependentVerifier(w.adapter, w.site, w.read_spec)
-        result = await BrowserExecutor(
-            w.adapter, w.decision, verifier, w.site, w.read_spec, w.decision_context,
-        ).run(w.session, w.context)
+        _, result = await _run_query(w)
         assert result.sequence == "stopped" and result.failure is not None
         assert result.failure.code == code
         assert result.model_calls == 1 and len(w.decision.calls) == 1
@@ -306,11 +307,7 @@ def test_selected_real_row_still_needs_independent_json_validation() -> None:
     async def run() -> None:
         w, _, real_ref = _query_world()
         w.row.values["#fixture-collection"] = "{}"
-        verifier = IndependentVerifier(w.adapter, w.site, w.read_spec)
-        executor = BrowserExecutor(
-            w.adapter, w.decision, verifier, w.site, w.read_spec, w.decision_context,
-        )
-        result = await executor.run(w.session, w.context)
+        executor, result = await _run_query(w)
         assert result.decisions and result.decisions[0].selected == real_ref, (
             _fixed_query_failure_diagnostic(executor, result)
         )

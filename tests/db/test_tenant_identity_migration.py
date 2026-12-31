@@ -59,21 +59,18 @@ def migration_db():
                 )
             )
             # Tests also work after the shared DB has been upgraded for integration.
-            if "tenant_id" in {c["name"] for c in inspect(connection).get_columns("sessions")}:
-                connection.execute(
-                    text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
-                )
-                connection.execute(
-                    text("INSERT INTO alembic_version VALUES (:head)"), {"head": HEAD}
-                )
+            has_tenant = "tenant_id" in {
+                c["name"] for c in inspect(connection).get_columns("sessions")
+            }
+            connection.execute(
+                text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+            )
+            connection.execute(
+                text("INSERT INTO alembic_version VALUES (:head)"),
+                {"head": HEAD if has_tenant else BASE},
+            )
+            if has_tenant:
                 migrate(connection, BASE)
-            else:
-                connection.execute(
-                    text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
-                )
-                connection.execute(
-                    text("INSERT INTO alembic_version VALUES (:head)"), {"head": BASE}
-                )
             yield connection
         finally:
             transaction.rollback()

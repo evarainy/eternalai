@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -453,13 +454,8 @@ def test_revoke_reports_expired_previous_status_without_changing_expires_at() ->
     asyncio.run(exercise())
 
 
-def test_committed_revocation_blocks_new_and_stale_prechecked_requests() -> None:
-    from app.db.session import make_async_engine, make_async_session_factory
-
-    database_url = _require_db()
-    ai_user_id = _ai_user_id()
-    binding_id = f"oa-session-v1:{ai_user_id}"
-    capability = CapabilitySpec(
+def _pending_workflows_capability() -> CapabilitySpec:
+    return CapabilitySpec(
         capability_id="oa.list_pending_workflows",
         name="OA pending workflows",
         type="query",
@@ -474,6 +470,77 @@ def test_committed_revocation_blocks_new_and_stale_prechecked_requests() -> None
         execution_identity="user_delegated",
         binding_required=True,
     )
+
+
+class CountingSecretProvider(CredentialStoreSecretProvider):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.resolve_calls = 0
+
+    async def resolve_oa_session(
+        self,
+        credential_ref: str,
+    ) -> OASessionCredential:
+        self.resolve_calls += 1
+        return await super().resolve_oa_session(credential_ref)
+
+
+class CountingAdapter(OAReadAdapter):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.execute_calls = 0
+
+    async def execute(
+        self,
+        capability_id: str,
+        arguments: dict[str, Any],
+        execution_context: dict[str, Any],
+    ) -> Any:
+        self.execute_calls += 1
+        return await super().execute(
+            capability_id,
+            arguments,
+            execution_context,
+        )
+
+
+def _counting_adapter(
+    secret_provider: CountingSecretProvider, opener_factory: Callable[[], Any]
+) -> CountingAdapter:
+    live_provider = LiveOAReadProvider(
+        base_url="https://oa.synthetic.invalid",
+        message_center_endpoint_path="/api/messages",
+        pending_workflows_split_page_key_path="/api/todo/splitPageKey",
+        pending_workflows_counts_path="/api/todo/counts",
+        pending_workflows_datas_path="/api/todo/datas",
+        pending_workflows_actiontype="todo-action",
+        pending_workflows_hide_no_data_tab="todo-hide",
+        pending_workflows_method="todo-method",
+        pending_workflows_offical_type="todo-offical-type",
+        pending_workflows_view_scope="todo-view-scope",
+        pending_workflows_sort_params="todo-sort",
+        system_messages_category_id="202",
+        system_messages_bizstate="system-business-state",
+        system_messages_select_state="system-selection-state",
+        timeout_seconds=2.0,
+        pending_workflows_contract_pack_dir=CONTRACT_PACK,
+        system_messages_contract_pack_dir=(SYSTEM_MESSAGE_CONTRACT_PACK),
+        opener_factory=opener_factory,
+        clock=lambda: NOW,
+    )
+    return CountingAdapter(
+        live_provider,
+        secret_provider=secret_provider,
+    )
+
+
+def test_committed_revocation_blocks_new_and_stale_prechecked_requests() -> None:
+    from app.db.session import make_async_engine, make_async_session_factory
+
+    database_url = _require_db()
+    ai_user_id = _ai_user_id()
+    binding_id = f"oa-session-v1:{ai_user_id}"
+    capability = _pending_workflows_capability()
 
     class Registry:
         async def get(self, capability_id: str) -> CapabilitySpec | None:
@@ -494,36 +561,6 @@ def test_committed_revocation_blocks_new_and_stale_prechecked_requests() -> None
         ) -> OASessionCredential | None:
             self.load_calls += 1
             return await super().load(stored_ai_user_id, target_system, tenant_id=tenant_id)
-
-    class CountingSecretProvider(CredentialStoreSecretProvider):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            self.resolve_calls = 0
-
-        async def resolve_oa_session(
-            self,
-            credential_ref: str,
-        ) -> OASessionCredential:
-            self.resolve_calls += 1
-            return await super().resolve_oa_session(credential_ref)
-
-    class CountingAdapter(OAReadAdapter):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            self.execute_calls = 0
-
-        async def execute(
-            self,
-            capability_id: str,
-            arguments: dict[str, Any],
-            execution_context: dict[str, Any],
-        ) -> Any:
-            self.execute_calls += 1
-            return await super().execute(
-                capability_id,
-                arguments,
-                execution_context,
-            )
 
     async def exercise() -> None:
         engine = make_async_engine(database_url)
@@ -556,31 +593,7 @@ def test_committed_revocation_blocks_new_and_stale_prechecked_requests() -> None
             secret_provider = CountingSecretProvider(
                 credential_store=credential_store, now=lambda: NOW, tenant_id="default"
             )
-            live_provider = LiveOAReadProvider(
-                base_url="https://oa.synthetic.invalid",
-                message_center_endpoint_path="/api/messages",
-                pending_workflows_split_page_key_path="/api/todo/splitPageKey",
-                pending_workflows_counts_path="/api/todo/counts",
-                pending_workflows_datas_path="/api/todo/datas",
-                pending_workflows_actiontype="todo-action",
-                pending_workflows_hide_no_data_tab="todo-hide",
-                pending_workflows_method="todo-method",
-                pending_workflows_offical_type="todo-offical-type",
-                pending_workflows_view_scope="todo-view-scope",
-                pending_workflows_sort_params="todo-sort",
-                system_messages_category_id="202",
-                system_messages_bizstate="system-business-state",
-                system_messages_select_state="system-selection-state",
-                timeout_seconds=2.0,
-                pending_workflows_contract_pack_dir=CONTRACT_PACK,
-                system_messages_contract_pack_dir=(SYSTEM_MESSAGE_CONTRACT_PACK),
-                opener_factory=forbidden_opener_factory,
-                clock=lambda: NOW,
-            )
-            adapter = CountingAdapter(
-                live_provider,
-                secret_provider=secret_provider,
-            )
+            adapter = _counting_adapter(secret_provider, forbidden_opener_factory)
             identity_mapping = PostgreSQLOAIdentityMapping(
                 session_factory=factory,
                 now=lambda: NOW,
@@ -746,56 +759,12 @@ def test_user_a_cannot_resolve_user_b_oa_credential_or_reach_live_http() -> None
     database_url = _require_db()
     user_a_id = _ai_user_id()
     user_b_id = _ai_user_id()
-    capability = CapabilitySpec(
-        capability_id="oa.list_pending_workflows",
-        name="OA pending workflows",
-        type="query",
-        input_schema_digest="input-digest",
-        output_schema_digest="output-digest",
-        risk_level="low",
-        owner="phase2",
-        version="1.0.0",
-        status="active",
-        short_description="OA pending workflows",
-        target_system="oa",
-        execution_identity="user_delegated",
-        binding_required=True,
-    )
+    capability = _pending_workflows_capability()
 
     class Registry:
         async def get(self, capability_id: str) -> CapabilitySpec | None:
             assert capability_id == capability.capability_id
             return capability
-
-    class CountingSecretProvider(CredentialStoreSecretProvider):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            self.resolve_calls = 0
-
-        async def resolve_oa_session(
-            self,
-            credential_ref: str,
-        ) -> OASessionCredential:
-            self.resolve_calls += 1
-            return await super().resolve_oa_session(credential_ref)
-
-    class CountingAdapter(OAReadAdapter):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            self.execute_calls = 0
-
-        async def execute(
-            self,
-            capability_id: str,
-            arguments: dict[str, Any],
-            execution_context: dict[str, Any],
-        ) -> Any:
-            self.execute_calls += 1
-            return await super().execute(
-                capability_id,
-                arguments,
-                execution_context,
-            )
 
     async def exercise() -> None:
         engine = make_async_engine(database_url)
@@ -828,31 +797,7 @@ def test_user_a_cannot_resolve_user_b_oa_credential_or_reach_live_http() -> None
             secret_provider = CountingSecretProvider(
                 credential_store=credential_store, now=lambda: NOW, tenant_id="default"
             )
-            live_provider = LiveOAReadProvider(
-                base_url="https://oa.synthetic.invalid",
-                message_center_endpoint_path="/api/messages",
-                pending_workflows_split_page_key_path="/api/todo/splitPageKey",
-                pending_workflows_counts_path="/api/todo/counts",
-                pending_workflows_datas_path="/api/todo/datas",
-                pending_workflows_actiontype="todo-action",
-                pending_workflows_hide_no_data_tab="todo-hide",
-                pending_workflows_method="todo-method",
-                pending_workflows_offical_type="todo-offical-type",
-                pending_workflows_view_scope="todo-view-scope",
-                pending_workflows_sort_params="todo-sort",
-                system_messages_category_id="202",
-                system_messages_bizstate="system-business-state",
-                system_messages_select_state="system-selection-state",
-                timeout_seconds=2.0,
-                pending_workflows_contract_pack_dir=CONTRACT_PACK,
-                system_messages_contract_pack_dir=(SYSTEM_MESSAGE_CONTRACT_PACK),
-                opener_factory=forbidden_opener_factory,
-                clock=lambda: NOW,
-            )
-            adapter = CountingAdapter(
-                live_provider,
-                secret_provider=secret_provider,
-            )
+            adapter = _counting_adapter(secret_provider, forbidden_opener_factory)
             identity_mapping = PostgreSQLOAIdentityMapping(
                 session_factory=factory,
                 now=lambda: NOW,

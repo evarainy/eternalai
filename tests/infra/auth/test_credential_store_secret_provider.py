@@ -71,6 +71,14 @@ class ExplodingCredentialStore:
         raise RuntimeError(self._sensitive_marker)
 
 
+def _provider(
+    store: RecordingCredentialStore | ExplodingCredentialStore,
+) -> CredentialStoreSecretProvider:
+    return CredentialStoreSecretProvider(
+        credential_store=store, now=lambda: NOW, tenant_id="default"
+    )
+
+
 def _credential(*, expires_at: datetime) -> OASessionCredential:
     return OASessionCredential(
         oa_user_id=SecretStr("synthetic-" + uuid4().hex),
@@ -83,9 +91,7 @@ def _credential(*, expires_at: datetime) -> OASessionCredential:
 async def test_resolve_oa_session_loads_exact_namespaced_surrogate() -> None:
     credential = _credential(expires_at=NOW + timedelta(minutes=5))
     store = RecordingCredentialStore(credential)
-    provider = CredentialStoreSecretProvider(
-        credential_store=store, now=lambda: NOW, tenant_id="default"
-    )
+    provider = _provider(store)
 
     resolved = await provider.resolve_oa_session(CREDENTIAL_REF)
 
@@ -98,9 +104,7 @@ async def test_resolve_oa_session_does_not_cache_plaintext_credential() -> None:
     store = RecordingCredentialStore(
         _credential(expires_at=NOW + timedelta(minutes=5))
     )
-    provider = CredentialStoreSecretProvider(
-        credential_store=store, now=lambda: NOW, tenant_id="default"
-    )
+    provider = _provider(store)
 
     await provider.resolve_oa_session(CREDENTIAL_REF)
     await provider.resolve_oa_session(CREDENTIAL_REF)
@@ -127,9 +131,7 @@ async def test_invalid_reference_is_rejected_before_storage_lookup(
     store = RecordingCredentialStore(
         _credential(expires_at=NOW + timedelta(minutes=5))
     )
-    provider = CredentialStoreSecretProvider(
-        credential_store=store, now=lambda: NOW, tenant_id="default"
-    )
+    provider = _provider(store)
 
     with pytest.raises(InvalidCredentialReferenceError) as exc_info:
         await provider.resolve_oa_session(credential_ref)
@@ -143,9 +145,7 @@ async def test_invalid_reference_is_rejected_before_storage_lookup(
 @pytest.mark.anyio
 async def test_non_string_reference_is_typed_fail_closed() -> None:
     store = RecordingCredentialStore(None)
-    provider = CredentialStoreSecretProvider(
-        credential_store=store, now=lambda: NOW, tenant_id="default"
-    )
+    provider = _provider(store)
 
     with pytest.raises(InvalidCredentialReferenceError):
         await provider.resolve_oa_session(cast(Any, None))
@@ -156,9 +156,7 @@ async def test_non_string_reference_is_typed_fail_closed() -> None:
 @pytest.mark.anyio
 async def test_missing_credential_is_typed_unavailable() -> None:
     store = RecordingCredentialStore(None)
-    provider = CredentialStoreSecretProvider(
-        credential_store=store, now=lambda: NOW, tenant_id="default"
-    )
+    provider = _provider(store)
 
     with pytest.raises(CredentialNotFoundError) as exc_info:
         await provider.resolve_oa_session(CREDENTIAL_REF)
@@ -180,9 +178,7 @@ async def test_expired_credential_is_rechecked_after_storage_load(
     expires_at: datetime,
 ) -> None:
     store = RecordingCredentialStore(_credential(expires_at=expires_at))
-    provider = CredentialStoreSecretProvider(
-        credential_store=store, now=lambda: NOW, tenant_id="default"
-    )
+    provider = _provider(store)
 
     with pytest.raises(CredentialExpiredError) as exc_info:
         await provider.resolve_oa_session(CREDENTIAL_REF)
@@ -207,9 +203,7 @@ async def test_storage_exception_repr_and_logs_do_not_retain_sensitive_context(
 ) -> None:
     sensitive_marker = "synthetic-" + uuid4().hex
     store = ExplodingCredentialStore(sensitive_marker)
-    provider = CredentialStoreSecretProvider(
-        credential_store=store, now=lambda: NOW, tenant_id="default"
-    )
+    provider = _provider(store)
     caplog.set_level(logging.DEBUG)
 
     with pytest.raises(CredentialStorageError) as exc_info:
@@ -232,9 +226,7 @@ async def test_storage_exception_repr_and_logs_do_not_retain_sensitive_context(
 async def test_invalid_ttl_is_typed_storage_failure_without_context() -> None:
     naive_expiry = datetime(2026, 7, 30, 13, 0)
     store = RecordingCredentialStore(_credential(expires_at=naive_expiry))
-    provider = CredentialStoreSecretProvider(
-        credential_store=store, now=lambda: NOW, tenant_id="default"
-    )
+    provider = _provider(store)
 
     with pytest.raises(CredentialStorageError) as exc_info:
         await provider.resolve_oa_session(CREDENTIAL_REF)

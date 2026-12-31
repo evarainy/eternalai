@@ -725,41 +725,51 @@ def _run_pg(coroutine):
         return runner.run(coroutine)
 
 
-def test_http_overview_executes_two_reads_with_real_stores(pg_workflow_factory) -> None:
+def _make_overview_request():
     from httpx import ASGITransport, AsyncClient
 
     from app.main import create_app
     from tests.auth_fakes import TEST_CSRF_ALLOWED_ORIGINS, TEST_CSRF_HEADERS
 
+    async def post_overview(h, components):
+        app = create_app(
+            runtime=h.runtime,
+            chat_history=components.chat_history,
+            session_revocations=MemorySessionRevocations(),
+            session_tokens=components.session_tokens,
+            session_binder=components.session_binder.bind,
+            csrf_allowed_origins=TEST_CSRF_ALLOWED_ORIGINS,
+            validate_workflows=components.validate_workflows,
+        )
+        ticket = components.session_tokens.issue(h.principal)
+        async with app.router.lifespan_context(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="https://testserver",
+                cookies={"eternalai_session": ticket},
+            ) as client:
+                response = await client.post(
+                    "/api/v1/runtime/handle",
+                    headers=TEST_CSRF_HEADERS,
+                    json={
+                        "session_id": h.sid,
+                        "message": MESSAGE,
+                        "channel": "web",
+                        "client_capabilities": {},
+                    },
+                )
+        return response
+
+    return post_overview
+
+
+def test_http_overview_executes_two_reads_with_real_stores(pg_workflow_factory) -> None:
+    post_overview = _make_overview_request()
+
     async def exercise():
         async with pg_workflow_factory() as h:
             components = h.components
-            app = create_app(
-                runtime=h.runtime,
-                chat_history=components.chat_history,
-                session_revocations=MemorySessionRevocations(),
-                session_tokens=components.session_tokens,
-                session_binder=components.session_binder.bind,
-                csrf_allowed_origins=TEST_CSRF_ALLOWED_ORIGINS,
-                validate_workflows=components.validate_workflows,
-            )
-            ticket = components.session_tokens.issue(h.principal)
-            async with app.router.lifespan_context(app):
-                async with AsyncClient(
-                    transport=ASGITransport(app=app),
-                    base_url="https://testserver",
-                    cookies={"eternalai_session": ticket},
-                ) as client:
-                    response = await client.post(
-                        "/api/v1/runtime/handle",
-                        headers=TEST_CSRF_HEADERS,
-                        json={
-                            "session_id": h.sid,
-                            "message": MESSAGE,
-                            "channel": "web",
-                            "client_capabilities": {},
-                        },
-                    )
+            response = await post_overview(h, components)
             assert response.status_code == 200
             body = response.json()
             assert body["status"] == "completed" and body["data"] == h.adapter.data

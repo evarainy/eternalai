@@ -1,19 +1,8 @@
 import { render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
+import { FORBIDDEN_INTERNAL_TERMS } from '../../../test/uiCopy';
 import MessagesPage from '../MessagesPage';
-
-/** 2026-08-27 §九：前台不得出现这些内部对象名。 */
-const FORBIDDEN_INTERNAL_TERMS = [
-  'Skill',
-  'Capability',
-  'App',
-  'capability_id',
-  'input_schema',
-  'intent_tags',
-  'WorkCandidate',
-  'Work Object',
-];
 
 function renderPage() {
   return render(

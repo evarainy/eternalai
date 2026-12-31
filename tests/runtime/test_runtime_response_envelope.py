@@ -12,14 +12,17 @@ from app.infra.llm.mock_structured_output.mock_structured_output_provider import
 from app.infra.orchestration.agent_adapter import AgentOrchestrationAdapter
 from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
-from app.ports.capability_gateway import ExecutionResult, RequestOrgContext
+from app.ports.capability_gateway import ExecutionResult
 from app.ports.response_envelope import ResponseEnvelope
-from app.ports.task_store import SessionRecord, TaskEventRecord, TaskRecord
+from app.ports.task_store import TaskEventRecord, TaskRecord
 from app.runtime.models import IntentOutput, MatchedIntent
 from app.runtime.runtime import RuntimeImpl
 from tests.runtime.principal_fakes import runtime_principal
 from tests.runtime.registry_fakes import StaticCapabilityRegistry
+from tests.runtime.runtime_fakes import CountingGateway, ExistingSessionStore
 from tests.runtime.trace_fakes import SpyTracePort
+
+MESSAGE = "trace message"
 
 
 class SpyTaskStore:
@@ -68,52 +71,22 @@ class SpyTaskStore:
         return []
 
 
-class ExistingSessionStore:
-    async def create_session(self, record: SessionRecord) -> SessionRecord:
-        return record
-
-    async def get_session(self, session_id: str, *, tenant_id: str) -> SessionRecord | None:
-        return SessionRecord(session_id=session_id, tenant_id=tenant_id)
-
-
-class SpyGateway:
-    def __init__(self, result: ExecutionResult) -> None:
-        self.result = result
-        self.calls = 0
-
-    async def execute_capability(
-        self,
-        task_id: str,
-        session_id: str,
-        ai_user_id: str,
-        capability_id: str,
-        arguments: dict[str, Any],
-        request_context: RequestOrgContext,
-    ) -> ExecutionResult:
-        self.calls += 1
-        return self.result
-
-
 def _make_runtime(
     *,
-    message: str = "trace message",
     malformed: bool = False,
-    gateway_result: ExecutionResult | None = None,
-) -> tuple[RuntimeImpl, SpyTaskStore, SpyTracePort, SpyGateway]:
+) -> tuple[RuntimeImpl, SpyTaskStore, SpyTracePort, CountingGateway]:
     task_store = SpyTaskStore()
     trace_port = SpyTracePort()
     structured_output = MockStructuredOutputProvider()
     if malformed:
-        structured_output.register_malformed(message, IntentOutput)
+        structured_output.register_malformed(MESSAGE, IntentOutput)
     else:
         structured_output.register(
-            message,
+            MESSAGE,
             IntentOutput,
             MatchedIntent(match="capability", capability_id="trace.cap"),
         )
-    gateway = SpyGateway(
-        gateway_result or ExecutionResult(status="completed", trace_id="trace-gateway")
-    )
+    gateway = CountingGateway(ExecutionResult(status="completed", trace_id="trace-gateway"))
     orchestration_registry = StaticCapabilityRegistry("trace.cap")
     orchestration_workflow = None
     orchestration_builder = ResponseEnvelopeBuilder()
@@ -137,17 +110,13 @@ def _make_runtime(
     return runtime, task_store, trace_port, gateway
 
 
-def _run_runtime(
-    runtime: RuntimeImpl,
-    *,
-    message: str = "trace message",
-) -> ResponseEnvelope:
+def _run_runtime(runtime: RuntimeImpl) -> ResponseEnvelope:
     async def exercise_runtime() -> ResponseEnvelope:
         return await runtime.handle_user_message(
             channel="api",
             principal=runtime_principal("ai-user-1"),
             session_id="session-1",
-            message=message,
+            message=MESSAGE,
             client_capabilities={},
         )
 

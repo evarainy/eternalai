@@ -80,6 +80,8 @@ from tests.auth_fakes import (
     make_session_binder,
 )
 from tests.runtime.registry_fakes import StaticCapabilityRegistry, active_capability
+from tests.runtime.runtime_fakes import valid_handle_body as _valid_body
+from tests.runtime.trace_fakes import CapturingTraceLogger
 
 
 @pytest.mark.parametrize("with_workflow", [False, True])
@@ -595,15 +597,6 @@ class RecordingTracePort:
         return None
 
 
-def _valid_body() -> dict[str, Any]:
-    return {
-        "channel": "web",
-        "session_id": "session-1",
-        "message": "hello",
-        "client_capabilities": {},
-    }
-
-
 def test_formal_http_smoke_uses_builder_backed_runtime() -> None:
     task_store = RecordingTaskStore()
     session_store = RecordingSessionStore()
@@ -678,14 +671,6 @@ def test_formal_http_smoke_uses_builder_backed_runtime() -> None:
     assert "response_envelope_created" in trace_port.event_types
     assert "task_completed" in trace_port.event_types
     assert "evaluation_recorded" in trace_port.event_types
-
-
-class CapturingTraceLogger:
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    def debug(self, _message: str, *, extra: dict[str, Any]) -> None:
-        self.events.append(cast(dict[str, Any], extra["trace_event"]))
 
 
 async def _record_representative_semantic_sequence(trace_port: Any) -> None:
@@ -1236,32 +1221,7 @@ def test_explicit_production_adapters_and_identity_mapping_take_priority() -> No
 def test_live_production_rejects_static_identity_and_adapter_overrides(
     override: str,
 ) -> None:
-    contract_pack_dir = (
-        Path(__file__).parents[1] / "contract_packs" / "oa" / "ecology9-pending-workflows-v3"
-    )
-    system_message_contract_pack_dir = (
-        Path(__file__).parents[1] / "contract_packs" / "oa" / "ecology9-system-messages-v1"
-    )
-    settings = replace(
-        ProductionSettings.from_environment(),
-        oa_read_adapter_mode="live",
-        oa_read_contract_pack_dir=contract_pack_dir,
-        oa_pending_workflows_contract_pack_dir=contract_pack_dir,
-        oa_system_messages_contract_pack_dir=(system_message_contract_pack_dir),
-        oa_message_center_path="/api/message-center/list",
-        oa_pending_workflows_split_page_key_path="/api/table/split",
-        oa_pending_workflows_counts_path="/api/table/counts",
-        oa_pending_workflows_datas_path="/api/table/datas",
-        oa_pending_workflows_actiontype="synthetic-action",
-        oa_pending_workflows_hide_no_data_tab="synthetic-hide",
-        oa_pending_workflows_method="synthetic-method",
-        oa_pending_workflows_offical_type="synthetic-offical-type",
-        oa_pending_workflows_view_scope="synthetic-view-scope",
-        oa_pending_workflows_sort_params="synthetic-sort",
-        oa_system_messages_category_id="202",
-        oa_system_messages_bizstate="system-business-state",
-        oa_system_messages_select_state="system-selection-state",
-    )
+    settings = _oa_mode_settings("live")
     overrides = {override: cast(Any, object())}
 
     with pytest.raises(RuntimeError, match="does not allow"):

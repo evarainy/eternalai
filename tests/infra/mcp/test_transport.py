@@ -14,9 +14,10 @@ import pytest
 
 from app.infra.mcp.driver import McpDriver
 from app.infra.mcp.transport import parse_json
-from app.mcp.contracts import INPUT_SCHEMAS, SAFETY_ANNOTATIONS, input_digest, safety_digest
+from app.mcp.contracts import INPUT_SCHEMAS, SAFETY_ANNOTATIONS
 from app.mcp.models import McpFailure, ServiceConfig
 from app.ports.mcp import McpAuthorizationContext
+from tests.infra.mcp.call_helpers import call_business_context
 
 
 class Peer:
@@ -177,16 +178,7 @@ def test_real_sdk_profiles_use_only_post_and_one_call(version: str, mode: str) -
     peer = Peer(version, mode)
     with serving(peer) as config:
         driver = McpDriver({config.service_config_id: config}, Tokens())
-        result = asyncio.run(
-            driver.call(
-                authorization(),
-                "business_context_get",
-                {},
-                input_digest=input_digest("business_context_get"),
-                safety_digest=safety_digest("business_context_get"),
-                write=False,
-            )
-        )
+        result = asyncio.run(call_business_context(driver, authorization()))
     assert result["structuredContent"] == {"synthetic": True}
     assert peer.effects == 1
     assert [body["method"] for _, _, body in peer.calls] == (
@@ -212,16 +204,8 @@ def test_pre_call_faults_fail_closed(fault: str, caplog: Any) -> None:
         if fault == "oversize":
             config = config.model_copy(update={"response_limit": 1024})
         with pytest.raises(McpFailure) as caught:
-            asyncio.run(
-                McpDriver({"service-a": config}, Tokens()).call(
-                    authorization(),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=False,
-                )
-            )
+            driver = McpDriver({"service-a": config}, Tokens())
+            asyncio.run(call_business_context(driver, authorization()))
     assert caught.value.may_have_sent is False
     assert peer.effects == 0
     assert "synthetic-secret-canary" not in caplog.text
@@ -232,16 +216,8 @@ def test_write_http_failure_has_one_effect_and_unknown_outcome() -> None:
     peer = Peer("2025-11-25", fault="http500")
     with serving(peer) as config:
         with pytest.raises(McpFailure) as caught:
-            asyncio.run(
-                McpDriver({"service-a": config}, Tokens()).call(
-                    authorization(),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=True,
-                )
-            )
+            driver = McpDriver({"service-a": config}, Tokens())
+            asyncio.run(call_business_context(driver, authorization(), write=True))
     assert caught.value.may_have_sent is True
     assert peer.effects == 1
     assert len([body for _, _, body in peer.calls if body["method"] == "tools/call"]) == 1
@@ -259,16 +235,8 @@ def test_complete_sse_result_returns_before_server_closes_stream() -> None:
     peer = Peer("2026-07-28", mode="sse-open")
     with serving(peer) as profile:
         profile = profile.model_copy(update={"deadline_seconds": 2})
-        result = asyncio.run(
-            McpDriver({"service-a": profile}, Tokens()).call(
-                authorization(),
-                "business_context_get",
-                {},
-                input_digest=input_digest("business_context_get"),
-                safety_digest=safety_digest("business_context_get"),
-                write=False,
-            )
-        )
+        driver = McpDriver({"service-a": profile}, Tokens())
+        result = asyncio.run(call_business_context(driver, authorization()))
         assert result["structuredContent"] == {"synthetic": True}
         assert not peer.release.is_set() and peer.effects == 1
 
@@ -287,14 +255,6 @@ def test_dependency_payload_logs_are_sealed_even_at_debug(caplog) -> None:
     peer = Peer("2026-07-28", fault="rpc-error")
     with serving(peer) as profile:
         with pytest.raises(McpFailure):
-            asyncio.run(
-                McpDriver({"service-a": profile}, Tokens()).call(
-                    authorization(),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=False,
-                )
-            )
+            driver = McpDriver({"service-a": profile}, Tokens())
+            asyncio.run(call_business_context(driver, authorization()))
     assert "synthetic-secret-canary" not in caplog.text

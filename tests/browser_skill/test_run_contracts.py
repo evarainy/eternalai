@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.browser_skill.models import BrowserOwner, VerificationResult
-from app.browser_skill.registry import Publication, canonical_digest
+from app.browser_skill.registry import Publication
 from app.browser_skill.results import ResultState
 from app.browser_skill.run_contracts import (
     BrowserAcceptedView,
@@ -30,13 +30,8 @@ from app.browser_skill.run_contracts import (
     project_run,
 )
 from app.browser_skill.scheduling import CancelSnapshot
-from app.browser_skill.trajectory import (
-    DraftManifest,
-    ParameterApproval,
-    PublicationReference,
-    SkillDraft,
-)
-from tests.browser_skill.factories import DIGEST, binding
+from app.browser_skill.trajectory import DraftManifest, PublicationReference, SkillDraft
+from tests.browser_skill.factories import DIGEST, binding, draft_data, fill_approvals
 
 
 def reference(revision: int = 5, **changes: Any) -> BrowserRunRef:
@@ -110,9 +105,8 @@ def test_request_values_cannot_supply_acceptance(fake: Any) -> None:
 
 @pytest.mark.parametrize("field", ["tenant_id", "user_id", "session_id"])
 def test_acceptance_checks_every_owner_dimension(field: str) -> None:
-    owner = dict(tenant_id="tenant", user_id="user", session_id="session")
     original = binding().owner
-    owner = {key: getattr(original, key) for key in owner}
+    owner = {key: getattr(original, key) for key in ("tenant_id", "user_id", "session_id")}
     owner[field] = "another"
     with pytest.raises(ValueError, match="owner_mismatch"):
         project_accepted(synthetic_fact(), BrowserOwner(**owner))
@@ -297,24 +291,8 @@ def test_cancellation_requires_matching_owner_run_and_snapshot_revision(
 def synthetic_draft() -> tuple[SkillDraft, Publication]:
     path = Path(__file__).resolve().parents[2] / "skills/browser/ecology9/search_contact.json"
     publication = Publication.model_validate_json(path.read_bytes())
-    data = dict(
-        schema_version="skill_draft.v1",
-        draft_id="draft",
-        base_revision=4,
-        draft_revision=1,
-        base_publication=PublicationReference.from_publication(publication).model_dump(mode="json"),
-        parameter_whitelist=[
-            ParameterApproval(name=name, purpose="fill_value", format="text").model_dump(
-                mode="json"
-            )
-            for name in publication.skill.parameters
-        ],
-        skill=publication.skill.model_dump(mode="json"),
-        state="draft",
-        validation_digest=None,
-        rejection=None,
-    )
-    data["digest"] = canonical_digest("skill_draft.v1", data)
+    base = PublicationReference.from_publication(publication).model_dump(mode="json")
+    data = draft_data(publication.skill, base, fill_approvals(publication.skill))
     return SkillDraft(binding(), DraftManifest.model_validate_json(json.dumps(data))), publication
 
 

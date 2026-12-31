@@ -168,11 +168,7 @@ def test_only_a_pre_send_registered_target_failure_reaches_repair_audit(
     assert world.sends == []
 
 
-def test_uncertain_dispatch_never_creates_locator_repair_evidence() -> None:
-    world = FakeWorld("read")
-    world.receipt_state = "possibly_sent"
-    recorded: list[str] = []
-
+def _run_recording_reasons(world: FakeWorld, recorded: list[str]):
     async def audit(_rule, _scope, _policy, _sequence, reason, _observations) -> None:
         recorded.append(reason)
 
@@ -181,7 +177,14 @@ def test_uncertain_dispatch_never_creates_locator_repair_evidence() -> None:
         world.read_spec, world.decision_context,
         failed_step_audit=audit,
     )
-    outcome = asyncio.run(executor.run(world.session, world.context))
+    return asyncio.run(executor.run(world.session, world.context))
+
+
+def test_uncertain_dispatch_never_creates_locator_repair_evidence() -> None:
+    world = FakeWorld("read")
+    world.receipt_state = "possibly_sent"
+    recorded: list[str] = []
+    outcome = _run_recording_reasons(world, recorded)
     assert outcome.failure is not None and outcome.failure.dispatch_state == "possibly_sent"
     assert recorded == []
 
@@ -190,16 +193,7 @@ def test_option_candidate_failure_does_not_implicate_the_parent_locator() -> Non
     world = FakeWorld("select_option")
     world.options = ()
     recorded: list[str] = []
-
-    async def audit(_rule, _scope, _policy, _sequence, reason, _observations) -> None:
-        recorded.append(reason)
-
-    executor = BrowserExecutor(
-        world, world.decision, world.verifier, world.site,
-        world.read_spec, world.decision_context,
-        failed_step_audit=audit,
-    )
-    outcome = asyncio.run(executor.run(world.session, world.context))
+    outcome = _run_recording_reasons(world, recorded)
     assert outcome.failure is not None and outcome.failure.code == "resource_not_found"
     assert world.sends == [] and recorded == []
 
@@ -215,16 +209,8 @@ def test_explicit_target_tie_is_reviewable_without_dispatch() -> None:
             status="ambiguous", reason="tie",
         )
 
-    async def audit(_rule, _scope, _policy, _sequence, reason, _observations) -> None:
-        recorded.append(reason)
-
     world.decision.decide = tie
-    executor = BrowserExecutor(
-        world, world.decision, world.verifier, world.site,
-        world.read_spec, world.decision_context,
-        failed_step_audit=audit,
-    )
-    outcome = asyncio.run(executor.run(world.session, world.context))
+    outcome = _run_recording_reasons(world, recorded)
     assert outcome.sequence == "stopped" and outcome.decisions[0].reason == "tie"
     assert world.sends == [] and recorded == ["ambiguous_target"]
 

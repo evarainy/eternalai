@@ -7,7 +7,7 @@ import { useAuthStore } from '../../../stores/authStore';
 import AccountBindingsPage from '../AccountBindingsPage';
 
 /*
- * 本轮账号绑定页改为五个系统的具名分节，账号设置直接展开；业务服务连接在综合业务平台内，原操作在末尾。
+ * 本轮账号绑定页改为六个系统的具名分节，账号设置直接展开；业务服务连接在综合业务平台内，原操作在末尾。
  * 原有分节顺序与两个 MCP 面板的挂载意图保留，改查实际的 section 可访问名称。
  */
 const apiMocks = vi.hoisted(() => ({ getBinding: vi.fn(), browserBinding: vi.fn(), mcpServices: vi.fn(), mcpConnections: vi.fn(), mcpOperations: vi.fn() }));

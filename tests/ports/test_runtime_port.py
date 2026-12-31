@@ -15,10 +15,6 @@ from app.ports.runtime import RuntimePort, UserActionOutcome
 RUNTIME_SOURCE = Path("app/ports/runtime.py")
 
 
-def _session_id_field() -> str:
-    return next(field for field in ResponseEnvelope.model_fields if field == "session_id")
-
-
 class _MockRuntime:
     async def handle_user_message(
         self,
@@ -37,8 +33,8 @@ class _MockRuntime:
             "fallback_text": "ok",
             "ui": UIComponent(component_type="none"),
             "trace_id": "trace-001",
+            "session_id": session_id,
         }
-        response_payload[_session_id_field()] = session_id
         return ResponseEnvelope.model_validate(response_payload)
 
     async def handle_user_action(

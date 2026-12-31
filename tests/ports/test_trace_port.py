@@ -56,6 +56,28 @@ EXPECTED_TRACE_EVENT_TYPE_VALUES = (
 EXPECTED_TRACE_EVENT_STATUS_VALUES = ("ok", "blocked", "failed", "skipped")
 
 
+def _trace_identifiers() -> dict[str, str]:
+    return {
+        "trace_id": "t",
+        "task_id": "t",
+        "session_id": "s",
+        "tenant_id": "tenant-test",
+        "ai_user_id": "user-test",
+    }
+
+
+def _valid_trace_payload() -> dict[str, str]:
+    return {
+        "trace_id": "trace-safe",
+        "task_id": "task-safe",
+        "session_id": "session-safe",
+        "tenant_id": "tenant-safe",
+        "ai_user_id": "user-safe",
+        "event_type": "task_created",
+        "status": "ok",
+    }
+
+
 def test_trace_event_type_literal_values_match_governed_contract() -> None:
     assert get_args(TraceEventType) == EXPECTED_TRACE_EVENT_TYPE_VALUES
 
@@ -63,11 +85,7 @@ def test_trace_event_type_literal_values_match_governed_contract() -> None:
 def test_trace_event_type_accepts_all_valid_values() -> None:
     for value in get_args(TraceEventType):
         event = TraceEvent(
-            trace_id="t",
-            task_id="t",
-            session_id="s",
-            tenant_id="tenant-test",
-            ai_user_id="user-test",
+            **_trace_identifiers(),
             event_type=value,
             status="ok",
         )
@@ -78,11 +96,7 @@ def test_trace_event_type_accepts_all_valid_values() -> None:
 def test_trace_event_type_rejects_invalid_value() -> None:
     with pytest.raises(ValidationError) as exc_info:
         TraceEvent(
-            trace_id="t",
-            task_id="t",
-            session_id="s",
-            tenant_id="tenant-test",
-            ai_user_id="user-test",
+            **_trace_identifiers(),
             event_type="invalid_event_type",
             status="ok",
         )
@@ -97,11 +111,7 @@ def test_trace_event_status_literal_values_match_spec_8_6_7() -> None:
 def test_trace_event_status_accepts_all_valid_values() -> None:
     for status in get_args(TraceEventStatus):
         event = TraceEvent(
-            trace_id="t",
-            task_id="t",
-            session_id="s",
-            tenant_id="tenant-test",
-            ai_user_id="user-test",
+            **_trace_identifiers(),
             event_type="task_created",
             status=status,
         )
@@ -112,11 +122,7 @@ def test_trace_event_status_accepts_all_valid_values() -> None:
 def test_trace_event_status_rejects_invalid_value() -> None:
     with pytest.raises(ValidationError):
         TraceEvent(
-            trace_id="t",
-            task_id="t",
-            session_id="s",
-            tenant_id="tenant-test",
-            ai_user_id="user-test",
+            **_trace_identifiers(),
             event_type="task_created",
             status="pending",
         )
@@ -125,11 +131,7 @@ def test_trace_event_status_rejects_invalid_value() -> None:
 def test_trace_event_has_extra_forbid_config() -> None:
     with pytest.raises(ValidationError):
         TraceEvent(
-            trace_id="t",
-            task_id="t",
-            session_id="s",
-            tenant_id="tenant-test",
-            ai_user_id="user-test",
+            **_trace_identifiers(),
             event_type="task_created",
             status="ok",
             extra_field="should_fail",
@@ -153,16 +155,7 @@ def test_trace_event_requires_core_fields() -> None:
 @pytest.mark.parametrize("field", ["tenant_id", "ai_user_id"])
 @pytest.mark.parametrize("value", ["", "   "])
 def test_trace_event_rejects_blank_trusted_owner(field: str, value: str) -> None:
-    payload = {
-        "trace_id": "trace-safe",
-        "task_id": "task-safe",
-        "session_id": "session-safe",
-        "tenant_id": "tenant-safe",
-        "ai_user_id": "user-safe",
-        "event_type": "task_created",
-        "status": "ok",
-        field: value,
-    }
+    payload = {**_valid_trace_payload(), field: value}
 
     with pytest.raises(ValidationError):
         TraceEvent.model_validate(payload)
@@ -170,11 +163,7 @@ def test_trace_event_rejects_blank_trusted_owner(field: str, value: str) -> None
 
 def test_trace_event_defaults_optional_fields() -> None:
     event = TraceEvent(
-        trace_id="t",
-        task_id="t",
-        session_id="s",
-        tenant_id="tenant-test",
-        ai_user_id="user-test",
+        **_trace_identifiers(),
         event_type="task_created",
         status="ok",
     )
@@ -186,11 +175,7 @@ def test_trace_event_defaults_optional_fields() -> None:
 
 def test_trace_event_accepts_arbitrary_attributes() -> None:
     event = TraceEvent(
-        trace_id="t",
-        task_id="t",
-        session_id="s",
-        tenant_id="tenant-test",
-        ai_user_id="user-test",
+        **_trace_identifiers(),
         event_type="task_created",
         status="ok",
         attributes={"system": "oa", "latency_ms": 42, "nested": {"k": True}},
@@ -202,11 +187,7 @@ def test_trace_event_accepts_arbitrary_attributes() -> None:
 def test_trace_event_accepts_all_error_code_values() -> None:
     for error_code in get_args(ErrorCode):
         event = TraceEvent(
-            trace_id="t",
-            task_id="t",
-            session_id="s",
-            tenant_id="tenant-test",
-            ai_user_id="user-test",
+            **_trace_identifiers(),
             event_type="adapter_error",
             status="failed",
             error_code=error_code,
@@ -218,11 +199,7 @@ def test_trace_event_accepts_all_error_code_values() -> None:
 def test_trace_event_rejects_invalid_error_code() -> None:
     with pytest.raises(ValidationError):
         TraceEvent(
-            trace_id="t",
-            task_id="t",
-            session_id="s",
-            tenant_id="tenant-test",
-            ai_user_id="user-test",
+            **_trace_identifiers(),
             event_type="adapter_error",
             status="failed",
             error_code="not_a_real_error_code",
@@ -244,16 +221,7 @@ def test_trace_event_rejects_credential_shaped_top_level_identifiers(
     field: str,
     value: str,
 ) -> None:
-    payload = {
-        "trace_id": "trace-safe",
-        "task_id": "task-safe",
-        "session_id": "session-safe",
-        "tenant_id": "tenant-safe",
-        "ai_user_id": "user-safe",
-        "event_type": "task_created",
-        "status": "ok",
-        field: value,
-    }
+    payload = {**_valid_trace_payload(), field: value}
 
     with pytest.raises(ValidationError):
         TraceEvent.model_validate(payload)
@@ -274,9 +242,7 @@ def test_trace_event_accepts_opaque_hex_identifier_with_long_digit_run() -> None
 
 
 def test_top_level_credential_patterns_exclude_only_long_digit_run() -> None:
-    # Pins the exact membership of the top-level pattern selection so that
-    # inserting, removing, or reordering entries in _CREDENTIAL_VALUE_PATTERNS
-    # without updating _TOP_LEVEL_CREDENTIAL_VALUE_PATTERNS turns this red.
+    # Opaque identifiers may contain long digit runs. All other patterns still apply.
     assert _LONG_DIGIT_RUN_PATTERN not in _TOP_LEVEL_CREDENTIAL_VALUE_PATTERNS
     assert set(_TOP_LEVEL_CREDENTIAL_VALUE_PATTERNS) == set(_CREDENTIAL_VALUE_PATTERNS) - {
         _LONG_DIGIT_RUN_PATTERN
@@ -372,13 +338,7 @@ def test_trace_persisted_event_defines_exact_read_fields() -> None:
 def test_trace_persisted_event_rejects_blank_trusted_owner(field: str, value: str) -> None:
     payload = {
         "event_id": "event-safe",
-        "trace_id": "trace-safe",
-        "task_id": "task-safe",
-        "session_id": "session-safe",
-        "tenant_id": "tenant-safe",
-        "ai_user_id": "user-safe",
-        "event_type": "task_created",
-        "status": "ok",
+        **_valid_trace_payload(),
         "created_at": datetime.now(UTC),
         field: value,
     }
@@ -408,13 +368,7 @@ def test_trace_persisted_event_rejects_credential_shaped_top_level_identifiers(
     # validator has no dedicated coverage without this case.
     payload = {
         "event_id": "event-safe",
-        "trace_id": "trace-safe",
-        "task_id": "task-safe",
-        "session_id": "session-safe",
-        "tenant_id": "tenant-safe",
-        "ai_user_id": "user-safe",
-        "event_type": "task_created",
-        "status": "ok",
+        **_valid_trace_payload(),
         "created_at": datetime.now(UTC),
         field: value,
     }
@@ -665,19 +619,17 @@ class _MockTracePort:
         error_code: ErrorCode | None = None,
         attributes: dict[str, Any] | None = None,
     ) -> None:
-        await self.record_event(
-            TraceEvent(
-                trace_id=trace_id,
-                task_id=task_id,
-                session_id=session_id,
-                tenant_id=tenant_id,
-                ai_user_id=ai_user_id,
-                event_type="policy_checked",
-                status=status,
-                capability_id=capability_id,
-                error_code=error_code,
-                attributes=attributes or {},
-            )
+        await self.record_step(
+            trace_id,
+            task_id,
+            session_id,
+            tenant_id=tenant_id,
+            ai_user_id=ai_user_id,
+            event_type="policy_checked",
+            status=status,
+            capability_id=capability_id,
+            error_code=error_code,
+            attributes=attributes,
         )
 
     async def record_gateway_call(
@@ -693,19 +645,17 @@ class _MockTracePort:
         error_code: ErrorCode | None = None,
         attributes: dict[str, Any] | None = None,
     ) -> None:
-        await self.record_event(
-            TraceEvent(
-                trace_id=trace_id,
-                task_id=task_id,
-                session_id=session_id,
-                tenant_id=tenant_id,
-                ai_user_id=ai_user_id,
-                event_type="gateway_pre_recorded",
-                status=status,
-                capability_id=capability_id,
-                error_code=error_code,
-                attributes=attributes or {},
-            )
+        await self.record_step(
+            trace_id,
+            task_id,
+            session_id,
+            tenant_id=tenant_id,
+            ai_user_id=ai_user_id,
+            event_type="gateway_pre_recorded",
+            status=status,
+            capability_id=capability_id,
+            error_code=error_code,
+            attributes=attributes,
         )
 
     async def finalize_task_trace(
@@ -721,19 +671,17 @@ class _MockTracePort:
         error_code: ErrorCode | None = None,
         attributes: dict[str, Any] | None = None,
     ) -> None:
-        await self.record_event(
-            TraceEvent(
-                trace_id=trace_id,
-                task_id=task_id,
-                session_id=session_id,
-                tenant_id=tenant_id,
-                ai_user_id=ai_user_id,
-                event_type="task_completed",
-                status=status,
-                capability_id=capability_id,
-                error_code=error_code,
-                attributes=attributes or {},
-            )
+        await self.record_step(
+            trace_id,
+            task_id,
+            session_id,
+            tenant_id=tenant_id,
+            ai_user_id=ai_user_id,
+            event_type="task_completed",
+            status=status,
+            capability_id=capability_id,
+            error_code=error_code,
+            attributes=attributes,
         )
 
 

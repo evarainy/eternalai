@@ -5,29 +5,16 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
+import { FORBIDDEN_INTERNAL_TERMS, collectDocumentCopyWithLabels } from '../../../test/uiCopy';
 import AppsPage from '../AppsPage';
 
-/** 2026-08-27 §九：前台不得出现这些内部对象名。 */
-const FORBIDDEN_INTERNAL_TERMS = [
-  'Skill',
-  'Capability',
-  'App',
-  'capability_id',
-  'input_schema',
-  'intent_tags',
-  'WorkCandidate',
-  'Work Object',
-];
-
-/**
- * 本轮软件中心按系统显示真实账号状态；进入系统的地址仍只有 OA，其他四个进入按钮保持禁用。
- */
+/** 除 OA 外的五个业务系统；在默认无免登入口配置下保持禁用。 */
 const OTHER_SYSTEMS = ['财务软件', '综合业务平台', '指挥中心', '数据中台', '执法办案平台'];
 
 /** 状态文案闭集（2026-09-02 第二轮意见）。「未开通」当前没有任何真实来源，任何一屏都不该出现。 */
 const FABRICATED_STATUS_LABELS = ['未开通'];
 
-const apiMocks = vi.hoisted(() => ({ getBinding: vi.fn(), mcpServices: vi.fn(), mcpConnections: vi.fn(), mcpOperations: vi.fn(), entryAvailability: vi.fn() }));
+const apiMocks = vi.hoisted(() => ({ getBinding: vi.fn(), mcpServices: vi.fn(), mcpConnections: vi.fn(), entryAvailability: vi.fn() }));
 vi.mock('../../../api/systemEntry', () => ({
   getSystemEntryAvailability: apiMocks.entryAvailability,
   getZhywBinding: () => Promise.resolve({ configured: false, bound: false }),
@@ -35,8 +22,6 @@ vi.mock('../../../api/systemEntry', () => ({
 
 vi.mock('../../../api/mcp', () => ({
   listMcpServices: apiMocks.mcpServices, listMcpConnections: apiMocks.mcpConnections,
-  listMcpOperations: apiMocks.mcpOperations,
-  safeMcpLink: () => undefined,
 }));
 
 vi.mock('../../../generated/credential-bindings/credential-bindings', () => ({
@@ -109,7 +94,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   apiMocks.entryAvailability.mockResolvedValue({ oa: false, u8: false });
   apiMocks.mcpServices.mockResolvedValue([]);
-  apiMocks.mcpOperations.mockResolvedValue([]);
   apiMocks.mcpConnections.mockResolvedValue([]);
   useAuthStore.getState().markAuthenticated();
   apiMocks.getBinding.mockReset().mockImplementation((target: string) => Promise.resolve({
@@ -288,10 +272,7 @@ describe('AppsPage vocabulary', () => {
         ? 'OA 办公系统 未绑定 免登入口未配置，打开原系统' : 'OA 办公系统 未绑定 免登入口未配置');
       expect(oaTile()).toHaveProperty('disabled', state === 'unconfigured');
       const checkCopy = () => {
-        const text = [document.body.textContent, ...Array.from(
-          document.body.querySelectorAll('[aria-label], [title]'),
-          (node) => `${node.getAttribute('aria-label') ?? ''} ${node.getAttribute('title') ?? ''}`,
-        )].join(' ');
+        const text = collectDocumentCopyWithLabels();
         for (const term of FORBIDDEN_INTERNAL_TERMS) expect(text).not.toContain(term);
       };
       checkCopy();

@@ -1,12 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { App as AntApp, ConfigProvider } from 'antd';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { ApiError } from '../../../api/mutator';
 import type {
   AdminBindingMutationResponse,
   AdminBindingView,
 } from '../../../generated/admin/admin.schemas';
+import { renderAdminPage } from '../../../test/renderAdmin';
 import BindingsPage from '../BindingsPage';
 
 vi.mock('antd', async (importOriginal) => {
@@ -79,21 +78,7 @@ const resetResponse: AdminBindingMutationResponse = {
 };
 
 function renderPage() {
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-      mutations: { retry: false },
-    },
-  });
-  return render(
-    <ConfigProvider theme={{ token: { motion: false } }}>
-      <AntApp>
-        <QueryClientProvider client={queryClient}>
-          <BindingsPage />
-        </QueryClientProvider>
-      </AntApp>
-    </ConfigProvider>,
-  );
+  return renderAdminPage(<BindingsPage />);
 }
 
 function submitAiUser(aiUserId = 'user-1') {

@@ -301,11 +301,7 @@ class MemoryWorkObjectStore:
                 else f"work-{assignee_ai_user_id}-{snapshot.source_ref}"
             )
             self.records[key] = OAWorkObjectRecord(
-                work_object_id=(
-                    current.work_object_id
-                    if current is not None
-                    else f"work-{assignee_ai_user_id}-{snapshot.source_ref}"
-                ),
+                work_object_id=key,
                 state_authority="external_snapshot",
                 source_system="oa",
                 source_kind="pending_workflow",
@@ -777,6 +773,31 @@ def _record(
     )
 
 
+def _internal_record(work_object_id: str) -> InternalWorkObjectRecord:
+    return InternalWorkObjectRecord(
+        work_object_id=work_object_id,
+        state_authority="internal",
+        source_system="eternalai",
+        source_kind="internal_task",
+        source_ref=None,
+        assignee_ai_user_id="user-a",
+        assignee_display_name="Display user-a",
+        due_at=None,
+        source_title=None,
+        source_status=None,
+        source_received_at=None,
+        source_created_at=None,
+        source_workflow_type_id=None,
+        source_fetched_at=None,
+        handling_mark=None,
+        handling_marked_by_ai_user_id=None,
+        handling_marked_at=None,
+        task_record_id=None,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
 def _handling_capability(
     capability_id: str,
     *,
@@ -869,28 +890,7 @@ def test_online_sync_uses_trusted_principal_and_is_idempotent() -> None:
 
 
 def test_api_serializes_the_internal_arm_without_oa_snapshot_fields() -> None:
-    internal = InternalWorkObjectRecord(
-        work_object_id="work-internal-1",
-        state_authority="internal",
-        source_system="eternalai",
-        source_kind="internal_task",
-        source_ref=None,
-        assignee_ai_user_id="user-a",
-        assignee_display_name="Display user-a",
-        due_at=None,
-        source_title=None,
-        source_status=None,
-        source_received_at=None,
-        source_created_at=None,
-        source_workflow_type_id=None,
-        source_fetched_at=None,
-        handling_mark=None,
-        handling_marked_by_ai_user_id=None,
-        handling_marked_at=None,
-        task_record_id=None,
-        created_at=NOW,
-        updated_at=NOW,
-    )
+    internal = _internal_record("work-internal-1")
     client = _client(MemoryWorkObjectStore([internal]), RecordingGateway())
 
     response = client.get("/api/v1/work-objects")
@@ -1393,28 +1393,7 @@ def test_resolver_is_exact_active_and_fail_closed_on_ambiguity(
 
 
 def test_none_workflow_type_matches_only_none_selector() -> None:
-    record = InternalWorkObjectRecord(
-        work_object_id="work-internal-none",
-        state_authority="internal",
-        source_system="eternalai",
-        source_kind="internal_task",
-        source_ref=None,
-        assignee_ai_user_id="user-a",
-        assignee_display_name="Display user-a",
-        due_at=None,
-        source_title=None,
-        source_status=None,
-        source_received_at=None,
-        source_created_at=None,
-        source_workflow_type_id=None,
-        source_fetched_at=None,
-        handling_mark=None,
-        handling_marked_by_ai_user_id=None,
-        handling_marked_at=None,
-        task_record_id=None,
-        created_at=NOW,
-        updated_at=NOW,
-    )
+    record = _internal_record("work-internal-none")
     none_selector = _handling_capability(
         "internal.none",
         automation_level="full",
@@ -1803,12 +1782,7 @@ def test_directory_missing_preserves_self_reads_and_stale_keeps_head_scope(dispa
         item["work_object_id"] for item in db.client.get("/api/v1/work-objects").json()["items"]
     } == {own, departmental}
     if missing:
-        db.execute(
-            "UPDATE organization_directory_sync_state SET snapshot_version=0,"
-            "source_fetched_at=NULL,"
-            "last_success_at=NULL,last_attempt_started_at=NULL,last_attempt_finished_at=NULL,"
-            "last_attempt_status='never',last_error_code=NULL"
-        )
+        db.reset_directory_sync()
     else:
         expire_directory(db)
     visible = {own} if missing else {own, departmental}

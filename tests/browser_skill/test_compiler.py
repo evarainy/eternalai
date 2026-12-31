@@ -73,7 +73,6 @@ def synthetic_publication() -> Publication:
 class SyntheticTeaching:
     def __init__(self) -> None:
         self.publication = synthetic_publication()
-        self.active_publication = self.publication
         self.binding = binding()
         self.current_binding = self.binding
         self.base_revision = 4
@@ -82,7 +81,6 @@ class SyntheticTeaching:
         self.current_source_digest = DIGEST
         self.now = 0.0
         self.allowed = True
-        self.permission_enabled = True
         self.authorize_calls = 0
         self.revoke_after: int | None = None
         self.stamp = scope()
@@ -169,7 +167,7 @@ class SyntheticTeaching:
         who: ScopeBinding,
         publication: PublicationReference,
     ) -> CapturePermission | None:
-        if self.permission_enabled and (trajectory_id, source_ref, who, publication) == (
+        if (trajectory_id, source_ref, who, publication) == (
             "synthetic_trajectory",
             "synthetic_source",
             self.binding,
@@ -209,7 +207,7 @@ class SyntheticTeaching:
     def teaching_context(self) -> TeachingContext:
         return TeachingContext(
             recording=self.recording_context(),
-            active_base=lambda: (self.active_publication, self.current_base_revision),
+            active_base=lambda: (self.publication, self.current_base_revision),
             source_head=lambda _source, _owner: (
                 self.current_source_revision,
                 self.current_source_digest,

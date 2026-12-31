@@ -24,10 +24,10 @@ from app.infra.orchestration.agent_adapter import AgentOrchestrationAdapter, _co
 from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.ports.agent_orchestration import AgentResponseContext
-from app.ports.capability_gateway import ExecutionResult, RequestOrgContext
+from app.ports.capability_gateway import ExecutionResult
 from app.ports.capability_registry import CapabilitySpec
 from app.ports.response_envelope import ConfirmCard, ResponseEnvelope
-from app.ports.task_store import SessionRecord, TaskEventRecord, TaskRecord
+from app.ports.task_store import TaskEventRecord, TaskRecord
 from app.runtime.models import ConfirmCardPayload, IntentOutput, MatchedIntent
 from app.runtime.runtime import RuntimeImpl
 from app.version_binding import immutable_request_digest
@@ -37,6 +37,7 @@ from tests.runtime.registry_fakes import (
     active_capability,
     runtime_output_schema,
 )
+from tests.runtime.runtime_fakes import ExistingSessionStore, FixedGateway
 from tests.runtime.trace_fakes import SpyTracePort
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -91,30 +92,6 @@ class SpyTaskStore:
         return []
 
 
-class ExistingSessionStore:
-    async def create_session(self, record: SessionRecord) -> SessionRecord:
-        return record
-
-    async def get_session(self, session_id: str, *, tenant_id: str) -> SessionRecord | None:
-        return SessionRecord(session_id=session_id, tenant_id=tenant_id)
-
-
-class SpyGateway:
-    def __init__(self, result: ExecutionResult) -> None:
-        self.result = result
-
-    async def execute_capability(
-        self,
-        task_id: str,
-        session_id: str,
-        ai_user_id: str,
-        capability_id: str,
-        arguments: dict[str, Any],
-        request_context: RequestOrgContext,
-    ) -> ExecutionResult:
-        return self.result
-
-
 def _output_schema_for(capability_id: str) -> dict[str, Any]:
     if capability_id == "oa.list_pending_workflows":
         return OAPendingWorkflowCollection.model_json_schema()
@@ -166,7 +143,7 @@ def _run_runtime(
             capability_registry=orchestration_registry,
             orchestration=AgentOrchestrationAdapter(
                 capability_registry=orchestration_registry,
-                gateway=SpyGateway(gateway_result),
+                gateway=FixedGateway(gateway_result),
                 workflow_engine=orchestration_workflow,
                 response_builder=orchestration_builder,
             ),
@@ -556,7 +533,7 @@ def test_confirm_required_payload_omits_credential_keys_and_all_argument_values(
     # original downstream confirmation rendering contract with identical inputs.
     orchestration = AgentOrchestrationAdapter(
         capability_registry=StaticCapabilityRegistry(capability),
-        gateway=SpyGateway(execution),
+        gateway=FixedGateway(execution),
         workflow_engine=None,
         response_builder=ResponseEnvelopeBuilder(),
     )

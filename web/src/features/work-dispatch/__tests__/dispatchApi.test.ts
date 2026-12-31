@@ -1,10 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { JsonResponse } from '../../../test/jsonResponse';
 import { postDispatch, readOptions, validOptions, validReceipt, optionKey } from '../dispatchApi';
 
 afterEach(() => vi.unstubAllGlobals());
-class JsonResponse extends Response {
-  constructor(body: BodyInit | null, init: ResponseInit = {}) { super(body, { ...init, headers: { 'Content-Type': 'application/json', ...Object.fromEntries(new Headers(init.headers)) } }); }
-}
 it('P1 uses_existing_transport_and_one_key', async () => {
   const fetch = vi.fn().mockResolvedValue(new JsonResponse(JSON.stringify({ items: [], kind: 'department', has_more: false, next_cursor: null, snapshot_version: 1, unselectable_count: 0 })));
   vi.stubGlobal('fetch', fetch);

@@ -28,10 +28,12 @@ from app.ports.auth import (
     StaleCredentialWrite,
 )
 from app.ports.credential_binding import (
+    BackgroundCredentialAcquirerPort,
     CredentialAcquisitionError,
     CredentialPollCandidate,
     PasswordBindingCredential,
 )
+from tests.infra.auth.session_fakes import CaptchaNotRequiredSession
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
@@ -289,11 +291,7 @@ def test_password_only_row_is_encrypted_and_supports_independent_systems() -> No
             assert loaded_u8.password.get_secret_value() == (
                 u8_password.password.get_secret_value()
             )
-            candidates = [
-                candidate
-                for candidate in await store.list_poll_candidates(tenant_id="default")
-                if candidate.ai_user_id == ai_user_id
-            ]
+            candidates = await store.list_poll_candidates(tenant_id="default")
             assert [candidate.target_system for candidate in candidates] == ["oa"]
 
             async with factory() as session:
@@ -375,6 +373,21 @@ class SuccessfulWorkObjects:
         return object()
 
 
+def _polling_service(
+    store: PostgreSQLCredentialStore,
+    acquirer: BackgroundCredentialAcquirerPort,
+    now: datetime,
+) -> CredentialPollingService:
+    return CredentialPollingService(
+        binding_store=store,
+        acquirer=acquirer,
+        work_objects=SuccessfulWorkObjects(),
+        policy=_policy(),
+        clock=lambda: now,
+        tenant_id="default",
+    )
+
+
 def test_password_rejection_persists_invalid_until_rebind_restores_polling() -> None:
     from app.db.session import make_async_engine, make_async_session_factory
 
@@ -388,6 +401,19 @@ def test_password_rejection_persists_invalid_until_rebind_restores_polling() -> 
             encryption_key=bytes(range(32)),
         )
         now = datetime.now(UTC) + timedelta(minutes=11)
+
+        async def read_revoked_at() -> datetime | None:
+            async with factory() as session:
+                return (
+                    await session.execute(
+                        text(
+                            "SELECT revoked_at FROM oa_session_credentials"
+                            " WHERE ai_user_id = :ai_user_id AND target_system = 'oa'"
+                        ),
+                        {"ai_user_id": ai_user_id},
+                    )
+                ).scalar_one()
+
         try:
             await store.bind_password(
                 ai_user_id,
@@ -399,14 +425,7 @@ def test_password_rejection_persists_invalid_until_rebind_restores_polling() -> 
                 ),
             )
             acquirer = RejectingAcquirer()
-            service = CredentialPollingService(
-                binding_store=store,
-                acquirer=acquirer,
-                work_objects=SuccessfulWorkObjects(),
-                policy=_policy(),
-                clock=lambda: now,
-                tenant_id="default",
-            )
+            service = _polling_service(store, acquirer, now)
             assert await service.run_due() == 1
             view = await store.get_password_binding(ai_user_id, "oa", tenant_id="default")
             assert view.poll_status == "invalid"
@@ -428,16 +447,7 @@ def test_password_rejection_persists_invalid_until_rebind_restores_polling() -> 
             unchanged = await store.get_password_binding(ai_user_id, "oa", tenant_id="default")
             assert unchanged.poll_status == "invalid"
             assert unchanged.poll_failure_count == 0
-            async with factory() as session:
-                revoked_at = (
-                    await session.execute(
-                        text(
-                            "SELECT revoked_at FROM oa_session_credentials"
-                            " WHERE ai_user_id = :ai_user_id AND target_system = 'oa'"
-                        ),
-                        {"ai_user_id": ai_user_id},
-                    )
-                ).scalar_one()
+            revoked_at = await read_revoked_at()
             assert revoked_at is not None
 
             rebound = await store.bind_password(
@@ -462,16 +472,7 @@ def test_password_rejection_persists_invalid_until_rebind_restores_polling() -> 
                 candidate.ai_user_id == ai_user_id and candidate.target_system == "oa"
                 for candidate in await store.list_poll_candidates(tenant_id="default")
             )
-            async with factory() as session:
-                reactivated_at = (
-                    await session.execute(
-                        text(
-                            "SELECT revoked_at FROM oa_session_credentials"
-                            " WHERE ai_user_id = :ai_user_id AND target_system = 'oa'"
-                        ),
-                        {"ai_user_id": ai_user_id},
-                    )
-                ).scalar_one()
+            reactivated_at = await read_revoked_at()
             assert reactivated_at is None
         finally:
             async with factory() as session:
@@ -529,14 +530,7 @@ def test_captcha_terminal_state_is_persistent_and_stale_update_cannot_revive_it(
                 ),
             )
             acquirer = CaptchaAcquirer()
-            service = CredentialPollingService(
-                binding_store=store,
-                acquirer=acquirer,
-                work_objects=SuccessfulWorkObjects(),
-                policy=_policy(),
-                clock=lambda: now,
-                tenant_id="default",
-            )
+            service = _polling_service(store, acquirer, now)
             assert await service.run_due() == 1
             view = await store.get_password_binding(ai_user_id, "oa", tenant_id="default")
             assert view.poll_status == "captcha_required"
@@ -645,22 +639,8 @@ def test_advisory_lock_prevents_multi_instance_concurrent_authentication() -> No
                 for candidate in await store_a.list_poll_candidates(tenant_id="default")
                 if candidate.ai_user_id == ai_user_id and candidate.target_system == "oa"
             )
-            service_a = CredentialPollingService(
-                binding_store=store_a,
-                acquirer=acquirer,
-                work_objects=SuccessfulWorkObjects(),
-                policy=_policy(),
-                clock=lambda: now,
-                tenant_id="default",
-            )
-            service_b = CredentialPollingService(
-                binding_store=store_b,
-                acquirer=acquirer,
-                work_objects=SuccessfulWorkObjects(),
-                policy=_policy(),
-                clock=lambda: now,
-                tenant_id="default",
-            )
+            service_a = _polling_service(store_a, acquirer, now)
+            service_b = _polling_service(store_b, acquirer, now)
             first = asyncio.create_task(service_a.run_due())
             await acquirer.started.wait()
             second = asyncio.create_task(service_b.run_due())
@@ -680,14 +660,7 @@ def test_advisory_lock_prevents_multi_instance_concurrent_authentication() -> No
                 session_factory=factory,
                 encryption_key=bytes(range(32)),
             )
-            stale_service = CredentialPollingService(
-                binding_store=stale_store,
-                acquirer=acquirer,
-                work_objects=SuccessfulWorkObjects(),
-                policy=_policy(),
-                clock=lambda: now,
-                tenant_id="default",
-            )
+            stale_service = _polling_service(stale_store, acquirer, now)
             assert await stale_service.run_due() == 1
             assert acquirer.calls == 1
         finally:
@@ -700,28 +673,6 @@ def test_advisory_lock_prevents_multi_instance_concurrent_authentication() -> No
             await engine.dispose()
 
     _run(exercise())
-
-
-class CaptchaNotRequiredSession:
-    async def get_json(
-        self,
-        path: str,
-        params: dict[str, str],
-    ) -> dict[str, Any]:
-        del path, params
-        raise AssertionError("captcha preflight must use post_form")
-
-    async def post_form(
-        self,
-        path: str,
-        fields: dict[str, str],
-    ) -> dict[str, Any]:
-        assert path == "/api/hrm/login/getLoginForm"
-        assert fields == {}
-        return {"loginSetting": {"hasValidateCode": False}}
-
-    def cookies(self) -> dict[str, str]:
-        return {}
 
 
 class RevocationRaceAuthentication:

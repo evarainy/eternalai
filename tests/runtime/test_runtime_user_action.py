@@ -1023,21 +1023,19 @@ def test_accepted_action_keeps_business_failure_in_top_level_status(
     assert response.data["result"] is None
 
 
-def test_accepted_result_drops_undeclared_credential_key_without_placeholder() -> None:
-    async def exercise() -> Any:
-        harness = await _build_harness(
-            confirmed_result=ExecutionResult(
-                status="completed",
-                data={
-                    "safe": "ok",
-                    "password": "SYNTHETIC_private_canary",
-                },
-                trace_id="completed",
-            )
+async def _dispatch_completed(field: str, value: str) -> Any:
+    harness = await _build_harness(
+        confirmed_result=ExecutionResult(
+            status="completed",
+            data={"safe": "ok", field: value},
+            trace_id="completed",
         )
-        return await _dispatch(harness)
+    )
+    return await _dispatch(harness)
 
-    response = asyncio.run(exercise())
+
+def test_accepted_result_drops_undeclared_credential_key_without_placeholder() -> None:
+    response = asyncio.run(_dispatch_completed("password", "SYNTHETIC_private_canary"))
 
     assert _outcome(response) == "accepted"
     assert response.data["result"] == {"safe": "ok"}
@@ -1046,20 +1044,7 @@ def test_accepted_result_drops_undeclared_credential_key_without_placeholder() -
 
 
 def test_accepted_result_drops_marker_free_undeclared_business_key() -> None:
-    async def exercise() -> Any:
-        harness = await _build_harness(
-            confirmed_result=ExecutionResult(
-                status="completed",
-                data={
-                    "safe": "ok",
-                    "internal_note": "SYNTHETIC_OPAQUE_UNDECLARED_42",
-                },
-                trace_id="completed",
-            )
-        )
-        return await _dispatch(harness)
-
-    response = asyncio.run(exercise())
+    response = asyncio.run(_dispatch_completed("internal_note", "SYNTHETIC_OPAQUE_UNDECLARED_42"))
 
     assert _outcome(response) == "accepted"
     assert response.data["result"] == {"safe": "ok"}
@@ -1068,20 +1053,7 @@ def test_accepted_result_drops_marker_free_undeclared_business_key() -> None:
 
 
 def test_accepted_result_redacts_marker_value_in_declared_safe_key() -> None:
-    async def exercise() -> Any:
-        harness = await _build_harness(
-            confirmed_result=ExecutionResult(
-                status="completed",
-                data={
-                    "safe": "ok",
-                    "safe_note": "SYNTHETIC_token_canary",
-                },
-                trace_id="completed",
-            )
-        )
-        return await _dispatch(harness)
-
-    response = asyncio.run(exercise())
+    response = asyncio.run(_dispatch_completed("safe_note", "SYNTHETIC_token_canary"))
 
     assert _outcome(response) == "accepted"
     assert response.data["result"] == {

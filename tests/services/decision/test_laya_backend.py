@@ -9,7 +9,7 @@ from dataclasses import replace
 
 import pytest
 
-from app.browser_skill.models import ModelManifest
+from app.browser_skill.models import DecisionCallContext, ModelManifest
 from app.infra.browser.decision_adapters import InvalidResponse, LocalChoiceCodec
 from services.decision.laya_backend import LayaEngine, _model_question, _model_result
 from services.decision.manifest import LayaInputAdapter
@@ -19,13 +19,32 @@ from tests.browser_skill.factories import context, request
 from tests.services.decision.test_manifest import artifact_bundle, projection_policy
 
 
-def _input():
-    call = replace(
-        context(), manifest=ModelManifest(
-            request_model="local", deployment_model="pinned-laya",
-            manifest_digest="a" * 64,
+def _laya_context() -> DecisionCallContext:
+    return replace(
+        context(),
+        manifest=ModelManifest(
+            request_model="local", deployment_model="pinned-laya", manifest_digest="a" * 64,
         ),
     )
+
+
+def _raw_choice(target_a: float, target_b: float, *, confidence: float) -> dict:
+    return {
+        "answers": {"target": {
+            "type": "choice", "choice": "target_a",
+            "probabilities": {"target_a": target_a, "target_b": target_b},
+            "answer_confidence": confidence,
+        }},
+        "usage": {
+            "input_tokens": 12, "output_tokens": 0,
+            "truncated": False, "state_tokens_dropped": 0,
+            "truncated_questions": [],
+        },
+    }
+
+
+def _input():
+    call = _laya_context()
     wire = LocalChoiceCodec().encode(request(), call)
     return projection_policy().project(ChoiceRequest.parse(wire, 65_536))
 
@@ -44,16 +63,7 @@ def test_laya_mapping_only_contains_approved_choice_projection() -> None:
 
 
 def test_model_choice_keeps_its_own_probability_semantics() -> None:
-    raw = {
-        "answers": {"target": {
-            "type": "choice", "choice": "target_a",
-            "probabilities": {"target_a": 0.92, "target_b": 0.08},
-            "answer_confidence": 0.91,
-        }},
-        "usage": {"input_tokens": 12, "output_tokens": 0,
-                  "truncated": False, "state_tokens_dropped": 0,
-                  "truncated_questions": []},
-    }
+    raw = _raw_choice(0.92, 0.08, confidence=0.91)
     result = _model_result(raw, _input(), "b" * 64)
     assert result.score_semantics == "laya_answer_confidence"
     assert result.certainty == 0.91
@@ -62,28 +72,13 @@ def test_model_choice_keeps_its_own_probability_semantics() -> None:
 
 def test_pinned_score_round_trip_and_low_score_abstention() -> None:
     inputs = _input()
-    call = replace(
-        context(), manifest=ModelManifest(
-            request_model="local", deployment_model="pinned-laya",
-            manifest_digest="a" * 64,
-        ),
-    )
+    call = _laya_context()
     parsed = ChoiceRequest.parse(LocalChoiceCodec().encode(request(), call), 65_536)
     for chosen_probability, confidence, expected in (
         (0.92, 0.91, "selected"), (0.95, 0.80, "abstained")
     ):
-        result = _model_result({
-            "answers": {"target": {
-                "type": "choice", "choice": "target_a",
-                "probabilities": {
-                    "target_a": chosen_probability, "target_b": 1 - chosen_probability,
-                },
-                "answer_confidence": confidence,
-            }},
-            "usage": {"input_tokens": 12, "output_tokens": 0,
-                      "truncated": False, "state_tokens_dropped": 0,
-                      "truncated_questions": []},
-        }, inputs, "b" * 64)
+        raw = _raw_choice(chosen_probability, 1 - chosen_probability, confidence=confidence)
+        result = _model_result(raw, inputs, "b" * 64)
         wire = encode_response(
             parsed, result, minimum_confidence=0.9, maximum_bytes=65_536,
             expected_semantics="laya_answer_confidence",
@@ -101,36 +96,15 @@ def test_pinned_score_round_trip_and_low_score_abstention() -> None:
     {"options": {"target": {"total": 2, "distinct": 1}}},
 ])
 def test_truncated_or_collapsed_model_view_rejected(usage_change: dict) -> None:
-    usage = {
-        "input_tokens": 12, "output_tokens": 0,
-        "truncated": False, "state_tokens_dropped": 0,
-        "truncated_questions": [],
-    }
-    usage.update(usage_change)
-    raw = {
-        "answers": {"target": {
-            "type": "choice", "choice": "target_a",
-            "probabilities": {"target_a": 0.92, "target_b": 0.08},
-            "answer_confidence": 0.91,
-        }},
-        "usage": usage,
-    }
+    raw = _raw_choice(0.92, 0.08, confidence=0.91)
+    raw["usage"].update(usage_change)
     with pytest.raises(ValueError, match="model_usage_invalid"):
         _model_result(raw, _input(), "b" * 64)
 
 
 @pytest.mark.parametrize("change", ["missing", "rank", "unknown", "nonfinite"])
 def test_model_score_fail_closed(change: str) -> None:
-    raw = {
-        "answers": {"target": {
-            "type": "choice", "choice": "target_a",
-            "probabilities": {"target_a": 0.92, "target_b": 0.08},
-            "answer_confidence": 0.91,
-        }},
-        "usage": {"input_tokens": 12, "output_tokens": 0,
-                  "truncated": False, "state_tokens_dropped": 0,
-                  "truncated_questions": []},
-    }
+    raw = _raw_choice(0.92, 0.08, confidence=0.91)
     answer = raw["answers"]["target"]
     if change == "missing":
         answer.pop("probabilities")
@@ -145,12 +119,7 @@ def test_model_score_fail_closed(change: str) -> None:
 
 
 def test_unlabelled_model_score_cannot_be_decoded_as_confidence() -> None:
-    call = replace(
-        context(), manifest=ModelManifest(
-            request_model="local", deployment_model="pinned-laya",
-            manifest_digest="a" * 64,
-        ),
-    )
+    call = _laya_context()
     body = {
         "schema_version": "browser_choice.v1", "request_id": request().request_id,
         "deployment": "pinned-laya", "snapshot": request().scope.model_dump(mode="json"),

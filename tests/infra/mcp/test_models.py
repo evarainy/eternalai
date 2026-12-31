@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -46,6 +47,13 @@ def set_url(config: dict[str, Any], field: str, value: str) -> None:
     config[field] = value
 
 
+def _configuration_errors(config: dict[str, Any]) -> Sequence[Mapping[str, object]]:
+    with pytest.raises(ValidationError) as caught:
+        ServiceConfig.model_validate(config)
+
+    return caught.value.errors(include_url=False, include_context=False, include_input=False)
+
+
 @pytest.mark.parametrize("field", URL_PATHS)
 @pytest.mark.parametrize("scheme", ["http", "https"])
 @pytest.mark.parametrize(
@@ -88,10 +96,7 @@ def test_non_fixed_urls_are_rejected(field: str, value: str) -> None:
     config = configuration()
     set_url(config, field, value)
 
-    with pytest.raises(ValidationError) as caught:
-        ServiceConfig.model_validate(config)
-
-    errors = caught.value.errors(include_url=False, include_context=False, include_input=False)
+    errors = _configuration_errors(config)
     assert len(errors) == 1
     assert errors[0]["msg"] == "Value error, mcp_configuration_invalid"
 
@@ -106,10 +111,7 @@ def test_oauth_endpoints_must_match_issuer_origin(field: str, origin: str) -> No
     config = configuration()
     config[field] = origin + URL_PATHS[field]
 
-    with pytest.raises(ValidationError) as caught:
-        ServiceConfig.model_validate(config)
-
-    errors = caught.value.errors(include_url=False, include_context=False, include_input=False)
+    errors = _configuration_errors(config)
     assert len(errors) == 1
     assert errors[0]["msg"] == "Value error, mcp_configuration_invalid"
 
@@ -128,9 +130,6 @@ def test_callback_must_have_a_different_hostname(callback: str) -> None:
     set_url(config, "issuer", "https://127.0.0.1/issuer")
     config["callback_uri"] = callback
 
-    with pytest.raises(ValidationError) as caught:
-        ServiceConfig.model_validate(config)
-
-    errors = caught.value.errors(include_url=False, include_context=False, include_input=False)
+    errors = _configuration_errors(config)
     assert len(errors) == 1
     assert errors[0]["msg"] == "Value error, mcp_callback_host_invalid"

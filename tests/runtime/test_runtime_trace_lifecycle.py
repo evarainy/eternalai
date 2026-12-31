@@ -17,22 +17,16 @@ from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.memory import SessionMemoryKey
 from app.ports.adapter import AdapterResult
-from app.ports.capability_gateway import ExecutionResult, ExecutionStatus, RequestOrgContext
+from app.ports.capability_gateway import ExecutionResult, ExecutionStatus
 from app.ports.llm_provider import LLMCompletionResponse
 from app.ports.response_envelope import ResponseEnvelope
-from app.ports.task_store import SessionRecord, TaskEventRecord, TaskRecord
+from app.ports.task_store import TaskEventRecord, TaskRecord
 from app.runtime.models import IntentOutput, MatchedIntent
 from app.runtime.runtime import RuntimeImpl
 from tests.runtime.principal_fakes import runtime_principal
 from tests.runtime.registry_fakes import StaticCapabilityRegistry, active_capability
-
-
-class CapturingLogger:
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    def debug(self, _message: str, *, extra: dict[str, Any]) -> None:
-        self.events.append(cast(dict[str, Any], extra["trace_event"]))
+from tests.runtime.runtime_fakes import ExistingSessionStore, FixedGateway
+from tests.runtime.trace_fakes import CapturingTraceLogger
 
 
 class MemoryTaskStore:
@@ -81,14 +75,6 @@ class MemoryTaskStore:
         return []
 
 
-class ExistingSessionStore:
-    async def create_session(self, record: SessionRecord) -> SessionRecord:
-        return record
-
-    async def get_session(self, session_id: str, *, tenant_id: str) -> SessionRecord | None:
-        return SessionRecord(session_id=session_id, tenant_id=tenant_id)
-
-
 class SuccessfulAdapter:
     async def execute(
         self,
@@ -97,22 +83,6 @@ class SuccessfulAdapter:
         execution_context: dict[str, Any],
     ) -> AdapterResult:
         return AdapterResult(status="success", data={"workflow_id": "synthetic-001"})
-
-
-class ResultGateway:
-    def __init__(self, result: ExecutionResult) -> None:
-        self.result = result
-
-    async def execute_capability(
-        self,
-        task_id: str,
-        session_id: str,
-        ai_user_id: str,
-        capability_id: str,
-        arguments: dict[str, Any],
-        request_context: RequestOrgContext,
-    ) -> ExecutionResult:
-        return self.result
 
 
 def _provider(message: str, *, malformed: bool = False) -> MockStructuredOutputProvider:
@@ -133,7 +103,7 @@ def _run_runtime(
     *,
     malformed: bool = False,
 ) -> tuple[ResponseEnvelope, list[dict[str, Any]], MemoryTaskStore]:
-    logger = CapturingLogger()
+    logger = CapturingTraceLogger()
     writer = NoopTraceWriter(logger=cast(Any, logger))
     task_store = MemoryTaskStore()
     message = "synthetic trace lifecycle request"
@@ -157,15 +127,7 @@ def _run_runtime(
         intent_model="test-intent-model",
         response_builder=orchestration_builder,
     )
-    envelope = asyncio.run(
-        runtime.handle_user_message(
-            channel="mock",
-            principal=runtime_principal("synthetic-user"),
-            session_id="synthetic-session",
-            message=message,
-            client_capabilities={},
-        )
-    )
+    envelope = _handle(runtime, message)
     return envelope, logger.events, task_store
 
 
@@ -174,7 +136,7 @@ def _event_types(events: list[dict[str, Any]]) -> list[str]:
 
 
 def test_real_writer_cross_layer_success_has_one_complete_lifecycle() -> None:
-    logger = CapturingLogger()
+    logger = CapturingTraceLogger()
     writer = NoopTraceWriter(logger=cast(Any, logger))
     task_store = MemoryTaskStore()
     message = "synthetic cross layer success"
@@ -201,15 +163,7 @@ def test_real_writer_cross_layer_success_has_one_complete_lifecycle() -> None:
         response_builder=orchestration_builder,
     )
 
-    envelope = asyncio.run(
-        runtime.handle_user_message(
-            channel="mock",
-            principal=runtime_principal("synthetic-user"),
-            session_id="synthetic-session",
-            message=message,
-            client_capabilities={},
-        )
-    )
+    envelope = _handle(runtime, message)
 
     event_types = _event_types(logger.events)
     assert envelope.status == "completed"
@@ -246,7 +200,7 @@ def test_real_writer_terminal_matrix_is_followed_by_one_evaluation(
     expected_terminal: str | None,
 ) -> None:
     _, events, _ = _run_runtime(
-        ResultGateway(
+        FixedGateway(
             ExecutionResult(
                 status=status,
                 error_code=cast(Any, error_code),
@@ -274,7 +228,7 @@ def test_real_writer_terminal_matrix_is_followed_by_one_evaluation(
 
 def test_real_writer_structured_output_parse_failure_has_one_failed_terminal() -> None:
     _, events, task_store = _run_runtime(
-        ResultGateway(ExecutionResult(status="completed", trace_id="unused-synthetic-trace")),
+        FixedGateway(ExecutionResult(status="completed", trace_id="unused-synthetic-trace")),
         malformed=True,
     )
     event_types = _event_types(events)
@@ -422,7 +376,7 @@ class _FailingIntentTrace(NoopTraceWriter):
         await super().record_step(*args, **kwargs)
 
 
-class _CountingGateway(ResultGateway):
+class _CountingGateway(FixedGateway):
     def __init__(self) -> None:
         super().__init__(ExecutionResult(status="completed", data={}, trace_id="unused"))
         self.calls = 0
@@ -513,7 +467,7 @@ def test_candidate_failure_has_safe_code_and_complete_terminal_trace() -> None:
 
     for label, registry, completion, message, short_code in scenarios:
         error_code = codes[short_code]
-        logger = CapturingLogger()
+        logger = CapturingTraceLogger()
         gateway = _CountingGateway()
         runtime, task_store, _llm = _candidate_runtime(
             registry,
@@ -561,7 +515,7 @@ def test_candidate_failure_has_safe_code_and_complete_terminal_trace() -> None:
             == ()
         )
 
-    empty_logger = CapturingLogger()
+    empty_logger = CapturingTraceLogger()
     empty_runtime, _store, empty_llm = _candidate_runtime(
         StaticCapabilityRegistry(),
         none,
@@ -579,7 +533,7 @@ def test_candidate_failure_has_safe_code_and_complete_terminal_trace() -> None:
         StaticCapabilityRegistry(target),
         select_target,
         message="zz.target",
-        writer=_FailingIntentTrace(logger=cast(Any, CapturingLogger())),
+        writer=_FailingIntentTrace(logger=cast(Any, CapturingTraceLogger())),
         gateway=failing_gateway,
     )
     with pytest.raises(RuntimeError, match="synthetic trace write failure"):

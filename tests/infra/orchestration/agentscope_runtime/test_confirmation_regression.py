@@ -479,12 +479,6 @@ def _interrupt_patch(monkeypatch: pytest.MonkeyPatch, behaviour: Callable[[], An
     monkeypatch.setattr(Agent, "reply", reply)
 
 
-async def _assert_card_untouched(stack: Stack, card: ResponseEnvelope) -> None:
-    assert _pending_tasks(stack) == {card.task_id}
-    assert stack.tasks.records[card.task_id].status == "waiting_user"
-    assert stack.engine.resume_calls == 0 and FIRST[1] not in stack.gateway.calls
-
-
 @pytest.mark.parametrize("interrupt", ["normal", "first_raises"])
 def test_c5_new_question_completes_and_keeps_the_card(
     interrupt: str, monkeypatch: pytest.MonkeyPatch
@@ -510,7 +504,9 @@ def test_c5_new_question_completes_and_keeps_the_card(
             "".join(b.text for b in m.content if isinstance(b, TextBlock))
             for m in entry.state.context if m.role == "user"
         ] == [START, QUESTION]
-        await _assert_card_untouched(stack, card)
+        assert _pending_tasks(stack) == {card.task_id}
+        assert stack.tasks.records[card.task_id].status == "waiting_user"
+        assert stack.engine.resume_calls == 0 and FIRST[1] not in stack.gateway.calls
 
     asyncio.run(run())
 

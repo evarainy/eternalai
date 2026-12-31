@@ -279,9 +279,7 @@ def _collect_imports(py_file: Path, source_root: Path, repo_root: Path = REPO_RO
                 # Absolute from-import
                 modules.append(node.module)
                 for alias in node.names:
-                    dotted = f"{node.module}.{alias.name}"
-                    if dotted != node.module:
-                        modules.append(dotted)
+                    modules.append(f"{node.module}.{alias.name}")
     return list(dict.fromkeys(modules))
 
 
@@ -400,6 +398,23 @@ def test_gateway_and_adapter_rules_are_active_and_reject_runtime_imports(
     ]
 
 
+def _bad_ports_rule(
+    tmp_path: Path, name: str, statement: str, *, include_parent_package: bool = False
+) -> BoundaryRule:
+    pkg_dir = tmp_path / "app" / "ports"
+    pkg_dir.mkdir(parents=True)
+    if include_parent_package:
+        (pkg_dir.parent / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "bad.py").write_text(statement, encoding="utf-8")
+    return BoundaryRule(
+        name=name,
+        source="app.ports",
+        forbidden_imports=("app.infra",),
+        source_path=pkg_dir,
+    )
+
+
 class TestImportBoundaries:
     """Verify that each boundary rule is either enforced or not_applicable."""
 
@@ -493,20 +508,10 @@ class TestImportBoundaries:
 
     def test_forbidden_import_detected_in_temp_fixture(self, tmp_path: Path) -> None:
         """Negative validation: create a temp file with a forbidden import and verify detection."""
-        # Create a minimal package structure in tmp_path
-        pkg_dir = tmp_path / "app" / "ports"
-        pkg_dir.mkdir(parents=True)
-        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
-        (pkg_dir / "bad.py").write_text(
+        rule = _bad_ports_rule(
+            tmp_path,
+            "temp_fixture_test",
             "from app.infra.job_queue.in_memory import InMemoryJobQueue\n",
-            encoding="utf-8",
-        )
-
-        rule = BoundaryRule(
-            name="temp_fixture_test",
-            source="app.ports",
-            forbidden_imports=("app.infra",),
-            source_path=pkg_dir,
         )
 
         violations = _find_violations(rule)
@@ -553,20 +558,7 @@ class TestImportBoundaries:
 
     def test_from_import_detected_in_temp_fixture(self, tmp_path: Path) -> None:
         """Negative validation: 'from app import infra' style is detected."""
-        pkg_dir = tmp_path / "app" / "ports"
-        pkg_dir.mkdir(parents=True)
-        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
-        (pkg_dir / "bad.py").write_text(
-            "from app import infra\n",
-            encoding="utf-8",
-        )
-
-        rule = BoundaryRule(
-            name="temp_fixture_from_import",
-            source="app.ports",
-            forbidden_imports=("app.infra",),
-            source_path=pkg_dir,
-        )
+        rule = _bad_ports_rule(tmp_path, "temp_fixture_from_import", "from app import infra\n")
 
         violations = _find_violations(rule)
         assert len(violations) == 1
@@ -577,22 +569,11 @@ class TestImportBoundaries:
 
     def test_relative_import_detected_in_temp_fixture(self, tmp_path: Path) -> None:
         """Negative validation: 'from ..infra import x' is detected."""
-        # Create app/ports/bad.py under tmp_path as simulated repo root
-        app_dir = tmp_path / "app"
-        ports_dir = app_dir / "ports"
-        ports_dir.mkdir(parents=True)
-        (app_dir / "__init__.py").write_text("", encoding="utf-8")
-        (ports_dir / "__init__.py").write_text("", encoding="utf-8")
-        (ports_dir / "bad.py").write_text(
+        rule = _bad_ports_rule(
+            tmp_path,
+            "temp_fixture_relative",
             "from ..infra import x\n",
-            encoding="utf-8",
-        )
-
-        rule = BoundaryRule(
-            name="temp_fixture_relative",
-            source="app.ports",
-            forbidden_imports=("app.infra",),
-            source_path=ports_dir,
+            include_parent_package=True,
         )
 
         violations = _find_violations(rule, repo_root=tmp_path)

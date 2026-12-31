@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from services.decision.api import create_app
 from services.decision.protocol import EngineInput, EngineResult
@@ -13,13 +14,16 @@ from tests.services.decision.test_protocol import wire
 from tests.services.decision.test_service import FakeEngine, StubbornEngine, service
 
 
+def _client(app: FastAPI) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://synthetic.invalid"
+    )
+
+
 def test_http_factory_defaults_to_deny_and_never_starts_inference() -> None:
     async def run() -> None:
         engine = FakeEngine()
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=create_app(service(engine))),
-            base_url="http://synthetic.invalid",
-        ) as client:
+        async with _client(create_app(service(engine))) as client:
             response = await client.post(
                 "/select", content=wire(), headers={"Content-Type": "application/json"}
             )
@@ -34,9 +38,7 @@ def test_http_success_exact_wire_and_explicit_synthetic_identity() -> None:
     async def run() -> None:
         engine = FakeEngine()
         app = create_app(service(engine), authorize=lambda request: request.url.path == "/select")
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://synthetic.invalid"
-        ) as client:
+        async with _client(app) as client:
             response = await client.post(
                 "/select", content=wire(), headers={"Content-Type": "application/json"}
             )
@@ -59,9 +61,7 @@ def test_http_bad_input_has_fixed_error_and_no_echo(raw: bytes, content_type: st
     async def run() -> None:
         engine = FakeEngine()
         app = create_app(service(engine), authorize=lambda _: True)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://synthetic.invalid"
-        ) as client:
+        async with _client(app) as client:
             response = await client.post(
                 "/select", content=raw, headers={"Content-Type": content_type}
             )
@@ -89,10 +89,7 @@ def test_http_failure_codes_preserved_without_backend_text(
                 raise RuntimeError("generated_backend_detail")
 
         server = service(Failing(), timeout=0.02)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=create_app(server, authorize=lambda _: True)),
-            base_url="http://synthetic.invalid",
-        ) as client:
+        async with _client(create_app(server, authorize=lambda _: True)) as client:
             response = await client.post(
                 "/select", content=wire(), headers={"Content-Type": "application/json"}
             )
@@ -108,10 +105,7 @@ def test_http_overload_is_429_and_first_request_keeps_its_own_result() -> None:
     async def run() -> None:
         engine = StubbornEngine()
         server = service(engine)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=create_app(server, authorize=lambda _: True)),
-            base_url="http://synthetic.invalid",
-        ) as client:
+        async with _client(create_app(server, authorize=lambda _: True)) as client:
             first = asyncio.create_task(
                 client.post("/select", content=wire(), headers={"Content-Type": "application/json"})
             )
@@ -133,12 +127,7 @@ def test_request_cannot_select_real_backend_via_free_text_tag() -> None:
         engine = FakeEngine()
         data = json.loads(wire())
         data["execution_kind"] = "model"
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(
-                app=create_app(service(engine), authorize=lambda _: True)
-            ),
-            base_url="http://synthetic.invalid",
-        ) as client:
+        async with _client(create_app(service(engine), authorize=lambda _: True)) as client:
             response = await client.post("/select", json=data)
         assert response.status_code == 422
         assert engine.inputs == []
@@ -151,12 +140,7 @@ def test_pinned_local_deployment_mismatch_has_distinct_412_before_inference() ->
         engine = FakeEngine()
         data = json.loads(wire())
         data["deployment"] = "wrong-pinned-deployment"
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(
-                app=create_app(service(engine), authorize=lambda _: True)
-            ),
-            base_url="http://synthetic.invalid",
-        ) as client:
+        async with _client(create_app(service(engine), authorize=lambda _: True)) as client:
             response = await client.post("/select", json=data)
         assert response.status_code == 412
         assert response.json() == {"error": "model_mismatch"}

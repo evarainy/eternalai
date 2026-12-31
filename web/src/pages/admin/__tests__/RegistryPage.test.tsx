@@ -1,9 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { App as AntApp, ConfigProvider } from 'antd';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { ApiError } from '../../../api/mutator';
 import type { AdminCapabilityView } from '../../../generated/admin/admin.schemas';
+import { renderAdminPage } from '../../../test/renderAdmin';
 import RegistryPage from '../RegistryPage';
 import { normalizeIntentTags, normalizePromptSafeText } from '../registryValidation';
 
@@ -64,21 +63,7 @@ const capabilities: AdminCapabilityView[] = [
 ];
 
 function renderPage() {
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-      mutations: { retry: false },
-    },
-  });
-  return render(
-    <ConfigProvider theme={{ token: { motion: false } }}>
-      <AntApp>
-        <QueryClientProvider client={queryClient}>
-          <RegistryPage />
-        </QueryClientProvider>
-      </AntApp>
-    </ConfigProvider>,
-  );
+  return renderAdminPage(<RegistryPage />);
 }
 
 function openAndFillCreateForm() {

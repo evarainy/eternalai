@@ -7,6 +7,7 @@ this entry is prepared for the separately approved validation run.
 from __future__ import annotations
 
 import asyncio
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -54,6 +55,12 @@ async def chromium_case(case):
             await browser.close()
 
 
+def _run_chromium_case(case) -> None:
+    # Windows selector loops from other tests cannot start Playwright subprocesses.
+    loop_factory = asyncio.ProactorEventLoop if sys.platform == "win32" else None
+    asyncio.run(chromium_case(case), loop_factory=loop_factory)
+
+
 def test_chromium_identity_uses_actual_nodes_and_filter_fatal_is_atomic() -> None:
     async def case(page):
         root, a, b, outside = [await page.query_selector(selector)
@@ -96,7 +103,7 @@ def test_chromium_identity_uses_actual_nodes_and_filter_fatal_is_atomic() -> Non
         finally:
             await _dispose_many((root, a, b, outside, *fresh))
 
-    asyncio.run(chromium_case(case))
+    _run_chromium_case(case)
 
 
 @pytest.mark.parametrize("boundary,selectors", [
@@ -151,7 +158,28 @@ def test_chromium_private_identity_short_circuits_before_unapproved_fields(
         finally:
             await _dispose_many((root, node, row))
 
-    asyncio.run(chromium_case(case))
+    _run_chromium_case(case)
+
+
+def _page_registry_type(page, session: BrowserSessionRef):
+    live = SimpleNamespace(session=session, context=page.context)
+
+    class Registry:
+        async def resolve_live(self, actual):
+            assert actual == session
+            return live
+
+    return Registry
+
+
+async def _dispose_observed(observer: PlaywrightObserver) -> None:
+    await _dispose_many(
+        tuple(
+            handle
+            for state in observer._observed.values()
+            for handle in (state.element, *(item.element for item in state.candidates))
+        )
+    )
 
 
 def test_chromium_observer_invalidates_navigation_and_preserves_round_checks() -> None:
@@ -162,12 +190,7 @@ def test_chromium_observer_invalidates_navigation_and_preserves_round_checks() -
         await page.route("https://fixture.invalid/**", serve)
         await page.goto("https://fixture.invalid/first")
         session = BrowserSessionRef(session_ref="real_batch_dom", binding=binding())
-        live = SimpleNamespace(session=session, context=page.context)
-
-        class Registry:
-            async def resolve_live(self, actual):
-                assert actual == session
-                return live
+        Registry = _page_registry_type(page, session)
 
         policy = ObservationPolicy(policy_id="public_labels", digest=DIGEST,
                                    allowed_roles=("button",), allowed_names=("Open",))
@@ -213,15 +236,9 @@ def test_chromium_observer_invalidates_navigation_and_preserves_round_checks() -
             assert {item.ref.target_id for item in fresh.candidates}.isdisjoint(
                 item.ref.target_id for item in first.candidates)
         finally:
-            await _dispose_many(
-                tuple(
-                    handle
-                    for state in observer._observed.values()
-                    for handle in (state.element, *(item.element for item in state.candidates))
-                )
-            )
+            await _dispose_observed(observer)
 
-    asyncio.run(chromium_case(case))
+    _run_chromium_case(case)
 
 
 def test_chromium_native_roles_cover_registered_complex_controls() -> None:
@@ -237,12 +254,7 @@ def test_chromium_native_roles_cover_registered_complex_controls() -> None:
           <div role="dialog" hidden><button>Confirm</button></div>
         </section>""")
         session = BrowserSessionRef(session_ref="complex_roles", binding=binding())
-        live = SimpleNamespace(session=session, context=page.context)
-
-        class Registry:
-            async def resolve_live(self, actual):
-                assert actual == session
-                return live
+        Registry = _page_registry_type(page, session)
 
         policy = ObservationPolicy(
             policy_id="complex_roles", digest=DIGEST,
@@ -301,12 +313,9 @@ def test_chromium_native_roles_cover_registered_complex_controls() -> None:
             }
             assert not first.coverage.trusted_empty and not fresh.coverage.trusted_empty
         finally:
-            await _dispose_many(tuple(
-                handle for state in observer._observed.values()
-                for handle in (state.element, *(item.element for item in state.candidates))
-            ))
+            await _dispose_observed(observer)
 
-    asyncio.run(chromium_case(case))
+    _run_chromium_case(case)
 
 
 def test_chromium_frame_remount_invalidates_scope_before_reusing_old_handles() -> None:
@@ -322,12 +331,7 @@ def test_chromium_frame_remount_invalidates_scope_before_reusing_old_handles() -
         await page.route("https://fixture.invalid/**", serve)
         await page.goto("https://fixture.invalid/main")
         session = BrowserSessionRef(session_ref="real_frame_batch", binding=binding())
-        live = SimpleNamespace(session=session, context=page.context)
-
-        class Registry:
-            async def resolve_live(self, actual):
-                assert actual == session
-                return live
+        Registry = _page_registry_type(page, session)
 
         policy = ObservationPolicy(policy_id="frame_labels", digest=DIGEST,
                                    allowed_roles=("button",), allowed_names=("Open",))
@@ -367,15 +371,9 @@ def test_chromium_frame_remount_invalidates_scope_before_reusing_old_handles() -
             assert {item.ref.target_id for item in fresh.candidates}.isdisjoint(
                 item.ref.target_id for item in first.candidates)
         finally:
-            await _dispose_many(
-                tuple(
-                    handle
-                    for state in observer._observed.values()
-                    for handle in (state.element, *(item.element for item in state.candidates))
-                )
-            )
+            await _dispose_observed(observer)
 
-    asyncio.run(chromium_case(case))
+    _run_chromium_case(case)
 
 
 def test_chromium_final_state_matches_playwright_during_state_changes() -> None:
@@ -419,7 +417,7 @@ def test_chromium_final_state_matches_playwright_during_state_changes() -> None:
         finally:
             await _dispose_many((identity, target, region))
 
-    asyncio.run(chromium_case(case))
+    _run_chromium_case(case)
 
 
 def test_chromium_check_identity_requires_native_checkbox() -> None:
@@ -448,4 +446,4 @@ def test_chromium_check_identity_requires_native_checkbox() -> None:
         finally:
             await _dispose_many((region, native, custom, *identities))
 
-    asyncio.run(chromium_case(case))
+    _run_chromium_case(case)

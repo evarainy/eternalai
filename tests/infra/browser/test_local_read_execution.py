@@ -70,14 +70,7 @@ from tests.browser_skill.factories import projection
 from tests.browser_skill.test_runtime import persisted_run
 
 
-def factory_at(path: Path) -> LocalBrowserReadExecutionFactory:
-    source = build_fixed_synthetic_query_source(
-        ModelManifest(
-            request_model="synthetic_model",
-            deployment_model="synthetic_deployment",
-            manifest_digest="a" * 64,
-        )
-    )
+def _local_resources(path: Path) -> LocalBrowserResources:
     deployment = LocalChromiumDeployment(
         "local",
         b"m" * 32,
@@ -89,12 +82,23 @@ def factory_at(path: Path) -> LocalBrowserReadExecutionFactory:
         b"c" * 32,
         enabled=True,
     )
-    resources = LocalBrowserResources(
+    return LocalBrowserResources(
         deployment,
         BrowserClaimProofContext(b"p" * 32),
         Mock(spec=BrowserCleanupAuthorityPort),
         LocalPlaywrightDriver(deployment),
     )
+
+
+def factory_at(path: Path) -> LocalBrowserReadExecutionFactory:
+    source = build_fixed_synthetic_query_source(
+        ModelManifest(
+            request_model="synthetic_model",
+            deployment_model="synthetic_deployment",
+            manifest_digest="a" * 64,
+        )
+    )
+    resources = _local_resources(path)
     return LocalBrowserReadExecutionFactory(
         source,
         resources,
@@ -170,14 +174,7 @@ def test_registered_input_denied_before_worker_driver(
     tmp_path: Path, arguments: dict[str, object], invocation: dict[str, str] | None,
 ) -> None:
     source = registered_site()
-    deployment = LocalChromiumDeployment(
-        "local", b"m" * 32, tmp_path / "node", tmp_path / "package",
-        tmp_path / "browsers", b"h" * 32, b"n" * 32, b"c" * 32, enabled=True,
-    )
-    resources = LocalBrowserResources(
-        deployment, BrowserClaimProofContext(b"p" * 32),
-        Mock(spec=BrowserCleanupAuthorityPort), LocalPlaywrightDriver(deployment),
-    )
+    resources = _local_resources(tmp_path)
     resources.ensure_started = AsyncMock(side_effect=AssertionError("driver started"))
     factory = LocalBrowserReadExecutionFactory(
         source, resources,
@@ -658,6 +655,16 @@ def test_current_binding_rejects_another_registered_execution_session(
     assert not {"auth", "binding", "lease_renew", "subject_dom"} & set(transport.calls)
 
 
+def _publication_guarded_context(transport: SimpleNamespace):
+    return transport.bridge._fenced_context(
+        transport.execution.context,
+        transport.factory.source.manifest,
+        transport.checkpoint,
+        business_key="explicit_input_key",
+        bind_publication_guard=transport.execution.bind_publication_guard,
+    )
+
+
 @pytest.mark.parametrize("route", ["original", "operation"])
 @pytest.mark.parametrize("change", ["auth", "binding", "lease", "publication", "cancel"])
 def test_authorization_rechecks_changes_across_subject_await(
@@ -670,13 +677,7 @@ def test_authorization_rechecks_changes_across_subject_await(
         session, context = transport.execution.session, transport.context
         operation_authority = None
         if route == "operation":
-            context = transport.bridge._fenced_context(
-                transport.execution.context,
-                transport.factory.source.manifest,
-                transport.checkpoint,
-                business_key="explicit_input_key",
-                bind_publication_guard=transport.execution.bind_publication_guard,
-            )
+            context = _publication_guarded_context(transport)
             operation_authority = transport.execution.bind_operation_authority(context)
         spec = await transport.execution.resolver(session, context, session.binding)
         async def authorize():
@@ -738,13 +739,7 @@ def test_operation_authority_is_bound_and_retains_nested_subject_fences(
 
     async def scenario():
         execution = transport.execution
-        context = transport.bridge._fenced_context(
-            execution.context,
-            transport.factory.source.manifest,
-            transport.checkpoint,
-            business_key="explicit_input_key",
-            bind_publication_guard=execution.bind_publication_guard,
-        )
+        context = _publication_guarded_context(transport)
         authority = execution.bind_operation_authority(context)
         spec = await execution.resolver(execution.session, context, execution.session.binding)
         transport.state.authority_counts.clear()
@@ -785,13 +780,7 @@ def test_warm_authority_counts_include_real_subject_callback_fences(
 
     async def scenario():
         execution = transport.execution
-        context = transport.bridge._fenced_context(
-            execution.context,
-            transport.factory.source.manifest,
-            transport.checkpoint,
-            business_key="explicit_input_key",
-            bind_publication_guard=execution.bind_publication_guard,
-        )
+        context = _publication_guarded_context(transport)
         callback = execution.bind_operation_authority(context) if route == "operation" else None
         transport.state.resource.live.context.route = AsyncMock()
         adapter = PlaywrightWebAdapter(

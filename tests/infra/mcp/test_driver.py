@@ -5,8 +5,8 @@ import asyncio
 import pytest
 
 from app.infra.mcp.driver import McpDriver
-from app.mcp.contracts import input_digest, safety_digest
 from app.mcp.models import McpFailure
+from tests.infra.mcp.call_helpers import call_business_context
 from tests.infra.mcp.test_transport import Peer, Tokens, authorization, serving
 
 
@@ -33,13 +33,9 @@ def test_final_hook_revocation_prevents_tools_call(revocation: str) -> None:
                     await release.wait()
 
             task = asyncio.create_task(
-                McpDriver({"service-a": profile}, tokens).call(
+                call_business_context(
+                    McpDriver({"service-a": profile}, tokens),
                     authorization(),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=False,
                     before_send=before_send,
                 )
             )
@@ -58,16 +54,8 @@ def test_missing_service_never_falls_back_to_other_server() -> None:
     peer = Peer("2025-11-25")
     with serving(peer) as config:
         with pytest.raises(McpFailure, match="mcp_service_unavailable"):
-            asyncio.run(
-                McpDriver({"service-a": config}, Tokens()).call(
-                    authorization("service-b"),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=False,
-                )
-            )
+            driver = McpDriver({"service-a": config}, Tokens())
+            asyncio.run(call_business_context(driver, authorization("service-b")))
     assert peer.calls == []
 
 
@@ -79,14 +67,7 @@ def test_two_same_named_tools_remain_bound_to_separate_servers() -> None:
         async def run() -> None:
             driver = McpDriver({"service-a": config_a, "service-b": config_b}, Tokens())
             for service in ("service-a", "service-b"):
-                await driver.call(
-                    authorization(service),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=False,
-                )
+                await call_business_context(driver, authorization(service))
 
         asyncio.run(run())
     assert first.effects == 1
@@ -112,14 +93,7 @@ def test_queue_bound_cancellation_and_late_revocation_leave_zero_sends() -> None
             driver = McpDriver({"service-a": profile}, tokens)
 
             async def call():
-                return await driver.call(
-                    authorization(),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=False,
-                )
+                return await call_business_context(driver, authorization())
 
             for _ in range(4):
                 await driver._global.acquire()
@@ -166,16 +140,8 @@ def test_safety_annotation_drift_prevents_tools_call(change: str) -> None:
     peer = ChangedPeer("2025-11-25")
     with serving(peer) as profile:
         with pytest.raises(McpFailure, match="mcp_catalog_drift"):
-            asyncio.run(
-                McpDriver({"service-a": profile}, Tokens()).call(
-                    authorization(),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=False,
-                )
-            )
+            driver = McpDriver({"service-a": profile}, Tokens())
+            asyncio.run(call_business_context(driver, authorization()))
     assert peer.effects == 0
     assert not any(body["method"] == "tools/call" for _, _, body in peer.calls)
 
@@ -197,16 +163,8 @@ def test_actual_http_authorization_rejection_invalidates_exact_context(
     with serving(peer) as profile:
         expected_code = "mcp_authorization_rejected" if status == 401 else "mcp_permission_denied"
         with pytest.raises(McpFailure, match=f"^{expected_code}$") as caught:
-            asyncio.run(
-                McpDriver({"service-a": profile}, tokens).call(
-                    authorization(),
-                    "business_context_get",
-                    {},
-                    input_digest=input_digest("business_context_get"),
-                    safety_digest=safety_digest("business_context_get"),
-                    write=False,
-                )
-            )
+            driver = McpDriver({"service-a": profile}, tokens)
+            asyncio.run(call_business_context(driver, authorization()))
     assert tokens.rejected == ([authorization()] if status == 401 else [])
     assert caught.value.may_have_sent is False
     assert peer.effects == 0

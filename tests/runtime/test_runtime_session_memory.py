@@ -12,13 +12,14 @@ from app.infra.orchestration.agent_adapter import AgentOrchestrationAdapter
 from app.infra.policy.minimal_policy_guard import MinimalPolicyGuard
 from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
 from app.memory import SessionMemory, SessionMemoryKey
-from app.ports.capability_gateway import ExecutionResult, RequestOrgContext
+from app.ports.capability_gateway import ExecutionResult
 from app.ports.llm_provider import LLMCompletionResponse, LLMMessage
 from app.ports.structured_output import StructuredOutputResult
 from app.ports.task_store import SessionRecord, TaskEventRecord, TaskRecord
 from app.runtime.runtime import RuntimeImpl
 from tests.runtime.principal_fakes import runtime_principal
 from tests.runtime.registry_fakes import StaticCapabilityRegistry
+from tests.runtime.runtime_fakes import FixedGateway
 
 
 class RecordingTaskStore:
@@ -168,29 +169,7 @@ class MemoryAwareLLMProvider:
             model_used=model,
         )
 
-    async def chat(
-        self,
-        messages: list[LLMMessage],
-        model: str,
-        response_format: dict[str, Any] | None = None,
-    ) -> LLMCompletionResponse:
-        return await self.complete(messages, model, response_format)
-
-
-class FixedGateway:
-    def __init__(self, result: ExecutionResult) -> None:
-        self.result = result
-
-    async def execute_capability(
-        self,
-        task_id: str,
-        session_id: str,
-        ai_user_id: str,
-        capability_id: str,
-        arguments: dict[str, Any],
-        request_context: RequestOrgContext,
-    ) -> ExecutionResult:
-        return self.result
+    chat = complete
 
 
 def _build_runtime(

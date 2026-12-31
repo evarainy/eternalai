@@ -1378,31 +1378,40 @@ def test_unapproved_profile_revision_fails_closed_without_output(
     assert not list(tmp_path.glob(f".{output_dir.name}.*"))
 
 
-def test_v2_sensitive_value_still_exits_two_without_output(
-    tmp_path: Path,
-) -> None:
+def _har_with_extra_json_response(
+    text: str,
+    *,
+    encoding: str | None = None,
+    request_headers: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     har = _har()
+    content = {"mimeType": "application/json"}
+    if encoding is not None:
+        content["encoding"] = encoding
+    content["text"] = text
     har["log"]["entries"].append(
         {
             "request": {
-                "headers": [
-                    {
-                        "name": "Cookie",
-                        "value": "derived_from_sibling_capture",
-                    }
-                ],
+                "headers": request_headers if request_headers is not None else [],
                 "cookies": [],
             },
-            "response": {
-                "headers": [],
-                "cookies": [],
-                "content": {
-                    "mimeType": "application/json",
-                    "text": json.dumps({"message": "not selected"}),
-                },
-            },
+            "response": {"headers": [], "cookies": [], "content": content},
         }
     )
+    return har
+
+
+def _har_with_unselected_cookie() -> dict[str, Any]:
+    return _har_with_extra_json_response(
+        json.dumps({"message": "not selected"}),
+        request_headers=[{"name": "Cookie", "value": "derived_from_sibling_capture"}],
+    )
+
+
+def test_v2_sensitive_value_still_exits_two_without_output(
+    tmp_path: Path,
+) -> None:
+    har = _har_with_unselected_cookie()
     input_har = tmp_path / "v2-sensitive.har"
     input_har.write_text(json.dumps(har), encoding="utf-8")
     output_dir = tmp_path / PROFILE_VERSION_V2
@@ -1632,28 +1641,7 @@ def test_sanitizer_accepts_empty_pending_workflow_list(tmp_path: Path) -> None:
 def test_cookie_from_unselected_entry_is_scanned_across_whole_har(
     tmp_path: Path,
 ) -> None:
-    har = _har()
-    har["log"]["entries"].append(
-        {
-            "request": {
-                "headers": [
-                    {
-                        "name": "Cookie",
-                        "value": "derived_from_sibling_capture",
-                    }
-                ],
-                "cookies": [],
-            },
-            "response": {
-                "headers": [],
-                "cookies": [],
-                "content": {
-                    "mimeType": "application/json",
-                    "text": json.dumps({"message": "not selected"}),
-                },
-            },
-        }
-    )
+    har = _har_with_unselected_cookie()
     input_har = tmp_path / "multi-entry-cookie.har"
     input_har.write_text(json.dumps(har), encoding="utf-8")
     output_dir = tmp_path / PROFILE_VERSION
@@ -1742,21 +1730,7 @@ def test_unselected_query_and_form_credentials_fail_with_zero_output(
 def test_invalid_base64_unselected_response_remains_fail_closed_with_selector(
     tmp_path: Path,
 ) -> None:
-    har = _har()
-    har["log"]["entries"].append(
-        {
-            "request": {"headers": [], "cookies": []},
-            "response": {
-                "headers": [],
-                "cookies": [],
-                "content": {
-                    "mimeType": "application/json",
-                    "encoding": "base64",
-                    "text": "opaque-encoded-response",
-                },
-            },
-        }
-    )
+    har = _har_with_extra_json_response("opaque-encoded-response", encoding="base64")
     input_har = tmp_path / "multi-entry-encoded.har"
     input_har.write_text(json.dumps(har), encoding="utf-8")
     output_dir = tmp_path / PROFILE_VERSION
@@ -1776,21 +1750,7 @@ def test_invalid_base64_unselected_response_remains_fail_closed_with_selector(
 def test_unsupported_unselected_response_encoding_remains_fail_closed(
     tmp_path: Path,
 ) -> None:
-    har = _har()
-    har["log"]["entries"].append(
-        {
-            "request": {"headers": [], "cookies": []},
-            "response": {
-                "headers": [],
-                "cookies": [],
-                "content": {
-                    "mimeType": "application/json",
-                    "encoding": "gzip",
-                    "text": "opaque-encoded-response",
-                },
-            },
-        }
-    )
+    har = _har_with_extra_json_response("opaque-encoded-response", encoding="gzip")
     input_har = tmp_path / "multi-entry-unsupported-encoding.har"
     input_har.write_text(json.dumps(har), encoding="utf-8")
     output_dir = tmp_path / PROFILE_VERSION
@@ -1880,20 +1840,7 @@ def test_non_integer_entry_index_fails_with_zero_output(tmp_path: Path) -> None:
 
 
 def test_selected_non_json_response_fails_with_zero_output(tmp_path: Path) -> None:
-    har = _har()
-    har["log"]["entries"].append(
-        {
-            "request": {"headers": [], "cookies": []},
-            "response": {
-                "headers": [],
-                "cookies": [],
-                "content": {
-                    "mimeType": "application/json",
-                    "text": "not-json",
-                },
-            },
-        }
-    )
+    har = _har_with_extra_json_response("not-json")
     input_har = tmp_path / "selected-non-json.har"
     input_har.write_text(json.dumps(har), encoding="utf-8")
     output_dir = tmp_path / PROFILE_VERSION
@@ -1911,20 +1858,7 @@ def test_selected_non_json_response_fails_with_zero_output(tmp_path: Path) -> No
 
 
 def test_selected_non_target_response_fails_with_zero_output(tmp_path: Path) -> None:
-    har = _har()
-    har["log"]["entries"].append(
-        {
-            "request": {"headers": [], "cookies": []},
-            "response": {
-                "headers": [],
-                "cookies": [],
-                "content": {
-                    "mimeType": "application/json",
-                    "text": json.dumps({"message": "not a workflow response"}),
-                },
-            },
-        }
-    )
+    har = _har_with_extra_json_response(json.dumps({"message": "not a workflow response"}))
     input_har = tmp_path / "selected-non-target.har"
     input_har.write_text(json.dumps(har), encoding="utf-8")
     output_dir = tmp_path / PROFILE_VERSION
@@ -1982,22 +1916,19 @@ def test_cookie_value_reaching_candidate_metadata_fails_with_zero_output(
     assert not list(tmp_path.glob(f".{output_dir.name}.*"))
 
 
+def _write_nested_response(
+    input_har: Path, parent: str, key: str, value: str,
+) -> None:
+    har = _har(status=value, extra_record_fields={parent: {key: value}})
+    input_har.write_text(json.dumps(har), encoding="utf-8")
+
+
 def test_nested_response_cookie_fails_closed_without_leaking_value(
     tmp_path: Path,
 ) -> None:
     nested_cookie_value = "nested-response-cookie-927315"
     input_har = tmp_path / "nested-cookie.har"
-    input_har.write_text(
-        json.dumps(
-            _har(
-                status=nested_cookie_value,
-                extra_record_fields={
-                    "metadata": {"cookie": nested_cookie_value},
-                },
-            )
-        ),
-        encoding="utf-8",
-    )
+    _write_nested_response(input_har, "metadata", "cookie", nested_cookie_value)
     output_dir = tmp_path / PROFILE_VERSION
 
     completed = _run_script(input_har, output_dir)
@@ -2015,17 +1946,7 @@ def test_nested_response_workcode_fails_closed_without_leaking_value(
 ) -> None:
     workcode_value = "GOV-EMP-927315"
     input_har = tmp_path / "nested-workcode.har"
-    input_har.write_text(
-        json.dumps(
-            _har(
-                status=workcode_value,
-                extra_record_fields={
-                    "identity": {"workCode": workcode_value},
-                },
-            )
-        ),
-        encoding="utf-8",
-    )
+    _write_nested_response(input_har, "identity", "workCode", workcode_value)
     output_dir = tmp_path / PROFILE_VERSION
 
     completed = _run_script(input_har, output_dir)
@@ -2043,17 +1964,7 @@ def test_nested_response_token_fails_closed_without_leaking_value(
 ) -> None:
     nested_token_value = "nested-response-token-927315"
     input_har = tmp_path / "nested-token.har"
-    input_har.write_text(
-        json.dumps(
-            _har(
-                status=nested_token_value,
-                extra_record_fields={
-                    "authentication": {"accessToken": nested_token_value},
-                },
-            )
-        ),
-        encoding="utf-8",
-    )
+    _write_nested_response(input_har, "authentication", "accessToken", nested_token_value)
     output_dir = tmp_path / PROFILE_VERSION
 
     completed = _run_script(input_har, output_dir)
@@ -2101,25 +2012,8 @@ def test_sensitive_value_in_other_json_response_cannot_reach_output(
     tmp_path: Path,
 ) -> None:
     other_response_value = "pending"
-    har = _har()
-    har["log"]["entries"].append(
-        {
-            "request": {"headers": [], "cookies": []},
-            "response": {
-                "headers": [],
-                "cookies": [],
-                "content": {
-                    "mimeType": "application/json",
-                    "text": json.dumps(
-                        {
-                            "unrelated": {
-                                "accessToken": other_response_value,
-                            }
-                        }
-                    ),
-                },
-            },
-        }
+    har = _har_with_extra_json_response(
+        json.dumps({"unrelated": {"accessToken": other_response_value}})
     )
     input_har = tmp_path / "other-response.har"
     input_har.write_text(json.dumps(har), encoding="utf-8")
@@ -2144,21 +2038,7 @@ def test_sensitive_value_in_base64_json_response_cannot_reach_output(
             {"unrelated": {"accessToken": other_response_value}}
         ).encode("utf-8")
     ).decode("ascii")
-    har = _har()
-    har["log"]["entries"].append(
-        {
-            "request": {"headers": [], "cookies": []},
-            "response": {
-                "headers": [],
-                "cookies": [],
-                "content": {
-                    "mimeType": "application/json",
-                    "encoding": "base64",
-                    "text": encoded_payload,
-                },
-            },
-        }
-    )
+    har = _har_with_extra_json_response(encoded_payload, encoding="base64")
     input_har = tmp_path / "base64-other-response.har"
     input_har.write_text(json.dumps(har), encoding="utf-8")
     output_dir = tmp_path / PROFILE_VERSION

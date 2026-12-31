@@ -64,34 +64,24 @@ def test_task_record_contract_includes_trusted_tenant_ownership() -> None:
 
 
 def test_work_object_record_uses_state_authority_as_its_discriminator() -> None:
-    internal = _record(
-        state_authority="internal",
-        source_system="eternalai",
-        source_kind="internal_task",
-        source_ref=None,
-        source_title=None,
-        source_status=None,
-        source_received_at=None,
-        source_created_at=None,
-        source_workflow_type_id=None,
-        source_fetched_at=None,
-    )
+    internal_fields = {
+        "state_authority": "internal",
+        "source_system": "eternalai",
+        "source_kind": "internal_task",
+        "source_ref": None,
+        "source_title": None,
+        "source_status": None,
+        "source_received_at": None,
+        "source_created_at": None,
+        "source_workflow_type_id": None,
+        "source_fetched_at": None,
+    }
+    internal = _record(**internal_fields)
 
     assert internal.state_authority == "internal"
     assert internal.source_ref is None
     with pytest.raises(ValidationError):
-        _record(
-            state_authority="internal",
-            source_system="eternalai",
-            source_kind="internal_task",
-            source_ref=None,
-            source_title="must-be-null",
-            source_status=None,
-            source_received_at=None,
-            source_created_at=None,
-            source_workflow_type_id=None,
-            source_fetched_at=None,
-        )
+        _record(**{**internal_fields, "source_title": "must-be-null"})
 
 
 def test_oa_snapshot_collection_requires_complete_matching_unique_results() -> None:

@@ -1,4 +1,4 @@
-"""Exact SQL planning and transaction failure tests with no database I/O."""
+"""Workflow management tests with a SQL double and isolated PostgreSQL transactions."""
 
 import asyncio
 import json
@@ -36,7 +36,6 @@ class Transaction:
 
     async def __aenter__(self):
         self.before = deepcopy(self.engine.rows)
-        self.engine.begins += 1
         return self.engine
 
     async def __aexit__(self, error_type, error, traceback):
@@ -53,7 +52,7 @@ class Engine:
     def __init__(self, rows):
         self.rows = {item.capability_id: item for item in rows}
         self.statements = []
-        self.begins = self.commits = self.rollbacks = 0
+        self.commits = self.rollbacks = 0
         self.fail_after_write = False
         self.insert_conflict = False
 
@@ -198,10 +197,6 @@ def test_cli_argument_errors_emit_only_fixed_result(args) -> None:
         management.ManagementResult("invalid_arguments", "workflow_arguments_invalid")
     )
     assert "SYNTHETIC_ARGUMENT_CANARY" not in result.stdout + result.stderr
-
-
-# Reuse the existing isolated PostgreSQL table fixture. These tests are collected
-# but not executed by the no-DB implementation-phase command.
 
 
 def test_pg_workflow_management_transactions(postgresql_registry_sandbox, monkeypatch) -> None:

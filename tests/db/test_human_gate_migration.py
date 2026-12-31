@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 from types import ModuleType
 
 import sqlalchemy as sa
+
+from tests.db.migration_helpers import OperationsRecorder, load_migration
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIGRATION_PATH = (
@@ -15,30 +16,12 @@ MIGRATION_PATH = (
 )
 
 
-class OperationsRecorder:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
-
-    def create_table(self, *args: object, **kwargs: object) -> None:
-        self.calls.append(("create_table", args, kwargs))
-
-    def create_index(self, *args: object, **kwargs: object) -> None:
-        self.calls.append(("create_index", args, kwargs))
-
-    def drop_index(self, *args: object, **kwargs: object) -> None:
-        self.calls.append(("drop_index", args, kwargs))
-
-    def drop_table(self, *args: object, **kwargs: object) -> None:
-        self.calls.append(("drop_table", args, kwargs))
-
-
 def _load_migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("human_gate_migration", MIGRATION_PATH)
-    if spec is None or spec.loader is None:
-        raise AssertionError("Human gate migration must be importable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_migration(
+        "human_gate_migration",
+        MIGRATION_PATH,
+        "Human gate migration must be importable",
+    )
 
 
 def test_upgrade_adds_only_two_new_tables_and_one_index() -> None:

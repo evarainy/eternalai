@@ -391,7 +391,7 @@ def test_two_services_same_user_same_tool_are_isolated_after_composition_restart
         asyncio.run(run(), loop_factory=make_event_loop)
 
 
-def test_failed_rebind_voids_older_attempt_so_its_late_callback_cannot_open_reads():
+def _fixed_read_config() -> tuple[ServiceConfig, FixedReadApproval]:
     service = ServiceConfig(
         service_config_id=SERVICE_CONFIG_ID,
         service_config_version=1,
@@ -408,19 +408,22 @@ def test_failed_rebind_voids_older_attempt_so_its_late_callback_cannot_open_read
         callback_config_version=1,
         enabled=True,
     )
-    profile = build_fixed_read_profile(
-        service,
-        FixedReadApproval(
-            service_config_id=SERVICE_CONFIG_ID,
-            service_config_version=1,
-            tenant_id="default",
-            local_owner_source="authenticated_session",
-            version="synthetic-identity-v1",
-            approval_evidence="synthetic",
-            issuer_parameter_supported=True,
-            identity_binding_mode="oauth_owner",
-        ),
+    approval = FixedReadApproval(
+        service_config_id=SERVICE_CONFIG_ID,
+        service_config_version=1,
+        tenant_id="default",
+        local_owner_source="authenticated_session",
+        version="synthetic-identity-v1",
+        approval_evidence="synthetic",
+        issuer_parameter_supported=True,
+        identity_binding_mode="oauth_owner",
     )
+    return service, approval
+
+
+def test_failed_rebind_voids_older_attempt_so_its_late_callback_cannot_open_reads():
+    service, approval = _fixed_read_config()
+    profile = build_fixed_read_profile(service, approval)
     principal = Principal(
         ai_user_id="synthetic-user",
         display_name="Synthetic",
@@ -565,34 +568,10 @@ def test_failed_rebind_voids_older_attempt_so_its_late_callback_cannot_open_read
     ["查下业务系统里某某的信息", "业务系统里名字叫某某的人的信息"],
 )
 def test_name_lookup_wording_selects_person_find_among_published_reads(message: str) -> None:
-    service = ServiceConfig(
-        service_config_id=SERVICE_CONFIG_ID,
-        service_config_version=1,
-        deployment_id="synthetic",
-        tenant_id="default",
-        display_name="Synthetic",
-        endpoint=RESOURCE,
-        issuer="https://provider.invalid",
-        resource=RESOURCE,
-        registration_endpoint="https://provider.invalid/register",
-        authorization_endpoint="https://provider.invalid/authorize",
-        token_endpoint="https://provider.invalid/token",
-        callback_uri="https://client.invalid/callback",
-        callback_config_version=1,
-        enabled=True,
-    )
+    service, approval = _fixed_read_config()
     profile = build_fixed_read_profile(
         service,
-        FixedReadApproval(
-            service_config_id=SERVICE_CONFIG_ID,
-            service_config_version=1,
-            tenant_id="default",
-            local_owner_source="authenticated_session",
-            version="synthetic-identity-v1",
-            approval_evidence="synthetic",
-            issuer_parameter_supported=True,
-            identity_binding_mode="oauth_owner",
-        ),
+        approval,
         read_contracts={
             tool: contract
             for (service_id, tool), contract in fixed_query_output_contracts().items()

@@ -113,6 +113,29 @@ async def bind(
     return transaction
 
 
+def _authorization_context(connection) -> McpAuthorizationContext:
+    return McpAuthorizationContext(
+        **{
+            key: getattr(connection, key)
+            for key in (
+                "tenant_id",
+                "user_id",
+                "service_config_id",
+                "connection_id",
+                "registration_id",
+                "service_config_version",
+                "binding_epoch",
+                "grant_epoch",
+                "login_session_fingerprint",
+            )
+        },
+        task_id="synthetic-task",
+        chat_session_id="synthetic-chat",
+        capability_id="synthetic.read",
+        capability_version="1",
+    )
+
+
 def test_durable_registration_grant_and_service_isolation(migrated_database_url: str) -> None:
     async def run() -> None:
         async with database(migrated_database_url) as (store, conn, revocations):
@@ -131,26 +154,7 @@ def test_durable_registration_grant_and_service_isolation(migrated_database_url:
                 tenant_id="default", user_id="synthetic-user", service_config_id="service-a"
             )
             assert connection is not None and connection.state == "ACTIVE"
-            context = McpAuthorizationContext(
-                **{
-                    key: getattr(connection, key)
-                    for key in (
-                        "tenant_id",
-                        "user_id",
-                        "service_config_id",
-                        "connection_id",
-                        "registration_id",
-                        "service_config_version",
-                        "binding_epoch",
-                        "grant_epoch",
-                        "login_session_fingerprint",
-                    )
-                },
-                task_id="synthetic-task",
-                chat_session_id="synthetic-chat",
-                capability_id="synthetic.read",
-                capability_version="1",
-            )
+            context = _authorization_context(connection)
             assert await restarted.resolve(context) == "synthetic-token-canary"
             for patch in (
                 {"service_config_id": "service-b"},
@@ -225,26 +229,7 @@ def test_http_rejection_persists_and_late_response_cannot_revoke_new_grant(
             tenant_id="default", user_id=user, service_config_id=service
         )
         assert connection is not None
-        return McpAuthorizationContext(
-            **{
-                key: getattr(connection, key)
-                for key in (
-                    "tenant_id",
-                    "user_id",
-                    "service_config_id",
-                    "connection_id",
-                    "registration_id",
-                    "service_config_version",
-                    "binding_epoch",
-                    "grant_epoch",
-                    "login_session_fingerprint",
-                )
-            },
-            task_id="synthetic-task",
-            chat_session_id="synthetic-chat",
-            capability_id="synthetic.read",
-            capability_version="1",
-        )
+        return _authorization_context(connection)
 
     peer = Peer("2025-11-25", fault=f"{phase}{status}")
     with serving(peer) as profile:

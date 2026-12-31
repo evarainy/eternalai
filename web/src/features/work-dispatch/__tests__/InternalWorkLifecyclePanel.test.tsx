@@ -6,15 +6,13 @@ import InternalWorkLifecyclePanel from '../InternalWorkLifecyclePanel';
 import { useAuthStore } from '../../../stores/authStore';
 import { AuthenticationEffects } from '../../../App';
 import { customInstance } from '../../../api/mutator';
+import { JsonResponse } from '../../../test/jsonResponse';
 
 const etag = `"wolc-${'a'.repeat(64)}"`;
 const remarkEtag = `"worm-${'b'.repeat(64)}"`;
 const relation = '12345678-1234-1234-1234-123456789abc';
 const moment = '2026-09-20T01:00:00.000001Z';
 type Operation = 'accept' | 'feedback' | 'submit';
-class JsonResponse extends Response {
-  constructor(body: BodyInit | null, init: ResponseInit = {}) { super(body, { ...init, headers: { 'Content-Type': 'application/json', ...Object.fromEntries(new Headers(init.headers)) } }); }
-}
 const contentLabel = '办理进展 / 正式结果';
 function view(state: string, version: number) {
   return { work_object_id: 'internal-one', status: state, version, title: '合成事项', requirement: '', receipt_requirement: '', due_at: null,

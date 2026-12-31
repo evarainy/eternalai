@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -12,8 +11,6 @@ from urllib.request import OpenerDirector, Request
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import text
 
 from app.composition import (
@@ -147,15 +144,6 @@ class RecordingLLMOpener:
         assert timeout == 120
         self.requests.append(request)
         return FakeLLMResponse()
-
-
-def _rsa_public_key() -> str:
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_der = private_key.public_key().public_bytes(
-        encoding=serialization.Encoding.DER,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
-    return base64.b64encode(public_der).decode("ascii")
 
 
 async def _healthy() -> bool:
@@ -294,7 +282,7 @@ async def _run_pilot_request() -> PilotObservation:
     session_factory = make_async_session_factory(database_url=settings.database_url)
     ai_user_id = identity_surrogate(_LOGIN_ID, key=settings.identity_hmac_key)
     authentication = OACredentialVerifier(
-        session_factory=lambda: FakeOAHttpSession(_rsa_public_key()),
+        session_factory=lambda: FakeOAHttpSession(smoke_full_chain._replay_rsa_public_key()),
         credential_store=build_credential_store(
             session_factory=session_factory,
             encryption_key=settings.credential_encryption_key,

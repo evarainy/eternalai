@@ -198,11 +198,8 @@ class Orchestration(AgentOrchestrationAdapter):
         return await self._execute()
 
 
-def _waiting() -> Callable[[], Awaitable[ExecutionResult]]:
-    async def execute() -> ExecutionResult:
-        return ExecutionResult(status="waiting_user", error_code="confirm_required", trace_id="t")
-
-    return execute
+async def _waiting() -> ExecutionResult:
+    return ExecutionResult(status="waiting_user", error_code="confirm_required", trace_id="t")
 
 
 class Timeline:
@@ -313,12 +310,11 @@ class Coordinator:
 
 class Harness:
     def __init__(self, steps: list[ModelStep], *, publish: bool = True,
-                 execute: Callable[[], Awaitable[ExecutionResult]] | None = None,
                  turn_timeout: float = M1_TURN_LIMITS.turn_timeout_seconds) -> None:
         self.timeline = Timeline()
         self.model = ScriptedModel(steps)
         self.registry = Registry(_workflow())
-        self.orchestration = Orchestration(self.registry, execute or _waiting())
+        self.orchestration = Orchestration(self.registry, _waiting)
         self.tasks = TaskStore(self.timeline)
         self.trace = Trace(self.timeline)
         self.coordinator = Coordinator(self.timeline, publish=publish)
@@ -436,6 +432,15 @@ def test_cancellation_after_publication_never_closes_the_turn_task(
     assert record.status == "waiting_user"
 
 
+async def _timed_turn(harness: Harness) -> tuple[Harness, ResponseEnvelope, float]:
+    harness.login()
+    started = asyncio.get_running_loop().time()
+    envelope = await asyncio.wait_for(harness.send(), 5)
+    elapsed = asyncio.get_running_loop().time() - started
+    await _settle()
+    return harness, envelope, elapsed
+
+
 def test_blocked_proposal_core_times_out_and_abandons_the_staged_item(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -443,12 +448,7 @@ def test_blocked_proposal_core_times_out_and_abandons_the_staged_item(
         harness = Harness(_proposal_steps(), turn_timeout=0.5)
         # The waiting marks never finish: the proposal core outlives the deadline.
         harness.trace.block["response_envelope_created"] = asyncio.Event()
-        harness.login()
-        started = asyncio.get_running_loop().time()
-        envelope = await asyncio.wait_for(harness.send(), 5)
-        elapsed = asyncio.get_running_loop().time() - started
-        await _settle()
-        return harness, envelope, elapsed
+        return await _timed_turn(harness)
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error.agentscope_model"):
         harness, envelope, elapsed = asyncio.run(exercise())
@@ -476,12 +476,7 @@ def test_error_continuation_runs_under_the_same_turn_deadline(
             [_calls(("reset_tools", {WRITE_GROUP: True}), (WRITE_TOOL, {"days": 2})), stalled],
             turn_timeout=0.5,
         )
-        harness.login()
-        started = asyncio.get_running_loop().time()
-        envelope = await asyncio.wait_for(harness.send(), 5)
-        elapsed = asyncio.get_running_loop().time() - started
-        await _settle()
-        return harness, envelope, elapsed
+        return await _timed_turn(harness)
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error"):
         harness, envelope, elapsed = asyncio.run(exercise())
@@ -545,12 +540,7 @@ def test_release_waits_for_interrupt_and_abandon_before_rollback() -> None:
 
 @pytest.mark.parametrize("login", ["missing", "other_principal", "expired"])
 def test_confirmation_entries_require_a_valid_login(login: str) -> None:
-    async def exercise() -> tuple[Harness, ResponseEnvelope, ResponseEnvelope]:
-        harness = Harness([])
-        if login == "other_principal":
-            harness.login(principal=runtime_principal("ai-user-2"))
-        elif login == "expired":
-            harness.login(expires_in=-1)
+    async def submit(harness: Harness) -> tuple[ResponseEnvelope, ResponseEnvelope]:
         token = chat_client_request_id.set("request-1")
         try:
             text = await harness.send("确认")
@@ -560,6 +550,15 @@ def test_confirmation_entries_require_a_valid_login(login: str) -> None:
             )
         finally:
             chat_client_request_id.reset(token)
+        return text, action
+
+    async def exercise() -> tuple[Harness, ResponseEnvelope, ResponseEnvelope]:
+        harness = Harness([])
+        if login == "other_principal":
+            harness.login(principal=runtime_principal("ai-user-2"))
+        elif login == "expired":
+            harness.login(expires_in=-1)
+        text, action = await submit(harness)
         return harness, text, action
 
     harness, text, action = asyncio.run(exercise())
@@ -574,15 +573,7 @@ def test_confirmation_entries_require_a_valid_login(login: str) -> None:
         harness = Harness([])
         harness.coordinator.reply = text
         harness.login()
-        token = chat_client_request_id.set("request-1")
-        try:
-            await harness.send("确认")
-            await harness.runtime.handle_user_action(
-                "web", harness.principal, SESSION_ID,
-                ConfirmUserAction(action_type="confirm", response_id="r", confirmed=True),
-            )
-        finally:
-            chat_client_request_id.reset(token)
+        await submit(harness)
         return harness
 
     accepted = asyncio.run(valid())
