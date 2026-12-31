@@ -1841,8 +1841,7 @@ class PostgreSQLBrowserRunStore:
             ):
                 raise BrowserRunStoreError("browser_teaching_plan_stale")
             manifest = await self._frozen_publication(session, current)
-            # Reuse the read validator before writing; a catalog name is not
-            # authority unless the exact frozen rule and input are bound.
+            # Verify the frozen rules and sealed input digest before commit.
             payload: dict[str, object] = {"plan": plan.model_dump(mode="json")}
             await self._append_write_event(
                 session,

@@ -56,12 +56,7 @@ function Hero() {
   );
 }
 
-/**
- * 登录页：一整屏墨，墨上一只大钟，右边浮着一张纸。
- *
- * 墨上只有产品名、时间和日期，背后两团光缓缓游动；纸上只有两个输入框和一枚主按钮。账号密码不进
- * 任何状态：提交时从表单里读出来，随即清空输入框。
- */
+/** 账号密码不入状态：提交时从表单读取，必填校验通过后、发起登录前即重置表单。 */
 export default function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [missing, setMissing] = useState<{ loginid: boolean; userpassword: boolean }>({
