@@ -8,15 +8,18 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from time import monotonic
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from cryptography.exceptions import InvalidTag
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.evidence.coverage import CoverageProof4D, classify_field_observation
+from app.evidence.envelope import ParameterProvenance, SubRequestProvenance
 from app.infra.adapters.http_log_filter import filter_transport_logs, private_transport_logs
 from app.infra.adapters.zhzx import dashboard
 from app.infra.adapters.zhzx.dashboard import ReadError as _ReadError
@@ -36,6 +39,9 @@ from app.ports.desk_zhzx import (
     zhzx_today,
 )
 from app.ports.system_entry import EntryPasswordReaderPort, SystemEntryError
+
+if TYPE_CHECKING:
+    from app.evidence.attempt import EvidenceSink
 
 _LOG = logging.getLogger("uvicorn.error.desk_zhzx")
 _EARLY_REFRESH = timedelta(seconds=60)
@@ -57,6 +63,162 @@ type _Json = dict[str, Any]
 type _Params = dict[str, str | int | None]
 type _Owner = tuple[str, str]
 type _BindingKey = tuple[str, str, str, int]
+
+
+@dataclass(slots=True)
+class ZhzxReadContext:
+    sink: EvidenceSink | None
+    strict_day: str | None
+    errors: int = 0
+    daily_pages: tuple[int, ...] = ()
+    daily_terminal: bool = False
+
+
+zhzx_read_context: ContextVar[ZhzxReadContext | None] = ContextVar(
+    "zhzx_read_context", default=None,
+)
+_DATE_KEYS = frozenset({"date", "date_from", "date_to", "dash_date"})
+_FREE_TEXT_KEYS = frozenset({"unit", "prison", "responsible_unit", "period", "status"})
+_SCOPE_KEYS = _DATE_KEYS | _FREE_TEXT_KEYS | frozenset({
+    "year", "month", "page", "page_size", "row_level", "approval_status", "is_closed",
+})
+_STRICT_BOARD_NOTE = "展板固有附带前日等历史数据，已隔离，仅使用指定当日。"
+
+
+def _canonical_day(value: object) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return day if day.isoformat() == value else None
+
+
+def _valid_scope_value(key: str, value: object) -> bool:
+    if key in _DATE_KEYS:
+        return _canonical_day(value) is not None
+    if key in _FREE_TEXT_KEYS:
+        return isinstance(value, str) and bool(value.strip()) and len(value) <= 300
+    if key == "approval_status":
+        return value in ("auto", "approved", "pending", "rejected")
+    if key == "is_closed":
+        return value in ("是", "否")
+    if key == "row_level":
+        return value in ("prison", "district")
+    return type(value) is int and value > 0
+
+
+def _stamp(data: _Json, rows: list[_Json] | None = None) -> str | None:
+    day = rows[0].get("date") if rows else None
+    if rows and any(row.get("date") != day for row in rows):
+        day = None
+    for value in (
+        data.get("observed_at"), data.get("date"), data.get("dash_date"), day,
+        data.get("synced_at"),
+    ):
+        if isinstance(value, str):
+            try:
+                datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            return value
+    return None
+
+
+def _filter_matches(key: str, actual: object, expected: object) -> bool:
+    if key == "unit" and isinstance(actual, str) and isinstance(expected, str):
+        return actual.strip() == expected.strip()
+    return actual == expected
+
+
+def _provenance(op: str, params: _Params, data: _Json | None) -> None:
+    context = zhzx_read_context.get()
+    if context is None or context.sink is None:
+        return
+    sink = context.sink
+    sent = {k: v for k, v in params.items() if k in _SCOPE_KEYS and _valid_scope_value(k, v)}
+    requested = {
+        k: v for k, v in sink.requested.items() if k in _SCOPE_KEYS and _valid_scope_value(k, v)
+    }
+    effective: _Json = {}
+    observed_at = None
+    if data is None:
+        context.errors += 1
+    else:
+        # Only echoed filters and verified response dimensions are evidence of effective scope.
+        for key in sorted(sent.keys() & data.keys()):
+            if not _filter_matches(key, data[key], sent[key]):
+                note = f"指挥中心 {op} 回显的 {key} 与实发值不一致。"
+                if note not in sink.gaps:
+                    sink.gaps.append(note)
+                if key != "page_size":
+                    context.errors += 1
+                if key in _FREE_TEXT_KEYS:
+                    continue
+            if _valid_scope_value(key, data[key]):
+                effective[key] = data[key]
+        rows = data.get("results")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            rows = None
+        stamp = _stamp(data, rows)
+        if stamp:
+            observed_at = datetime.fromisoformat(stamp)
+            if _canonical_day(stamp):
+                # Midnight encodes date precision only, not an observed time of day.
+                effective["observed_at_precision"] = "day"
+        if rows:
+            for key in (
+                "date", "unit", "row_level", "period", "prison", "status", "approval_status",
+                "is_closed", "responsible_unit", "date_from", "date_to",
+            ):
+                if key not in sent or (key in data and key not in effective):
+                    continue
+                expected = effective.get(key, sent[key])
+                if key in ("date_from", "date_to"):
+                    # A page can contradict an echoed range, but cannot prove its endpoints.
+                    consistent = all(
+                        _canonical_day(row.get("date")) is not None
+                        and (
+                            row["date"] >= expected if key == "date_from"
+                            else row["date"] <= expected
+                        )
+                        for row in rows
+                    )
+                else:
+                    consistent = all(
+                        _filter_matches(key, row.get(key), expected)
+                        and (key != "unit" or row.get("prison") == rows[0].get("prison"))
+                        for row in rows
+                    )
+                    if consistent:
+                        effective[key] = expected
+                if not consistent:
+                    effective.pop(key, None)
+                    context.errors += 1
+                    note = f"指挥中心 {op} 明细无法准确核实 {key} 筛选范围。"
+                    if note not in sink.gaps:
+                        sink.gaps.append(note)
+    sink.provenance.append(SubRequestProvenance(
+        source=f"zhzx.{op}", parameters=ParameterProvenance(requested, sent, effective or None),
+        observed_at=observed_at, read_at=datetime.now(UTC),
+    ))
+
+
+async def _read_board(client: httpx.AsyncClient, day: date) -> dashboard.Dashboard:
+    params: _Params = {"dash_date": day.isoformat()}
+    board = None
+    try:
+        board = await dashboard.read(client, day)
+        context = zhzx_read_context.get()
+        if context and context.strict_day and board.totals is not None:
+            board.totals = {day: board.totals[day]}
+            if context.sink and _STRICT_BOARD_NOTE not in context.sink.gaps:
+                context.sink.gaps.append(_STRICT_BOARD_NOTE)
+        return board
+    finally:
+        # dashboard.read verifies the response's dashDate before returning.
+        _provenance("dashboard", params, params if board is not None else None)
 
 
 class _BearerTransport(httpx.AsyncHTTPTransport):
@@ -399,6 +561,11 @@ class DeskZhzxReader:
     async def _boards(
         self, principal: Principal, key: _BindingKey, dates: list[date],
     ) -> dict[date, dashboard.Dashboard]:
+        context = zhzx_read_context.get()
+        if context and context.strict_day and (
+            len(dates) != 1 or dates[0].isoformat() != context.strict_day
+        ):
+            raise _ReadError("protocol_error")
         started = monotonic()
         cookies = None
         status: DeskZhzxStatus = "upstream_error"
@@ -415,7 +582,7 @@ class DeskZhzxReader:
                             await self._check_scope(principal, key)
                         batch = dates[index:index + 4]
                         results = await asyncio.gather(
-                            *(dashboard.read(client, day) for day in batch),
+                            *(_read_board(client, day) for day in batch),
                             return_exceptions=True,
                         )
                         for day, value in zip(batch, results, strict=True):
@@ -455,6 +622,11 @@ class DeskZhzxReader:
         self, principal: Principal, key: _BindingKey, grouped: dict[str, list[_Json]],
         start: date, end: date, unit: str | None,
     ) -> list[ZhzxCustodyDayItem]:
+        context = zhzx_read_context.get()
+        if context and context.strict_day and (
+            start != end or start.isoformat() != context.strict_day
+        ):
+            raise _ReadError("protocol_error")
         dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
         # A page covers one day of unit rows but seven days of official totals.
         pages = await self._boards(principal, key, dates if unit else dates[::-7])
@@ -481,11 +653,34 @@ class DeskZhzxReader:
                 if units is None:
                     raise _ReadError("protocol_error")
                 counts = units.get(unit.strip(), dashboard.Counts())
+                if (
+                    context and context.sink and not rows and unit.strip() in units
+                    and context.daily_pages
+                ):
+                    proof = classify_field_observation(
+                        row_present=False, expected_object=True, pages=context.daily_pages,
+                        has_more=False, exact_match=True, errors=context.errors,
+                    )
+                    context.sink.row_absence = proof
+                    if proof.kind == "proven_row_absent":
+                        context.sink.gaps.append(f"截至读取时点未发现所查单位在 {label} 的日报行。")
             else:
                 counts = totals[day]
             item = _daily_totals(label, rows, unit_filtered=bool(unit))
             item.registered, item.in_custody = counts.registered, counts.in_custody
             items.append(item)
+        if context and context.sink:
+            sink = context.sink
+            sink.coverage = replace(
+                sink.coverage,
+                summary_coverage=(
+                    "complete" if items and all(
+                        d.in_custody is not None and d.registered is not None for d in items
+                    )
+                    else "partial"
+                ),
+            )
+            sink.confirmed_scope.update(date_from=start.isoformat(), date_to=end.isoformat())
         return items
 
     async def _session(
@@ -527,6 +722,7 @@ class DeskZhzxReader:
         http_status = None
         status: DeskZhzxStatus = "upstream_error"
         started = monotonic()
+        data = None
         try:
             with private_transport_logs():
                 response = await self._client.request(
@@ -567,6 +763,8 @@ class DeskZhzxReader:
             status = error.status
             raise
         finally:
+            if method == "GET":
+                _provenance(op, params or {}, data)
             _LOG.info(
                 "op=%s status=%s elapsed_ms=%d http_status=%s",
                 op, status, (monotonic() - started) * 1000, http_status,
@@ -575,6 +773,15 @@ class DeskZhzxReader:
     async def _get(
         self, principal: Principal, key: _BindingKey, op: str, params: _Params,
     ) -> _Json:
+        context = zhzx_read_context.get()
+        if context and context.strict_day:
+            day = context.strict_day
+            start, end = params.get("date_from"), params.get("date_to")
+            if not (
+                params.get("date") == day and not start and not end
+                or not params.get("date") and start == end == day
+            ):
+                raise _ReadError("protocol_error")
         token = await self._session(principal, key)
         try:
             return await self._request(op, token=token, params=params)
@@ -595,16 +802,46 @@ class DeskZhzxReader:
         if actual_page != page or not actual_size or actual_size > page_size:
             raise _ReadError("protocol_error")
         items = _rows(data.get("results"))
+        context = zhzx_read_context.get()
+        if (
+            context and context.sink and op == _DAILY_REPORTS and params.get("date")
+            and _canonical_day(data.get("date")) is not None
+            and any(row.get("date") != data["date"] for row in items)
+        ):
+            # A contradictory response cannot confirm a business day from its rows.
+            raise _ReadError("protocol_error")
+        if context and context.strict_day and (
+            any(
+                data.get(k, context.strict_day) != context.strict_day
+                for k in ("date", "date_from", "date_to")
+            )
+            or any(row.get("date") != context.strict_day for row in items)
+        ):
+            raise _ReadError("protocol_error")
+        has_more = data.get("has_more")
+        if has_more is None:
+            has_more = (
+                page * actual_size < total if total is not None else len(items) == actual_size
+            )
+        elif not isinstance(has_more, bool):
+            raise _ReadError("protocol_error")
+        if context and op == _DAILY_REPORTS:
+            context.daily_terminal = not has_more and (
+                data.get("has_more") is False or total is not None
+            )
         return ZhzxPageResult(
             status="ok", items=items, total=total, page=page, page_size=actual_size,
-            has_more=page * actual_size < total if total is not None else len(items) == actual_size,
-            synced_at=datetime.now(UTC).isoformat(),
+            has_more=has_more,
+            synced_at=_stamp(data, items) if context else datetime.now(UTC).isoformat(),
         )
 
     async def _daily_rows(
         self, principal: Principal, key: _BindingKey, params: _Params,
     ) -> list[_Json]:
         result: list[_Json] = []
+        context = zhzx_read_context.get()
+        pages = []
+        contiguous = True
         page = 1
         page_size = _PAGE_LIMIT
         while True:
@@ -612,7 +849,18 @@ class DeskZhzxReader:
                 principal, key, _DAILY_REPORTS, params, page=page, page_size=page_size,
             )
             result.extend(current.items)
+            pages.append(current.page)
+            if (
+                (page > 1 and current.page_size != page_size)
+                or (current.has_more and len(current.items) != current.page_size)
+            ):
+                contiguous = False
             if not current.has_more:
+                if (
+                    context and context.daily_terminal and contiguous
+                    and (current.total is None or current.total == len(result))
+                ):
+                    context.daily_pages = tuple(pages)
                 return result
             if not current.items:
                 raise _ReadError("protocol_error")
@@ -639,7 +887,7 @@ class DeskZhzxReader:
             total = len(items)
         return ZhzxRosterResult(
             status="ok", year=year, month=month, prison=prison, items=items, total=total,
-            synced_at=datetime.now(UTC).isoformat(),
+            synced_at=_stamp(payload) if zhzx_read_context.get() else datetime.now(UTC).isoformat(),
         )
 
     async def get_situation(
@@ -654,13 +902,21 @@ class DeskZhzxReader:
         )
         try:
             key = await self._scope(principal)
-            daily, roster = await asyncio.gather(
-                self._daily_rows(
-                    principal, key, {"date": day},
-                ),
-                self._roster(principal, key, year=target.year, month=target.month, day=day),
-                return_exceptions=True,
-            )
+            context = zhzx_read_context.get()
+            strict = bool(context and context.strict_day)
+            notices = []
+            daily: list[_Json] | BaseException
+            if strict:
+                # The roster API can only read a whole month, even when filtered locally.
+                daily = await self._daily_rows(principal, key, {"date": day})
+                roster = None
+                notices.append("仅查指定当日，未读取月度值班表。")
+            else:
+                daily, roster = await asyncio.gather(
+                    self._daily_rows(principal, key, {"date": day}),
+                    self._roster(principal, key, year=target.year, month=target.month, day=day),
+                    return_exceptions=True,
+                )
             # A scope can permit just one module. Retain the available values in that case.
             for result in (daily, roster):
                 if isinstance(result, BaseException) and (
@@ -672,7 +928,6 @@ class DeskZhzxReader:
             grouped = _group_days(daily) if isinstance(daily, list) else {}
             rows = grouped.get(day, [])
             board = None
-            notices = []
             if isinstance(daily, list):
                 try:
                     board = (await self._boards(principal, key, [target]))[target]
@@ -688,7 +943,9 @@ class DeskZhzxReader:
             if board and totals is None:
                 notices.append("展板汇总人数格式异常。")
             current = totals[target] if totals else dashboard.Counts()
-            prev = totals[previous] if totals else dashboard.Counts()
+            prev = totals[previous] if totals and not strict else dashboard.Counts()
+            if strict and totals:
+                notices.append(_STRICT_BOARD_NOTE)
             prisons = _prison_rows(rows)
             districts = _district_rows(rows)
             roster_items = roster.items if isinstance(roster, ZhzxRosterResult) else []
@@ -721,6 +978,20 @@ class DeskZhzxReader:
                         ))
             if isinstance(daily, _ReadError) or isinstance(roster, _ReadError):
                 notices.append(_MESSAGES["permission_denied"])
+            if context and context.sink:
+                sink = context.sink
+                if board or rows or roster_row:
+                    sink.confirmed_scope["date"] = day
+                sink.coverage = CoverageProof4D(
+                    summary_coverage=(
+                        "complete" if current.in_custody is not None
+                        and current.registered is not None else "partial"
+                    ),
+                    raw_row_coverage=(
+                        "complete" if context.daily_pages and set(grouped) <= {day} else "unknown"
+                    ),
+                )
+                sink.gaps.extend(note for note in notices if note not in sink.gaps)
             return ZhzxSituationResult(
                 status="ok", date=day, is_today=target == today, portal_url=self._base_url,
                 registered_total=current.registered, in_custody_total=current.in_custody,
@@ -736,7 +1007,10 @@ class DeskZhzxReader:
                 roster_leaders=leaders, roster_officers=_names(roster_row.get("officers")),
                 units=units,
                 data_level="prison" if prisons else "district" if districts or units else "none",
-                synced_at=datetime.now(UTC).isoformat(),
+                synced_at=(
+                    (day if board or rows or roster_row else None) if context
+                    else datetime.now(UTC).isoformat()
+                ),
                 message=" ".join(notice for notice in notices if notice) or None,
             )
         except _ReadError as error:
@@ -855,6 +1129,7 @@ class DeskZhzxReader:
             key = await self._scope(principal)
             result = await self._page(principal, key, op, params, page=page, page_size=page_size)
             if aggregate_days:
+                context = zhzx_read_context.get()
                 rows = (
                     await self._daily_rows(principal, key, params)
                     if result.has_more or page > 1 else result.items
@@ -862,14 +1137,54 @@ class DeskZhzxReader:
                 start = date.fromisoformat(str(params["date_from"]))
                 end = date.fromisoformat(str(params["date_to"]))
                 unit = _text(params.get("unit"))
+                if context and context.sink:
+                    if (
+                        result.page == 1 and not result.has_more and context.daily_terminal
+                        and result.total in (None, len(rows))
+                    ):
+                        context.daily_pages = (1,)
+                    if any(
+                        (unit and (
+                            (_text(row.get("unit")) or "").strip() != unit.strip()
+                            or row.get("row_level") != "district"
+                        ))
+                        or (day := _canonical_day(row.get("date"))) is None
+                        or not start <= day <= end
+                        for batch in (result.items, rows) for row in batch
+                    ):
+                        context.daily_pages = ()
                 # Filter the complete fuzzy search before grouping. Keep the raw page intact.
                 if unit:
                     rows = [row for row in rows if row.get("row_level") == "district"
                             and str(row.get("unit") or "").strip() == unit.strip()]
                 grouped = _group_days(rows)
-                if params.get("unit") and (
-                    not unit or len({_text(row.get("prison")) for row in rows}) != 1
-                ):
+                ambiguous = bool(unit) and len({_text(row.get("prison")) for row in rows}) != 1
+                if unit and context and context.sink and (result.has_more or page > 1):
+                    # The first page returned to the caller and the subsequent full read
+                    # are both evidence. A later omission cannot disprove a visible row.
+                    sink = context.sink
+                    original = [
+                        row for row in result.items
+                        if (_text(row.get("unit")) or "").strip() == unit.strip()
+                    ]
+                    if any(_text(row.get("date")) not in grouped for row in original):
+                        context.daily_pages = ()
+                        sink.gaps.append("原页所见日报日期在全量重读时缺失，无法据此证明缺行。")
+                    if len({_text(row.get("prison")) for row in original + rows}) > 1:
+                        ambiguous = True
+                        context.daily_pages = ()
+                        sink.match_mode = "fuzzy"
+                        sink.gaps.append("日报各页存在跨监狱同名单位，无法确认唯一单位。")
+                        for index, request in enumerate(sink.provenance):
+                            effective = request.parameters.effective
+                            if request.source == f"zhzx.{op}" and effective and "unit" in effective:
+                                scope = {k: v for k, v in effective.items() if k != "unit"}
+                                sink.provenance[index] = replace(
+                                    request, parameters=replace(
+                                        request.parameters, effective=scope or None,
+                                    ),
+                                )
+                if params.get("unit") and (not unit or ambiguous):
                     # Retain the raw page, but never attribute a fuzzy match to one unit.
                     result.message = "未匹配到唯一准确单位，无法核实该单位的逐日人数。"
                 elif (
@@ -889,6 +1204,11 @@ class DeskZhzxReader:
                         _daily_totals(day, items) for day, items in sorted(grouped.items())
                     ]
                     result.message = _partial_count_message(grouped.values())
+                    if context and context.sink:
+                        # These are row-derived subtotals, not independent dashboard totals.
+                        context.sink.coverage = replace(
+                            context.sink.coverage, summary_coverage="partial",
+                        )
             await self._check_scope(principal, key)
             return result
         except _ReadError as error:
