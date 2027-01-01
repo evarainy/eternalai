@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -24,9 +25,18 @@ from app.ports.user_memories import (
 )
 from app.user_memories import normalize, validated_content
 
+_LOG = logging.getLogger("uvicorn.error.personal_memory")
 _OWNER = "tenant_id = :tenant_id AND ai_user_id = :ai_user_id"
 _REQUEST = _OWNER + " AND session_id = :session_id AND client_request_id = :client_request_id"
-_NEXT = "nextval('user_memory_requests_request_seq_seq')"
+# The request table and last_request_seq are created in the same migration.
+_HAS_RECONCILIATION = text(
+    "SELECT to_regclass(format('%I.user_memory_requests', current_schema())) IS NOT NULL"
+)
+_NEXT = text(
+    "SELECT GREATEST("
+    f"COALESCE((SELECT MAX(last_request_seq) FROM user_memories WHERE {_OWNER}), 0), "
+    f"COALESCE((SELECT MAX(request_seq) FROM user_memory_requests WHERE {_OWNER}), 0)) + 1"
+)
 _LIVE = _OWNER + " AND deleted_at IS NULL"
 _LIVE_ID = _LIVE + " AND id = :id"
 _FIELDS = "id, category, content, user_edited, created_at, updated_at"
@@ -40,26 +50,35 @@ _SOURCE_EXISTS = text(
     f"AND source_digests @> {_SOURCE_ARRAY})"
 )
 # Attach the source to duplicates even when all live slots are taken.
-_ATTACH_OR_INSERT = text(
+_INSERT_SQL = (
     "WITH duplicate AS ("
     f"UPDATE user_memories SET source_digests = source_digests || {_SOURCE_ARRAY} "
     f"WHERE {_OWNER} AND category = :category AND normalized = :normalized "
     f"AND NOT (source_digests @> {_SOURCE_ARRAY}) RETURNING id) "
     "INSERT INTO user_memories (id, tenant_id, ai_user_id, category, content, "
-    "normalized, source_session_id, source_digests, last_request_seq) "
+    "normalized, source_session_id, source_digests{column}) "
     "SELECT :id, :tenant_id, :ai_user_id, :category, :content, "
-    f":normalized, :session_id, {_SOURCE_ARRAY}, :seq "
+    f":normalized, :session_id, {_SOURCE_ARRAY}{{value}} "
     "WHERE :has_slot AND NOT EXISTS (SELECT 1 FROM duplicate) "
     "ON CONFLICT ON CONSTRAINT uq_user_memories_owner_category_normalized DO NOTHING "
     "RETURNING id"
 )
+_ATTACH_OR_INSERT = text(_INSERT_SQL.format(column=", last_request_seq", value=", :seq"))
+_LEGACY_INSERT = text(_INSERT_SQL.format(column="", value=""))
 
 
-async def _lock_owner(session: AsyncSession, owner: MemoryOwner) -> None:
+async def _lock_owner(session: AsyncSession, owner: MemoryOwner) -> bool:
+    """Lock this owner and check capabilities in this transaction's schema only."""
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": json.dumps(["user_memories", owner.tenant_id, owner.ai_user_id])},
     )
+    return bool(await session.scalar(_HAS_RECONCILIATION))
+
+
+async def _next_seq(session: AsyncSession, owner: MemoryOwner) -> int:
+    # The owner lock covers both this read and the mutation that records its result.
+    return int((await session.execute(_NEXT, asdict(owner))).scalar_one())
 
 
 async def _align_edited_key(
@@ -135,19 +154,27 @@ class PostgreSQLUserMemoryStore:
     async def update(self, owner: MemoryOwner, memory_id: UUID, content: str) -> UserMemory | None:
         content = validated_content(content)
         async with self._transaction() as session:
-            await _lock_owner(session, owner)
             params = {**asdict(owner), "id": memory_id, "normalized": normalize(content)}
+            if not await _lock_owner(session, owner):
+                result = await session.execute(
+                    text("UPDATE user_memories SET content = :content, user_edited = true, "
+                         f"updated_at = clock_timestamp() WHERE {_LIVE_ID} RETURNING {_FIELDS}"),
+                    {**params, "content": content},
+                )
+                row = result.mappings().one_or_none()
+                return None if row is None else _memory(row)
             # PATCH must preserve the UI's id. Retire the duplicate's key in a
             # namespace that normalize() can never produce (leading whitespace).
             target = (await session.execute(
-                text(f"SELECT category, {_NEXT} AS seq FROM user_memories WHERE {_LIVE_ID}"),
+                text(f"SELECT category FROM user_memories WHERE {_LIVE_ID}"),
                 params,
             )).mappings().one_or_none()
             if target is None:
                 return None
-            params.update(category=target["category"], seq=target["seq"])
+            seq = await _next_seq(session, owner)
+            params.update(category=target["category"], seq=seq)
             matches = await _align_edited_key(
-                session, owner, target["category"], params["normalized"], target["seq"],
+                session, owner, target["category"], params["normalized"], seq,
             )
             await session.execute(
                 text("UPDATE user_memories SET normalized = ' merged ' || id::text, "
@@ -167,11 +194,16 @@ class PostgreSQLUserMemoryStore:
 
     async def delete(self, owner: MemoryOwner, memory_id: UUID) -> bool:
         async with self._transaction() as session:
-            await _lock_owner(session, owner)
-            seq = await session.scalar(text(f"SELECT {_NEXT}"))
-            result = await session.execute(
-                _SOFT_DELETE, {**asdict(owner), "id": memory_id, "seq": seq},
-            )
+            params = {**asdict(owner), "id": memory_id}
+            if await _lock_owner(session, owner):
+                params["seq"] = await _next_seq(session, owner)
+                result = await session.execute(_SOFT_DELETE, params)
+            else:
+                result = await session.execute(
+                    text("UPDATE user_memories SET deleted_at = clock_timestamp(), "
+                         f"updated_at = clock_timestamp() WHERE {_LIVE_ID} RETURNING id"),
+                    params,
+                )
             return result.scalar_one_or_none() is not None
 
     async def has_source(self, owner: MemoryOwner, source_digest: str) -> bool:
@@ -185,21 +217,27 @@ class PostgreSQLUserMemoryStore:
         self, owner: MemoryOwner, session_id: str, client_request_id: str,
     ) -> int | None:
         async with self._transaction() as session:
-            await _lock_owner(session, owner)
+            if not await _lock_owner(session, owner):
+                _LOG.info("memory.skip operation=reserve reason=schema_unavailable")
+                return None
             # A failed/cancelled extraction remains skipped and cannot be replayed.
             result = await session.execute(
                 text("INSERT INTO user_memory_requests "
-                     "(tenant_id, ai_user_id, session_id, client_request_id) "
-                     "VALUES (:tenant_id, :ai_user_id, :session_id, :client_request_id) "
+                     "(tenant_id, ai_user_id, session_id, client_request_id, request_seq) "
+                     "VALUES (:tenant_id, :ai_user_id, :session_id, :client_request_id, :seq) "
                      "ON CONFLICT (tenant_id, ai_user_id, session_id, client_request_id) "
                      "DO NOTHING RETURNING request_seq"),
                 {
                     **asdict(owner), "session_id": session_id,
                     "client_request_id": client_request_id,
+                    "seq": await _next_seq(session, owner),
                 },
             )
             seq = result.scalar_one_or_none()
-            return None if seq is None else int(seq)
+            if seq is None:
+                _LOG.info("memory.skip reason=request_replayed")
+                return None
+            return int(seq)
 
     async def apply_reconciliation(
         self,
@@ -216,7 +254,9 @@ class PostgreSQLUserMemoryStore:
             "client_request_id": client_request_id, "seq": request_seq,
         }
         async with self._transaction() as session:
-            await _lock_owner(session, owner)
+            if not await _lock_owner(session, owner):
+                _LOG.info("memory.skip operation=apply reason=schema_unavailable")
+                return 0
             eligible = await session.scalar(
                 text(f"SELECT 1 FROM user_memory_requests WHERE {_REQUEST} "
                      "AND request_seq = :seq AND outcome = 'skipped'"),
@@ -226,10 +266,11 @@ class PostgreSQLUserMemoryStore:
                 return 0
 
             # Only untargeted category confirmations fence the whole category.
-            # Targeted noops advance their row, empty output only consumes its key.
+            # Mixed batches can also have an applied outcome with a category fence.
             newer = await session.execute(
                 text("SELECT DISTINCT unnest(noop_categories) FROM user_memory_requests "
-                     f"WHERE {_OWNER} AND request_seq > :seq AND noop_categories <> '{{}}'"),
+                     f"WHERE {_OWNER} AND request_seq > :seq "
+                     "AND cardinality(noop_categories) > 0"),
                 params,
             )
             protected = set(newer.scalars())
@@ -260,7 +301,7 @@ class PostgreSQLUserMemoryStore:
                 has_noop = has_noop or result == "noop"
             noops = sorted({
                 item.category for item in pending
-                if item.action == "noop" and item.target_id is None
+                if item.action == "noop" and item.target_id is None and item.explicit
             })
             outcome = "applied" if changed else "noop" if has_noop else "skipped"
             await session.execute(
@@ -284,6 +325,8 @@ class PostgreSQLUserMemoryStore:
         }
         category = _OWNER + " AND category = :category"
         if action.action == "noop":
+            if action.target_id is None and not action.explicit:
+                return "noop"
             condition = " AND id = :id" if action.target_id is not None else ""
             await session.execute(
                 text(f"UPDATE user_memories SET last_request_seq = :seq WHERE {category} "
@@ -379,21 +422,23 @@ class PostgreSQLUserMemoryStore:
     ) -> int:
         params = {**asdict(owner), "source_digest": source_digest, "session_id": session_id}
         async with self._transaction() as session:
-            await _lock_owner(session, owner)
+            migrated = await _lock_owner(session, owner)
             if (await session.execute(_SOURCE_EXISTS, params)).scalar_one():
                 return 0
-            params["seq"] = await session.scalar(text(f"SELECT {_NEXT}"))
+            if migrated:
+                params["seq"] = await _next_seq(session, owner)
             live = await session.execute(
                 text("SELECT count(*) FROM user_memories WHERE " + _LIVE), params
             )
             slots = MEMORY_LIMIT - live.scalar_one()
             added = 0
             for candidate in candidates:
-                await _align_edited_key(
-                    session, owner, candidate.category, candidate.normalized, params["seq"],
-                )
+                if migrated:
+                    await _align_edited_key(
+                        session, owner, candidate.category, candidate.normalized, params["seq"],
+                    )
                 inserted = await session.execute(
-                    _ATTACH_OR_INSERT,
+                    _ATTACH_OR_INSERT if migrated else _LEGACY_INSERT,
                     {**params, **asdict(candidate), "id": uuid4(), "has_slot": added < slots},
                 )
                 added += inserted.scalar_one_or_none() is not None

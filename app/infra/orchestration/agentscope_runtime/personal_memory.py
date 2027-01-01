@@ -9,6 +9,7 @@ import re
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextvars import Context
 from typing import Any, Literal
+from weakref import WeakValueDictionary
 
 import openai
 from agentscope.agent import Agent
@@ -17,7 +18,6 @@ from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatModelBase, ChatResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.infra.auth.crypto import require_hmac_key
 from app.infra.llm.agentscope_chat import AgentScopeModelError
 from app.infra.llm.egress_guard import LLMEgressDeniedError
 from app.ports.user_memories import (
@@ -127,13 +127,22 @@ async def _extract(
         if item.target_id is not None:
             target = targets.get(item.target_id)
             if item.action == "add" or target is None or target.category != item.category:
-                raise MemoryContentError("empty", "invalid_target")
+                _LOG.info("memory.extract rejected=invalid_target")
+                continue
             target_id = target.id
         elif item.action == "update" or (item.action == "supersede" and not item.explicit):
-            raise MemoryContentError("empty", "missing_target")
-        content = None if item.action == "noop" else validated_content(item.content or "")
+            _LOG.info("memory.extract rejected=missing_target")
+            continue
+        try:
+            content = None
+            if item.action != "noop" or item.content is not None:
+                content = validated_content(item.content or "")
+        except MemoryContentError as error:
+            _LOG.info("memory.extract rejected=%s", error)
+            continue
         actions.append(MemoryReconciliationAction(
-            item.action, item.category, content, target_id, item.explicit,
+            item.action, item.category, None if item.action == "noop" else content,
+            target_id, item.explicit,
         ))
     return actions
 
@@ -188,13 +197,25 @@ class PersonalMemory:
         self,
         store: UserMemoryStore,
         model_factory: Callable[[], ChatModelBase],
-        binding_key: bytes,
+        binding_key: bytes | None = None,
     ) -> None:
         self._store = store
         self._model_factory = model_factory
-        require_hmac_key(binding_key, purpose="session binding")
         self._pending: dict[tuple[MemoryOwner, str, str], asyncio.Task[None]] = {}
-        self._queues: dict[MemoryOwner, tuple[asyncio.Lock, asyncio.Lock]] = {}
+        self._admissions: WeakValueDictionary[MemoryOwner, asyncio.Lock] = WeakValueDictionary()
+        self._queues: dict[MemoryOwner, asyncio.Lock] = {}
+
+    async def reserve_request(
+        self, owner: MemoryOwner, session_id: str, client_request_id: str,
+    ) -> int | None:
+        # Order admissions before the model runs, independently of extraction slots.
+        admission = self._admissions.setdefault(owner, asyncio.Lock())
+        try:
+            async with admission:
+                return await self._store.reserve_request(owner, session_id, client_request_id)
+        except UserMemoryStoreError as error:
+            _LOG.warning("memory.reserve result=error code=%s", error)
+            return None
 
     async def prompt(self, owner: MemoryOwner) -> MemoryPrompt | None:
         try:
@@ -210,7 +231,7 @@ class PersonalMemory:
 
     def submit(
         self, owner: MemoryOwner, session_id: str, message: str,
-        client_request_id: str | None = None,
+        client_request_id: str | None = None, *, request_seq: int | None = None,
     ) -> None:
         if not client_request_id:
             _LOG.info("memory.skip reason=missing_client_request_id")
@@ -224,9 +245,10 @@ class PersonalMemory:
             _LOG.info("memory.skip reason=request_pending")
             return
         if owner not in self._queues:
-            self._queues[owner] = (asyncio.Lock(), asyncio.Lock())
+            self._queues[owner] = asyncio.Lock()
         task = asyncio.create_task(
-            self._run(owner, session_id, client_request_id, message), context=Context(),
+            self._run(owner, session_id, client_request_id, message, request_seq),
+            context=Context(),
         )
         self._pending[key] = task
 
@@ -239,23 +261,22 @@ class PersonalMemory:
 
     async def _run(
         self, owner: MemoryOwner, session_id: str, client_request_id: str, message: str,
+        request_seq: int | None,
     ) -> None:
-        admission, extraction = self._queues[owner]
         try:
-            # Separate fair locks: assign sequence numbers in submission order
-            # without waiting for earlier model calls or the global slot limit.
-            async with admission:
-                seq = await self._store.reserve_request(owner, session_id, client_request_id)
-            if seq is None:
-                _LOG.info("memory.skip reason=request_replayed")
-                return
-            async with extraction, _EXTRACTION_SLOTS:
+            # Direct submit callers can still reserve here. Runtime passes its fixed sequence.
+            if request_seq is None:
+                request_seq = await self.reserve_request(owner, session_id, client_request_id)
+                if request_seq is None:
+                    return
+            async with self._queues[owner], _EXTRACTION_SLOTS:
                 for _ in range(2):
                     snapshot = await self._store.list_active(owner)
                     rows = [row for row in snapshot if sensitive_kind(row.content) is None]
                     actions = await _extract(self._model_factory(), message, rows)
                     changed = await self._store.apply_reconciliation(
-                        owner, session_id, client_request_id, seq, actions, snapshot=snapshot,
+                        owner, session_id, client_request_id, request_seq, actions,
+                        snapshot=snapshot,
                     )
                     if changed is not None:
                         _LOG.info("memory.extract result=ok changed=%d actions=%d",

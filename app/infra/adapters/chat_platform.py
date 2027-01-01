@@ -39,6 +39,7 @@ from app.ports.user_profile import UserProfilePort
 from app.ports.user_skills import UserSkillError, UserSkillOwner
 from app.ports.work_object_dispatch import WorkDispatchError
 from app.system_entry.service import SystemEntryService
+from app.user_memories import sensitive_kind
 from app.user_skills.service import UserSkillService
 
 if TYPE_CHECKING:
@@ -837,7 +838,11 @@ class PlatformChatReads:
             MemoryOwner(principal.org_ctx.tenant_id, principal.ai_user_id)
         )
         category = args.get("category")
-        selected = [item for item in rows if category is None or item.category == category]
+        selected = [
+            row for row in rows
+            if (category is None or row.category == category)
+            and sensitive_kind(row.content) is None
+        ]
         return _listed(
             "本人记忆",
             [
