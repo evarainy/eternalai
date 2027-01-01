@@ -87,6 +87,7 @@ from app.ports.capability_registry import (
     CAPABILITY_NAME_MAX_LENGTH,
     CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH,
 )
+from app.ports.conversation_history import turn_delivery
 from app.ports.runtime import chat_client_request_id
 from app.semantics.contracts import is_explicit_detail_authorized
 from app.semantics.registry import exposure_for
@@ -111,9 +112,13 @@ _GROUP_FACTS = {
     "tijian_query": "体检：按活动区分报名、机构与部门统计。",
 }
 _TOOL_FACTS = {
+    "erp.get_task_progress": "分公司月周任务进度与完成率，不含逐条产线达标明细。",
+    "erp.list_line_progress": "逐产线达标明细，可按 line_name 筛选。",
+    "erp.get_output_total": "区间产值合计及同期对比，可限定产线。",
     "zhzx.get_situation": "全监及各单位单日官方汇总，registered_total 为在册，"
-    "in_custody_total 为实际在押，units 为各单位。",
-    "zhzx.list_daily_reports": "单日或区间原始日报、班次与备勤，daily_totals 为逐日汇总，"
+    "in_custody_total 为实际在押，units 为各单位。仅有前一日对比，多日基准查数据日报。",
+    "zhzx.list_daily_reports": "单日明细或区间日报、班次与备勤，历史走势与异常分析用区间，"
+    "daily_totals 为逐日汇总，"
     "与分页明细 items 分开统计。",
     "menjin.get_stats": "仅支持 today（今日）和 month（本月），无自定义区间。",
     "tijian.get_stats": "部门报名表 departments 的 count 占同活动 totals.registrations 的比例。",
@@ -170,7 +175,7 @@ def build_catalog_v2(visible: VisibleCatalog, *, readonly: bool) -> ToolCatalog:
             properties = schema["properties"]
             if cid.startswith("erp.") and "dept" in properties:
                 properties["dept"]["description"] = _ERP_SCOPE
-                facts = _ERP_SCOPE
+                facts += _ERP_SCOPE
             if cid == "zhyw.get_summary" and "metric_key" in properties:
                 properties["metric_key"]["description"] = "单指标必填，" + "；".join(
                     f"{k}={v}" for k, v in ZHYW_METRIC_LABELS.items()
@@ -363,15 +368,13 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
     ledger, evidence = middleware.ledger, middleware.evidence
 
     async def explore(group: str | None = None) -> ToolChunk:
-        if group is None and len(catalog.tools) > G_MAX:
-            middleware.control_progress.add(("catalog__explore", ""))
-            return _result(
-                canonical_json(
-                    {
-                        "groups": {item.name: item.description for item in catalog.groups},
-                    }
-                )
-            )
+        if (group is None and len(catalog.tools) > G_MAX) or (
+            group is not None and not any(t.group == group for t in catalog.tools)
+        ):
+            groups = {item.name: item.description for item in catalog.groups if item.tool_names}
+            if groups:
+                middleware.control_progress.add(("catalog__explore", ""))
+            return _result(canonical_json({"groups": groups}))
         entries = [
             {
                 "group": t.group,
@@ -573,7 +576,24 @@ async def build_turn_toolkit_v2(
     ledger.catalog_attributes = catalog.trace_attributes()
     ledger.parallel_reads = True
     by_name = {t.name: t for t in catalog.tools}
+    delivery = turn_delivery.get()
+    previous = delivery.hydrated_summary if delivery else None
     for tool in catalog.tools:
+        if previous and tool.kind == "read" and tool.capability_id == previous.capability_id:
+            schema = project_tool_input_schema({
+                "type": "object",
+                "properties": {
+                    **tool.input_schema["properties"],
+                    "scope_mode": {
+                        "type": "string", "enum": ["previous", "new"],
+                        "description": "延续上轮范围传 previous，仅填更正项；全新查询传 new。",
+                    },
+                },
+            })
+            by_name[tool.name] = replace(
+                tool, input_schema=schema,
+                schema_digest=hashlib.sha256(canonical_json(schema).encode()).hexdigest(),
+            )
         if tool.kind in {"read", "authorization"}:
             source = COMPOSITE_READ_SOURCES.get(
                 tool.capability_id,
