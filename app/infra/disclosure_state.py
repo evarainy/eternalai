@@ -19,7 +19,13 @@ from app.evidence.disclosure_gate import (
 
 
 class InMemoryDisclosureState:
-    def __init__(self, ttl_seconds: int = 3600) -> None:
+    def __init__(
+        self,
+        ttl_seconds: int = 3600,
+        *,
+        registry: DisclosureRuleRegistry = DisclosureRuleRegistry(),
+    ) -> None:
+        self.registry = registry
         self._ttl = ttl_seconds
         self._seen: dict[tuple[str, str, str], tuple[float, frozenset[str]]] = {}
 
@@ -73,7 +79,14 @@ return denied
 
 
 class RedisDisclosureState:
-    def __init__(self, redis: Redis, ttl_seconds: int = 3600):
+    def __init__(
+        self,
+        redis: Redis,
+        ttl_seconds: int = 3600,
+        *,
+        registry: DisclosureRuleRegistry = DisclosureRuleRegistry(),
+    ) -> None:
+        self.registry = registry
         self._script = redis.register_script(_CHECK)
         self._ttl = ttl_seconds
 
@@ -91,7 +104,7 @@ class RedisDisclosureState:
         if not local.allowed & sensitive:
             return local
         scope = batch.scope_key
-        identity = [tenant_id, audience, scope] if scope else [tenant_id, audience]
+        identity = [tenant_id, audience, scope]
         owner = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         try:
             result = await self._script(

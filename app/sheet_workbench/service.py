@@ -1,6 +1,7 @@
 """Bound workbook lifecycle shared by chat, HTTP and background execution."""
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Self
@@ -83,6 +84,14 @@ class SheetWorkbench:
     files: FileArtifactService
     store: SheetWorkbenchStorePort
     executor: SheetFillExecutorPort
+    probe: Callable[[FileArtifactOwner, str], Awaitable[bool]] | None = None
+
+    async def has_active_workbook(self, owner: FileArtifactOwner, session: str) -> bool:
+        # Redis current() extends the session TTL. Production injects a read-only
+        # presence check. Stores with a pure current() need no separate probe.
+        if self.probe is not None:
+            return await self.probe(owner, session)
+        return await self.store.current(owner, session) is not None
 
     async def view(self, owner: FileArtifactOwner, session: str) -> SessionWorkbook | None:
         pointer = await self.store.current(owner, session)

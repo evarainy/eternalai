@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from cryptography.exceptions import InvalidTag
+from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.admin.actions import (
@@ -47,6 +48,7 @@ from app.chat_sources import (
     LOCAL_READS,
     SourceCoverage,
     SourceReadView,
+    chat_read_request,
     worker_exportable_local_capabilities,
 )
 from app.config import (
@@ -155,7 +157,9 @@ from app.infra.mcp.transport import BoundedOAuthHttp
 from app.infra.observability.noop_trace_writer import NoopTraceWriter
 from app.infra.observability.postgresql_trace import (
     PostgreSQLTraceReader,
-    PostgreSQLTraceWriter,
+)
+from app.infra.observability.postgresql_trace import (
+    PostgreSQLTraceWriter as BaseTraceWriter,
 )
 from app.infra.observability.trace_l2 import PostgreSQLTraceL2Store
 from app.infra.observability.trace_review import PostgreSQLTraceReviewStore
@@ -257,10 +261,11 @@ from app.ports.desk_memos import DeskMemoStorePort
 from app.ports.desk_menjin import DeskMenjinReaderPort
 from app.ports.desk_tijian import DeskTijianReaderPort
 from app.ports.desk_zhzx import DeskZhzxReaderPort
+from app.ports.file_artifacts import FileArtifactOwner
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
-from app.ports.knowledge_base import KnowledgeBasePort
+from app.ports.knowledge_base import KnowledgeBasePort, KnowledgeSnapshot
 from app.ports.llm_provider import LLMProviderPort
 from app.ports.mcp import McpSubmitPreconditionPort, McpTaskRulesPort
 from app.ports.mcp_store import IdentityAssertionPort
@@ -282,7 +287,14 @@ from app.ports.task_store import (
     SessionStorePort,
     TaskStorePort,
 )
-from app.ports.trace import TraceL2StorePort, TracePort, TraceQueryPort, TraceReviewStorePort
+from app.ports.trace import (
+    TraceEvent,
+    TraceL2StorePort,
+    TracePort,
+    TraceQueryPort,
+    TraceReviewStorePort,
+    trace_attempt,
+)
 from app.ports.user_memories import UserMemoryStore
 from app.ports.user_preferences import UserPreferencesPort
 from app.ports.user_profile import UserProfilePort
@@ -832,6 +844,56 @@ def build_agentscope_runtime_stack(
     return runtime
 
 
+class PostgreSQLTraceWriter(BaseTraceWriter):
+    """Preserve the production writer injection point and branch trace stream."""
+
+    async def record_event(self, event: TraceEvent) -> None:
+        await super().record_event(event)
+        if trace_attempt.get() is None:
+            return
+        from app.infra.orchestration.main_assistant.middleware_v2 import gateway_receipt
+
+        receipt = gateway_receipt.get()
+        if receipt is None or event.trace_id == receipt.run_id:
+            return
+        await receipt.observe(event)
+
+
+class _ChatKnowledge(PostgreSQLKnowledgeBaseStore):
+    """Reuse the exact turn snapshot for the gateway's basic_terms read."""
+
+    async def get_active_snapshot(
+        self, *, tenant_id: str, departments: frozenset[str] = frozenset(),
+        permissions: frozenset[str] = frozenset(),
+    ) -> KnowledgeSnapshot | None:
+        request = chat_read_request.get()
+        if request and request.policy:
+            from app.infra.orchestration.main_assistant.policy import bound_knowledge
+
+            binding = bound_knowledge.get()
+            if binding is not None:
+                principal = request.login.principal
+                department = principal.org_ctx.department_id
+                if (
+                    binding[0] is not request or principal.org_ctx.tenant_id != tenant_id
+                    or departments != (frozenset([department]) if department else frozenset())
+                    or permissions != frozenset(principal.roles)
+                ):
+                    raise PermissionError("knowledge_scope_mismatch")
+                return binding[1]
+        return await super().get_active_snapshot(
+            tenant_id=tenant_id, departments=departments, permissions=permissions,
+        )
+
+
+class _ChatWorkbenchStore(RedisSheetWorkbenchStore):
+    async def has_active_workbook(self, owner: FileArtifactOwner, session: str) -> bool:
+        # current() refreshes the TTL. A routing probe must leave it untouched.
+        return bool(await self._eval(
+            "return redis.call('HEXISTS', KEYS[1], 'book')", self._scope(owner, session)
+        ))
+
+
 def _build_agentscope_runtime(
     coordinator: RuntimeImpl,
     *,
@@ -872,6 +934,7 @@ def _build_agentscope_runtime(
     trace_l2: TraceL2StorePort | None = None,
     disclosure_state: DisclosureState | None = None,
     chat_decision_engine: str = "legacy_sqa",
+    active_l2_grant: Callable[[str, str], Awaitable[str | None]] | None = None,
 ) -> tuple[RuntimePort, Callable[..., None]]:
     """The single wiring of the AgentScope path; AgentScope is imported only here.
 
@@ -951,6 +1014,7 @@ def _build_agentscope_runtime(
             trace_l2=trace_l2,
         )
     )
+    runtime.active_l2_grant = active_l2_grant
     return runtime, runtime.install_browser
 
 
@@ -1058,8 +1122,20 @@ def build_production_components(
         else trace_port
     )
     trace_query = PostgreSQLTraceReader(session_factory, cursor_key=settings.session_signing_key)
-    knowledge_base = PostgreSQLKnowledgeBaseStore(session_factory)
+    knowledge_base = _ChatKnowledge(session_factory)
     trace_review = PostgreSQLTraceReviewStore(session_factory)
+
+    async def active_l2_grant(tenant_id: str, run_id: str) -> str | None:
+        # The store rechecks authorization under lock immediately before writing.
+        async with session_factory() as db:
+            grant = await db.scalar(sql_text("""
+                SELECT grant_id FROM trace_l2_grants
+                WHERE tenant_id=:tenant AND run_id=:run AND revoked_at IS NULL
+                AND expires_at > clock_timestamp() ORDER BY expires_at, grant_id LIMIT 1
+            """), {"tenant": tenant_id, "run": run_id})
+            return str(grant) if grant is not None else None
+
+
     if settings.trace_l2_enabled and settings.trace_l2_key in (
         settings.session_binding_key,
         settings.credential_encryption_key,
@@ -1461,10 +1537,10 @@ def build_production_components(
     sheet_workbench = None
     if file_artifacts is not None and settings.file_artifacts is not None:
         workbench_redis = make_entry_redis(settings.redis_url)
+        workbook_store = _ChatWorkbenchStore(workbench_redis, settings.file_artifacts.mac_key)
         sheet_workbench = SheetWorkbench(
-            file_artifacts,
-            RedisSheetWorkbenchStore(workbench_redis, settings.file_artifacts.mac_key),
-            HostExecutor(),
+            file_artifacts, workbook_store, HostExecutor(),
+            probe=workbook_store.has_active_workbook,
         )
     sheet_fill_dataset_store = (
         RedisSheetFillDatasetStore(
@@ -1567,7 +1643,8 @@ def build_production_components(
         make_entry_redis(settings.redis_url) if settings.runtime_engine == "agentscope" else None
     )
     disclosure_state: DisclosureState = (
-        RedisDisclosureState(chat_redis) if chat_redis is not None else InMemoryDisclosureState()
+        RedisDisclosureState(chat_redis, registry=settings.disclosure_rules)
+        if chat_redis is not None else InMemoryDisclosureState(registry=settings.disclosure_rules)
     )
     # The M1 AgentScope runtime reuses the same production instances and
     # result mappings; with the legacy engine AgentScope is never imported.
@@ -1600,6 +1677,7 @@ def build_production_components(
             trace_review=trace_review,
             trace_l2=trace_l2,
             chat_decision_engine=settings.chat_decision_engine,
+            active_l2_grant=active_l2_grant if settings.trace_l2_enabled else None,
             evaluator=terminal_evaluator,
             overview_evaluator=overview_evaluator,
             human_gate_port=human_gate_port,

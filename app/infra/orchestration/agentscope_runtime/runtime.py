@@ -26,7 +26,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -204,6 +204,24 @@ from app.infra.orchestration.agentscope_runtime.workbench_tools import (
 from app.infra.orchestration.agentscope_runtime.workbench_tools import (
     failure as workbook_failure,
 )
+from app.infra.orchestration.main_assistant.loop import AssistantRun
+from app.infra.orchestration.main_assistant.matter_context import (
+    hydrate_and_reauthorize_matter_context,
+    protect_original,
+)
+from app.infra.orchestration.main_assistant.policy import (
+    ExperimentGuard,
+    allow_experiment_read,
+    read_only,
+    readonly_catalog,
+    readonly_dependencies,
+    uses_v2,
+)
+from app.infra.orchestration.main_assistant.settlement import (
+    safe_progress_text,
+    stage_legacy_summary,
+)
+from app.infra.orchestration.main_assistant.toolkit_v2 import build_catalog_v2
 from app.infra.sdui.response_envelope_builder import sanitize_response_data
 from app.knowledge import BasicKnowledge
 from app.knowledge.bounded import bound_generated_knowledge
@@ -221,7 +239,7 @@ from app.ports.browser_gateway import (
 )
 from app.ports.capability_gateway import ExecutionResult, ExecutionStatus
 from app.ports.capability_registry import CapabilitySpec
-from app.ports.conversation_history import ConversationHistoryError
+from app.ports.conversation_history import ConversationHistoryError, turn_delivery
 from app.ports.error_codes import ErrorCode
 from app.ports.file_artifacts import ChatAttachmentDescriptor, FileArtifactError, FileArtifactOwner
 from app.ports.request_context import RequestOrgContext
@@ -639,6 +657,7 @@ class _Turn:
     memory_request_seq: int | None = None
     settlement_deadline: float | None = None
     continuation_capability: CapabilitySpec | None = None
+    assistant: AssistantRun | None = None
 
 
 @dataclass(slots=True)
@@ -671,6 +690,7 @@ class AgentScopeRuntime:
         sessions: SessionCoordinator | None = None,
     ) -> None:
         self._deps = deps
+        self.active_l2_grant: Callable[[str, str], Awaitable[str | None]] | None = None
         self._limits = limits
         self._sessions = sessions or SessionCoordinator(
             idle_ttl_seconds=deps.session_idle_ttl_seconds
@@ -729,6 +749,24 @@ class AgentScopeRuntime:
             options=options,
         )
 
+    async def dedicated_probe(self, principal: Principal, session_id: str, message: str) -> bool:
+        context = _verified_session(principal)
+        if context is None:
+            return True
+        owner = _owner(principal, session_id)
+        if self._deps.confirmations.has_pending(owner):
+            return True
+        scope = ReadToolScope.from_session(context, bound_session_id=session_id, channel="web")
+        if document_question(
+            self._deps.document_qa, self._deps.confirmations, owner, scope, message,
+        ) is not None:
+            return True
+        submission, registration = self._browser.submission, self._browser_registration
+        return bool(
+            submission and registration and registration.effect == "fill_stop"
+            and await submission.find_active_handoffs(principal=principal, bound_session=session_id)
+        )
+
     async def handle_user_message(
         self,
         channel: Literal["web", "cli", "api", "mock"],
@@ -744,7 +782,9 @@ class AgentScopeRuntime:
         request = chat_read_request.get()
         if request is not None:
             request.original_message = message
-            if is_restricted_original(message):
+            if uses_v2(request) or request.continuation_reference is not None:
+                protect_original(request, message)
+            elif is_restricted_original(message):
                 request.temporary = request.record_blocked = True
         source = im_source_context.get()
         if source is not None:
@@ -788,7 +828,7 @@ class AgentScopeRuntime:
             # Same order as the legacy path: before confirmations and the document route.
             raise ValueError("browser_request_context_mismatch")
         owner = _owner(principal, session_id)
-        if reference is None:
+        if reference is None and not read_only(request) and not uses_v2(request):
             # Deterministic confirmations before the busy check: no turn, no AgentState.
             confirmed = await self._deps.confirmations.handle_confirmation_message(
                 owner, message, client_request_id=chat_client_request_id.get()
@@ -805,14 +845,15 @@ class AgentScopeRuntime:
             document_question(
                 self._deps.document_qa, self._deps.confirmations, owner, scope, message,
             )
-            if reference is None and not chat_attachment_context.get()
+            if reference is None and not read_only(request) and not uses_v2(request)
+            and not chat_attachment_context.get()
             and (request is None or request.continuation is None)
             else None
         )
         if question is not None:
             # Outside the browser shell: busy check as usual, then the document service.
             return await self._accept(scope, context, owner, message, None, question)
-        if browser_scope is None or shell is None:
+        if browser_scope is None or shell is None or read_only(request):
             return await self._accept(
                 scope, context, owner, message, None, im_capabilities=im_capabilities,
             )
@@ -950,8 +991,10 @@ class AgentScopeRuntime:
         )
         # Busy check before any task or event exists.
         # Cache bound to the login instance; each turn is still gated by _verified_session.
+        request = chat_read_request.get()
+        transient = scope.im_source is not None or uses_v2(request) or read_only(request)
         state = self._sessions.acquire(
-            key, expires_at=context.instance_expires_at, transient=scope.im_source is not None,
+            key, expires_at=context.instance_expires_at, transient=transient,
         )
         record = browser.collection.record if browser and browser.collection else None
         turn_id, turn_token = bind_turn_id()
@@ -961,7 +1004,7 @@ class AgentScopeRuntime:
             request = chat_read_request.get()
             if (
                 memory is not None and scope.channel == "web" and scope.im_source is None
-                and not (request and request.policy and request.policy.experiment_isolate_memory)
+                and not read_only(request)
                 and document is None and record is None
                 and user_skill_ref_reference.get() is None
                 and (browser is None or not browser.handoff_active)
@@ -1032,7 +1075,10 @@ class AgentScopeRuntime:
                     memory.submit, turn.memory_owner, scope.session_id, message,
                     client_request_id=turn.memory_request_id, request_seq=turn.memory_request_seq,
                 )
-                if browser is None:
+                delivery = turn_delivery.get()
+                if delivery is not None:
+                    delivery.submit_memory = submit
+                elif browser is None:
                     submit()
                 else:
                     browser.ownership.after_route_success = submit
@@ -1095,6 +1141,11 @@ class AgentScopeRuntime:
                 except TimeoutError:
                     _RUNTIME_LOGGER.warning("memory.skip reason=reservation_timeout")
             outcome = await self._turn_body(turn, state, message, ledger, progress)
+            if (
+                request and read_only(request) and not uses_v2(request)
+                and outcome.envelope.status == "completed" and not request.temporary
+            ):
+                await stage_legacy_summary(deps, scope, request, ledger, outcome.envelope)
             rule, rollback = outcome.rule, outcome.rollback
             request = chat_read_request.get()
             if request is not None and not await request.active():
@@ -1202,7 +1253,24 @@ class AgentScopeRuntime:
                 else None
             )
             ownership = turn.browser.ownership if turn.browser is not None else None
-            if scope.im_source is not None:
+            if turn.assistant is not None:
+                try:
+                    finishing = asyncio.create_task(
+                        turn.assistant.finish(futures, rule, self.active_l2_grant),
+                    )
+                    try:
+                        await asyncio.shield(finishing)
+                    except asyncio.CancelledError:
+                        await finishing
+                        raise
+                finally:
+                    if ownership is not None and ownership.browser_owned:
+                        ownership.defer_release(
+                            lambda extra: self._sessions.release_after(key, [*futures, *extra])
+                        )
+                    else:
+                        self._sessions.release_after(key, futures)
+            elif scope.im_source is not None:
                 def clear_source_state() -> None:
                     state.context.clear()
                     state.tool_context.activated_groups.clear()
@@ -1321,6 +1389,8 @@ class AgentScopeRuntime:
             if request.progress is not None:
                 await request.progress.start()
                 await request.emit("discovering", status="running")
+            if uses_v2(request):
+                return await self._main_assistant(turn, state, message, ledger, progress, request)
         if (
             request is not None and turn.scope.channel == "web" and turn.scope.im_source is None
             and (
@@ -1429,6 +1499,147 @@ class AgentScopeRuntime:
                 _sync_warm_answer(state, ledger, outcome.envelope.message)
         return await self._finish_intent(turn, ledger, catalog, outcome)
 
+    async def _main_assistant(
+        self, turn: _Turn, state: AgentState, message: str, ledger: TurnLedger,
+        progress: _Progress, request: ChatReadRequest,
+    ) -> _Outcome:
+        readonly = read_only(request)
+        deps = readonly_dependencies(self._deps) if readonly else self._deps
+        scope = turn.scope
+        run = turn.assistant = AssistantRun(
+            deps, scope, request, ledger, self._limits, turn.deadline,
+        )
+        try:
+            async with asyncio.timeout_at(turn.deadline):
+                if request.continuation is None:
+                    await self._open_turn_task(turn)
+                await run.start(message)
+                if run.context.identity_rejected:
+                    turn.memory_owner = None
+                    run.text = "只能使用当前登录身份，不能代替他人查询或操作。"
+                elif not message.strip() and request.continuation is None:
+                    return self._intent_failure(turn, "blank_input")
+                else:
+                    await self._drive_main(turn, state, run, message)
+        except TimeoutError:
+            ledger.model_error = "turn_timeout"
+        except PermissionError as error:
+            if not await request.active():
+                raise ChatReadCancelled("chat_session_invalid") from error
+            ledger.model_error = "invalid_request"
+            request.record_blocked = True
+            _RUNTIME_LOGGER.info("assistant_dispatch result=denied")
+        finally:
+            progress.agent = run.agent
+            progress.agent_ran = run.agent is not None
+        if not await request.active():
+            raise ChatReadCancelled("chat_session_invalid")
+        if turn.browser and turn.browser.ownership.browser_owned and not isinstance(
+            ledger.terminal, BrowserSettled,
+        ):
+            raise RuntimeError("browser_operation_unsettled")
+        terminal = ledger.terminal
+        card = None
+        if isinstance(terminal, BrowserSettled):
+            card = _Outcome("browser_settled", terminal.envelope, terminal.close)
+        elif isinstance(terminal, Proposal) and ledger.staged is not None:
+            item = ledger.executions[terminal.execution_index]
+            card = _Outcome("v2_proposal", item.envelope, None)
+        elif isinstance(terminal, AuthorizationRequired):
+            card = self._authorization_outcome(turn, terminal)
+        elif isinstance(terminal, ReportJobSettled):
+            card = self._report_outcome(turn, ledger, terminal)
+        elif isinstance(terminal, IMBroadcastProposed):
+            card = self._im_proposal_outcome(turn, ledger, terminal, request, None)
+        elif isinstance(terminal, BindingCard):
+            item = ledger.executions[terminal.execution_index]
+            card = _Outcome("v2_binding", item.envelope, self._close_with_read(turn, ledger))
+        if card is not None:
+            if not await run.admit_card(card.envelope):
+                self._abandon_unpublished(ledger)
+                return _Outcome(
+                    "v2_withheld", self._build_failed(turn, "无法安全展示该结果。", "结果未交付。"),
+                    self._close(turn, None, "denied", "policy_denied"), rollback=True,
+                )
+            if isinstance(terminal, Proposal):
+                assert run.agent is not None
+                if not await request.active():
+                    raise ChatReadCancelled("chat_session_invalid")
+                self._publish(turn, run.agent, ledger)
+                if not ledger.handoff:
+                    return self._internal_failure(turn, None)
+            return card
+        self._abandon_unpublished(ledger)
+        envelope = await run.answer()
+        failed = envelope.status != "completed"
+        return _Outcome(
+            "v2_" + envelope.status, envelope,
+            self._close_with_read(turn, ledger, failed=failed),
+            rollback=failed or request.record_blocked,
+        )
+
+    async def _drive_main(
+        self, turn: _Turn, state: AgentState, run: AssistantRun, message: str,
+    ) -> None:
+        deps, scope, request, ledger = run.deps, run.scope, run.request, run.ledger
+        browser = turn.browser
+        readonly = read_only(request)
+        if browser is not None:
+            browser.scope.attempt.task_id = turn.task_id
+            browser.scope.attempt.trace_id = turn.trace_id
+        visible = await visible_capabilities(
+            deps.capability_registry, deps.candidate_policy, ai_user_id=scope.ai_user_id,
+            tenant_id=scope.tenant_id, channel=scope.channel, request_id=turn.trace_id,
+            browser_capability_id=(
+                self._registration().capability_id if browser and not readonly else None
+            ), authorization_hint=deps.mcp_authorization_hint,
+        )
+        if visible is None:
+            raise PermissionError("catalog_unavailable")
+        if readonly:
+            visible = readonly_catalog(visible)
+        if request.card_context is not None:
+            self._resolve_card_context(request, visible)
+        ref = request.continuation
+        if ref is not None:
+            capability = turn.continuation_capability or await self._source_capability(ref)
+            if capability is None or capability not in visible.capabilities:
+                raise SourceContinuationStale
+            visible = VisibleCatalog((capability,), 1)
+        catalog = build_catalog_v2(visible, readonly=readonly)
+        if ref is not None and len(catalog.tools) != 1:
+            raise SourceActionUnavailable
+        spec = self._browser_spec(turn, visible)
+        if spec is not None and browser is not None and not request.temporary:
+            catalog, tool = expose_browser_tool(catalog, spec, self._registration())
+            browser.spec = spec if tool is not None else None
+        if (
+            turn.im_broadcast_card and turn.im_broadcast_intent and not readonly
+            and not request.temporary and request.card_context is None and ref is None
+        ):
+            turn.im_broadcast_context = IMBroadcastTurnContext(
+                allowed_attachments=(), local_filenames=turn.local_im_files,
+                org_audience=deps.org_audience if turn.org_audience_enabled else None,
+            )
+            request.im_broadcast_turn = request.record_blocked = True
+            turn.memory_owner = None
+        if (
+            deps.personal_memory and turn.memory_owner and not request.temporary
+            and ref is None
+        ):
+            run.memory = await deps.personal_memory.prompt(turn.memory_owner)
+        proposals = ProposalCoordinator.from_catalog(
+            catalog, scope=scope, deps=deps, ledger=ledger, limits=self._limits,
+            owner=turn.owner, browser=self._browser_coordinator(turn, ledger, catalog, message),
+        )
+        await run.drive(
+            name=AGENT_NAME, state=state, message=message, catalog=catalog, proposals=proposals,
+            knowledge_digest=self._knowledge_digest, im_broadcast=turn.im_broadcast_context,
+            repair_prompt=M1_REPAIR_PROMPT if (
+                browser and browser.spec and self._registration().effect == "fill_stop"
+            ) else "",
+        )
+
     async def _erp_directory(
         self, turn: _Turn, state: AgentState, ledger: TurnLedger, catalog: ToolCatalog,
         request: ChatReadRequest,
@@ -1458,7 +1669,9 @@ class AgentScopeRuntime:
                 ),
             )
             executor = ToolExecutor(
-                turn.scope, self._deps, ledger, tool.binding, tool.name, self._limits,
+                turn.scope,
+                readonly_dependencies(self._deps) if read_only(request) else self._deps,
+                ledger, tool.binding, tool.name, self._limits,
             )
             async with bounded_turn_scope(turn.deadline):
                 await executor.rule_read(state, snapshot, "erp", {})
@@ -1495,7 +1708,8 @@ class AgentScopeRuntime:
         missing: tuple[str, ...],
     ) -> None:
         limit = self._limits.max_tool_executions + (
-            COMPOUND_READ_EXTRA_EXECUTIONS if ledger.compound_read else 0
+            COMPOUND_READ_EXTRA_EXECUTIONS
+            if ledger.compound_read and not read_only(chat_read_request.get()) else 0
         )
         if (
             tool_halt_reason(state) or tool_execution_count(state) >= limit
@@ -1515,7 +1729,9 @@ class AgentScopeRuntime:
         if snapshot is None:
             return
         executor = ToolExecutor(
-            turn.scope, self._deps, ledger, tool.binding, tool.name, self._limits,
+            turn.scope, readonly_dependencies(self._deps)
+            if read_only(chat_read_request.get()) else self._deps,
+            ledger, tool.binding, tool.name, self._limits,
         )
         try:
             async with bounded_turn_scope(turn.deadline):
@@ -1552,7 +1768,11 @@ class AgentScopeRuntime:
             raise SourceActionUnavailable from None
         if capability is None:
             raise SourceContinuationStale
-        if len(build_tool_catalog((capability,)).tools) != 1:
+        if read_only(request) and not allow_experiment_read(continuation.capability_id):
+            raise SourceContinuationStale
+        if continuation.decision_engine == "legacy_sqa" and len(
+            build_tool_catalog((capability,)).tools
+        ) != 1:
             raise SourceActionUnavailable
         return capability
 
@@ -1598,6 +1818,10 @@ class AgentScopeRuntime:
         continuation = request.continuation
         assert continuation is not None
         capability_id = continuation.capability_id
+        if continuation.decision_engine == "v2":
+            return await self._main_assistant(
+                turn, AgentState(), request.original_message, ledger, _Progress(), request,
+            )
         ledger.protect_read(request, capability_id)
         definition = LOCAL_READS.get(capability_id)
         capability = turn.continuation_capability or await self._source_capability(continuation)
@@ -1621,7 +1845,8 @@ class AgentScopeRuntime:
         ledger.turn_task_claimed = True
         ledger.selected_sources[source] = None
         executor = ToolExecutor(
-            turn.scope, self._deps, ledger, tool.binding, tool.name, self._limits
+            turn.scope, readonly_dependencies(self._deps) if read_only(request) else self._deps,
+            ledger, tool.binding, tool.name, self._limits,
         )
         snapshot = CallSnapshot(
             call_index=0, tool_digests={tool.name: tool.schema_digest},
@@ -1689,6 +1914,7 @@ class AgentScopeRuntime:
             request is not None
             and request.progress is not None
             and request.progress.started
+            and request.progress_version == 1
             and turn.scope.channel == "web"
             and turn.scope.im_source is None
             and not catalog_incomplete
@@ -1733,11 +1959,7 @@ class AgentScopeRuntime:
                 flushing = not delta
                 if delta:
                     raw_text += delta
-                if (
-                    has_personal_number(raw_text)
-                    or has_display_text_credential_marker(raw_text)
-                    or has_credential_assignment(raw_text)
-                ):
+                if not safe_progress_text(raw_text, ledger):
                     stream_muted = True
                     had_released = released_len > 0
                     raw_text = ""
@@ -1932,7 +2154,10 @@ class AgentScopeRuntime:
     ) -> _Outcome | tuple[ToolCatalog, tuple[CapabilitySpec, ...], Agent]:
         """Open the turn task and build this turn's agent, or short-circuit."""
 
-        deps, scope = self._deps, turn.scope
+        request = chat_read_request.get()
+        readonly = read_only(request)
+        deps = readonly_dependencies(self._deps) if readonly else self._deps
+        scope = turn.scope
         new_session = await self._open_turn_task(turn)
         browser = turn.browser
         if browser is not None:
@@ -1965,6 +2190,8 @@ class AgentScopeRuntime:
         if visible is None:
             return await self._catalog_invalid(turn, None)
         request = chat_read_request.get()
+        if readonly:
+            visible = readonly_catalog(visible)
         if deps.semantic_qa != "on":
             visible = replace(visible, capabilities=tuple(
                 item for item in visible.capabilities if item.capability_id != "erp.list_depts"
@@ -2057,7 +2284,7 @@ class AgentScopeRuntime:
             ordinary and scope.channel == "web" and scope.im_source is None and not material_turn
             and not (browser and (browser.handoff_active or browser.collection is not None))
         )
-        direct_send = turn.im_broadcast_card and turn.im_broadcast_intent
+        direct_send = not readonly and turn.im_broadcast_card and turn.im_broadcast_intent
         if (
             ordinary_web and (direct_send or deps.semantic_qa == "on" and not turn.attachments)
             and identity_substitution(message)
@@ -2156,6 +2383,13 @@ class AgentScopeRuntime:
             )
         ledger.catalog_attributes = catalog.trace_attributes()
         erp_prompt = ""
+        if readonly and request is not None:
+            restored = await hydrate_and_reauthorize_matter_context(deps, scope, request, message)
+            if restored.summary is not None:
+                state.context.append(UserMsg(
+                    name="user", content="上次已交付口径（仅供理解指代）" +
+                    restored.summary.model_dump_json(exclude={"binding_version"}),
+                ))
         if (
             deps.semantic_qa == "on" and ordinary_web and request is not None
             and not turn.attachments and ledger.workbook is None and im_broadcast_context is None
@@ -2227,6 +2461,11 @@ class AgentScopeRuntime:
             progress.memory_prompt = await memory.prompt(turn.memory_owner)
         memory_prompt = progress.memory_prompt
         middlewares: list[MiddlewareBase] = [kit.middleware]
+        if readonly and request is not None:
+            middlewares.insert(0, ExperimentGuard(
+                request, {t.name: t.capability_id for t in catalog.tools if t.kind == "read"},
+                self._limits, deps, scope,
+            ))
         if memory_prompt is not None:
             middlewares.append(memory_prompt)
         if im_broadcast_context is not None and im_broadcast_context.local_filenames:
@@ -2310,7 +2549,7 @@ class AgentScopeRuntime:
             extra_middlewares=middlewares,
             classify_tool_error=kit.middleware.classify_tool_error,
             compound_read_active=(lambda: ledger.compound_read)
-            if ledger.parallel_reads and ledger.read_sources else None,
+            if not readonly and ledger.parallel_reads and ledger.read_sources else None,
             is_read_response=kit.middleware.is_read_response
             if ledger.parallel_reads else None,
         )
@@ -2323,7 +2562,7 @@ class AgentScopeRuntime:
             await asyncio.shield(interrupt)
         progress.cold = not state.context
         if (
-            progress.cold and scope.channel == "web" and scope.im_source is None
+            not readonly and progress.cold and scope.channel == "web" and scope.im_source is None
             and deps.chat_history is not None
         ):
             owner = UserSkillOwner(tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id)
@@ -2488,44 +2727,7 @@ class AgentScopeRuntime:
                 else self._close(turn, None, "completed", None),
             )
         if isinstance(terminal, IMBroadcastProposed):
-            if (
-                request is None or request.temporary or ledger.person_lookup
-                or ledger.executions or sources is not None
-            ):
-                refusal = "本轮受限或已执行其他操作，无法发起 IM 群发。"
-                return _Outcome(
-                    "im_broadcast_rejected",
-                    self._deps.response_builder.build_message(
-                        turn.response_id, turn.task_id, turn.scope.session_id, refusal, refusal,
-                        turn.trace_id, status="blocked",
-                    ),
-                    self._close(turn, None, "denied", "policy_denied"), rollback=True,
-                )
-            proposal = terminal.proposal
-            message = (
-                "已为你准备好 IM 群发确认卡，请核对收件人、发送通道与附件后点击确认发送。"
-            )
-            envelope = self._deps.response_builder.build_message(
-                turn.response_id, turn.task_id, turn.scope.session_id, message, message,
-                turn.trace_id, status="completed",
-                data={"im_broadcast_proposal": {
-                    "proposal_id": proposal.proposal_id,
-                    "recipients": list(proposal.recipients),
-                    "text": proposal.text,
-                    "attachments": [
-                        {"artifact_id": item.artifact_id, "filename": item.filename}
-                        for item in proposal.attachments
-                    ],
-                    **({
-                        "resolved_recipients": list(proposal.resolved_recipients),
-                        "audience_meta": proposal.audience_meta,
-                    } if proposal.audience_meta is not None else {}),
-                }},
-            )
-            return _Outcome(
-                "im_broadcast_proposed", envelope, self._close(turn, None, "completed", None),
-                rollback=True,
-            )
+            return self._im_proposal_outcome(turn, ledger, terminal, request, sources)
         if ledger.staged is not None:
             # Staged but never published (CAS lost, timeout, failed post-check):
             # abandoned; the waiting marks may already exist.
@@ -2760,6 +2962,49 @@ class AgentScopeRuntime:
         return _Outcome(
             "multi_source_complete" if complete else "multi_source_incomplete", envelope,
             self._close(turn, None, close_status, code), rollback=sources.retention == "temporary",
+        )
+
+    def _im_proposal_outcome(
+        self, turn: _Turn, ledger: TurnLedger, terminal: IMBroadcastProposed,
+        request: ChatReadRequest | None, sources: MultiSourceResult | None,
+    ) -> _Outcome:
+        if (
+            request is None or request.temporary or ledger.person_lookup
+            or ledger.executions or sources is not None
+        ):
+            refusal = "本轮受限或已执行其他操作，无法发起 IM 群发。"
+            return _Outcome(
+                "im_broadcast_rejected",
+                self._deps.response_builder.build_message(
+                    turn.response_id, turn.task_id, turn.scope.session_id, refusal, refusal,
+                    turn.trace_id, status="blocked",
+                ),
+                self._close(turn, None, "denied", "policy_denied"), rollback=True,
+            )
+        proposal = terminal.proposal
+        message = (
+            "已为你准备好 IM 群发确认卡，请核对收件人、发送通道与附件后点击确认发送。"
+        )
+        envelope = self._deps.response_builder.build_message(
+            turn.response_id, turn.task_id, turn.scope.session_id, message, message,
+            turn.trace_id, status="completed",
+            data={"im_broadcast_proposal": {
+                "proposal_id": proposal.proposal_id,
+                "recipients": list(proposal.recipients),
+                "text": proposal.text,
+                "attachments": [
+                    {"artifact_id": item.artifact_id, "filename": item.filename}
+                    for item in proposal.attachments
+                ],
+                **({
+                    "resolved_recipients": list(proposal.resolved_recipients),
+                    "audience_meta": proposal.audience_meta,
+                } if proposal.audience_meta is not None else {}),
+            }},
+        )
+        return _Outcome(
+            "im_broadcast_proposed", envelope, self._close(turn, None, "completed", None),
+            rollback=True,
         )
 
     def _authorization_outcome(self, turn: _Turn, terminal: AuthorizationRequired) -> _Outcome:

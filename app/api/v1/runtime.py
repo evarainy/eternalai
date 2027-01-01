@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
@@ -29,10 +29,12 @@ from app.chat_sources import (
     SourceContinuationPort,
     SourceContinuationStale,
     SourceContinuationUnavailable,
+    TurnExecutionPolicy,
     chat_read_request,
     continuation_source,
     history_projection,
     parse_im_broadcast_capabilities,
+    source_retention,
 )
 from app.contracts.sdui.models import UserAction
 from app.file_artifacts import FileArtifactService
@@ -47,10 +49,16 @@ from app.ports.browser_gateway import BrowserRequestScope, browser_request_scope
 from app.ports.conversation_history import (
     ConversationHistoryError,
     ConversationHistoryPort,
+    TurnDelivery,
     continuable_client_session_id,
+    turn_delivery,
 )
 from app.ports.desk_memos import DeskMemoStoreError, DeskMemoStorePort
-from app.ports.file_artifacts import ChatAttachmentDescriptor, ChatAttachmentError
+from app.ports.file_artifacts import (
+    ChatAttachmentDescriptor,
+    ChatAttachmentError,
+    FileArtifactOwner,
+)
 from app.ports.im_context import IMContextError, IMContextPort
 from app.ports.response_envelope import ResponseEnvelope, UIComponent
 from app.ports.runtime import (
@@ -65,8 +73,10 @@ from app.ports.runtime import (
     im_source_context,
     user_skill_ref_reference,
 )
+from app.ports.sheet_workbench import WorkbenchUnavailable
 from app.ports.task_store import DFormCollectionError
-from app.ports.user_skills import UserSkillOwner
+from app.ports.user_skills import UserSkillError, UserSkillOwner
+from app.sheet_workbench.service import SheetWorkbench
 from app.user_skills.definition import NAME_MAX
 from app.user_skills.service import UserSkillService
 
@@ -318,10 +328,11 @@ def _page_notice(session_id: str, *, ambiguous: bool) -> ResponseEnvelope:
     )
 
 
-def _source_paging(result: ResponseEnvelope) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    if result.data is None or result.data.get("kind") != "multi_source_result":
+def _source_paging(
+    projected: MultiSourceResult | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if projected is None:
         return (), ()
-    projected = MultiSourceResult.model_validate(result.data)
     references = tuple(
         action.reference for branch in projected.branches for action in branch.actions
         if action.reference is not None and action.kind in {"next_page", "u8_verify"}
@@ -332,6 +343,26 @@ def _source_paging(result: ResponseEnvelope) -> tuple[tuple[str, ...], tuple[str
         if (source := continuation_source(branch.capability_id or "")) is not None
     ))
     return references, settled
+
+
+def _temporary_turn(
+    request: ChatReadRequest | None, result: ResponseEnvelope, sources: MultiSourceResult | None,
+) -> bool:
+    if (request is not None and request.temporary) or (result.data or {}).get("temporary_turn"):
+        return True
+    return sources is not None and (
+        sources.retention == "temporary" or sources.clarification is not None
+        or any(
+            branch.retention == "temporary"
+            or (branch.capability_id is not None
+                and source_retention(branch.capability_id) == "temporary")
+            for branch in sources.branches
+        )
+    )
+
+
+def _readonly_denied() -> HTTPException:
+    return HTTPException(403, {"code": "hard_readonly_experiment"}, headers=_PRIVATE_HEADERS)
 
 
 def make_router(
@@ -348,6 +379,10 @@ def make_router(
     chat_continuations: SourceContinuationPort | None = None,
     desk_memos: DeskMemoStorePort | None = None,
     user_skills: UserSkillService | None = None,
+    sheet_workbench: SheetWorkbench | None = None,
+    decision_engine: Literal["legacy_sqa", "v2"] = "legacy_sqa",
+    hard_readonly_experiment: bool = False,
+    dedicated_probe: Callable[[Principal, str, str], Awaitable[bool]] | None = None,
 ) -> APIRouter:
     router = APIRouter()
     handle_router = APIRouter(route_class=_PrivateHandleRoute)
@@ -477,6 +512,44 @@ def make_router(
             tenant_id=principal.org_ctx.tenant_id, ai_user_id=principal.ai_user_id
         )
         history = await require_active_history(owner, session_id)
+        login = authenticated_session.get()
+        trusted_web = (
+            ordinary_web and login is not None and login.principal == principal
+            and session_revocations is not None
+        )
+        text_page = (
+            ordinary_web and body.source_action_ref is None and not body.attachment_ids
+            and body.desk_context is None
+            and _TEXT_SOURCE_PAGE.fullmatch(body.message.strip()) is not None
+        )
+        continuation = body.source_action_ref is not None or text_page
+        file_owner = FileArtifactOwner(owner.tenant_id, owner.ai_user_id)
+        session_key = (owner.tenant_id, owner.ai_user_id, session_id)
+        # These probes never claim a slot, refresh state or prepare the workbook.
+        degraded = False
+        try:
+            incompatible = (
+                not trusted_web or bool(body.attachment_ids)
+                or (dedicated_probe is not None
+                    and await dedicated_probe(principal, session_id, body.message))
+                or (user_skills is not None
+                    and await user_skills.sessions.has_pending_takeover(session_key))
+            )
+            if not incompatible and sheet_workbench is not None:
+                incompatible = await sheet_workbench.has_active_workbook(file_owner, session_id)
+        except WorkbenchUnavailable:
+            _HISTORY_LOG.warning("chat_policy.probe workbook_unavailable read_only=true")
+            degraded = True
+        except UserSkillError as error:
+            _HISTORY_LOG.warning("chat_policy.probe error=%s", type(error).__name__)
+            raise HTTPException(503, {"code": "chat_policy_unavailable"}) from None
+        policy = TurnExecutionPolicy(
+            lane="dedicated_lane" if incompatible or continuation else "ordinary_web",
+            decision_engine=decision_engine,
+            hard_readonly_experiment=hard_readonly_experiment,
+        )
+        if policy.hard_readonly_experiment and incompatible:
+            raise _readonly_denied()
         if browser_async:
             response.headers["Cache-Control"] = "no-store"
             response.headers["Pragma"] = "no-cache"
@@ -547,7 +620,6 @@ def make_router(
                 str(body.user_skill_ref.skill_id), body.user_skill_ref.name,
             )
         )
-        login = authenticated_session.get()
         progress = None
         read_scope = None
         if (
@@ -556,21 +628,31 @@ def make_router(
             and login.principal == principal
             and session_revocations is not None
         ):
+            version: Literal[1, 2] = (
+                2 if body.client_capabilities.get("chat_progress_v2") is True else 1
+            )
             if (
                 chat_progress is not None and body.client_request_id is not None
-                and ordinary_web and body.client_capabilities.get("chat_progress_v1") is True
+                and ordinary_web
+                and (version == 2 or body.client_capabilities.get("chat_progress_v1") is True)
                 and _PROGRESS_ID.fullmatch(body.client_request_id) is not None
             ):
-                progress = chat_progress.session(login, session_id, body.client_request_id)
+                progress = chat_progress.session(
+                    login, session_id, body.client_request_id, version=version,
+                )
             restricted_card = body.desk_context is not None and (
                 body.desk_context.card_id == "zhyw_search"
             )
             read_scope = ChatReadRequest(
                 login, session_id, session_revocations, card_context=body.desk_context,
-                progress=progress, continuations=chat_continuations,
-                temporary=restricted_card, record_blocked=restricted_card,
+                policy=policy, progress=progress, progress_version=version,
+                continuations=chat_continuations, temporary=restricted_card,
+                record_blocked=restricted_card or policy.hard_readonly_experiment,
             )
         read_scope_token = chat_read_request.set(read_scope)
+        delivery = TurnDelivery(degraded=degraded)
+        delivery_token = turn_delivery.set(delivery)
+        terminal_attempted = False
         try:
             if body.desk_context is not None and body.desk_context.memo_id is not None:
                 if read_scope is None or desk_memos is None:
@@ -592,10 +674,6 @@ def make_router(
                 read_scope.record_blocked = True
             action_ref = body.source_action_ref
             page_notice = None
-            text_page = (
-                ordinary_web and action_ref is None and not body.attachment_ids
-                and body.desk_context is None and _TEXT_SOURCE_PAGE.fullmatch(body.message.strip())
-            )
             if text_page:
                 if read_scope is None or chat_continuations is None:
                     raise HTTPException(503, {"code": "source_reference_unavailable"})
@@ -621,9 +699,21 @@ def make_router(
                 source = await im_context.revalidate(principal, session_id, tuple(body.source_refs))
                 im_source_context.set(source)
             result: ResponseEnvelope | None
+            if progress is not None:
+                await progress.start()
+                if not progress.started:
+                    if incompatible or continuation or read_scope is None:
+                        raise HTTPException(503, {"code": "chat_progress_unavailable"})
+                    # No terminal proof is possible. Keep only safe reads, and
+                    # never let the runtime retry start or issue a write.
+                    delivery.degraded = True
+                    progress = read_scope.progress = None
+                # Dedicated handlers may consume an existing confirmation immediately.
+                elif incompatible and not await progress.seal():
+                    page_notice = _cancelled(session_id)
+            if delivery.degraded and read_scope is not None:
+                read_scope.record_blocked = True
             if page_notice is not None:
-                if progress is not None:
-                    await progress.start()
                 result = page_notice
             else:
                 result = await _drive_request(
@@ -636,76 +726,99 @@ def make_router(
             if read_scope is not None and not await read_scope.active():
                 raise HTTPException(401, {"code": "chat_session_invalid"})
             consumed_ref = read_scope.consumed_continuation_reference if read_scope else None
-            progress_state = None
-            if progress is not None:
-                progress_state = await progress.finish()
-            if result is None or progress_state == "cancelled":
+            if result is None:
                 result = _cancelled(session_id, consumed_ref)
-                if progress is not None:
-                    await progress.emit("cancelled", status="cancelled")
-            else:
-                if (read_scope is not None and chat_continuations is not None
-                        and progress_state in {None, "finished", "missing"}):
-                    references, settled = _source_paging(result)
-                    await chat_continuations.publish(
-                        read_scope.login, session_id, references, settled_sources=settled,
-                        started_at=read_scope.started_at.timestamp(),
-                    )
-                if progress is not None:
-                    await progress.emit("finished", status=result.status)
-                if (
-                    user_skills is not None and read_scope is not None
-                    and read_scope.pending_skill_records and not read_scope.record_blocked
-                    and await read_scope.active()
-                ):
-                    try:
-                        await user_skills.record_calls(
-                            (principal.org_ctx.tenant_id, principal.ai_user_id, session_id),
-                            read_scope.pending_skill_records,
-                        )
-                    except Exception as exc:
-                        _HISTORY_LOG.info("user_skill.record_failed error=%s", type(exc).__name__)
             if body.source_refs:
                 assert im_context is not None
                 await im_context.revalidate(principal, session_id, tuple(body.source_refs))
-            elif body.channel == "web" and result.status not in {"running", "cancelled"}:
-                unknown_sensitive = (
-                    read_scope is not None and read_scope.discovering
-                    and result.status in {"failed", "blocked", "no_capability_found"}
-                    and not result.data
+                return result
+            sources = (
+                MultiSourceResult.model_validate(result.data)
+                if result.data and result.data.get("kind") == "multi_source_result" else None
+            )
+            if progress is not None:
+                terminal_attempted = True
+                terminal = await progress.transition_and_emit_terminal(status=result.status)
+                if terminal == "cancelled":
+                    return _cancelled(session_id, consumed_ref)
+                if terminal in {"unavailable", "missing"} and policy.lane == "ordinary_web":
+                    # Deliver the checked response, but do not commit pending writes
+                    # without a terminal decision on the cancellation race.
+                    _HISTORY_LOG.warning("chat_progress stage=terminal status=%s", terminal)
+                    return result
+                if terminal != "finished":
+                    raise HTTPException(503, {"code": "chat_progress_unavailable"})
+            if delivery.degraded or body.channel != "web" or result.status == "cancelled":
+                return result
+            if read_scope is not None and chat_continuations is not None:
+                references, settled = _source_paging(sources)
+                await chat_continuations.publish(
+                    read_scope.login, session_id, references, settled_sources=settled,
+                    started_at=read_scope.started_at.timestamp(),
                 )
+            if result.status != "completed":
+                return result
+            temporary = _temporary_turn(read_scope, result, sources)
+            if read_scope is not None and not await read_scope.active():
+                raise HTTPException(401, {"code": "chat_session_invalid"})
+            if read_scope is not None and not temporary and not policy.hard_readonly_experiment:
+                if delivery.submit_memory is not None:
+                    delivery.submit_memory()
+                if delivery.pending_writes is not None:
+                    calls, snapshots = delivery.pending_writes.take_pending(persist=True)
+                    delivery.pending_writes = None
+                    read_scope.pending_skill_records.extend(calls)
+                    if sheet_workbench is not None:
+                        try:
+                            for snapshot in snapshots:
+                                await sheet_workbench.store.save(file_owner, session_id, snapshot)
+                        except WorkbenchUnavailable:
+                            _HISTORY_LOG.warning("sheet_snapshot result=unavailable")
+                if (
+                    user_skills is not None and not read_scope.record_blocked
+                    and read_scope.pending_skill_records
+                ):
+                    try:
+                        await user_skills.record_calls(
+                            session_key, read_scope.pending_skill_records,
+                        )
+                    except UserSkillError as exc:
+                        _HISTORY_LOG.info("user_skill.record_failed error=%s", type(exc).__name__)
+            summary = None if temporary else delivery.matter_summary
+            if policy.hard_readonly_experiment:
+                if summary is None:
+                    return result
+                # Keep the required adjacent pair, never the experimental input,
+                # response, source cards or clarification text.
+                stored_message = "只读查询"
+                stored_result = result.model_copy(update={
+                    "message": "只读查询已完成。", "fallback_text": "只读查询已完成。",
+                    "data": None, "trace_summary": None, "ui": UIComponent(component_type="none"),
+                })
+            else:
                 stored_message, stored_result = history_projection(
                     "继续此来源查询" if consumed_ref is not None else body.message,
-                    result, temporary=unknown_sensitive or (
-                        read_scope is not None and read_scope.temporary
-                    ),
+                    result, temporary=temporary,
                     im_broadcast_turn=read_scope is not None and read_scope.im_broadcast_turn,
                     tijian_context=(
                         (body.desk_context is not None and body.desk_context.card_id == "tj_exam")
                         or (read_scope is not None and read_scope.used_tijian)
                     ),
                 )
-                try:
-                    await history.append_turn(
-                        owner,
-                        session_id,
-                        body.client_request_id,
-                        stored_message,
-                        stored_result,
-                        # Only the web client's UUID can resume the conversation later.
-                        client_session_id=continuable_client_session_id(body.session_id),
-                    )
-                except ConversationHistoryError as error:
-                    _HISTORY_LOG.warning("chat_history.append result=error code=%s", error)
+            try:
+                await history.append_turn(
+                    owner, session_id, body.client_request_id, stored_message, stored_result,
+                    client_session_id=continuable_client_session_id(body.session_id),
+                    matter_summary=summary,
+                )
+            except ConversationHistoryError as error:
+                _HISTORY_LOG.warning("chat_history.append result=error code=%s", error)
             return result
         except ChatReadRequestConflict:
             raise HTTPException(409, {"code": "chat_progress_id_already_used"}) from None
         except (
             SourceContinuationStale, SourceContinuationUnavailable, SourceActionUnavailable,
         ) as error:
-            if progress is not None:
-                await progress.finish()
-                await progress.emit("finished", status="failed")
             if isinstance(error, SourceContinuationStale):
                 raise HTTPException(
                     409, {"code": "source_reference_stale"}, headers=_PRIVATE_HEADERS,
@@ -731,6 +844,8 @@ def make_router(
         except RuntimeSessionBusyError:
             raise _session_busy() from None
         finally:
+            turn_delivery.reset(delivery_token)
+            delivery.grants.clear()
             chat_read_request.reset(read_scope_token)
             user_skill_ref_reference.reset(skill_ref_token)
             chat_attachment_context.reset(attachment_token)
@@ -738,6 +853,12 @@ def make_router(
             chat_client_request_id.reset(request_id_token)
             d_form_collection_reference.reset(collection_token)
             browser_request_scope.reset(token)
+            if delivery.pending_writes is not None:
+                delivery.pending_writes.take_pending(persist=False)
+            if read_scope is not None:
+                read_scope.pending_skill_records.clear()
+            if progress is not None and progress.started and not terminal_attempted:
+                await progress.transition_and_emit_terminal(status="failed")
 
     @router.post("/action", response_model=ActionResponseEnvelope)
     async def handle_action(
@@ -753,6 +874,8 @@ def make_router(
             tenant_id=principal.org_ctx.tenant_id, ai_user_id=principal.ai_user_id
         )
         await require_active_history(owner, session_id)
+        if hard_readonly_experiment:
+            raise _readonly_denied()
         bound_runtime = _require_runtime(runtime)
         try:
             envelope = await bound_runtime.handle_user_action(

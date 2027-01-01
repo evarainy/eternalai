@@ -1100,6 +1100,26 @@ class PostgreSQLUserSkillSessionStore:
             raise UserSkillError(type(exc).__name__) from None
         return True
 
+    async def has_pending_takeover(self, key: SessionKey) -> bool:
+        """Probe the slot only. Leave consumption and payload checks to take_takeover."""
+        try:
+            async with self._sessions() as session:
+                pending = await session.execute(
+                    text(
+                        "SELECT EXISTS(SELECT 1 FROM public.user_skill_sessions s "
+                        "JOIN public.user_skill_session_items i "
+                        "USING (tenant_id, owner_user_id, session_id) "
+                        "WHERE s.tenant_id=:tenant AND s.owner_user_id=:owner "
+                        "AND s.session_id=:session AND s.expires_at > now() "
+                        "AND i.kind='takeover' AND i.item_id='pending')"
+                    ),
+                    _key(key),
+                )
+                return bool(pending.scalar_one())
+        except SQLAlchemyError as exc:
+            _LOGGER.info("user_skill.session_store op=probe_takeover error=%s", type(exc).__name__)
+            raise UserSkillError(type(exc).__name__) from None
+
     async def take_takeover(self, key: SessionKey) -> dict[str, Any] | None:
         """Take the pending slot once, with its flow still live; never extends the head.
 

@@ -86,6 +86,8 @@ app/infra/observability/*
 app/infra/orchestration/*
 !app/infra/orchestration/agentscope_runtime/
 app/infra/orchestration/agentscope_runtime/*
+!app/infra/orchestration/main_assistant/
+app/infra/orchestration/main_assistant/*
 !app/infra/organization_directory/
 app/infra/organization_directory/*
 !app/infra/persistence/
@@ -223,6 +225,7 @@ services/decision/*
 !app/evidence/coverage.py
 !app/evidence/disclosure_gate.py
 !app/evidence/envelope.py
+!app/evidence/table_compute.py
 !app/execution_fabric/mock_adapters/error_injection.py
 !app/execution_fabric/mock_adapters/hikvision_ivms/mock_hikvision_ivms_adapter.py
 !app/execution_fabric/mock_adapters/oa/mock_oa_adapter.py
@@ -355,6 +358,13 @@ services/decision/*
 !app/infra/orchestration/agentscope_runtime/semantic_plan.py
 !app/infra/orchestration/agentscope_runtime/session.py
 !app/infra/orchestration/agentscope_runtime/toolkit.py
+!app/infra/orchestration/main_assistant/__init__.py
+!app/infra/orchestration/main_assistant/loop.py
+!app/infra/orchestration/main_assistant/matter_context.py
+!app/infra/orchestration/main_assistant/middleware_v2.py
+!app/infra/orchestration/main_assistant/policy.py
+!app/infra/orchestration/main_assistant/settlement.py
+!app/infra/orchestration/main_assistant/toolkit_v2.py
 !app/infra/orchestration/overview_evaluation.py
 !app/infra/organization_directory/__init__.py
 !app/infra/organization_directory/importer.py
@@ -409,6 +419,7 @@ services/decision/*
 !app/knowledge/bounded.py
 !app/knowledge/capability_selection.py
 !app/knowledge/declarative.py
+!app/knowledge/seed_catalog.py
 !app/main.py
 !app/mcp/__init__.py
 !app/mcp/connections.py

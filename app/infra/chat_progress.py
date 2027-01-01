@@ -25,11 +25,37 @@ _LOG = logging.getLogger("uvicorn.error.chat_sources")
 _TTL = 360
 _POLL = 0.25
 _STREAM_POLL = 0.05
-_TRANSITION = """
+_EMIT_IF_ACTIVE = """
 local state = redis.call('GET', KEYS[1])
-if state ~= ARGV[1] then return state or 'missing' end
-redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
-return ARGV[2]
+if state ~= 'running' or redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+redis.call('RPUSH', KEYS[3], ARGV[1])
+redis.call('PEXPIRE', KEYS[3], redis.call('PTTL', KEYS[1]))
+return 1
+"""
+# A cancel request vetoes seal and further releases. Only the request owner
+# publishes its terminal event, after the runtime task has stopped.
+_CONTROL = """
+local state = redis.call('GET', KEYS[1])
+if state ~= 'running' then return state or 'missing' end
+if redis.call('EXISTS', KEYS[2]) == 1 then return 'cancelled' end
+if ARGV[1] == 'cancelled' then
+    redis.call('SET', KEYS[2], '1', 'PX', math.max(1, redis.call('PTTL', KEYS[1])))
+else
+    redis.call('SET', KEYS[1], 'sealed', 'KEEPTTL')
+end
+return ARGV[1]
+"""
+_TERMINAL = """
+local state = redis.call('GET', KEYS[1])
+if state ~= 'running' and state ~= 'sealed' then return state or 'missing' end
+local terminal, event = 'finished', ARGV[2]
+if ARGV[1] == 'cancelled' or redis.call('EXISTS', KEYS[2]) == 1 then
+    terminal, event = 'cancelled', ARGV[3]
+end
+redis.call('RPUSH', KEYS[3], event)
+redis.call('PEXPIRE', KEYS[3], redis.call('PTTL', KEYS[1]))
+redis.call('SET', KEYS[1], terminal, 'KEEPTTL')
+return terminal
 """
 
 
@@ -45,6 +71,8 @@ class ChatProgressStore:
         login: AuthenticatedSessionContext,
         bound_session: str,
         client_request_id: str,
+        *,
+        version: Literal[1, 2] = 1,
     ) -> ChatProgressSession:
         principal = login.principal
         scope = json.dumps(
@@ -57,15 +85,17 @@ class ChatProgressStore:
             ]
         ).encode()
         return ChatProgressSession(
-            self._redis, "chat-progress:" + hashlib.sha256(scope).hexdigest()
+            self._redis, "chat-progress:" + hashlib.sha256(scope).hexdigest(), version
         )
 
 
 class ChatProgressSession:
-    def __init__(self, redis: Redis, key: str) -> None:
+    def __init__(self, redis: Redis, key: str, version: Literal[1, 2] = 1) -> None:
         self._redis = redis
+        self._version = version
         self._events_key = key + ":events"
         self._state_key = key + ":state"
+        self._cancel_key = key + ":cancel"
         self.started = False
 
     async def start(self) -> None:
@@ -79,60 +109,65 @@ class ChatProgressSession:
             return
         if not self.started:
             raise ChatReadRequestConflict("chat_progress_id_already_used")
-        await self.emit("accepted", status="running")
+        await self.emit_if_active("accepted", status="running")
 
-    async def emit(
+    def _event(self, stage: ProgressStage, **fields: Any) -> str:
+        event = {"version": self._version, "stage": stage, "at": datetime.now(UTC).isoformat()}
+        event.update({key: value for key, value in fields.items() if value is not None})
+        return json.dumps(event, ensure_ascii=False)
+
+    async def emit_if_active(
         self,
         stage: ProgressStage,
         *,
+        segment_id: str | None = None,
         branch_id: str | None = None,
+        label: str | None = None,
         source: str | None = None,
         status: str | None = None,
         text: str | None = None,
         reset: bool = False,
     ) -> None:
-        if not self.started:
+        if not self.started or stage in {"finished", "cancelled"}:
             return
-        event: dict[str, Any] = {"version": 1, "stage": stage, "at": datetime.now(UTC).isoformat()}
-        event.update(
-            {
-                key: value
-                for key, value in {
-                    "branch_id": branch_id,
-                    "source": source,
-                    "status": status,
-                }.items()
-                if value is not None
-            }
+        if stage == "segment_released" and (self._version != 2 or not segment_id or not text):
+            return
+        if stage == "streaming" and self._version != 1:
+            return
+        if stage not in {"streaming", "segment_released"} and text:
+            return
+        event = self._event(
+            stage, branch_id=branch_id, source=source, status=status, text=text or None,
+            reset=reset or None, segment_id=segment_id, label=label,
         )
-        if text:
-            event["text"] = text
-        if reset:
-            event["reset"] = True
         try:
-            async with self._redis.pipeline() as pipe:
-                pipe.rpush(self._events_key, json.dumps(event, ensure_ascii=False))
-                pipe.expire(self._events_key, _TTL)
-                await pipe.execute()
+            await cast(Awaitable[Any], self._redis.eval(
+                _EMIT_IF_ACTIVE, 3, self._state_key, self._cancel_key, self._events_key, event,
+            ))
         except RedisError:
             _LOG.warning("chat_progress stage=emit status=unavailable")
 
     async def cancel(self) -> ProgressControlState:
-        return await self._transition("cancelled")
+        return await self._transition(_CONTROL, "cancelled")
 
-    async def finish(self) -> ProgressControlState:
+    async def transition_and_emit_terminal(self, *, status: str) -> ProgressControlState:
         if not self.started:
             return "missing"
-        return await self._transition("finished")
+        return await self._transition(
+            _TERMINAL, status, self._event("finished", status=status),
+            self._event("cancelled", status="cancelled"),
+        )
 
     async def seal(self) -> bool:
-        return await self.finish() != "cancelled"
+        return not self.started or await self._transition(_CONTROL, "sealed") == "sealed"
 
-    async def _transition(self, state: Literal["finished", "cancelled"]) -> ProgressControlState:
+    async def _transition(self, script: str, *args: str) -> ProgressControlState:
         try:
             value = await cast(
                 Awaitable[Any],
-                self._redis.eval(_TRANSITION, 1, self._state_key, "running", state),
+                self._redis.eval(
+                    script, 3, self._state_key, self._cancel_key, self._events_key, *args,
+                ),
             )
         except RedisError:
             _LOG.warning("chat_progress stage=transition status=unavailable")
@@ -141,16 +176,18 @@ class ChatProgressSession:
             return "cancelled"
         if value in (b"finished", "finished"):
             return "finished"
+        if value in (b"sealed", "sealed"):
+            return "sealed"
         return "missing"
 
     async def wait_cancelled(self) -> None:
         while True:
             try:
-                value = await self._redis.get(self._state_key) if self.started else None
+                value = await self._redis.get(self._cancel_key) if self.started else None
             except RedisError:
                 _LOG.warning("chat_progress stage=watch status=unavailable")
                 value = None
-            if value in (b"cancelled", "cancelled"):
+            if value is not None:
                 return
             await asyncio.sleep(_POLL)
 

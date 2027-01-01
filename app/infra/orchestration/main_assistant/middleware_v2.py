@@ -1,0 +1,937 @@
+"""Bounded AgentScope hooks. One instance and one evidence owner per Web turn."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, replace
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from agentscope.event import ToolResultEndEvent
+from agentscope.message import (
+    Msg,
+    TextBlock,
+    ThinkingBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+    ToolResultState,
+    UserMsg,
+)
+from agentscope.middleware import MiddlewareBase
+from agentscope.model import ChatResponse, FinishedReason
+from agentscope.tool import ToolChunk, ToolResponse
+
+from app.chat_sources import (
+    LOCAL_READS,
+    ChatReadCancelled,
+    ChatReadRequest,
+    SourceBranch,
+    SourceClarification,
+    chat_read_request,
+    source_retention,
+)
+from app.infra.llm.agentscope_chat import (
+    ToolErrorKind,
+    TurnLimits,
+    halt_tool_use,
+    model_call_count,
+    reserve_tool_execution,
+    tool_execution_count,
+    tool_halt_reason,
+)
+from app.infra.orchestration.agentscope_read_tools import (
+    AgentScopeRuntimeDependencies,
+    ReadToolScope,
+    ToolExecutor,
+    TurnReadEvidence,
+    session_matches,
+)
+from app.infra.orchestration.agentscope_runtime.catalog import CatalogTool
+from app.infra.orchestration.agentscope_runtime.im_broadcast_tool import PROPOSE_IM_BROADCAST
+from app.infra.orchestration.agentscope_runtime.ledger import (
+    BindingCard,
+    CallSnapshot,
+    Clarify,
+    TurnLedger,
+    current_tool_call_id,
+)
+from app.infra.orchestration.agentscope_runtime.toolkit import (
+    EXPORT_DATASET_XLSX,
+    EXPORT_OA_PENDING_REPORT,
+)
+from app.infra.orchestration.main_assistant.matter_context import (
+    detail_authorized,
+    lookup_uses_verb,
+    resolve_unit,
+)
+from app.infra.orchestration.main_assistant.policy import allow_experiment_read, read_only
+from app.infra.orchestration.main_assistant.settlement import blocked_tasks
+from app.knowledge.capability_selection import canonical_json
+from app.ports.capability_gateway import ExecutionResult
+from app.ports.trace import TraceAttemptExpectation, TraceEvent, TraceLifecyclePhase, trace_attempt
+from app.semantics.registry import exposure_for
+from app.version_binding import prompt_version_binding
+
+if TYPE_CHECKING:
+    from agentscope.agent import Agent
+    from agentscope.state import AgentState
+
+_EXPORTS = {EXPORT_DATASET_XLSX, EXPORT_OA_PENDING_REPORT}
+_READ_CONTROLS = {
+    "reset_tools",
+    "ask_user",
+    "report_unsupported",
+    "clarify_branch",
+    "catalog__explore",
+    "compute_evidence_table",
+}
+_GLOBAL_ERRORS = {
+    "turn_terminal",
+    "session_invalid",
+    "chat_session_invalid",
+    "tool_use_halted",
+    "tool_execution_budget_exceeded",
+    "turn_timeout",
+}
+_FINAL_GAP = "本轮查询未全部完成，请以已返回的来源结果为准。"
+_SINGLE_DAY_GAP = "本轮只查指定单日，该查询无法限定在当天，未执行。"
+
+
+def export_requested(message: str) -> bool:
+    """Admission for private files only. A data query cannot authorize a job."""
+    text = "".join(message.lower().split())
+    if re.search(
+        r"(?:不|别|禁止|取消|无需|能否|是否|怎么|怎样|如何|支持|已经|已|上次|正在|等待|哪些|能不能)"
+        r".{0,12}(?:导出|下载|生成|excel|xlsx)|导出(?:记录|历史|功能|权限|日志|失败|过的|的|状态|进度|任务|结果|情况|详情|问题)"
+        r"|(?:导出|下载|生成|excel|xlsx)[^。；;]*"
+        r"(?:多久|多长的?时间|多少(?:时间|秒|分钟|小时|天)|耗时|用时|怎么|怎样|如何|"
+        r"方式|方法|步骤|流程|教程|指南|能否|是否|吗[。]?$|[？?])",
+        text,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"(?:^|[，。；、,;]|并且?|然后|再|请|帮我|给我|我要|我想|麻烦)"
+            r"(?:请|帮我|给我|直接|立即|现在|顺便|再|也|一并|需要)*"
+            r"(?:(?:把|将).{1,50})?"
+            r"(?:导出|(?:生成|下载|制作|给我|输出为|保存为|转成).{0,32}(?:excel|xlsx|表格文件))",
+            text,
+        )
+    )
+
+
+def _final(text: str) -> ChatResponse:
+    return ChatResponse(
+        content=[TextBlock(text=text)],
+        is_last=True,
+        finished_reason=FinishedReason.COMPLETED,
+    )
+
+
+def _error(code: str) -> ToolResponse:
+    message = _SINGLE_DAY_GAP if code == "single_day_required" else f"该调用未执行（{code}）。"
+    return ToolResponse(
+        content=[TextBlock(text=message + "请继续其他可完成的分支。")],
+        metadata={"error_code": code},
+        state=ToolResultState.ERROR,
+    )
+
+
+@dataclass(slots=True)
+class GatewayReceipt:
+    turn: V2Middleware
+    attempt: TraceAttemptExpectation
+    proposal: bool = False
+    observed: bool = False
+    children: dict[str, TraceAttemptExpectation] = field(default_factory=dict)
+
+    @property
+    def run_id(self) -> str:
+        return self.turn.run_id
+
+    async def observe(self, event: TraceEvent) -> None:
+        """Project only persisted lifecycle facts. Do not copy adapter payloads."""
+        if self.proposal:
+            # Both proposal executors record intent only *after* coordinator
+            # admission. A schema/conflict refusal never reaches this point.
+            if event.event_type == "intent_parsed" and not self.observed:
+                await self.turn._phase(self.attempt, "dispatched")
+                self.observed = True
+            elif event.event_type == "capability_selected" and self.observed:
+                await self.turn._phase(self.attempt, "executing")
+            return
+        phase = event.attributes.get("lifecycle_phase")
+        if not phase:
+            return
+        if any(event.attributes.get(k) != v for k, v in self.attempt.model_dump().items()):
+            await self.turn._phase(self.attempt, "unknown")
+            return
+        key = event.capability_id or ""
+        if phase == "dispatched":
+            attempt = self.attempt
+            if self.observed:
+                # The overview workflow may dispatch additional gateway reads.
+                # Register each before returning control to the adapter.
+                attempt = attempt.model_copy(update={"attempt_id": uuid4().hex})
+                review = self.turn.deps.trace_review
+                assert review is not None
+                await review.record_pre_dispatch(
+                    tenant_id=event.tenant_id,
+                    run_id=self.run_id,
+                    attempt=attempt,
+                )
+            self.observed = True
+            self.children[key] = attempt
+        child = self.children.get(key, self.attempt)
+        await self.turn.deps.trace_port.record_step(
+            self.run_id,
+            event.task_id,
+            event.session_id,
+            tenant_id=event.tenant_id,
+            ai_user_id=event.ai_user_id,
+            capability_id=event.capability_id,
+            event_type=event.event_type,
+            error_code=event.error_code,
+            status=event.status,
+            attributes={
+                **child.model_dump(),
+                "branch_trace_id": event.trace_id,
+                "lifecycle_phase": phase,
+            },
+        )
+
+
+gateway_receipt: ContextVar[GatewayReceipt | None] = ContextVar("gateway_receipt", default=None)
+
+
+class _CheckedDispatch:
+    """The executor holds both locks here, after binding and before gateway dispatch."""
+
+    def __init__(self, turn: V2Middleware, state: AgentState) -> None:
+        self.turn = turn
+        self.state = state
+        delegate = turn.deps.orchestration
+        self.select_capability = delegate.select_capability
+        self.resolve_task_version_bindings = delegate.resolve_task_version_bindings
+        self.resume_capability = delegate.resume_capability
+        self.prepare_confirmation = delegate.prepare_confirmation
+        self.build_response = delegate.build_response
+
+    async def execute_capability(self, **kwargs: Any) -> ExecutionResult:
+        turn = self.turn
+        capability_id = kwargs["capability"].capability_id
+        if (
+            not await turn.active(self.state)
+            or not turn.read_allowed(capability_id)
+            or not detail_authorized(turn.request, capability_id, kwargs["arguments"])
+            or not turn._day_allowed(capability_id, kwargs["arguments"])
+        ):
+            return ExecutionResult(
+                status="denied",
+                error_code="policy_denied",
+                trace_id=kwargs["request_context"].request_id,
+            )
+        attempt = trace_attempt.get()
+        if attempt is None:
+            raise RuntimeError("missing_dispatch_receipt")
+        receipt = GatewayReceipt(turn, attempt)
+        token = gateway_receipt.set(receipt)
+        try:
+            result = await turn.deps.orchestration.execute_capability(**kwargs)
+            if not receipt.observed:
+                # A pre-adapter policy rejection has no adapter lifecycle. A
+                # successful call without gateway evidence must stay incomplete.
+                await turn._phase(
+                    attempt,
+                    "rejected" if result.status in {"denied", "binding_required"} else "unknown",
+                )
+            turn._dispatched.add(attempt.attempt_id)
+            return result
+        finally:
+            gateway_receipt.reset(token)
+
+
+class V2Middleware(MiddlewareBase):
+    def __init__(
+        self,
+        scope: ReadToolScope,
+        deps: AgentScopeRuntimeDependencies,
+        ledger: TurnLedger,
+        request: ChatReadRequest,
+        evidence: TurnReadEvidence,
+        limits: TurnLimits,
+        tools: dict[str, CatalogTool],
+        model_name: str,
+        prompt_version: str,
+        knowledge_digest: str,
+        deadline: float,
+        strict_single_day: bool,
+        run_id: str,
+    ) -> None:
+        self.scope, self.deps, self.ledger = scope, deps, ledger
+        self.request, self.evidence, self.limits = request, evidence, limits
+        self.tools, self.model_name = tools, model_name
+        self.prompt_version, self.knowledge_digest = prompt_version, knowledge_digest
+        self.deadline, self.strict_single_day = deadline, strict_single_day
+        self.policy = request.policy
+        self.run_id = run_id
+        self._names: dict[str, str] = {}
+        self._external: TraceAttemptExpectation | None = None
+        self._driving = False
+        self.exposed_names: set[str] = set()
+        self.clarifications: list[SourceClarification] = []
+        self.computed_from: dict[str, str] = {}
+        self._rejected: dict[str, str] = {}
+        self._dispatched: set[str] = set()
+        self._attempts: dict[str, TraceAttemptExpectation] = {}
+        self._logical: dict[tuple[str, str], str] = {}
+        self._closing = False
+        self._reserve = min(10.0, limits.turn_timeout_seconds / 10)
+
+    def read_allowed(self, capability_id: str) -> bool:
+        return bool(
+            self.request.policy is self.policy
+            and self.policy is not None
+            and (not read_only(self.request) or allow_experiment_read(capability_id))
+        )
+
+    def read_tool(self, key: str) -> CatalogTool | None:
+        return next(
+            (
+                item
+                for item in self.tools.values()
+                if key in (item.name, item.capability_id) and item.kind == "read"
+            ),
+            None,
+        )
+
+    def protect(self, capability_id: str) -> None:
+        if source_retention(capability_id) == "temporary" and not self.request.temporary:
+            self.evidence.restrict()
+        if not exposure_for(capability_id).allow_skill:
+            self.request.record_blocked = True
+
+    def _day_allowed(self, capability_id: str, arguments: dict[str, Any]) -> bool:
+        if not self.strict_single_day:
+            return True
+        day = self.evidence.single_day
+        if not day:
+            return False
+        if capability_id in {"menjin.get_stats", "menjin.search_access"}:
+            today = self.request.started_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
+            key = "period" if capability_id == "menjin.get_stats" else "range"
+            return day == today.isoformat() and arguments.get(key) == "today"
+        return self.evidence.admit_day(capability_id, arguments)
+
+    async def blocked(self) -> frozenset[str]:
+        return await blocked_tasks(
+            self.deps,
+            self.scope,
+            self.request,
+            self.ledger,
+            self.evidence,
+            pre_model=True,
+        )
+
+    def _remaining(self) -> float:
+        return self.deadline - asyncio.get_running_loop().time()
+
+    async def _session(self, state: AgentState) -> None:
+        if (
+            chat_read_request.get() is not self.request
+            or self.request.policy is not self.policy
+            or self.request.session_id != self.scope.session_id
+            or not session_matches(self.scope)
+            or not await self.request.active()
+        ):
+            halt_tool_use(state, "chat_session_invalid")
+            raise ChatReadCancelled("chat_session_invalid")
+
+    async def active(self, state: AgentState) -> bool:
+        await self._session(state)
+        if self.ledger.terminal is not None:
+            halt_tool_use(state, "turn_terminal")
+        if self._remaining() <= self._reserve:
+            halt_tool_use(state, "turn_timeout")
+        return not self._closing and tool_halt_reason(state) is None
+
+    def reader(self, tool: CatalogTool) -> Callable[..., Awaitable[ToolChunk]]:
+        async def read(_agent_state: AgentState, **arguments: Any) -> ToolChunk:
+            if not await resolve_unit(
+                self.deps,
+                self.scope,
+                self.request,
+                tool.capability_id,
+                arguments,
+            ):
+                self._reject_read(current_tool_call_id.get() or "", "policy_denied")
+                return ToolChunk(
+                    content=[TextBlock(text="上轮单位权限无法核实。")],
+                    state=ToolResultState.ERROR,
+                    metadata={"error_code": "policy_denied"},
+                )
+            checked = replace(self.deps, orchestration=_CheckedDispatch(self, _agent_state))
+            executor = ToolExecutor(
+                self.scope,
+                checked,
+                self.ledger,
+                tool.binding,
+                tool.name,
+                self.limits,
+                turn_evidence=self.evidence,
+                strict_provenance=True,
+                strict_single_day=self.strict_single_day,
+                defer_side_effects=True,
+            )
+            try:
+                async with asyncio.timeout_at(self.deadline - self._reserve):
+                    chunk = await executor.run(_agent_state, **arguments)
+            except TimeoutError:
+                halt_tool_use(_agent_state, "turn_timeout")
+                return ToolChunk(
+                    content=[TextBlock(text="查询时间已用完。")],
+                    metadata={"error_code": "turn_timeout"},
+                    state=ToolResultState.ERROR,
+                )
+            if isinstance(self.ledger.terminal, BindingCard):
+                # A missing source binding never ends the other independent reads.
+                self.ledger.terminal = None
+            return chunk
+
+        return read
+
+    def is_read_response(
+        self,
+        calls: list[ToolCallBlock],
+        exposed: frozenset[str],
+    ) -> bool:
+        return bool(calls) and all(
+            call.name in exposed
+            and (
+                call.name in self.ledger.read_sources
+                or call.name in {"clarify_branch", "catalog__explore", "compute_evidence_table"}
+            )
+            for call in calls
+        )
+
+    def classify_tool_error(
+        self,
+        tool_call_id: str,
+        name: str,
+        metadata: Mapping[str, Any],
+        state: AgentState,
+    ) -> ToolErrorKind:
+        if self.request.invalidated or self.ledger.terminal or tool_halt_reason(state):
+            return "business"
+        if metadata.get("error_code") in _GLOBAL_ERRORS:
+            return "business"
+        # SDK validation, group discovery, and individual source errors stay local.
+        return "discovery"
+
+    async def _phase(
+        self,
+        attempt: TraceAttemptExpectation,
+        phase: TraceLifecyclePhase,
+    ) -> None:
+        await self.deps.trace_port.record_step(
+            self.run_id,
+            self.ledger.task_id,
+            self.scope.session_id,
+            tenant_id=self.scope.tenant_id,
+            ai_user_id=self.scope.ai_user_id,
+            event_type="intent_parsed",
+            status="blocked" if phase == "rejected" else ("failed" if phase == "unknown" else "ok"),
+            attributes={**attempt.model_dump(), "lifecycle_phase": phase},
+        )
+
+    async def _propose(self, call: ToolCallBlock, batch_id: str) -> None:
+        review = self.deps.trace_review
+        if review is None:
+            raise RuntimeError("trace_review_unavailable")
+        fingerprint = hashlib.sha256(call.input.encode()).hexdigest()
+        logical = self._logical.setdefault((call.name, fingerprint), uuid4().hex)
+        attempt = TraceAttemptExpectation(
+            turn_id=self.ledger.turn_id,
+            logical_branch_id=logical,
+            batch_id=batch_id,
+            attempt_id=uuid4().hex,
+        )
+        await review.record_pre_dispatch(
+            tenant_id=self.scope.tenant_id,
+            run_id=self.run_id,
+            attempt=attempt,
+        )
+        self._attempts[call.id] = attempt
+        await self._phase(attempt, "proposed")
+
+    async def reject_undispatched(self) -> None:
+        """After the SDK has quiesced, close only attempts that never started."""
+        while self._attempts:
+            _, attempt = self._attempts.popitem()
+            await self._phase(attempt, "rejected")
+
+    def _reject_read(self, call_id: str, code: str) -> None:
+        ledger = self.ledger
+        name = self._names.get(call_id, "")
+        if (
+            name not in ledger.read_sources
+            or call_id not in ledger.read_call_order
+            or code == "duplicate_success_call"
+        ):
+            return
+        branch = ledger.branch_id(call_id)
+        if any(item.id == branch for item in ledger.blocked_read_branches):
+            return
+        tool = self.tools[name]
+        ledger.blocked_read_branches.append(
+            SourceBranch(
+                id=branch,
+                target=ledger.read_labels[tool.capability_id],
+                source=ledger.read_sources[name],
+                capability_id=tool.capability_id,
+                capability_version=tool.binding.version,
+                status="blocked",
+                error_code=code,
+                summary=(
+                    _SINGLE_DAY_GAP if code == "single_day_required" else "该来源未能完成本次查询。"
+                ),
+                retention=source_retention(tool.capability_id),
+            )
+        )
+
+    async def on_reply(
+        self,
+        agent: Agent,
+        input_kwargs: dict[str, Any],
+        next_handler: Callable[..., AsyncGenerator[Any, None]],
+    ) -> AsyncGenerator[Any, None]:
+        # ProposalCoordinator.drive can feed an external result back via agent.reply
+        # and park a new call inside the same drive. No attempt crosses this boundary.
+        if self._driving and self._external:
+            await self._end_external()
+        async for event in next_handler(**input_kwargs):
+            if isinstance(event, ToolResultEndEvent) and event.state == ToolResultState.ERROR:
+                # AgentScope validates before on_acting. Account for those refusals too.
+                call_id = event.tool_call_id
+                if attempt := self._attempts.pop(call_id, None):
+                    await self._phase(attempt, "rejected")
+                    self._reject_read(call_id, self._rejected.get(call_id, "tool_input_rejected"))
+            yield event
+        if self._driving:
+            await self._begin_external(agent)
+
+    def _snapshot(
+        self,
+        index: int,
+        schemas: list[dict[str, Any]],
+        system_prompt: str,
+    ) -> None:
+        digests = {
+            s["function"]["name"]: hashlib.sha256(canonical_json(s).encode()).hexdigest()
+            for s in schemas
+        }
+        self.exposed_names.update(digests)
+        self.ledger.calls[index] = CallSnapshot(
+            call_index=index,
+            tool_digests=digests,
+            capability_fingerprints={
+                key: self.tools[key].binding.fingerprint for key in digests if key in self.tools
+            },
+            binding=prompt_version_binding(
+                resource_id="runtime.agentscope_agent",
+                version=self.prompt_version,
+                model=self.model_name,
+                prompts=(system_prompt,),
+                response_schema={
+                    "tools": list(digests.items()),
+                    "knowledge_items_digest": self.knowledge_digest,
+                },
+            ),
+        )
+
+    def _clarify_person(self, call_id: str, tool: CatalogTool) -> None:
+        branch = self.ledger.branch_id(call_id)
+        self.ledger.blocked_read_branches.append(
+            SourceBranch(
+                id=branch,
+                source=self.ledger.read_sources[tool.name],
+                target=self.ledger.read_labels[tool.capability_id],
+                capability_id=tool.capability_id,
+                capability_version=tool.binding.version,
+                status="not_run",
+                retention="temporary",
+                summary="待补充人员查询条件。",
+            )
+        )
+        self.clarifications.append(
+            SourceClarification(
+                branch_id=branch,
+                question="请提供需要查询的人员姓名或业务编号。",
+            )
+        )
+
+    async def _prepare(self, calls: list[ToolCallBlock], index: int) -> None:
+        ledger = self.ledger
+        batch = uuid4().hex
+        ledger.response_tools[index] = tuple(call.name for call in calls)
+        for call in calls:
+            if call.id in ledger.call_of:
+                raise ValueError("duplicate_tool_call_id")
+            ledger.call_of[call.id] = index
+            self._names[call.id] = call.name
+            tool = self.tools.get(call.name)
+            try:
+                args = json.loads(call.input)
+            except ValueError:
+                args = None
+            if not isinstance(args, dict):
+                args = None
+            if call.name == "clarify_branch" and args:
+                target = self.read_tool(args.get("capability_id", ""))
+                if target:
+                    self.protect(target.capability_id)
+            if tool and tool.kind in {"read", "authorization"}:
+                # Reject a verb mistaken for a name before it creates a private branch.
+                if not self.request.continuation and lookup_uses_verb(tool.capability_id, args):
+                    self._rejected[call.id] = "detail_not_requested"
+                    call.input = "{}"
+                    continue
+                self.protect(tool.capability_id)
+                ledger.admit_branch(call.id)
+                if not detail_authorized(self.request, tool.capability_id, args):
+                    self._rejected[call.id] = "detail_not_requested"
+                    if tool.capability_id == "zhyw.search_inmates":
+                        self._clarify_person(call.id, tool)
+                    call.input = "{}"
+                elif args is not None:
+                    call.input = canonical_json(args)
+                ledger.selected_sources.setdefault(ledger.read_sources[call.name], None)
+            if call.name not in ledger.calls[index].tool_digests:
+                self._rejected[call.id] = "tool_not_exposed"
+        # Protection for all siblings must be in force before any blocking operation.
+        for call in calls:
+            await self._propose(call, batch)
+
+    async def _messages(self, messages: list[Msg]) -> list[Msg]:
+        """Apply one gate to all siblings and to previous results, including derived values."""
+        blocked = await self.blocked()
+        tasks = {item.call_id: item.task_id for item in self.ledger.executions}
+        tasks.update(self.computed_from)
+        result: list[Msg] = []
+        for msg in messages:
+            content = []
+            for block in msg.content:
+                if isinstance(block, ThinkingBlock) or (
+                    msg.role == "assistant" and isinstance(block, TextBlock)
+                ):
+                    continue
+                if isinstance(block, ToolCallBlock) and (blocked or block.id in self._rejected):
+                    block = block.model_copy(update={"input": "{}"})
+                if isinstance(block, ToolResultBlock):
+                    task = tasks.get(block.id)
+                    record = self.evidence.by_task.get(task) if task else None
+                    if block.state != ToolResultState.SUCCESS:
+                        code = self._rejected.get(block.id) or block.metadata.get("error_code")
+                        code = (
+                            code
+                            if isinstance(code, str)
+                            and re.fullmatch(
+                                r"[a-z0-9_]{1,80}",
+                                code,
+                            )
+                            else "tool_input_rejected"
+                        )
+                        output = (
+                            _SINGLE_DAY_GAP if code == "single_day_required"
+                            else f"调用未完成（{code}）。"
+                        )
+                        block = block.model_copy(update={"output": output})
+                    elif block.id not in self._names or (task and (not record or task in blocked)):
+                        block = block.model_copy(update={"output": "结果受限，不得推断明细。"})
+                    elif record and block.id not in self.computed_from:
+                        data = record.dataset
+                        info = {
+                            "evidence_id": record.evidence_id,
+                            "coverage_4d": asdict(data.coverage_4d),
+                            "gaps": data.gaps,
+                        }
+                        output = json.dumps(info, ensure_ascii=False)
+                        blocks = (
+                            block.output
+                            if isinstance(block.output, list)
+                            else [TextBlock(text=block.output)]
+                        )
+                        block = block.model_copy(
+                            update={"output": [TextBlock(text=output), *blocks]}
+                        )
+                content.append(block)
+            if content:
+                result.append(msg.model_copy(update={"content": content}))
+        return result
+
+    async def on_model_call(
+        self,
+        agent: Agent,
+        input_kwargs: dict[str, Any],
+        next_handler: Callable[..., Awaitable[ChatResponse | AsyncGenerator[ChatResponse, None]]],
+    ) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+        state, ledger = agent.state, self.ledger
+        if ledger.terminal is not None:
+            return _final(
+                ledger.terminal.question if isinstance(ledger.terminal, Clarify) else "本轮已结束。"
+            )
+        await self._session(state)
+        used = max(model_call_count(state), len(ledger.calls))
+        if self._closing or used >= self.limits.max_model_calls or self._remaining() <= 0:
+            ledger.model_error = (
+                "turn_timeout" if self._remaining() <= 0 else "model_call_budget_exceeded"
+            )
+            return _final(_FINAL_GAP)
+        messages = await self._messages(input_kwargs["messages"])
+        self._closing = (
+            used + 1 >= self.limits.max_model_calls
+            or state.cur_iter + 1 >= agent.react_config.max_iters
+            or tool_execution_count(state) >= self.limits.max_tool_executions
+            or self._remaining() <= self._reserve
+            or tool_halt_reason(state) is not None
+        )
+        if self._closing:
+            halt_tool_use(state, "summary_only")
+            messages.append(
+                UserMsg(
+                    name="user",
+                    content="本轮工具已停止。仅用文字总结获准证据，明确未完成部分和缺口。",
+                )
+            )
+            input_kwargs.update(tools=[], tool_choice=None)
+        index = len(ledger.calls) + 1
+        self._snapshot(index, input_kwargs.get("tools") or [], messages[0].get_text_content() or "")
+        response = await next_handler(**{**input_kwargs, "messages": messages})
+        if not isinstance(response, ChatResponse):
+            raise RuntimeError("unexpected_streaming_response")
+        response.content = [b for b in response.content if not isinstance(b, ThinkingBlock)]
+        calls = [b for b in response.content if isinstance(b, ToolCallBlock)]
+        if calls:
+            if self._closing:
+                for call in calls:
+                    await self._propose(call, f"closing-{index}")
+                    await self._phase(self._attempts.pop(call.id), "rejected")
+                ledger.model_error = "tool_execution_budget_exceeded"
+                return _final(_FINAL_GAP)
+            await self._prepare(calls, index)
+        return response
+
+    async def _admit(self, state: AgentState, call: ToolCallBlock) -> str | None:
+        name = call.name
+        if not await self.active(state):
+            return "tool_use_halted"
+        if call.id in self._rejected:
+            return self._rejected[call.id]
+        tool = self.tools.get(name)
+        if (
+            self.policy is None
+            or read_only(self.request)
+            and not (
+                name in _READ_CONTROLS
+                or tool
+                and tool.kind == "read"
+                and allow_experiment_read(tool.capability_id)
+            )
+        ):
+            return "experiment_restricted"
+        if tool and tool.kind == "read" and self.strict_single_day:
+            try:
+                args = json.loads(call.input)
+            except ValueError:
+                return "invalid_arguments"
+            if not isinstance(args, dict) or not self._day_allowed(tool.capability_id, args):
+                return "single_day_required"
+        if tool_execution_count(state) >= self.limits.max_tool_executions:
+            halt_tool_use(state, "tool_execution_budget_exceeded")
+            return "tool_execution_budget_exceeded"
+        if name in _EXPORTS:
+            if (
+                self.request.temporary
+                or not export_requested(self.request.original_message)
+                or await self.blocked()
+            ):
+                return "export_rejected"
+        if name in _EXPORTS or name == PROPOSE_IM_BROADCAST:
+            if self.request.progress and not await self.request.progress.seal():
+                raise ChatReadCancelled("chat_read_cancelled")
+        if not tool or tool.kind != "read":
+            if not reserve_tool_execution(state, self.limits):
+                halt_tool_use(state, "tool_execution_budget_exceeded")
+                return "tool_execution_budget_exceeded"
+        return None
+
+    async def on_acting(
+        self,
+        agent: Agent,
+        input_kwargs: dict[str, Any],
+        next_handler: Callable[..., AsyncGenerator[Any, None]],
+    ) -> AsyncGenerator[Any, None]:
+        call: ToolCallBlock = input_kwargs["tool_call"]
+        reason = await self._admit(agent.state, call)
+        attempt = self._attempts.pop(call.id)
+        if reason:
+            self._reject_read(call.id, reason)
+            await self._phase(attempt, "rejected")
+            yield _error(reason)
+            return
+        if call.name in self.ledger.read_sources:
+            digest = hashlib.sha256(call.input.encode()).hexdigest()
+            previous = next(
+                (
+                    item
+                    for item in self.ledger.executions
+                    if item.capability_id == self.ledger.business_tools[call.name]
+                    and item.execution.status == "completed"
+                    and item.args_digest == digest
+                ),
+                None,
+            )
+            if previous is not None:
+                # Refer to the gated original in context, never copy its result.
+                await self._phase(attempt, "reused")
+                yield ToolResponse(
+                    content=[TextBlock(text="相同条件已查询，请使用先前获准的结果。")],
+                    state=ToolResultState.SUCCESS,
+                )
+                return
+        token = current_tool_call_id.set(call.id)
+        trace_token = trace_attempt.set(attempt)
+        read = call.name in self.tools and self.tools[call.name].kind == "read"
+        reused = False
+        try:
+            if not read:
+                await self._phase(attempt, "dispatched")
+                await self._phase(attempt, "executing")
+            async for item in next_handler(**input_kwargs):
+                if isinstance(item, ToolResponse) and item.state == ToolResultState.ERROR:
+                    reused = item.metadata.get("error_code") == "duplicate_success_call"
+                    if not any(ex.call_id == call.id for ex in self.ledger.executions):
+                        self._reject_read(
+                            call.id, item.metadata.get("error_code") or "internal_error"
+                        )
+                yield item
+            if not read:
+                await self._phase(attempt, "returned")
+            elif attempt.attempt_id not in self._dispatched:
+                await self._phase(attempt, "reused" if reused else "rejected")
+        except BaseException:
+            await self._phase(attempt, "unknown")
+            raise
+        finally:
+            trace_attempt.reset(trace_token)
+            current_tool_call_id.reset(token)
+
+    async def _begin_external(self, agent: Agent) -> None:
+        awaiting = agent.state.get_awaiting_tool_calls(agent.name)
+        if not awaiting:
+            return
+        call = awaiting[0]
+        if (
+            not self.policy
+            or read_only(self.request)
+            or self.request.temporary
+            or not await self.active(agent.state)
+            or call.id in self._rejected
+            or len(awaiting) != 1
+            or call.name
+            not in {
+                *self.ledger.write_tools,
+                *self.ledger.browser_tools,
+            }
+        ):
+            await self._phase(self._attempts.pop(call.id), "rejected")
+            raise PermissionError("external_proposal_rejected")
+        if self.request.progress and not await self.request.progress.seal():
+            raise ChatReadCancelled("chat_read_cancelled")
+        attempt = self._attempts.pop(call.id)
+        self._external = attempt
+        trace_attempt.set(attempt)
+        gateway_receipt.set(GatewayReceipt(self, attempt, proposal=True))
+
+    async def _end_external(self) -> None:
+        receipt = gateway_receipt.get()
+        assert receipt and self._external is receipt.attempt
+        await self._phase(receipt.attempt, "returned" if receipt.observed else "rejected")
+        self._external = None
+        gateway_receipt.set(None)
+        trace_attempt.set(None)
+
+    @asynccontextmanager
+    async def external_attempt(self, agent: Agent) -> AsyncIterator[None]:
+        token = trace_attempt.set(None)
+        gateway_token = gateway_receipt.set(None)
+        self._driving = True
+        try:
+            await self._begin_external(agent)
+            yield
+        except BaseException:
+            if self._external:
+                await self._phase(self._external, "unknown")
+            raise
+        else:
+            if self._external:
+                await self._end_external()
+        finally:
+            self._external = None
+            self._driving = False
+            gateway_receipt.reset(gateway_token)
+            trace_attempt.reset(token)
+
+    async def run_continuation(
+        self,
+        state: AgentState,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> None:
+        tool = self.tools[name]
+        continuation = self.request.continuation
+        if (
+            tool.kind != "read"
+            or not self.read_allowed(tool.capability_id)
+            or continuation is None
+            or tool.capability_id != continuation.capability_id
+            or (
+                (continuation.fingerprint is not None or tool.capability_id not in LOCAL_READS)
+                and tool.binding.fingerprint != continuation.fingerprint
+            )
+            or tool.binding.version != continuation.version
+            or arguments != continuation.arguments
+        ):
+            raise PermissionError("source_reference_stale")
+        call = ToolCallBlock(id="continuation", name=name, input=canonical_json(arguments))
+        self.ledger.budget_overrun = continuation.budget_overrun
+        self._snapshot(
+            0,
+            [{"function": {"name": name, "parameters": tool.input_schema}}],
+            "继续当前用户授权的同一来源读取",
+        )
+        await self._prepare([call], 0)
+        if await self._admit(state, call):
+            await self._phase(self._attempts.pop(call.id), "rejected")
+            raise PermissionError("continuation_rejected")
+        attempt = self._attempts.pop(call.id)
+        token = current_tool_call_id.set(call.id)
+        trace_token = trace_attempt.set(attempt)
+        try:
+            chunk = await self.reader(tool)(state, **json.loads(call.input))
+            if attempt.attempt_id not in self._dispatched:
+                await self._phase(attempt, "rejected")
+                self._reject_read(call.id, chunk.metadata.get("error_code") or "internal_error")
+        except BaseException:
+            await self._phase(attempt, "unknown")
+            raise
+        finally:
+            trace_attempt.reset(trace_token)
+            current_tool_call_id.reset(token)
