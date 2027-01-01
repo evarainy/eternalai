@@ -72,6 +72,7 @@ class ZhzxReadContext:
     errors: int = 0
     daily_pages: tuple[int, ...] = ()
     daily_terminal: bool = False
+    daily_pagination_incomplete: bool = False
 
 
 zhzx_read_context: ContextVar[ZhzxReadContext | None] = ContextVar(
@@ -113,10 +114,8 @@ def _stamp(data: _Json, rows: list[_Json] | None = None) -> str | None:
     day = rows[0].get("date") if rows else None
     if rows and any(row.get("date") != day for row in rows):
         day = None
-    for value in (
-        data.get("observed_at"), data.get("date"), data.get("dash_date"), day,
-        data.get("synced_at"),
-    ):
+    # Echoed date filters alone do not establish an observation.
+    for value in (data.get("observed_at"), data.get("synced_at"), day):
         if isinstance(value, str):
             try:
                 datetime.fromisoformat(value)
@@ -205,9 +204,13 @@ def _provenance(op: str, params: _Params, data: _Json | None) -> None:
     ))
 
 
+def _has_count(value: dashboard.Counts | ZhzxCustodyDayItem) -> bool:
+    return value.registered is not None or value.in_custody is not None
+
+
 async def _read_board(client: httpx.AsyncClient, day: date) -> dashboard.Dashboard:
     params: _Params = {"dash_date": day.isoformat()}
-    board = None
+    observed: _Json | None = None
     try:
         board = await dashboard.read(client, day)
         context = zhzx_read_context.get()
@@ -215,10 +218,16 @@ async def _read_board(client: httpx.AsyncClient, day: date) -> dashboard.Dashboa
             board.totals = {day: board.totals[day]}
             if context.sink and _STRICT_BOARD_NOTE not in context.sink.gaps:
                 context.sink.gaps.append(_STRICT_BOARD_NOTE)
+        # The verified date control can be present even on an empty dashboard.
+        observed = {}
+        if (
+            board.totals is not None and _has_count(board.totals[day])
+            or board.units is not None and any(map(_has_count, board.units.values()))
+        ):
+            observed = {**params, "observed_at": day.isoformat()}
         return board
     finally:
-        # dashboard.read verifies the response's dashDate before returning.
-        _provenance("dashboard", params, params if board is not None else None)
+        _provenance("dashboard", params, observed)
 
 
 class _BearerTransport(httpx.AsyncHTTPTransport):
@@ -680,7 +689,10 @@ class DeskZhzxReader:
                     else "partial"
                 ),
             )
-            sink.confirmed_scope.update(date_from=start.isoformat(), date_to=end.isoformat())
+            if any(map(_has_count, items)):
+                sink.summary_confirmed_scope.update(
+                    date_from=start.isoformat(), date_to=end.isoformat(),
+                )
         return items
 
     async def _session(
@@ -826,9 +838,10 @@ class DeskZhzxReader:
         elif not isinstance(has_more, bool):
             raise _ReadError("protocol_error")
         if context and op == _DAILY_REPORTS:
+            end = (page - 1) * actual_size + len(items)
             context.daily_terminal = not has_more and (
                 data.get("has_more") is False or total is not None
-            )
+            ) and total in (None, end) and len(items) <= actual_size
         return ZhzxPageResult(
             status="ok", items=items, total=total, page=page, page_size=actual_size,
             has_more=has_more,
@@ -841,6 +854,7 @@ class DeskZhzxReader:
         result: list[_Json] = []
         context = zhzx_read_context.get()
         pages = []
+        totals: set[int] = set()
         contiguous = True
         page = 1
         page_size = _PAGE_LIMIT
@@ -850,15 +864,19 @@ class DeskZhzxReader:
             )
             result.extend(current.items)
             pages.append(current.page)
+            if current.total is not None:
+                totals.add(current.total)
             if (
                 (page > 1 and current.page_size != page_size)
                 or (current.has_more and len(current.items) != current.page_size)
+                or (current.has_more and current.total is not None
+                    and current.total <= len(result))
             ):
                 contiguous = False
             if not current.has_more:
                 if (
                     context and context.daily_terminal and contiguous
-                    and (current.total is None or current.total == len(result))
+                    and totals <= {len(result)}
                 ):
                     context.daily_pages = tuple(pages)
                 return result
@@ -887,7 +905,9 @@ class DeskZhzxReader:
             total = len(items)
         return ZhzxRosterResult(
             status="ok", year=year, month=month, prison=prison, items=items, total=total,
-            synced_at=_stamp(payload) if zhzx_read_context.get() else datetime.now(UTC).isoformat(),
+            synced_at=(
+                _stamp(payload, items) if zhzx_read_context.get() else datetime.now(UTC).isoformat()
+            ),
         )
 
     async def get_situation(
@@ -980,7 +1000,9 @@ class DeskZhzxReader:
                 notices.append(_MESSAGES["permission_denied"])
             if context and context.sink:
                 sink = context.sink
-                if board or rows or roster_row:
+                if _has_count(current):
+                    sink.summary_confirmed_scope["date"] = day
+                if (rows or roster_row) and set(grouped) <= {day}:
                     sink.confirmed_scope["date"] = day
                 sink.coverage = CoverageProof4D(
                     summary_coverage=(
@@ -1008,7 +1030,7 @@ class DeskZhzxReader:
                 units=units,
                 data_level="prison" if prisons else "district" if districts or units else "none",
                 synced_at=(
-                    (day if board or rows or roster_row else None) if context
+                    (day if _has_count(current) or rows or roster_row else None) if context
                     else datetime.now(UTC).isoformat()
                 ),
                 message=" ".join(notice for notice in notices if notice) or None,
@@ -1130,6 +1152,7 @@ class DeskZhzxReader:
             result = await self._page(principal, key, op, params, page=page, page_size=page_size)
             if aggregate_days:
                 context = zhzx_read_context.get()
+                display_terminal = context.daily_terminal if context else False
                 rows = (
                     await self._daily_rows(principal, key, params)
                     if result.has_more or page > 1 else result.items
@@ -1137,12 +1160,25 @@ class DeskZhzxReader:
                 start = date.fromisoformat(str(params["date_from"]))
                 end = date.fromisoformat(str(params["date_to"]))
                 unit = _text(params.get("unit"))
-                if context and context.sink:
+                if context:
+                    # The full read is a separate pagination sequence. Its last page
+                    # cannot certify the display page or contradict its row count.
+                    context.daily_terminal = display_terminal
+                    display_end = (page - 1) * result.page_size + len(result.items)
                     if (
-                        result.page == 1 and not result.has_more and context.daily_terminal
-                        and result.total in (None, len(rows))
+                        result.total not in (None, len(rows))
+                        or not result.has_more and (
+                            not display_terminal or display_end != len(rows)
+                        )
+                        or result.has_more and (
+                            len(result.items) != result.page_size or display_end >= len(rows)
+                        )
                     ):
+                        context.daily_pages = ()
+                    elif result.page == 1 and display_terminal:
                         context.daily_pages = (1,)
+                    context.daily_pagination_incomplete = not context.daily_pages
+                if context and context.sink:
                     if any(
                         (unit and (
                             (_text(row.get("unit")) or "").strip() != unit.strip()

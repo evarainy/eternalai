@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 
     from app.chat_sources import BudgetOverrunScope, SourceBranch
     from app.infra.llm.agentscope_chat import ReadGeneration, ToolErrorKind
-    from app.infra.orchestration.agentscope_read_tools import TaskClose
+    from app.infra.orchestration.agentscope_read_tools import TaskClose, TurnReadEvidence
     from app.infra.orchestration.agentscope_runtime.read_goals import ReadGoals
     from app.semantics.org.contracts import OrgAudienceResolution
     from app.sheet_workbench.service import WorkbookTurn
@@ -361,6 +361,9 @@ class TurnLedger:
     read_times: dict[tuple[str, str], TimeScope] = field(default_factory=dict)
     goals: ReadGoals | None = None
     person_lookup: bool = False
+    unrestricted_evidence: set[TurnReadEvidence] = field(
+        default_factory=set, repr=False, init=False,
+    )
     stream_muted: bool = False
     replace_warm_history: bool = False
     rejected_details: dict[str, ToolErrorKind] = field(default_factory=dict)
@@ -552,8 +555,11 @@ class TurnLedger:
                 )
 
     def protect_read(self, request: ChatReadRequest, capability_id: str) -> None:
-        if capability_id == PERSON:
+        if capability_id == PERSON and not self.person_lookup:
             self.person_lookup = True
+            for evidence in self.unrestricted_evidence:
+                evidence.restrict()
+            self.unrestricted_evidence.clear()
         if source_retention(capability_id) == "temporary":
             request.temporary = True
         if not exposure_for(capability_id).allow_skill:

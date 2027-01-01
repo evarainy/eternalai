@@ -825,27 +825,19 @@ def history_projection(
                     return None
                 return value
 
-            private = [message]
-            if clarification is not None:
-                private.append(clarification.question)
-            private.extend(
-                branch.summary for branch in projected.branches if branch.id in restricted_ids
-            )
-            protected = {"".join(text.split()) for text in private if text.strip()}
-            # Only code-owned business summaries may cross a mixed-turn boundary.
-            # A registered source alone can still return free-form answers.
-            fixed_summaries = {
+            # Even a completed sibling can echo private names in its summary or target.
+            local_summaries = {
                 "menjin.get_stats", "menjin.get_in_prison", "menjin.list_gates",
                 "zhzx.get_situation", "zhzx.get_duty_roster", "zhzx.list_duty_logs",
                 "zhzx.list_supervision", "zhzx.list_hazards", "zhzx.list_reports",
                 "zhyw.get_summary", "zhyw.list_todos", "tijian.list_events",
                 "erp.list_depts", "oa.list_pending_documents", "desk.list_memos",
                 "work.list_assigned", "work.list_sent", "work.list_series",
+                "work.list_completed", "u8.get_budget", "zhzx.list_daily_reports",
             }
-            count_summaries = {
+            oa_titles = {
                 "oa.list_pending_workflows": "OA 待办事宜",
                 "oa.list_system_messages": "OA 系统消息",
-                "zhzx.list_daily_reports": "指挥中心数据日报",
             }
             branches: list[SourceBranch] = []
             for branch in projected.branches:
@@ -854,33 +846,20 @@ def history_projection(
                     branch.id in restricted_ids or branch.status != "completed"
                     or branch.error_code is not None or capability is None
                     or COMPOSITE_READ_SOURCES.get(capability) != branch.source
+                    or capability not in local_summaries and capability not in oa_titles
                 ):
                     continue
-                if capability in count_summaries:
-                    # OA summaries append titles. Daily summaries may echo a requested unit.
-                    coverage = branch.coverage
-                    if coverage is None:
-                        continue
+                safe_summary = "来源查询已完成。"
+                coverage = branch.coverage
+                if coverage is not None:
                     if coverage.total is not None and coverage.total >= 0:
                         safe_summary = f"来源共 {coverage.total} 条"
                     elif coverage.returned_count is not None and coverage.returned_count >= 0:
                         safe_summary = f"本次返回 {coverage.returned_count} 条"
-                    else:
-                        continue
-                elif capability in {"work.list_completed", "u8.get_budget"}:
-                    # Only the first line is a fixed aggregate, before item titles.
-                    safe_summary = branch.summary.partition("\n")[0]
-                elif capability in fixed_summaries:
-                    safe_summary = branch.summary
-                else:
-                    continue
-                compact = "".join(safe_summary.split())
-                if not compact or any(text in compact for text in protected):
-                    continue
                 definition = LOCAL_READS.get(capability)
                 branches.append(SourceBranch(
                     id=f"b{len(branches) + 1}",
-                    target=definition.spec.name if definition else count_summaries[capability],
+                    target=definition.spec.name if definition else oa_titles[capability],
                     source=branch.source,
                     capability_id=capability,
                     capability_version=definition.spec.version if definition is not None else None,

@@ -453,6 +453,14 @@ class ReadEvidenceDataset(EvidenceDataset):
     row_absence: FieldObservation | None
     display_meta: dict[str, Any]
 
+    def as_temporary(self) -> ReadEvidenceDataset:
+        return replace(
+            self, temporary=True, display_meta={},
+            permissions=replace(
+                self.permissions, allow_model=False, allow_compute=False, allow_persist=False,
+            ),
+        )
+
 
 class TurnReadEvidence:
     """Shared by the turn's executors. Settlement drains or discards pending writes."""
@@ -461,14 +469,25 @@ class TurnReadEvidence:
         self, scope: ReadToolScope, turn_id: str, *, single_day: str | None = None,
     ) -> None:
         self.owner = scope.tenant_id, scope.ai_user_id, scope.session_id, turn_id
-        self.store = TurnEvidenceStore(
-            tenant_id=scope.tenant_id, ai_user_id=scope.ai_user_id,
-            session_id=scope.session_id, turn_id=turn_id,
-        )
+        self.store = self._empty_store()
         self.single_day = single_day
         self.by_task: dict[str, EvidenceRecord] = {}
         self.pending_skill_records: list[RecordCall] = []
         self.pending_snapshots: list[Snapshot] = []
+
+    def _empty_store(self) -> TurnEvidenceStore:
+        tenant, user, session, turn = self.owner
+        return TurnEvidenceStore(
+            tenant_id=tenant, ai_user_id=user, session_id=session, turn_id=turn,
+        )
+
+    def restrict(self) -> None:
+        # A later batch introduced a person lookup. Retire the previous IDs and
+        # synchronously replace both lookup paths under the same turn owner.
+        self.store = self._empty_store()
+        for task_id, record in self.by_task.items():
+            self.add(task_id, cast(ReadEvidenceDataset, record.dataset).as_temporary())
+        self.take_pending(persist=False)
 
     def add(self, task_id: str, dataset: ReadEvidenceDataset) -> None:
         tenant, user, session, turn = self.owner
@@ -579,6 +598,8 @@ def _read_evidence(
         meta["row_absence"] = sink.row_absence.kind
     if sink.match_mode is not None:
         meta["match_mode"] = sink.match_mode
+    if sink.summary_confirmed_scope:
+        meta["summary_confirmed_scope"] = sink.summary_confirmed_scope
     if confirmed:
         meta["source_confirmed_scope"] = confirmed
         differences = sorted(
@@ -1071,8 +1092,13 @@ class ToolExecutor:
         index = len(ledger.executions)
         completed = execution.status == "completed"
         if completed and outcome.evidence is not None:
-            self.turn_evidence.add(task_id, outcome.evidence)
-            self.turn_evidence.pending_snapshots.extend(outcome.snapshots)
+            evidence = outcome.evidence
+            if ledger.person_lookup:
+                evidence = evidence.as_temporary()
+            elif not evidence.temporary:
+                ledger.unrestricted_evidence.add(self.turn_evidence)
+                self.turn_evidence.pending_snapshots.extend(outcome.snapshots)
+            self.turn_evidence.add(task_id, evidence)
         ledger.executions.append(
             LedgerExecution(
                 task_id=task_id,
@@ -1435,9 +1461,12 @@ class ToolExecutor:
         model_data = envelope.data
         model_message = envelope.message
         exposure = exposure_for(capability_id)
-        temporary = source_retention(capability_id) == "temporary" or (
-            capability_id == "desk.list_memos" and current_request is not None
-            and current_request.selected_memo is not None
+        # source_projection can rebuild an independent custody total for a person
+        # lookup. The original dataset here still contains the restricted rows.
+        temporary = (
+            self._ledger.person_lookup or source_retention(capability_id) == "temporary"
+            or (capability_id == "desk.list_memos" and current_request is not None
+                and current_request.selected_memo is not None)
         )
         if not exposure.allow_model or temporary:
             fields = {"coverage", "total", "total_count"}
@@ -1463,10 +1492,8 @@ class ToolExecutor:
             and scope.channel == "web" and scope.im_source is None
             and capability_id in self._ledger.read_labels
             and exposure.allow_workbook_export
-            and source_retention(capability_id) == "normal"
+            and not temporary
             and (current_request is None or not current_request.temporary)
-            and not (current_request and current_request.selected_memo is not None
-                     and capability_id == "desk.list_memos")
         ):
             owner = FileArtifactOwner(scope.tenant_id, scope.ai_user_id)
             try:
@@ -1486,12 +1513,17 @@ class ToolExecutor:
                 if workbook is not None:
                     hints.append("本次数据快照不可用，无法据此填表。")
         if self._strict_provenance:
-            if (
-                execution.status == "completed" and exposure.allow_model and not temporary
-                and confirmed
-            ):
-                model_message = "来源确认口径 " + canonical_json(confirmed) + "。" + model_message
-        elif self._ledger.semantic_turn and execution.status == "completed":
+            if execution.status == "completed" and exposure.allow_model and not temporary:
+                if sink and sink.summary_confirmed_scope:
+                    model_message = (
+                        "仅汇总确认口径 " + canonical_json(sink.summary_confirmed_scope)
+                        + "。" + model_message
+                    )
+                if confirmed:
+                    model_message = (
+                        "来源确认口径 " + canonical_json(confirmed) + "。" + model_message
+                    )
+        elif self._ledger.semantic_turn and execution.status == "completed" and not temporary:
             spec = DEFAULT_REGISTRY.get(capability_id)
             if spec and spec.exposure.allow_model:
                 effective = {k: arguments[k] for k in (*spec.time.parameters, "metric_key")

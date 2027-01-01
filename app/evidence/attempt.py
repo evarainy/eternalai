@@ -19,6 +19,7 @@ class EvidenceSink:
     gaps: list[str] = field(default_factory=list)
     match_mode: str | None = None
     row_absence: FieldObservation | None = None
+    summary_confirmed_scope: dict[str, str] = field(default_factory=dict)
 
 
 evidence_attempt: ContextVar[EvidenceSink | None] = ContextVar("evidence_attempt", default=None)

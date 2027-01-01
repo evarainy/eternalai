@@ -229,7 +229,9 @@ def _page_view(
     )
 
 
-def _daily_proof(sink: EvidenceSink, page: ZhzxPageResult, arguments: dict[str, Any]) -> None:
+def _daily_proof(
+    sink: EvidenceSink, page: ZhzxPageResult, arguments: dict[str, Any], coverage: SourceCoverage,
+) -> None:
     rows = page.items
     unit = arguments.get("unit", "").strip()
     fuzzy = sink.match_mode == "fuzzy" or bool(unit) and (
@@ -259,14 +261,16 @@ def _daily_proof(sink: EvidenceSink, page: ZhzxPageResult, arguments: dict[str, 
         sink.gaps.append("日报明细与所查日期、班次或层级不一致。")
     if fuzzy:
         sink.gaps.append("日报明细含模糊匹配或同名单位，不能作为单一单位的完整明细。")
-    if page.has_more or page.page > 1:
+    if coverage.truncated:
+        sink.gaps.append("日报分页终点或总数未核实，无法确认已取得全部明细。")
+    elif page.has_more or page.page > 1:
         sink.gaps.append("日报明细只返回当前页，逐日汇总不代表已取得全部明细。")
     sink.coverage = replace(
         sink.coverage,
         raw_row_coverage=(
-            "partial_paginated" if page.has_more or page.page > 1
+            "partial_paginated" if coverage.truncated or page.has_more or page.page > 1
             else "partial_fuzzy" if fuzzy
-            else "unknown" if mismatched or page.total is not None and page.total != len(rows)
+            else "unknown" if mismatched
             else "complete"
         ),
     )
@@ -791,6 +795,14 @@ class DeskChatReadAdapter:
         coverage = _coverage(
             page.page, page.page_size, page.total, len(page.items), has_more=page.has_more,
         )
+        if operation == "list_daily_reports":
+            coverage.truncated = context.daily_pagination_incomplete
+            if not page.has_more and not context.daily_terminal:
+                coverage.has_more = None
+                coverage.has_more_basis = None
+                coverage.truncated = True
+            elif page.total is None:
+                coverage.has_more_basis = "source_has_more" if context.daily_terminal else None
         view = _page_view(title, page.items, coverage, observed_at=page.synced_at, scope=scope)
         if operation == "list_daily_reports":
             if sink:
@@ -798,7 +810,7 @@ class DeskChatReadAdapter:
                     {k: value for k, value in row.items() if k in _ZHZX_DAILY_ROW["properties"]}
                     for row in page.items
                 ]
-                _daily_proof(sink, page, arguments)
+                _daily_proof(sink, page, arguments, coverage)
             view.data = {
                 "items": page.items,
                 "daily_totals": [day.model_dump() for day in page.daily_totals],
