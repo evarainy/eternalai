@@ -23,6 +23,7 @@ from hmac import compare_digest
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from agentscope.message import TextBlock, ToolResultState
 from agentscope.state import AgentState
@@ -558,6 +559,17 @@ def _summary_only(capability_id: str) -> bool:
     return capability_id in LOCAL_READS and capability_id not in LOCAL_READ_OUTPUT_SCHEMAS
 
 
+def shanghai_timestamp(value: str | None) -> str | None:
+    """Localize only offset-aware instants, leaving business dates and labels intact."""
+    if not value:
+        return value
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    return instant.astimezone(ZoneInfo("Asia/Shanghai")).isoformat() if instant.tzinfo else value
+
+
 def _read_evidence(
     capability: CapabilitySpec, projection: dict[str, Any], sink: EvidenceSink,
     *, temporary: bool, confirmed: dict[str, Any], strict_provenance: bool = False,
@@ -618,6 +630,21 @@ def _read_evidence(
         } and not paging:
             # These validated responses contain whole statistical tables, not page excerpts.
             proof = replace(proof, raw_row_coverage="complete", field_return="complete")
+        elif capability_id == "work.list_assigned":
+            # The separate OA preview is never a whole table, even for a complete work list.
+            tables.pop("oa_recent", None)
+            rows = tables.get("handling", ())
+            total = paging.get("total")
+            if (
+                paging.get("has_more") is False and paging.get("truncated") is False
+                and total is not None and total == paging.get("returned_count")
+                and "handling" in tables and all("count" in row for row in rows)
+                and sum(row["count"] for row in rows) == total
+            ):
+                proof = replace(
+                    proof, raw_row_coverage="complete", field_return="complete",
+                    summary_coverage="complete",
+                )
         elif capability_id.startswith("erp.") and "items" in tables and paging:
             complete = (
                 paging.get("page") == 1 and paging.get("has_more") is False
@@ -1566,6 +1593,12 @@ class ToolExecutor:
             if temporary or not exposure.allow_model:
                 model_data = None
             elif execution.status == "completed":
+                if model_data:
+                    for key in ("observed_at", "read_at"):
+                        if isinstance(model_data.get(key), str):
+                            model_data[key] = shanghai_timestamp(model_data[key])
+                if capability_id == "work.list_assigned":
+                    model_message += "。办理和到期统计范围仅限工作台待办，oa_recent 仅为近期预览。"
                 if capability_id == "zhzx.get_situation" and model_data:
                     situation = model_data.get("data")
                     if isinstance(situation, dict):

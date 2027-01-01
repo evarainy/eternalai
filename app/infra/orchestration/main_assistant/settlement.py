@@ -35,6 +35,7 @@ from app.infra.orchestration.agentscope_read_tools import (
     ReadToolScope,
     TurnReadEvidence,
     session_matches,
+    shanghai_timestamp,
 )
 from app.infra.orchestration.agentscope_runtime.ledger import (
     Clarify,
@@ -55,7 +56,7 @@ from app.infra.orchestration.main_assistant.policy import uses_v2
 from app.ports.conversation_history import MatterSummary, turn_delivery
 from app.ports.response_envelope import ResponseEnvelope, ResponseEnvelopeStatus
 
-_LOG = logging.getLogger(__name__)
+_LOG = logging.getLogger("uvicorn.error.main_assistant")
 _PROTOCOL = re.compile(
     r"<(?:tool_call|tool_code|function(?:=|>))|(?:^|\s)tool_code>"
     r"|<\|(?:tool_call|tool_calls|function_call|assistant|observation|begin_of_tool)",
@@ -68,7 +69,26 @@ _CALL = re.compile(
     r"""(?:["'](?:name|function)["']\s*[:：]\s*["']|(?:^|[\s(（：、，。；,;:]))"""
     r"""([\w.-]+)(?=["']|\s*[(（])"""
     r"|(?<![a-zA-Z0-9_])([a-zA-Z0-9_-]+__[a-zA-Z0-9_-]+)(?![a-zA-Z0-9_])"
+    r"|[\x60（]\s*([A-Za-z0-9_-]+[._][A-Za-z0-9_.-]+)\s*(?=[\x60）])"
 )
+_EXPLANATION = re.compile(
+    r"只支持|不支持|无法查询|没有历史|未取得|只能使用当前登录身份|请确认|请提供|"
+    r"无权查询|无法访问|不能代查|请明确|举例说明|例如|假设"
+)
+_BUSINESS_CLAIM = re.compile(
+    r"(?:来源[*_]*\s*[:：]|(?:数据|结果)来自)\s*[*_]*(?:综合业务|指挥中心|门禁|体检|ERP|U8|OA|zhyw|zhzx)"
+    r"|(?:根据|来自|已查询).{0,12}(?:系统|指挥中心|综合业务|门禁|体检|ERP|U8|OA)"
+    r".{0,12}(?:结果|数据|显示|快照)"
+    r"|(?:在册|实际在押|在押|备勤|值班警力|寄押|待释|已释|产值|预算|执行率|报名人数|"
+    r"剩余名额|进出人次|待办|超期)[^，。；\n]{0,12}\d[\d,.]*[*_]*\s*"
+    r"(?:人次|人|辆次|万元|元|[%％]|件|项|条|名额)",
+    re.I,
+)
+_SAFE_ERRORS = frozenset({
+    "erp_invalid_dept", "erp_invalid_query", "u8_captcha_required",
+    "u8_fiscal_year_unavailable", "u8_budget_no_scheme", "tijian_not_found",
+    "needs_binding_scope", "detail_not_requested",
+})
 _BARE_CONTROL = re.compile(
     r"(?<![a-zA-Z0-9_])(?:clarify_branch|catalog__explore|compute_evidence_table|"
     r"activate_tool_group|reset_tools|" + "|".join(map(re.escape, CONTROL_TOOLS))
@@ -328,8 +348,11 @@ def _branch(
         status=status,
         error_code=error,
         summary=view.summary
-        if allowed
-        else ("需要先完成来源验证。" if error == "u8_captcha_required" else "该来源未能完成查询。"),
+        if allowed or (
+            definition and view.error_code in _SAFE_ERRORS
+            and item.execution.error_code not in {"policy_denied", "upstream_permission_denied"}
+        )
+        else "该来源未能完成查询。",
         scope=view.scope if allowed else {},
         observed_at=view.observed_at if allowed else None,
         read_at=view.read_at or item.read_at,
@@ -386,7 +409,16 @@ def _branches(
             )
         )
     order = {branch: i for i, branch in enumerate(ledger.read_call_order.values())}
-    return sorted(branches, key=lambda b: order.get(b.id, len(order)))
+    seen: set[tuple[str | None, str, str, str | None]] = set()
+    result = []
+    for branch in sorted(branches, key=lambda b: order.get(b.id, len(order))):
+        if branch.status in {"blocked", "failed", "timeout"}:
+            key = (branch.capability_id, branch.target, branch.status, branch.error_code)
+            if key in seen:
+                continue
+            seen.add(key)
+        result.append(branch)
+    return result
 
 
 def _summary(
@@ -448,7 +480,12 @@ def _summary(
 
 def _branch_text(branch: SourceBranch) -> str:
     if branch.retention == "normal":
-        return source_branch_text(branch)
+        return source_branch_text(branch.model_copy(update={
+            "observed_at": shanghai_timestamp(branch.observed_at),
+            "read_at": shanghai_timestamp(branch.read_at),
+        }))
+    if branch.status != "completed" and branch.error_code in _SAFE_ERRORS:
+        return branch.summary
     if branch.status != "completed":
         return "临时查询结果仅供本轮查看。"
     coverage = branch.coverage
@@ -570,6 +607,14 @@ async def settle(
         ledger.model_error = "tool_protocol_text"
     blocked = await blocked_tasks(deps, scope, request, ledger, evidence, pre_model=False)
     branches = _branches(ledger, evidence, blocked, names)
+    if (
+        text and not ledger.executions and not branches
+        and not isinstance(ledger.terminal, (Clarify, Unsupported))
+        and not _EXPLANATION.search(text) and _BUSINESS_CLAIM.search(text)
+    ):
+        _LOG.warning("v2_delivery text_withheld run_id=%s reason=ungrounded_claim", run_id)
+        text = None
+        ledger.model_error = "ungrounded_claim"
     if any(b.retention == "temporary" for b in branches):
         request.temporary = request.record_blocked = True
     known = {b.id: b for b in branches}
