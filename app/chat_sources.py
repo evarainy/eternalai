@@ -627,6 +627,9 @@ class SourceBranch(BaseModel):
     coverage: SourceCoverage | None = None
     actions: list[SourceAction] = Field(default_factory=list)
     retention: SourceRetention = "normal"
+    display_meta: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None, repr=False,
+    )
 
 
 class SourceClarification(BaseModel):
@@ -798,35 +801,96 @@ def history_projection(
     data = None
     summary = "本轮含仅临时展示的来源，受限内容未保存。"
     if projected is not None:
+        clarification = projected.clarification
+        restricted_ids = {
+            branch.id for branch in projected.branches
+            if branch.retention == "temporary"
+            or (branch.capability_id is not None
+                and source_retention(branch.capability_id) == "temporary")
+            or (clarification is not None and clarification.branch_id == branch.id)
+        }
         temporary = (
-            temporary or projected.retention == "temporary" or projected.clarification is not None
+            temporary or projected.retention == "temporary" or clarification is not None
+            or bool(restricted_ids)
         )
-        branches = [
-            branch.model_copy(update={
-                "data": source_display_data(branch.data),
-                "actions": [
-                    action.model_copy(update={"reference": None, "resource_id": None})
-                    if action.destination in {
-                        "emobile_attachment", "zulip_attachment", "file_download",
-                    }
-                    else action.model_copy(update={"reference": None})
-                    for action in branch.actions
-                ] if not temporary else [],
-            })
-            for branch in projected.branches
-            if not temporary or branch.retention == "normal"
-        ]
-        updates: dict[str, Any] = {"branches": branches}
         if temporary:
+            # Rebuild only independently delivered summaries. The original card, its
+            # metadata and the response shell can all contain the private question.
+            def history_time(value: str | None) -> str | None:
+                if value is None or not re.fullmatch(r"[0-9T Z:+.\-]+", value):
+                    return None
+                try:
+                    datetime.fromisoformat(value)
+                except ValueError:
+                    return None
+                return value
+
+            # Even a completed sibling can echo private names in its summary or target.
+            local_summaries = {
+                "menjin.get_stats", "menjin.get_in_prison", "menjin.list_gates",
+                "zhzx.get_situation", "zhzx.get_duty_roster", "zhzx.list_duty_logs",
+                "zhzx.list_supervision", "zhzx.list_hazards", "zhzx.list_reports",
+                "zhyw.get_summary", "zhyw.list_todos", "tijian.list_events",
+                "erp.list_depts", "oa.list_pending_documents", "desk.list_memos",
+                "work.list_assigned", "work.list_sent", "work.list_series",
+                "work.list_completed", "u8.get_budget", "zhzx.list_daily_reports",
+            }
+            oa_titles = {
+                "oa.list_pending_workflows": "OA 待办事宜",
+                "oa.list_system_messages": "OA 系统消息",
+            }
+            branches: list[SourceBranch] = []
+            for branch in projected.branches:
+                capability = branch.capability_id
+                if (
+                    branch.id in restricted_ids or branch.status != "completed"
+                    or branch.error_code is not None or capability is None
+                    or COMPOSITE_READ_SOURCES.get(capability) != branch.source
+                    or capability not in local_summaries and capability not in oa_titles
+                ):
+                    continue
+                safe_summary = "来源查询已完成。"
+                coverage = branch.coverage
+                if coverage is not None:
+                    if coverage.total is not None and coverage.total >= 0:
+                        safe_summary = f"来源共 {coverage.total} 条"
+                    elif coverage.returned_count is not None and coverage.returned_count >= 0:
+                        safe_summary = f"本次返回 {coverage.returned_count} 条"
+                definition = LOCAL_READS.get(capability)
+                branches.append(SourceBranch(
+                    id=f"b{len(branches) + 1}",
+                    target=definition.spec.name if definition else oa_titles[capability],
+                    source=branch.source,
+                    capability_id=capability,
+                    capability_version=definition.spec.version if definition is not None else None,
+                    status="completed",
+                    summary=mask_personal_numbers(safe_summary),
+                    observed_at=history_time(branch.observed_at),
+                    read_at=history_time(branch.read_at),
+                ))
             if branches:
                 summary = "\n".join([summary, *(source_branch_text(branch) for branch in branches)])
-            updates.update({
-                "completion": "partial" if branches else "none",
-                "confirmation_data": None,
-                "sheet_fill_result": None,
-                "clarification": None,
-            })
-        data = projected.model_copy(update=updates).model_dump(mode="json")
+            data = MultiSourceResult(
+                completion="partial" if branches else "none",
+                retention="temporary",
+                branches=branches,
+            ).model_dump(mode="json")
+        else:
+            branches = [
+                branch.model_copy(update={
+                    "data": source_display_data(branch.data),
+                    "actions": [
+                        action.model_copy(update={"reference": None, "resource_id": None})
+                        if action.destination in {
+                            "emobile_attachment", "zulip_attachment", "file_download",
+                        }
+                        else action.model_copy(update={"reference": None})
+                        for action in branch.actions
+                    ],
+                })
+                for branch in projected.branches
+            ]
+            data = projected.model_copy(update={"branches": branches}).model_dump(mode="json")
     if temporary:
         # Preserve the lookup masking applied to retained branches of temporary turns.
         redactions: dict[str, str] = {}

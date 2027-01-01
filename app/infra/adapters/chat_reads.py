@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from time import monotonic
 from typing import Any, cast
@@ -12,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from app.chat_sources import (
     _TIJIAN_MAX_SAFE_INT,
+    _ZHZX_DAILY_ROW,
     U8_BUDGET_VIEW_FIELDS,
     ZHYW_METRIC_LABELS,
     SourceAction,
@@ -20,7 +22,10 @@ from app.chat_sources import (
     chat_read_request,
     gate_name_key,
 )
+from app.evidence.attempt import EvidenceSink
+from app.evidence.coverage import FieldObservation
 from app.infra.adapters.menjin.desk_menjin import parse_access_timestamp
+from app.infra.adapters.zhzx.desk_zhzx import ZhzxReadContext, zhzx_read_context
 from app.infra.llm.agentscope_chat import turn_seconds_remaining
 from app.ports.adapter import AdapterResult
 from app.ports.auth import Principal
@@ -222,6 +227,59 @@ def _page_view(
         observed_at=observed_at,
         coverage=coverage,
     )
+
+
+def _daily_proof(
+    sink: EvidenceSink, page: ZhzxPageResult, arguments: dict[str, Any], coverage: SourceCoverage,
+) -> None:
+    rows = page.items
+    unit = arguments.get("unit", "").strip()
+    fuzzy = sink.match_mode == "fuzzy" or bool(unit) and (
+        any(
+            not isinstance(row.get("unit"), str)
+            or row["unit"].strip() != unit
+            or row.get("prison") != rows[0].get("prison")
+            for row in rows
+        )
+    )
+    start = arguments.get("date_from", "")
+    end = arguments.get("date_to", "9999-12-31")
+    mismatched = any(
+        not isinstance(row.get("date"), str)
+        or not start <= row["date"] <= end
+        or any(
+            key in arguments and row.get(key) != arguments[key]
+            for key in ("date", "period", "row_level")
+        )
+        for row in rows
+    )
+    if unit:
+        sink.match_mode = "fuzzy" if fuzzy else "exact" if rows else "unknown"
+        if not rows and sink.row_absence is None:
+            sink.row_absence = FieldObservation("unknown")
+    if mismatched:
+        sink.gaps.append("日报明细与所查日期、班次或层级不一致。")
+    if fuzzy:
+        sink.gaps.append("日报明细含模糊匹配或同名单位，不能作为单一单位的完整明细。")
+    if coverage.truncated:
+        sink.gaps.append("日报分页终点或总数未核实，无法确认已取得全部明细。")
+    elif page.has_more or page.page > 1:
+        sink.gaps.append("日报明细只返回当前页，逐日汇总不代表已取得全部明细。")
+    sink.coverage = replace(
+        sink.coverage,
+        raw_row_coverage=(
+            "partial_paginated" if coverage.truncated or page.has_more or page.page > 1
+            else "partial_fuzzy" if fuzzy
+            else "unknown" if mismatched
+            else "complete"
+        ),
+    )
+    sink.confirmed_scope.update(page=page.page, page_size=page.page_size)
+    for key in ("date", "period", "row_level", "unit"):
+        if key == "unit" and fuzzy:
+            continue
+        if rows and key in arguments and all(row.get(key) == arguments[key] for row in rows):
+            sink.confirmed_scope[key] = arguments[key]
 
 
 ErpReadResult = (
@@ -511,7 +569,7 @@ class DeskChatReadAdapter:
         if source == "zhyw":
             return await self._zhyw_read(principal, operation, arguments)
         if source == "zhzx":
-            return await self._zhzx_read(principal, operation, arguments)
+            return await self._zhzx_read(principal, operation, arguments, context)
         if source == "menjin":
             return await self._menjin_read(principal, operation, arguments)
         if source == "tijian":
@@ -648,6 +706,7 @@ class DeskChatReadAdapter:
 
     async def _zhzx_read(
         self, principal: Principal, operation: str, arguments: dict[str, Any],
+        context: dict[str, Any],
     ) -> tuple[str, SourceReadView | None]:
         reader = self._zhzx
         if reader is None:
@@ -668,11 +727,34 @@ class DeskChatReadAdapter:
                 raise ValueError
         except ValueError:
             return "needs_binding_scope", SourceReadView(summary="请核对指挥中心查询日期。")
+        strict_day = None
+        if context.get("strict_single_day"):
+            if operation == "get_duty_roster" or not (
+                (target and not start and not end) or (not target and start and start == end)
+            ):
+                return "needs_binding_scope", SourceReadView(summary="此查询无法限定为单日。")
+            strict_day = (target or dates["date_from"]).isoformat()
+        read_context = ZhzxReadContext(context.get("evidence_sink"), strict_day)
+        token = zhzx_read_context.set(read_context)
+        try:
+            return await self._zhzx_view(
+                reader, principal, operation, arguments, target, read_context,
+            )
+        finally:
+            zhzx_read_context.reset(token)
+
+    async def _zhzx_view(
+        self, reader: DeskZhzxReaderPort, principal: Principal, operation: str,
+        arguments: dict[str, Any], target: date | None, context: ZhzxReadContext,
+    ) -> tuple[str, SourceReadView | None]:
+        sink = context.sink
         scope = {**_SELF, **arguments}
         if operation == "get_situation":
             situation = await reader.get_situation(principal, target_date=target)
             if situation.status != "ok":
                 return situation.status, None
+            if context.strict_day and situation.date != context.strict_day:
+                return "protocol_error", None
             data = situation.model_dump(exclude={"status", "synced_at", "portal_url"})
             data["unit_leader_names"] = list(dict.fromkeys(
                 name for unit in situation.units for name in unit.leader_names
@@ -705,11 +787,30 @@ class DeskChatReadAdapter:
         page = await read_page(principal, **arguments)
         if page.status != "ok":
             return page.status, None
+        if context.strict_day and (
+            any(row.get("date") != context.strict_day for row in page.items)
+            or any(day.date != context.strict_day for day in page.daily_totals)
+        ):
+            return "protocol_error", None
         coverage = _coverage(
             page.page, page.page_size, page.total, len(page.items), has_more=page.has_more,
         )
+        if operation == "list_daily_reports":
+            coverage.truncated = context.daily_pagination_incomplete
+            if not page.has_more and not context.daily_terminal:
+                coverage.has_more = None
+                coverage.has_more_basis = None
+                coverage.truncated = True
+            elif page.total is None:
+                coverage.has_more_basis = "source_has_more" if context.daily_terminal else None
         view = _page_view(title, page.items, coverage, observed_at=page.synced_at, scope=scope)
         if operation == "list_daily_reports":
+            if sink:
+                page.items = [
+                    {k: value for k, value in row.items() if k in _ZHZX_DAILY_ROW["properties"]}
+                    for row in page.items
+                ]
+                _daily_proof(sink, page, arguments, coverage)
             view.data = {
                 "items": page.items,
                 "daily_totals": [day.model_dump() for day in page.daily_totals],

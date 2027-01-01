@@ -15,8 +15,8 @@ import json
 import logging
 from collections.abc import Callable, Collection
 from contextlib import nullcontext
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, date, datetime
 from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
@@ -30,6 +30,7 @@ from agentscope.tool import ToolChunk
 from pydantic import ValidationError
 
 from app.chat_sources import (
+    LOCAL_READ_OUTPUT_SCHEMAS,
     LOCAL_READS,
     BudgetOverrunScope,
     ChatReadCancelled,
@@ -39,6 +40,7 @@ from app.chat_sources import (
     SourceContinuationUnavailable,
     SourceReadView,
     chat_read_request,
+    effective_output_schema,
     mcp_page_coverage,
     mcp_paging_service,
     source_display_data,
@@ -47,7 +49,15 @@ from app.chat_sources import (
 from app.evaluator import TerminalBusinessStatus, TerminalEvaluator
 from app.evaluator.overview import OverviewPostconditionEvaluator, evaluate_required_postconditions
 from app.evaluator.trace import terminal_evaluation_attributes
+from app.evidence.attempt import EvidenceSink, evidence_attempt
+from app.evidence.coverage import FieldObservation, classify_field_observation
 from app.evidence.disclosure_gate import DisclosureState
+from app.evidence.envelope import (
+    EvidenceDataset,
+    EvidencePermissions,
+    EvidenceRecord,
+    TurnEvidenceStore,
+)
 from app.infra.llm.agentscope_chat import (
     TurnLimits,
     current_turn_id,
@@ -56,6 +66,7 @@ from app.infra.llm.agentscope_chat import (
     tool_halt_reason,
     turn_seconds_remaining,
 )
+from app.infra.orchestration.agentscope_runtime.catalog import READ_WORKFLOW_IDS
 from app.infra.orchestration.agentscope_runtime.ledger import (
     BindingCard,
     CallSnapshot,
@@ -66,7 +77,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     TurnLedger,
     current_tool_call_id,
 )
-from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder
+from app.infra.sdui.response_envelope_builder import ResponseEnvelopeBuilder, sanitize_response_data
 from app.knowledge import BasicKnowledge
 from app.knowledge.capability_selection import (
     CandidateBinding,
@@ -102,7 +113,7 @@ from app.ports.response_projection_contract import (
     ProjectionContractSnapshot,
 )
 from app.ports.runtime import ConfirmationCoordinatorPort, chat_attachment_context
-from app.ports.sheet_workbench import WorkbenchUnavailable
+from app.ports.sheet_workbench import Snapshot, WorkbenchUnavailable
 from app.ports.task_store import (
     DFormCollectionStorePort,
     SessionStorePort,
@@ -111,12 +122,14 @@ from app.ports.task_store import (
     TaskStatus,
     TaskStorePort,
 )
-from app.ports.trace import TraceL2StorePort, TracePort, TraceReviewStorePort
+from app.ports.trace import TraceL2StorePort, TracePort, TraceReviewStorePort, trace_attempt
 from app.ports.user_skills import RecordCall, RecordExclusion
 from app.runtime.document_qa import DocumentQAService
+from app.runtime.response_projection import project_response_data
 from app.semantics.packs import zhyw
 from app.semantics.registry import DEFAULT_REGISTRY, exposure_for
 from app.sheet_workbench.snapshots import extract, hint
+from app.turn_datasets import _dataset_paths
 from app.user_skills.proposal import private_strings, temporary_argument_redactions
 
 if TYPE_CHECKING:
@@ -430,6 +443,190 @@ class _CallKey:
     filters: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class ReadEvidenceDataset(EvidenceDataset):
+    """Complete display facts and the primary table, never a saved workbook excerpt."""
+
+    attempt_id: str
+    projection: dict[str, Any]
+    field_observations: tuple[dict[str, FieldObservation], ...]
+    row_absence: FieldObservation | None
+    display_meta: dict[str, Any]
+
+    def as_temporary(self) -> ReadEvidenceDataset:
+        return replace(
+            self, temporary=True, display_meta={},
+            permissions=replace(
+                self.permissions, allow_model=False, allow_compute=False, allow_persist=False,
+            ),
+        )
+
+
+class TurnReadEvidence:
+    """Shared by the turn's executors. Settlement drains or discards pending writes."""
+
+    def __init__(
+        self, scope: ReadToolScope, turn_id: str, *, single_day: str | None = None,
+    ) -> None:
+        self.owner = scope.tenant_id, scope.ai_user_id, scope.session_id, turn_id
+        self.store = self._empty_store()
+        self.single_day = single_day
+        self.by_task: dict[str, EvidenceRecord] = {}
+        self.pending_skill_records: list[RecordCall] = []
+        self.pending_snapshots: list[Snapshot] = []
+
+    def _empty_store(self) -> TurnEvidenceStore:
+        tenant, user, session, turn = self.owner
+        return TurnEvidenceStore(
+            tenant_id=tenant, ai_user_id=user, session_id=session, turn_id=turn,
+        )
+
+    def restrict(self) -> None:
+        # A later batch introduced a person lookup. Retire the previous IDs and
+        # synchronously replace both lookup paths under the same turn owner.
+        self.store = self._empty_store()
+        for task_id, record in self.by_task.items():
+            self.add(task_id, cast(ReadEvidenceDataset, record.dataset).as_temporary())
+        self.take_pending(persist=False)
+
+    def add(self, task_id: str, dataset: ReadEvidenceDataset) -> None:
+        tenant, user, session, turn = self.owner
+        self.by_task[task_id] = self.store.get(
+            self.store.add(dataset), tenant_id=tenant, ai_user_id=user, session_id=session,
+            turn_id=turn, source=dataset.source, scope=dataset.scope, version=dataset.version,
+        )
+
+    def take_pending(
+        self, *, persist: bool,
+    ) -> tuple[list[RecordCall], list[Snapshot]]:
+        records, snapshots = self.pending_skill_records, self.pending_snapshots
+        self.pending_skill_records, self.pending_snapshots = [], []
+        return (records, snapshots) if persist else ([], [])
+
+    def admit_day(self, capability_id: str, arguments: dict[str, Any]) -> bool:
+        # Monthly/annual endpoints cannot honour a single-day request.
+        if capability_id in {"zhzx.get_duty_roster", "zhzx.list_hazards"}:
+            return False
+        day = arguments.get("date")
+        if "date_from" in arguments or "date_to" in arguments:
+            if "date" in arguments or arguments.get("date_from") != arguments.get("date_to"):
+                return False
+            day = arguments.get("date_from")
+        if not isinstance(day, str):
+            return False
+        try:
+            if date.fromisoformat(day).isoformat() != day:
+                return False
+        except ValueError:
+            return False
+        if self.single_day is None:
+            self.single_day = day
+        return self.single_day == day
+
+
+def _daily_compute_row(row: dict[str, Any]) -> dict[str, Any]:
+    # The table engine reserves "unit" for measurement units. Here it names
+    # a business object; the unchanged source row remains in projection.
+    result = dict(row)
+    unit = result.pop("unit", None)
+    result["observed_at"] = row.get("date")
+    basis = (row.get("row_level"), row.get("period"))
+    result["basis"] = canonical_json(basis)
+    if unit or row.get("prison"):
+        result["object_id"] = canonical_json((row.get("prison"), unit, *basis))
+    return result
+
+
+def _summary_only(capability_id: str) -> bool:
+    return capability_id in LOCAL_READS and capability_id not in LOCAL_READ_OUTPUT_SCHEMAS
+
+
+def _read_evidence(
+    capability: CapabilitySpec, projection: dict[str, Any], sink: EvidenceSink,
+    *, temporary: bool, confirmed: dict[str, Any],
+) -> ReadEvidenceDataset:
+    capability_id = capability.capability_id
+    exposure = exposure_for(capability_id)
+    model_allowed = exposure.allow_model and not temporary
+    summary_only = _summary_only(capability_id)
+    if summary_only:
+        sink.gaps.append("来源未提供可验证的明细投影，本轮证据仅含摘要和读取状态。")
+    payload = projection.get("data") if capability_id in LOCAL_READS else projection
+    proof = sink.coverage
+    paging = projection.get("coverage") or {}
+    if isinstance(paging, dict) and (
+        paging.get("has_more") is True or paging.get("truncated") is True
+        or isinstance(paging.get("page"), int) and paging["page"] > 1
+    ):
+        proof = replace(proof, raw_row_coverage="partial_paginated")
+    rows: tuple[dict[str, Any], ...] = ()
+    observations: tuple[dict[str, FieldObservation], ...] = ()
+    daily = capability_id == "zhzx.list_daily_reports"
+    if isinstance(payload, dict):
+        if daily:
+            fields = effective_output_schema(capability)["properties"]["data"]["properties"][
+                "items"
+            ]["items"]["properties"]
+            items = payload.get("items", [])
+            observations = tuple({
+                key: classify_field_observation(item[key]) if key in item
+                else classify_field_observation()
+                for key in fields
+            } for item in items)
+            if items:
+                proof = replace(
+                    proof, field_return="complete" if all(
+                        fields.keys() <= item.keys() for item in items
+                    ) else "partial",
+                )
+            rows = tuple(_daily_compute_row(item) for item in items)
+        elif isinstance(payload.get("items"), list):
+            rows = tuple(item for item in payload["items"] if isinstance(item, dict))
+        else:
+            rows = next((tuple(items) for _, items in _dataset_paths(payload) if items), ())
+    meta: dict[str, Any] = {"coverage_4d": asdict(proof)}
+    if observations:
+        meta["field_observations"] = [
+            {
+                key: {"kind": obs.kind} if obs.kind == "field_missing_or_invisible"
+                else {"kind": obs.kind, "value": obs.value}
+                for key, obs in row.items()
+            }
+            for row in observations
+        ]
+    if sink.row_absence is not None:
+        meta["row_absence"] = sink.row_absence.kind
+    if sink.match_mode is not None:
+        meta["match_mode"] = sink.match_mode
+    if sink.summary_confirmed_scope:
+        meta["summary_confirmed_scope"] = sink.summary_confirmed_scope
+    if confirmed:
+        meta["source_confirmed_scope"] = confirmed
+        differences = sorted(
+            key for key in confirmed.keys() & sink.requested.keys()
+            if sink.requested[key] != confirmed[key]
+        )
+        if differences:
+            meta["parameter_differences"] = differences
+    if sink.gaps:
+        meta["gaps"] = sanitize_response_data(sink.gaps)
+    return ReadEvidenceDataset(
+        source=capability_id, version=capability.version,
+        scope=sha256(canonical_json([sink.requested, confirmed]).encode()).hexdigest(),
+        rows=rows, coverage_4d=proof, provenance=tuple(sink.provenance),
+        permissions=EvidencePermissions(
+            allow_read=True, allow_model=model_allowed,
+            allow_compute=model_allowed and exposure.allow_facts and not summary_only,
+            allow_display=exposure.allow_card,
+            allow_persist=exposure.allow_history and not temporary and not summary_only,
+        ),
+        temporary=temporary, measure_kind="stock" if daily else "unknown",
+        gaps=tuple(sink.gaps), attempt_id=sink.attempt_id, projection=projection,
+        field_observations=observations, row_absence=sink.row_absence,
+        display_meta=meta if exposure.allow_card and not temporary else {},
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _TaskOutcome:
     execution: ExecutionResult
@@ -437,6 +634,8 @@ class _TaskOutcome:
     verification: BusinessVerification | None
     envelope: ResponseEnvelope
     text: str
+    evidence: ReadEvidenceDataset | None = field(default=None, repr=False)
+    snapshots: tuple[Snapshot, ...] = field(default=(), repr=False)
 
 
 class ToolExecutor:
@@ -455,6 +654,11 @@ class ToolExecutor:
         binding: CandidateBinding,
         name: str,
         limits: TurnLimits,
+        *,
+        turn_evidence: TurnReadEvidence | None = None,
+        strict_provenance: bool = False,
+        strict_single_day: bool = False,
+        defer_side_effects: bool = False,
     ) -> None:
         self._scope = scope
         self._deps = deps
@@ -465,6 +669,14 @@ class ToolExecutor:
         self._name = name
         self._limits = limits
         self._allowed = frozenset(ledger.business_tools.values())
+        self.turn_evidence = turn_evidence or TurnReadEvidence(scope, ledger.turn_id)
+        if self.turn_evidence.owner != (
+            scope.tenant_id, scope.ai_user_id, scope.session_id, ledger.turn_id,
+        ):
+            raise PermissionError("evidence_scope_mismatch")
+        self._strict_provenance = strict_provenance
+        self._strict_single_day = strict_single_day
+        self._defer_side_effects = defer_side_effects
 
     async def run(self, _agent_state: AgentState, **arguments: Any) -> ToolChunk:
         ledger = self._ledger
@@ -532,7 +744,9 @@ class ToolExecutor:
         goals = ledger.goals
         effective_keys: tuple[str, ...] = ()
         if (
-            self._binding.capability_id == zhyw.SUMMARY.capability_id and ledger.supplement is None
+            not self._strict_provenance
+            and self._binding.capability_id == zhyw.SUMMARY.capability_id
+            and ledger.supplement is None
             and goals is not None and goals.clarify is None
             and not (ledger.semantic_turn and "metric_key" in arguments and len(goals.summary) > 1)
         ):
@@ -821,6 +1035,11 @@ class ToolExecutor:
         data = outcome.envelope.data
         binding = self._binding
         temporary = source_retention(binding.capability_id) == "temporary"
+        if (
+            self._defer_side_effects and binding.capability_id == "desk.list_memos"
+            and request is not None and request.selected_memo is not None
+        ):
+            return
         if temporary and binding.capability_id not in LOCAL_READS:
             if request is not None:
                 for name in temporary_argument_redactions(arguments, ()):
@@ -845,7 +1064,10 @@ class ToolExecutor:
             arguments if reason is None else {}, record_data,
             reason_code=reason,
         )
-        if request is not None:
+        if self._defer_side_effects:
+            if not temporary and not (request and request.temporary):
+                self.turn_evidence.pending_skill_records.append(call)
+        elif request is not None:
             request.pending_skill_records.append(call)
         else:
             try:
@@ -869,6 +1091,14 @@ class ToolExecutor:
         ledger, execution = self._ledger, outcome.execution
         index = len(ledger.executions)
         completed = execution.status == "completed"
+        if completed and outcome.evidence is not None:
+            evidence = outcome.evidence
+            if ledger.person_lookup:
+                evidence = evidence.as_temporary()
+            elif not evidence.temporary:
+                ledger.unrestricted_evidence.add(self.turn_evidence)
+                self.turn_evidence.pending_snapshots.extend(outcome.snapshots)
+            self.turn_evidence.add(task_id, evidence)
         ledger.executions.append(
             LedgerExecution(
                 task_id=task_id,
@@ -1062,6 +1292,21 @@ class ToolExecutor:
                 task_id, trace_id, response_id, "capability_candidate_stale",
                 "来源绑定已改变，请重新查询。",
             )
+        sink = None
+        if capability.type == "query" or capability_id in READ_WORKFLOW_IDS:
+            if (
+                self._strict_single_day and capability_id.startswith("zhzx.")
+                and not self.turn_evidence.admit_day(capability_id, arguments)
+            ):
+                return self._failed_outcome(
+                    task_id, trace_id, response_id, "invalid_arguments",
+                    "本轮限定单日，只能查询指定日期。",
+                )
+            attempt = trace_attempt.get()
+            sink = EvidenceSink(
+                attempt_id=attempt.attempt_id if attempt else uuid4().hex,
+                requested=copy.deepcopy(arguments), strict_single_day=self._strict_single_day,
+            )
         try:
             if scope.im_source is not None:
                 source_session = authenticated_session.get()
@@ -1074,14 +1319,18 @@ class ToolExecutor:
                 await scope.im_source.authority.check_session(
                     source_session.principal, scope.session_id,
                 )
-            execution = await deps.orchestration.execute_capability(
-                task_id=task_id,
-                session_id=scope.session_id,
-                ai_user_id=scope.ai_user_id,
-                capability=capability,
-                arguments=arguments,
-                request_context=request_context,
-            )
+            token = evidence_attempt.set(sink)
+            try:
+                execution = await deps.orchestration.execute_capability(
+                    task_id=task_id,
+                    session_id=scope.session_id,
+                    ai_user_id=scope.ai_user_id,
+                    capability=capability,
+                    arguments=arguments,
+                    request_context=request_context,
+                )
+            finally:
+                evidence_attempt.reset(token)
         except VersionBindingMismatchError:
             execution = _failed("internal_error", trace_id)
         if current_request is not None and not await current_request.active():
@@ -1123,9 +1372,38 @@ class ToolExecutor:
         context = self._context(response_id, task_id, trace_id)
         definition = LOCAL_READS.get(capability_id)
         branch_id = self._ledger.read_call_order.get(current_tool_call_id.get() or "continuation")
+        full_projection: dict[str, Any] | None = None
+        confirmed = {
+            key: sanitize_response_data(value)
+            for key, value in (sink.confirmed_scope.items() if sink else ())
+            if key in {
+                "date", "date_from", "date_to", "year", "month", "unit", "period", "row_level",
+                "page", "page_size",
+            } and type(value) in (str, int)
+        }
         try:
             if definition is not None and execution.data is not None:
                 view = SourceReadView.model_validate(execution.data)
+                if execution.status == "completed" and capability_id in LOCAL_READ_OUTPUT_SCHEMAS:
+                    # Project before the legacy summary slice or any live navigation handles.
+                    approved = project_response_data(
+                        view.model_dump(mode="json"), effective_output_schema(capability),
+                    )
+                    if approved is not None and "data" in approved:
+                        full_projection = cast(dict[str, Any], sanitize_response_data(approved))
+                        if self._strict_provenance:
+                            view.data = dict(full_projection["data"])
+                            full_projection["scope"] = confirmed
+                    elif self._strict_provenance:
+                        raise ApprovedResponseProjectionError("unsupported_value")
+                    else:
+                        _TOOL_LOGGER.warning("read_evidence result=projection_rejected")
+                elif execution.status == "completed":
+                    # SourceReadView validates only the wrapper for these local reads.
+                    full_projection = sanitize_response_data(view.model_dump(
+                        mode="json",
+                        include={"summary", "coverage", "observed_at", "read_at", "stale"},
+                    ))
                 if effective_keys and view.data is not None:
                     counts = view.data["counts"]
                     labels = view.data["metric_labels"]
@@ -1159,6 +1437,10 @@ class ToolExecutor:
                         ),
                         branch_id=branch_id,
                     )
+                if self._strict_provenance:
+                    # The pager above needs the reader's resolved identifiers, but an
+                    # echoed filter is never evidence of the effective source scope.
+                    view.scope = confirmed
                 envelope = deps.response_builder.build_message(
                     response_id, task_id, scope.session_id, view.summary, view.summary, trace_id,
                     status="completed" if execution.status == "completed" else "blocked",
@@ -1179,10 +1461,14 @@ class ToolExecutor:
         model_data = envelope.data
         model_message = envelope.message
         exposure = exposure_for(capability_id)
-        if not exposure.allow_model or source_retention(capability_id) == "temporary" or (
-            capability_id == "desk.list_memos" and current_request is not None
-            and current_request.selected_memo is not None
-        ):
+        # source_projection can rebuild an independent custody total for a person
+        # lookup. The original dataset here still contains the restricted rows.
+        temporary = (
+            self._ledger.person_lookup or source_retention(capability_id) == "temporary"
+            or (capability_id == "desk.list_memos" and current_request is not None
+                and current_request.selected_memo is not None)
+        )
+        if not exposure.allow_model or temporary:
             fields = {"coverage", "total", "total_count"}
             if exposure.allow_model:
                 fields.update(("observed_at", "read_at", "stale"))
@@ -1199,22 +1485,24 @@ class ToolExecutor:
         workbook = self._ledger.workbook
         bench = deps.sheet_workbench
         hints: list[str] = []
+        pending_snapshots: list[Snapshot] = []
         snapshot_failed = False
         if (
             bench is not None and execution.status == "completed" and model_data
             and scope.channel == "web" and scope.im_source is None
             and capability_id in self._ledger.read_labels
             and exposure.allow_workbook_export
-            and source_retention(capability_id) == "normal"
+            and not temporary
             and (current_request is None or not current_request.temporary)
-            and not (current_request and current_request.selected_memo is not None
-                     and capability_id == "desk.list_memos")
         ):
             owner = FileArtifactOwner(scope.tenant_id, scope.ai_user_id)
             try:
                 for dataset in extract(
                     capability_id, self._ledger.read_labels[capability_id], model_data
                 ):
+                    if self._defer_side_effects:
+                        pending_snapshots.append(dataset)
+                        continue
                     saved = await bench.store.save(owner, scope.session_id, dataset)
                     if workbook is not None:
                         workbook.datasets[saved.dataset_id] = saved.model_copy(update={"rows": []})
@@ -1224,7 +1512,18 @@ class ToolExecutor:
                 snapshot_failed = True
                 if workbook is not None:
                     hints.append("本次数据快照不可用，无法据此填表。")
-        if self._ledger.semantic_turn and execution.status == "completed":
+        if self._strict_provenance:
+            if execution.status == "completed" and exposure.allow_model and not temporary:
+                if sink and sink.summary_confirmed_scope:
+                    model_message = (
+                        "仅汇总确认口径 " + canonical_json(sink.summary_confirmed_scope)
+                        + "。" + model_message
+                    )
+                if confirmed:
+                    model_message = (
+                        "来源确认口径 " + canonical_json(confirmed) + "。" + model_message
+                    )
+        elif self._ledger.semantic_turn and execution.status == "completed" and not temporary:
             spec = DEFAULT_REGISTRY.get(capability_id)
             if spec and spec.exposure.allow_model:
                 effective = {k: arguments[k] for k in (*spec.time.parameters, "metric_key")
@@ -1233,8 +1532,21 @@ class ToolExecutor:
                     model_message = "生效口径 " + canonical_json(effective) + "。" + model_message
         text = _model_text(
             execution, model_message, model_data, capability_id, allowed=self._allowed,
-            workbook=workbook is not None, hints=hints, snapshot_failed=snapshot_failed,
+            workbook=workbook is not None, hints=hints, snapshot_failed=snapshot_failed, sink=sink,
         )
+        evidence = None
+        if (
+            sink is not None and execution.status == "completed" and not execution.error_code
+            and envelope.status == "completed" and envelope.data is not None
+        ):
+            if definition is None:
+                full_projection = envelope.data
+            if full_projection is not None:
+                facts = source_display_data(full_projection)
+                facts.pop("actions", None)
+                evidence = _read_evidence(
+                    capability, facts, sink, temporary=temporary, confirmed=confirmed,
+                )
         if (
             current_request is not None and current_request.continuations is not None
             and ref_binding is not None and execution.status == "completed"
@@ -1254,7 +1566,10 @@ class ToolExecutor:
                     envelope = envelope.model_copy(update={
                         "data": {**envelope.data, "source_page_reference": reference},
                     })
-        return _TaskOutcome(execution, raw_execution, verification, envelope, text)
+        return _TaskOutcome(
+            execution, raw_execution, verification, envelope, text, evidence,
+            tuple(pending_snapshots),
+        )
 
     @staticmethod
     async def _issue_actions(
@@ -1386,6 +1701,7 @@ def _model_text(
     workbook: bool = False,
     hints: list[str] | None = None,
     snapshot_failed: bool = False,
+    sink: EvidenceSink | None = None,
 ) -> str:
     # Only the approved projection reaches the model, never raw provider data.
     # The completion note precedes data so truncation never cuts it.
@@ -1407,6 +1723,11 @@ def _model_text(
         text = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
         size = len(text.encode("utf-8"))
     truncated = size > MAX_TOOL_RESULT_BYTES
+    if sink is not None:
+        sink.coverage = replace(
+            sink.coverage,
+            model_view_truncation="truncated" if truncated or payload["data"] != data else "none",
+        )
     final_text = text
     if truncated:
         projected = copy.deepcopy(payload["data"]) or {}

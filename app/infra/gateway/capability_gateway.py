@@ -19,6 +19,7 @@ from app.chat_sources import (
     chat_read_request,
     worker_read_request,
 )
+from app.evidence.attempt import evidence_attempt
 from app.mcp.connections import McpExecutionContextFactory
 from app.mcp.diagnostics import record_mcp_event
 from app.mcp.models import McpFailure, ServiceConfig
@@ -841,6 +842,10 @@ class CapabilityGateway:
             selected_adapter = self._adapter
 
         attempt = trace_attempt.get()
+        sink = evidence_attempt.get() if local_read is not None else None
+        if sink is not None and attempt is not None and sink.attempt_id != attempt.attempt_id:
+            # Never attach another attempt's metadata or silently drop a single-day guard.
+            return ExecutionResult(status="denied", error_code="policy_denied", trace_id=trace_id)
         attempt_attributes = attempt.model_dump() if attempt is not None else {}
         if self._trace_port is not None:
             await self._trace_port.record_gateway_call(
@@ -859,6 +864,9 @@ class CapabilityGateway:
         if browser_adapter is not None:
             selected_adapter = browser_adapter
         execution_context: dict[str, Any] = {}
+        if sink is not None:
+            execution_context["evidence_sink"] = sink
+            execution_context["strict_single_day"] = sink.strict_single_day
         if oa_read:
             execution_context["trace_id"] = trace_id
             _record_chat_stage(trace_id, "oa_route", "ok", reason="ready",
@@ -919,19 +927,23 @@ class CapabilityGateway:
                 execution_context,
             )
         except (Exception, asyncio.CancelledError):
-            await self._record_step(
-                trace_id,
-                task_id,
-                session_id,
-                request_context.tenant_id,
-                ai_user_id,
-                "gateway_post_recorded",
-                "failed",
-                capability_id=capability_id,
-                error_code="internal_error",
-                attributes={**attempt_attributes, "lifecycle_phase": "unknown"}
-                if attempt is not None else None,
-            )
+            if attempt is not None:
+                try:
+                    await self._record_step(
+                        trace_id,
+                        task_id,
+                        session_id,
+                        request_context.tenant_id,
+                        ai_user_id,
+                        "gateway_post_recorded",
+                        "failed",
+                        capability_id=capability_id,
+                        error_code="internal_error",
+                        attributes={**attempt_attributes, "lifecycle_phase": "unknown"},
+                    )
+                except (Exception, asyncio.CancelledError):
+                    # Preserve the adapter exception/cancellation, even if tracing fails.
+                    _record_chat_stage(trace_id, "execution", "failed", reason="internal_error")
             raise
         if request is not None and not await request.active():
             adapter_result = AdapterResult(status="permission_denied", error_code="policy_denied")

@@ -219,6 +219,7 @@ services/decision/*
 !app/evaluator/trace.py
 !app/event_loop.py
 !app/evidence/__init__.py
+!app/evidence/attempt.py
 !app/evidence/coverage.py
 !app/evidence/disclosure_gate.py
 !app/evidence/envelope.py
