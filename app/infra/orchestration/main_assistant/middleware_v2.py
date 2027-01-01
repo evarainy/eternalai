@@ -769,7 +769,19 @@ class V2Middleware(MiddlewareBase):
             else:
                 if args is not None:
                     call.input = canonical_json(args)
-                    if source_retention(cid) == "temporary" and args.get("page") in (None, 1):
+                    card_page = (
+                        self.request.card_context.model_dump().get("page")
+                        if self.request.card_context is not None
+                        and self.ledger.supplement is None
+                        and cid in self.request.card_capabilities
+                        and "page" in tool.input_schema["properties"]
+                        else None
+                    )
+                    effective_page = (
+                        args.get("page") if args.get("page") is not None
+                        else (card_page if card_page is not None else 1)
+                    )
+                    if source_retention(cid) == "temporary" and effective_page == 1:
                         filters = {k: v for k, v in args.items() if k not in {"page", "page_size"}}
                         self._first_pages[call.id] = hashlib.sha256(
                             canonical_json([cid, filters]).encode()
@@ -895,8 +907,7 @@ class V2Middleware(MiddlewareBase):
             progress = len(self.control_progress) + len(self.clarifications) + sum(
                 ex.execution.status == "completed" for ex in ledger.executions
             )
-            delta = progress - self._progress
-            self._idle_batches = self._idle_batches + 1 if not delta else 0
+            self._idle_batches = self._idle_batches + 1 if progress == self._progress else 0
             self._progress = progress
             if self._idle_batches >= 2:
                 last = ledger.response_tools[max(ledger.response_tools)]
@@ -1029,6 +1040,12 @@ class V2Middleware(MiddlewareBase):
                 yield item
 
     def _page_covers(self, item: LedgerExecution, call_id: str) -> bool:
+        if (
+            isinstance(data := item.envelope.data, dict)
+            and isinstance(cov := data.get("coverage"), dict)
+            and cov.get("page") not in (None, 1)
+        ):
+            return False
         prev_size = self._first_page_sizes.get(item.call_id)
         req_size = self._first_page_sizes.get(call_id)
         if prev_size == req_size:
