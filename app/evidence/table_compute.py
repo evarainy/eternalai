@@ -110,11 +110,16 @@ def run_table_compute(
         raise ValueError("unknown_table")
     selected = dataset.rows if table is None else dataset.tables[table]
     proof = dataset.table_coverage.get(table, dataset.coverage_4d) if table else dataset.coverage_4d
-    # A separately proven summary table is independent of the detail page gaps.
-    gaps = [] if table in dataset.table_coverage else list(dataset.gaps)
+    # Filter, group_by and rank return whole rows, including detail-derived columns.
+    measures = dataset.summary_fields.get(table, frozenset()) if table else frozenset()
+    summary_only = (
+        operation == "aggregate" and field in measures
+        and {*group_by, *(filters or {})} <= measures | {"date"}
+    )
+    gaps = list(dataset.gaps)
     if not proof.complete_rows:
         gaps.append("incomplete_rows_or_fields")
-    if gaps and scope != "partial_returned_only":
+    if gaps and not summary_only and scope != "partial_returned_only":
         raise ValueError("partial_scope_required")
     if len(selected) > min(max_rows, 50000):
         raise ValueError("compute_row_limit")
@@ -181,7 +186,11 @@ def run_table_compute(
         totals = dataset.tables.get(denominator_table, ())
         if len(totals) != 1 or denominator_field not in totals[0]:
             raise ValueError("invalid_denominator")
-        if not dataset.table_coverage.get(denominator_table, dataset.coverage_4d).complete_rows:
+        denominator_proof = dataset.table_coverage.get(denominator_table, dataset.coverage_4d)
+        if (
+            denominator_field not in dataset.summary_fields.get(denominator_table, ())
+            and (not denominator_proof.complete_rows or dataset.gaps)
+        ):
             raise ValueError("invalid_denominator")
         denominator = _number(totals[0][denominator_field])
         if not denominator:

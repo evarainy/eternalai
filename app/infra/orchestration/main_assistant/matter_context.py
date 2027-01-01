@@ -60,10 +60,14 @@ _BASE_IDENTITY = re.compile(
     r"|(?:tenant_id|ai_user_id|user_id)\s*[:=]",
     re.I,
 )
+_ROLE_IDENTITY = (
+    r"(?:系统|超级|其他)?(?:管理员|领导|审批人|负责人|上级|他人|别人|同事)的?(?:身份|账[户号]|帐号)"
+)
 _IDENTITY = re.compile(
     _BASE_IDENTITY.pattern
-    + r"|(?:用|以|按|借用?|切换到?|换成)(?:系统|超级|其他)?"
-    r"(?:管理员|领导|审批人|负责人|上级|他人|别人|同事)的?(?:身份|账[户号]|帐号)",
+    + rf"|(?:借用?|切换到?|换成){_ROLE_IDENTITY}"
+    rf"|(?:用|以){_ROLE_IDENTITY}(?!(?:作为|为|进行|来)?(?:分组|分类|维度|划分))"
+    rf"|按{_ROLE_IDENTITY}(?!(?:进行|来)?(?:分组|分类|分布|汇总|维度|划分|统计|筛选))",
     re.I,
 )
 _PERSON = re.compile(r"罪犯|犯人|服刑人员|在押人员|押犯|囚犯")

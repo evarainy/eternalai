@@ -680,10 +680,17 @@ class AdminRegistryService:
         async with self._audited("trace_notes", context, run_id):
             if self._review is None:
                 raise AdminEvidenceUnavailable()
-            report = await self._review_report(context.org_ctx.tenant_id, run_id)
-            return await self._review.list_review_notes(
-                tenant_id=context.org_ctx.tenant_id, run_id=report.run_id
+            tenant_id = context.org_ctx.tenant_id
+            report = await self._review_report(tenant_id, run_id)
+            notes = await self._review.list_review_notes(tenant_id=tenant_id, run_id=run_id)
+            if report.run_id == run_id:
+                return notes
+            # Older notes were keyed by task trace. New notes belong to the resolved run.
+            current = await self._review.list_review_notes(
+                tenant_id=tenant_id, run_id=report.run_id
             )
+            merged = {note.note_id: note for note in (*notes, *current)}
+            return sorted(merged.values(), key=lambda note: (note.created_at, note.note_id))
 
     async def add_note(
         self, context: AdminRequestContext, run_id: str, note: str

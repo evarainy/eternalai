@@ -47,6 +47,7 @@ class EvidenceDataset:
     gaps: tuple[str, ...] = ()
     tables: Mapping[str, tuple[Mapping[str, object], ...]] = field(default_factory=dict, repr=False)
     table_coverage: Mapping[str, CoverageProof4D] = field(default_factory=dict)
+    summary_fields: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

@@ -50,7 +50,7 @@ from app.evaluator import TerminalBusinessStatus, TerminalEvaluator
 from app.evaluator.overview import OverviewPostconditionEvaluator, evaluate_required_postconditions
 from app.evaluator.trace import terminal_evaluation_attributes
 from app.evidence.attempt import EvidenceSink, evidence_attempt
-from app.evidence.coverage import CoverageProof4D, FieldObservation, classify_field_observation
+from app.evidence.coverage import FieldObservation, classify_field_observation
 from app.evidence.disclosure_gate import DisclosureState
 from app.evidence.envelope import (
     EvidenceDataset,
@@ -604,15 +604,15 @@ def _read_evidence(
         else:
             rows = next((tuple(items) for _, items in _dataset_paths(payload) if items), ())
     tables: dict[str, tuple[dict[str, Any], ...]] = {}
-    table_coverage: dict[str, CoverageProof4D] = {}
+    summary_fields: dict[str, frozenset[str]] = {}
     if strict_provenance and model_allowed and exposure.allow_facts and isinstance(payload, dict):
         tables = {path: tuple(items) for path, items in _dataset_paths(payload)}
         if daily:
             tables["items"] = rows
             if proof.summary_coverage == "complete" and tables.get("daily_totals"):
-                table_coverage["daily_totals"] = replace(
-                    proof, raw_row_coverage="complete", field_return="complete",
-                )
+                # Only these two measures come from the dashboard. Other columns
+                # (including unit_count) still depend on the raw daily rows.
+                summary_fields["daily_totals"] = frozenset({"registered", "in_custody"})
         elif capability_id in {
             "tijian.get_stats", "tijian.get_event", "menjin.list_gates", "menjin.get_stats",
         } and not paging:
@@ -657,7 +657,7 @@ def _read_evidence(
     return ReadEvidenceDataset(
         source=capability_id, version=capability.version,
         scope=sha256(canonical_json([sink.requested, confirmed]).encode()).hexdigest(),
-        rows=rows, tables=tables, table_coverage=table_coverage,
+        rows=rows, tables=tables, summary_fields=summary_fields,
         coverage_4d=proof, provenance=tuple(sink.provenance),
         permissions=EvidencePermissions(
             allow_read=True, allow_model=model_allowed,

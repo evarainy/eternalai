@@ -36,6 +36,7 @@ from app.chat_sources import (
     ChatReadRequest,
     SourceBranch,
     SourceClarification,
+    SourceReadView,
     chat_read_request,
     source_retention,
 )
@@ -96,8 +97,7 @@ _NO_RETRY = _DENIED | {
     "mcp_authorization_required",
 }
 _TEMPORARY_DONE = (
-    "查询已完成，空结果也有效。服务端已通过临时视图交付本人。"
-    "不要重复查询，禁止对此能力调用 clarify_branch。"
+    "查询已完成，结果已通过临时视图提供给本人。即使结果为空，也不要重复查询或追问。"
 )
 _EXPORTS = {EXPORT_DATASET_XLSX, EXPORT_OA_PENDING_REPORT}
 _READ_CONTROLS = {
@@ -256,6 +256,16 @@ class _CheckedDispatch:
                 error_code="policy_denied",
                 trace_id=kwargs["request_context"].request_id,
             )
+        # A sibling may have sealed this scope while we waited for a source slot.
+        if code := turn._blocked_code(capability_id, current_tool_call_id.get() or ""):
+            return ExecutionResult(
+                status="denied",
+                error_code="policy_denied",
+                data=SourceReadView(
+                    summary="该查询本轮已受阻，未重复执行。", error_code=code,
+                ).model_dump(mode="json") if capability_id in LOCAL_READS else None,
+                trace_id=kwargs["request_context"].request_id,
+            )
         attempt = trace_attempt.get()
         if attempt is None:
             raise RuntimeError("missing_dispatch_receipt")
@@ -311,6 +321,7 @@ class V2Middleware(MiddlewareBase):
         self._failures: Counter[str] = Counter()
         self._sealed: dict[tuple[str, str | None], str] = {}
         self._departments: dict[str, str] = {}
+        self.control_progress: set[tuple[str, str]] = set()
         self._progress = 0
         self._idle_batches = 0
         self._dispatched: set[str] = set()
@@ -680,7 +691,7 @@ class V2Middleware(MiddlewareBase):
                     card = self.request.card_context
                     dept = args.get("dept", card.dept if card else None)
                     if isinstance(dept, str):
-                        self._departments[call.id] = dept.strip()
+                        self._departments[call.id] = dept
                 if code := self._blocked_code(cid, call.id):
                     self._rejected[call.id] = code
                     call.input = "{}"
@@ -775,6 +786,7 @@ class V2Middleware(MiddlewareBase):
                                 {
                                     "table": name, "行数": len(rows),
                                     "列": sorted({key for row in rows for key in row}),
+                                    "全量汇总列": sorted(data.summary_fields.get(name, ())),
                                     "覆盖": "完整" if data.table_coverage.get(
                                         name, data.coverage_4d
                                     ).complete_rows else "未证实完整",
@@ -817,7 +829,7 @@ class V2Middleware(MiddlewareBase):
             return _final(_FINAL_GAP)
         messages = await self._messages(input_kwargs["messages"])
         if ledger.response_tools:
-            progress = len(self.clarifications) + sum(
+            progress = len(self.control_progress) + len(self.clarifications) + sum(
                 ex.execution.status == "completed" for ex in ledger.executions
             )
             self._idle_batches = self._idle_batches + 1 if progress == self._progress else 0

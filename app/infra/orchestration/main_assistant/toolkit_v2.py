@@ -294,9 +294,15 @@ class _ResetGroups(ResetTools):
                 return _result("工具定义过大，请减少激活的组。", "reset_budget_exceeded")
             if not await self.turn.active(_agent_state):
                 return _result("本轮工具调用已停止。", "tool_use_halted")
+            previous = set(_agent_state.tool_context.activated_groups)
             result = await super().call(_agent_state, **kwargs)
             if result.state == ToolResultState.SUCCESS:
                 self.count += 1
+                self.turn.control_progress.update(
+                    ("activate_tool_group", name)
+                    for name in _agent_state.tool_context.activated_groups
+                    if name not in previous
+                )
             return result
 
 
@@ -358,6 +364,7 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
 
     async def explore(group: str | None = None) -> ToolChunk:
         if group is None and len(catalog.tools) > G_MAX:
+            middleware.control_progress.add(("catalog__explore", ""))
             return _result(
                 canonical_json(
                     {
@@ -376,9 +383,9 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
             for t in catalog.tools
             if group is None or group == t.group
         ]
-        middleware.exposed_names.update(
-            t.name for t in catalog.tools if group is None or group == t.group
-        )
+        if entries:
+            middleware.control_progress.add(("catalog__explore", group or ""))
+            middleware.exposed_names.update(entry["name"] for entry in entries)
         return _result(canonical_json({"tools": entries}))
 
     async def clarify(capability_id: str, question: str) -> ToolChunk:
@@ -448,7 +455,6 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
             reason = str(exc) if isinstance(exc, (ValueError, TimeoutError)) else ""
             code = reason if re.fullmatch(r"[a-z_]{1,64}", reason) else "compute_rejected"
             return _result("计算未完成，请核对字段、口径与覆盖范围。", code)
-        middleware.computed_from[call_id] = task
         text = json.dumps(
             {
                 "evidence_id": evidence_id,
@@ -460,6 +466,9 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
         )
         if len(text.encode()) > MAX_TOOL_RESULT_BYTES:
             return _result("计算结果过大，请缩小范围或先聚合。", "compute_output_too_large")
+        middleware.computed_from[call_id] = task
+        digest = hashlib.sha256(canonical_json((evidence_id, options)).encode()).hexdigest()
+        middleware.control_progress.add(("compute_evidence_table", digest))
         return _result(text)
 
     return [

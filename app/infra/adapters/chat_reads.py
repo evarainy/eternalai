@@ -234,7 +234,8 @@ def _daily_proof(
 ) -> None:
     rows = page.items
     unit = arguments.get("unit", "").strip()
-    fuzzy = sink.match_mode == "fuzzy" or bool(unit) and (
+    source_ambiguous = sink.match_mode == "fuzzy"
+    fuzzy = source_ambiguous or bool(unit) and (
         any(
             not isinstance(row.get("unit"), str)
             or row["unit"].strip() != unit
@@ -276,22 +277,25 @@ def _daily_proof(
     )
     sink.confirmed_scope.update(page=page.page, page_size=page.page_size)
     request = chat_read_request.get()
-    if request and request.policy and request.policy.decision_engine == "v2":
+    v2 = bool(request and request.policy and request.policy.decision_engine == "v2")
+    if v2:
         if rows and not mismatched and "date_from" in arguments and "date_to" in arguments:
             if start == end:
                 sink.confirmed_scope["date"] = start
             else:
                 sink.confirmed_scope.update(date_from=start, date_to=end)
-        if unit and fuzzy:
-            prisons = {
-                row.get("prison") for row in rows
-                if isinstance(row.get("unit"), str) and row["unit"].strip() == unit
-            }
-            if len(prisons) == 1 and all(prisons):
-                sink.confirmed_scope["unit"] = unit
-    for key in ("date", "period", "row_level", "unit"):
-        if key == "unit" and fuzzy:
-            continue
+    if (
+        unit and not source_ambiguous and page.page == 1 and not page.has_more
+        and not coverage.truncated
+        and (not fuzzy or v2)
+    ):
+        prisons = {
+            row.get("prison") for row in rows
+            if isinstance(row.get("unit"), str) and row["unit"].strip() == unit
+        }
+        if len(prisons) == 1 and all(prisons):
+            sink.confirmed_scope["unit"] = unit
+    for key in ("date", "period", "row_level"):
         if rows and key in arguments and all(row.get(key) == arguments[key] for row in rows):
             sink.confirmed_scope[key] = arguments[key]
 
@@ -351,7 +355,7 @@ def erp_chat_handlers(reader: DeskErpReaderPort | None) -> dict[str, AdditionalR
             )
             scope = {"kind": "system_scope", "dept": result.dept}
             sink = context.get("evidence_sink")
-            if sink and request and request.policy and request.policy.decision_engine == "v2":
+            if sink is not None:
                 sink.confirmed_scope["dept"] = result.dept
             if isinstance(result, ErpDailyProgressResult) and result.business_date:
                 scope["business_date"] = result.business_date

@@ -42,6 +42,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     TurnLedger,
     Unsupported,
 )
+from app.infra.orchestration.agentscope_runtime.toolkit import CONTROL_TOOLS
 from app.infra.orchestration.main_assistant import matter_context
 from app.infra.orchestration.main_assistant.matter_context import (
     MatterContext,
@@ -67,6 +68,12 @@ _CALL = re.compile(
     r"""(?:["'](?:name|function)["']\s*[:：]\s*["']|(?:^|[\s(（：、，。；,;:]))"""
     r"""([\w.-]+)(?=["']|\s*[(（])"""
     r"|(?<![a-zA-Z0-9_])([a-zA-Z0-9_-]+__[a-zA-Z0-9_-]+)(?![a-zA-Z0-9_])"
+)
+_BARE_CONTROL = re.compile(
+    r"(?<![a-zA-Z0-9_])(?:clarify_branch|catalog__explore|compute_evidence_table|"
+    r"activate_tool_group|reset_tools|" + "|".join(map(re.escape, CONTROL_TOOLS))
+    + r")(?![a-zA-Z0-9_])",
+    re.I,
 )
 _DENIED = frozenset(
     {
@@ -103,7 +110,7 @@ def _unsafe_reason(text: str, names: set[str]) -> str | None:
             return "credential"
         if has_personal_number(value):
             return "personal_number"
-        if _PROTOCOL.search(value):
+        if _PROTOCOL.search(value) or (pattern is _CALL and _BARE_CONTROL.search(value)):
             return "protocol_shell"
         if any(name in names for match in pattern.finditer(value) for name in match.groups()):
             return "exposed_tool"
@@ -379,16 +386,7 @@ def _branches(
             )
         )
     order = {branch: i for i, branch in enumerate(ledger.read_call_order.values())}
-    result: list[SourceBranch] = []
-    seen = set()
-    for branch in sorted(branches, key=lambda b: order.get(b.id, len(order))):
-        if branch.status in {"blocked", "failed", "timeout"}:
-            key = (branch.capability_id, branch.status, branch.error_code)
-            if key in seen:
-                continue
-            seen.add(key)
-        result.append(branch)
-    return result
+    return sorted(branches, key=lambda b: order.get(b.id, len(order)))
 
 
 def _summary(
