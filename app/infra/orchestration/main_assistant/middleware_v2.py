@@ -853,7 +853,7 @@ class V2Middleware(MiddlewareBase):
             input_kwargs.update(tools=[], tool_choice=None)
         index = len(ledger.calls) + 1
         self._snapshot(index, input_kwargs.get("tools") or [], messages[0].get_text_content() or "")
-        generation = ledger.generation = ReadGeneration()
+        generation = ReadGeneration()
         token = read_generation.set(generation)
         tools = input_kwargs.get("tools") or []
         code, exc_type, http_status = "none", "none", 0
