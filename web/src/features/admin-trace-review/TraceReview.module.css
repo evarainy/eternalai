@@ -1,0 +1,530 @@
+/*
+ * 调用记录复查与同批对照（嵌入 /admin/tasks）：
+ * 严格沿用工作台「墨、纸、印」视觉基座变量，不引入 backdrop-filter。
+ */
+
+.stack {
+  display: grid;
+  gap: 1rem;
+}
+
+.sectionCard {
+  display: grid;
+  overflow: hidden;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-card);
+  box-shadow: var(--card-shadow);
+}
+
+.subCard {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.95rem 1.05rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-ctl);
+}
+
+.sectionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.85rem;
+  padding: 0.8rem 1.1rem;
+  background: var(--paper-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.sectionTitleGroup {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.sectionTitle {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
+.sectionBody {
+  display: grid;
+  gap: 0.85rem;
+  padding: 1rem 1.1rem;
+}
+
+.mutedText {
+  color: var(--text-3);
+  font-size: 0.82rem;
+}
+
+.countPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.52rem;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  font-weight: 600;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+
+.statusBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  height: 1.55rem;
+  padding: 0 0.54rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 999px;
+}
+
+.statusDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.statusBadge[data-tone='ok'] {
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.statusBadge[data-tone='ok'] .statusDot {
+  background: var(--ok);
+}
+
+.statusBadge[data-tone='hot'] {
+  color: var(--seal);
+  background: var(--seal-soft);
+}
+
+.statusBadge[data-tone='hot'] .statusDot {
+  background: var(--seal);
+}
+
+.statusBadge[data-tone='warn'] {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.statusBadge[data-tone='warn'] .statusDot {
+  background: var(--warn-mark);
+}
+
+.statusBadge[data-tone='info'] {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.statusBadge[data-tone='info'] .statusDot {
+  background: var(--primary);
+}
+
+.statusBadge[data-tone='mute'] {
+  color: var(--text-2);
+  background: var(--paper-3);
+}
+
+.statusBadge[data-tone='mute'] .statusDot {
+  background: var(--text-3);
+}
+
+.codeChip {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0.08rem 0.42rem;
+  color: var(--text-2);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.74rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  word-break: break-all;
+}
+
+.codeChipBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.14rem 0.5rem;
+  color: var(--primary);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.74rem;
+  cursor: pointer;
+  background: var(--primary-soft);
+  border: 1px solid rgb(36 80 200 / 26%);
+  border-radius: 5px;
+}
+
+.codeChipBtn:hover {
+  border-color: var(--primary);
+}
+
+.codeChipBtn[data-active='true'] {
+  color: #fff;
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.errorBox {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.errorCodeLine {
+  display: inline-block;
+  padding: 0.12rem 0.45rem;
+  color: var(--seal);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.78rem;
+  background: rgb(201 58 38 / 8%);
+  border-radius: 5px;
+  word-break: break-all;
+}
+
+/* ── 筛选表单与模式切换 ── */
+.filterRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+
+.fieldGroup {
+  display: grid;
+  gap: 0.28rem;
+  flex: 1 1 13rem;
+  min-width: 0;
+}
+
+.fieldLabel {
+  color: var(--text-2);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.modeBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.65rem 0.85rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+}
+
+.inlineGroup {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+/* ── 完整性指标条 ── */
+.metricsGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+.metricBox {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.7rem 0.8rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.metricLabel {
+  color: var(--text-3);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.metricValue {
+  color: var(--text);
+  font-family: var(--font-num);
+  font-size: 1.25rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
+.metricValue[data-tone='hot'] {
+  color: var(--seal);
+}
+
+.metricValue[data-tone='ok'] {
+  color: var(--ok);
+}
+
+.metaGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem 0.9rem;
+}
+
+.metaCell {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.metaLabel {
+  color: var(--text-3);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+/* ── 表格 ── */
+.tableWrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+
+.table thead th {
+  padding: 0.55rem 0.75rem;
+  color: var(--text-3);
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  background: var(--paper-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.table tbody td {
+  padding: 0.6rem 0.75rem;
+  color: var(--text);
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+
+.table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.clickableRow {
+  cursor: pointer;
+  transition: background-color 0.12s;
+}
+
+.clickableRow:hover {
+  background: var(--paper-2);
+}
+
+.clickableRow[data-selected='true'] {
+  background: var(--primary-soft);
+}
+
+/* ── Trace 事件流卡片 ── */
+.traceList {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.traceEventCard {
+  display: grid;
+  gap: 0.45rem;
+  padding: 0.65rem 0.85rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+
+.traceEventHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.traceEventMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.65rem;
+  color: var(--text-2);
+  font-size: 0.78rem;
+}
+
+.jsonPre {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  max-height: 16rem;
+  overflow: auto;
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.attrDetails summary {
+  color: var(--primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+/* ── 批注时间线 ── */
+.noteList {
+  display: grid;
+  gap: 0.6rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.noteItem {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.7rem 0.85rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.noteHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  color: var(--text-2);
+  font-size: 0.78rem;
+}
+
+.noteText {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.86rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.noteForm {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.noteFormFoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+/* ── 受控 L2 面板 ── */
+.l2Grid {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.l2SubPanel {
+  display: grid;
+  gap: 0.6rem;
+  padding: 0.8rem 0.9rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.l2SubTitle {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.l2StatusLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.grantItem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.7rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.loadMoreBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-top: 0.4rem;
+}
+
+.loadingInline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--text-3);
+  font-size: 0.85rem;
+  padding: 0.8rem 0;
+}
+
+.emptyInline {
+  padding: 1rem;
+  color: var(--text-3);
+  font-size: 0.84rem;
+  text-align: center;
+  background: var(--paper-2);
+  border: 1px dashed var(--line-2);
+  border-radius: 8px;
+}
+
+:global(html[data-fx='lite']) .sectionCard {
+  box-shadow: none;
+}
+
+@media (max-width: 900px) {
+  .metricsGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .metaGrid {
+    grid-template-columns: 1fr;
+  }
+}

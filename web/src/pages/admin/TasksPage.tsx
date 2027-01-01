@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Button, Drawer, Input, Select, Spin, Switch } from 'antd';
@@ -11,9 +11,12 @@ import type {
   AdminTaskAccountOption,
   AdminTaskEvidenceItem,
   AdminTaskEvidenceQuery,
+  TraceCompletenessReport,
 } from '../../api/adminTaskEvidence';
 import { ApiError } from '../../api/mutator';
 import { useIdentityUnconfirmed } from '../../app/identity';
+import { TraceReviewWorkspace } from '../../features/admin-trace-review/TraceReviewWorkspace';
+import { TraceStreamDrawerSection } from '../../features/admin-trace-review/TraceStreamDrawerSection';
 import { listTaskEvents } from '../../generated/admin/admin';
 import type {
   AdminTaskEventEvidence,
@@ -603,12 +606,58 @@ export default function TasksPage() {
   const [queryRevision, setQueryRevision] = useState(0);
 
   const [selectedTask, setSelectedTask] = useState<AdminTaskEvidenceItem | null>(null);
+  const [activeView, setActiveView] = useState<'tasks' | 'trace-review'>('tasks');
+  const [drawerTab, setDrawerTab] = useState<'evidence' | 'trace-review'>('evidence');
+  const [workspaceInitialRunId, setWorkspaceInitialRunId] = useState('');
+  const [comparisonReports, setComparisonReports] = useState<
+    Record<string, TraceCompletenessReport>
+  >({});
   const [showRawFieldNames, setShowRawFieldNames] = useState(false);
   const [authDeniedError, setAuthDeniedError] = useState<ApiError | null>(null);
   const [isRetryingAuth, setIsRetryingAuth] = useState(false);
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const reviewBlockedRef = useRef(false);
+  reviewBlockedRef.current = paused || authDeniedError !== null;
+
+  const upsertComparisonReport = useCallback((report: TraceCompletenessReport) => {
+    if (reviewBlockedRef.current) return;
+    setComparisonReports((current) => ({ ...current, [report.run_id]: report }));
+  }, []);
+
+  const removeComparisonReport = useCallback((runId: string) => {
+    setComparisonReports((current) => {
+      if (!(runId in current)) return current;
+      const next = { ...current };
+      delete next[runId];
+      return next;
+    });
+  }, []);
+
+  const clearComparisonReports = useCallback(() => {
+    setComparisonReports({});
+  }, []);
+
+  const selectTaskForDrawer = useCallback((task: AdminTaskEvidenceItem) => {
+    setSelectedTask(task);
+    setDrawerTab('evidence');
+  }, []);
+
+  const openRunInWorkspace = useCallback((runId: string) => {
+    setWorkspaceInitialRunId(runId);
+    setSelectedTask(null);
+    setActiveView('trace-review');
+  }, []);
+
+  const handleTraceReviewForbidden = useCallback((error: ApiError) => {
+    reviewBlockedRef.current = true;
+    setAuthDeniedError(error);
+    setIsRetryingAuth(false);
+    setSelectedTask(null);
+    setActiveView('tasks');
+    setComparisonReports({});
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -622,8 +671,10 @@ export default function TasksPage() {
     if (!paused) return;
     setSelectedTask(null);
     setIsRetryingAuth(false);
+    setComparisonReports({});
     void queryClient.cancelQueries({ queryKey: ['admin', 'task-evidence', generation] });
     void queryClient.cancelQueries({ queryKey: ['admin', 'task-events', generation] });
+    void queryClient.cancelQueries({ queryKey: ['admin', 'trace-review', generation] });
   }, [generation, paused, queryClient]);
 
   const handleCopy = (key: string, value: string) => {
@@ -688,10 +739,13 @@ export default function TasksPage() {
   // 锁定拒绝态且全部查询已停用后，移除当前代次缓存的受保护数据，防止任何旧证据残留。
   useEffect(() => {
     if (authDeniedError === null || isRetryingAuth) return;
+    setComparisonReports({});
     void queryClient.cancelQueries({ queryKey: ['admin', 'task-evidence', generation] });
     void queryClient.cancelQueries({ queryKey: ['admin', 'task-events', generation] });
+    void queryClient.cancelQueries({ queryKey: ['admin', 'trace-review', generation] });
     queryClient.removeQueries({ queryKey: ['admin', 'task-evidence', generation] });
     queryClient.removeQueries({ queryKey: ['admin', 'task-events', generation] });
+    queryClient.removeQueries({ queryKey: ['admin', 'trace-review', generation] });
   }, [authDeniedError, generation, isRetryingAuth, queryClient]);
 
   // 仅当显式重试且任务与账号查询均已落定且无 403 时，才解除 403 拒绝态。
@@ -923,6 +977,8 @@ export default function TasksPage() {
     events.length > 0 &&
     activeSelectedTask.event_count > events.length;
 
+  const comparisonCount = Object.keys(comparisonReports).length;
+
   return (
     <PageFrame
       actions={
@@ -936,6 +992,29 @@ export default function TasksPage() {
             刷新
           </Button>
         </div>
+      }
+      lead={
+        !paused && !authDeniedErrorInfo ? (
+          <div aria-label="任务证据视图切换" className="wb-seg" role="tablist">
+            <button
+              aria-selected={activeView === 'tasks'}
+              onClick={() => setActiveView('tasks')}
+              role="tab"
+              type="button"
+            >
+              任务列表
+            </button>
+            <button
+              aria-selected={activeView === 'trace-review'}
+              onClick={() => setActiveView('trace-review')}
+              role="tab"
+              type="button"
+            >
+              调用记录复查
+              {comparisonCount > 0 ? <i>{comparisonCount}</i> : null}
+            </button>
+          </div>
+        ) : undefined
       }
       title="任务执行证据"
     >
@@ -964,6 +1043,16 @@ export default function TasksPage() {
             showIcon
             title="无权限查看任务执行证据"
             type="error"
+          />
+        ) : activeView === 'trace-review' ? (
+          <TraceReviewWorkspace
+            comparisonReports={comparisonReports}
+            currentUserId={currentUser?.ai_user_id}
+            initialRunId={workspaceInitialRunId}
+            onClearComparisonReports={clearComparisonReports}
+            onForbidden={handleTraceReviewForbidden}
+            onRemoveComparisonReport={removeComparisonReport}
+            onUpsertComparisonReport={upsertComparisonReport}
           />
         ) : (
           <>
@@ -1283,7 +1372,7 @@ export default function TasksPage() {
                               <tr
                                 className={`${styles.taskRow} ${isRowSelected ? styles.taskRowSelected : ''}`}
                                 key={task.task_id}
-                                onClick={() => setSelectedTask(task)}
+                                onClick={() => selectTaskForDrawer(task)}
                               >
                                 <td>
                                   <div
@@ -1344,7 +1433,7 @@ export default function TasksPage() {
                                   <Button
                                     onClick={(event) => {
                                       event.stopPropagation();
-                                      setSelectedTask(task);
+                                      selectTaskForDrawer(task);
                                     }}
                                     size="small"
                                   >
@@ -1381,17 +1470,22 @@ export default function TasksPage() {
         <Drawer
           destroyOnHidden
           extra={
-            <div className={styles.drawerExtra}>
-              <Switch
-                checked={showRawFieldNames}
-                id="task-evidence-raw-keys"
-                onChange={setShowRawFieldNames}
-                size="small"
-              />
-              <label htmlFor="task-evidence-raw-keys">显示原始字段名</label>
-            </div>
+            drawerTab === 'evidence' ? (
+              <div className={styles.drawerExtra}>
+                <Switch
+                  checked={showRawFieldNames}
+                  id="task-evidence-raw-keys"
+                  onChange={setShowRawFieldNames}
+                  size="small"
+                />
+                <label htmlFor="task-evidence-raw-keys">显示原始字段名</label>
+              </div>
+            ) : null
           }
-          onClose={() => setSelectedTask(null)}
+          onClose={() => {
+            setSelectedTask(null);
+            setDrawerTab('evidence');
+          }}
           open={activeSelectedTask !== null}
           size={760}
           title="任务执行证据详情"
@@ -1487,7 +1581,39 @@ export default function TasksPage() {
               </section>
             ) : null}
 
-            {eventErrorInfo ? (
+            {activeSelectedTask ? (
+              <div aria-label="详情视图切换" className="wb-seg" role="tablist">
+                <button
+                  aria-selected={drawerTab === 'evidence'}
+                  onClick={() => setDrawerTab('evidence')}
+                  role="tab"
+                  type="button"
+                >
+                  白名单证据
+                </button>
+                <button
+                  aria-selected={drawerTab === 'trace-review'}
+                  onClick={() => setDrawerTab('trace-review')}
+                  role="tab"
+                  type="button"
+                >
+                  Trace 分页与复查
+                </button>
+              </div>
+            ) : null}
+
+            {drawerTab === 'trace-review' && activeSelectedTask ? (
+              <TraceStreamDrawerSection
+                currentUserId={currentUser?.ai_user_id}
+                onAddToComparison={upsertComparisonReport}
+                onForbidden={handleTraceReviewForbidden}
+                onOpenInWorkspace={openRunInWorkspace}
+                sessionId={activeSelectedTask.session_id}
+                taskId={activeSelectedTask.task_id}
+              />
+            ) : (
+              <>
+                {eventErrorInfo ? (
               <Alert
                 action={
                   <Button onClick={() => void eventQuery.refetch()} size="small">
@@ -1612,6 +1738,8 @@ export default function TasksPage() {
                   </p>
                 </div>
               )
+            )}
+              </>
             )}
           </div>
         </Drawer>

@@ -642,6 +642,7 @@ describe('application authentication boundary', () => {
       ['消息', '/messages'],
       ['功能管理', '/admin/registry'],
       ['任务证据', '/admin/tasks'],
+      ['业务知识库', '/admin/knowledge'],
       ['绑定管理', '/admin/bindings'],
     ]) {
       if (name === '功能管理') fireEvent.click(screen.getByRole('button', { name: '管理页面' }));

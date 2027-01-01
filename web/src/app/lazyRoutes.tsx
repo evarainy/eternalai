@@ -54,6 +54,7 @@ const LazyAppsPage = lazy(() => Promise.all([
     );
   },
 })));
+const LazyKnowledgePage = lazy(() => import('../features/admin-knowledge/KnowledgePage'));
 const LazyLeaderRosterPage = lazy(() => import('../features/leader-roster/LeaderRosterPage'));
 const LazyMemoriesPage = lazy(() => import('../features/memories/MemoriesPage'));
 const LazyMessagesPage = lazy(() => import('../features/messages/MessagesPage'));
@@ -80,6 +81,7 @@ export interface LazyRouteComponents {
   LazyBindingsPage: ComponentType;
   LazyChatPage: ComponentType;
   LazyHealthPage: ComponentType;
+  LazyKnowledgePage: ComponentType;
   LazyLeaderRosterPage: ComponentType;
   LazyLoginPage: ComponentType;
   LazyMemoriesPage: ComponentType;
@@ -101,6 +103,7 @@ export const lazyRouteComponents: LazyRouteComponents = {
   LazyBindingsPage,
   LazyChatPage,
   LazyHealthPage,
+  LazyKnowledgePage,
   LazyLeaderRosterPage,
   LazyLoginPage,
   LazyMemoriesPage,

@@ -239,6 +239,7 @@ export default function App({ routes = lazyRouteComponents }: AppProps) {
     LazyBindingsPage,
     LazyChatPage,
     LazyHealthPage,
+    LazyKnowledgePage,
     LazyLeaderRosterPage,
     LazyLoginPage,
     LazyMemoriesPage,
@@ -383,6 +384,14 @@ export default function App({ routes = lazyRouteComponents }: AppProps) {
                   element={(
                     <RouteLoadBoundary label="正在打开页面">
                       <GenerationKeyed><LazyTasksPage /></GenerationKeyed>
+                    </RouteLoadBoundary>
+                  )}
+                />
+                <Route
+                  path="/admin/knowledge"
+                  element={(
+                    <RouteLoadBoundary label="正在打开页面">
+                      <GenerationKeyed><LazyKnowledgePage /></GenerationKeyed>
                     </RouteLoadBoundary>
                   )}
                 />
