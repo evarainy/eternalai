@@ -20,6 +20,7 @@ from app.file_artifacts import FileArtifactService
 from app.im_deliveries import IMDeliveryService
 from app.infra.adapters.chat_reads import AdditionalRead, SourceReadUnavailable, erp_chat_handlers
 from app.knowledge import BasicKnowledge
+from app.knowledge.declarative import as_basic_knowledge
 from app.ports.auth import Principal
 from app.ports.background_jobs import BackgroundJobError
 from app.ports.browser_chat import BrowserChatError, BrowserRunAccessPort
@@ -28,6 +29,7 @@ from app.ports.desk_erp import DeskErpReaderPort
 from app.ports.desk_memos import DeskMemoItem, DeskMemoStorePort
 from app.ports.file_artifacts import ChatAttachmentError, FileArtifactError
 from app.ports.im_deliveries import IMDeliveryError
+from app.ports.knowledge_base import KnowledgeBasePort
 from app.ports.organization_directory import OrganizationDirectoryReadError
 from app.ports.organization_directory_sync import OrganizationDirectorySyncPort
 from app.ports.runtime import chat_attachment_context
@@ -138,6 +140,7 @@ class PlatformChatReads:
     ]
     browser: BrowserRunAccessPort | None = None
     desk_erp: DeskErpReaderPort | None = None
+    knowledge_base: KnowledgeBasePort | None = None
 
     def handlers(self) -> dict[str, AdditionalRead]:
         reads: dict[str, AdditionalRead] = {
@@ -876,9 +879,24 @@ class PlatformChatReads:
         )
 
     async def basic_terms(
-        self, _: Principal, args: dict[str, Any], __: dict[str, Any]
+        self, principal: Principal, args: dict[str, Any], __: dict[str, Any]
     ) -> SourceReadView:
-        facts = list(self.knowledge.context_items(args["question"], ()))
+        knowledge = self.knowledge
+        request = chat_read_request.get()
+        if (
+            self.knowledge_base is not None
+            and request
+            and request.policy
+            and request.policy.decision_engine == "v2"
+        ):
+            department = principal.org_ctx.department_id
+            snapshot = await self.knowledge_base.get_active_snapshot(
+                tenant_id=principal.org_ctx.tenant_id,
+                departments=frozenset([department]) if department else frozenset(),
+                permissions=frozenset(principal.roles),
+            )
+            knowledge = as_basic_knowledge(knowledge, snapshot)
+        facts = list(knowledge.context_items(args["question"], ()))
         return SourceReadView(
             summary="读取已定义的业务知识" if facts else "当前术语目录没有匹配记录。",
             data={"items": facts},

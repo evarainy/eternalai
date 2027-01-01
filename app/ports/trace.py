@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime
-from typing import Any, Literal, Protocol, TypeAlias
+from typing import Any, Literal, Protocol, TypeAlias, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.credential_markers import has_credential_assignment, has_credential_marker
 from app.ports.capability_gateway import ErrorCode
 
 TraceEventType: TypeAlias = Literal[
@@ -175,6 +177,15 @@ class TraceEvent(BaseModel):
     error_code: ErrorCode | None = None
     attributes: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("attributes")
+    @classmethod
+    def validate_lifecycle_phase(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if "lifecycle_phase" in value and value["lifecycle_phase"] not in get_args(
+            TraceLifecyclePhase
+        ):
+            raise ValueError("invalid_trace_lifecycle_phase")
+        return value
+
     @field_validator("tenant_id", "ai_user_id")
     @classmethod
     def reject_blank_owner(cls, value: str) -> str:
@@ -313,7 +324,165 @@ class TracePort(Protocol):
     ) -> None: ...
 
 
+TraceQueryMode = Literal["in_progress", "finalized"]
+TraceCompletenessStatus = Literal["in_progress", "unknown", "complete", "incomplete"]
+TraceLifecyclePhase = Literal[
+    "proposed", "rejected", "reused", "dispatched", "executing", "returned", "unknown"
+]
+TraceDetailStatus = Literal[
+    "full", "redacted", "truncated", "not_recorded", "invisible", "expired", "simulated"
+]
+
+
+class _ReviewModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+
+    @field_validator(
+        "run_id", "start_receipt", "plan_digest", "turn_id", "logical_branch_id",
+        "batch_id", "attempt_id", "authorized_reviewers", "detail_id",
+        check_fields=False,
+    )
+    @classmethod
+    def reject_unsafe_metadata(cls, value: Any) -> Any:
+        for item in value if isinstance(value, tuple) else (value,):
+            if isinstance(item, str) and (
+                not item or has_credential_marker(item) or has_credential_assignment(item)
+                or _is_top_level_credential_value(item)
+            ):
+                raise ValueError("invalid_review_metadata")
+        return value
+
+
+class TracePage(_ReviewModel):
+    items: list[TracePersistedEvent] = Field(max_length=TRACE_QUERY_LIMIT)
+    next_cursor: str | None = None
+    has_more: bool = False
+    query_mode: TraceQueryMode = "in_progress"
+    completeness_status: TraceCompletenessStatus = "in_progress"
+
+
+class TraceAttemptExpectation(_ReviewModel):
+    turn_id: str = Field(min_length=1)
+    logical_branch_id: str = Field(min_length=1)
+    batch_id: str = Field(min_length=1)
+    attempt_id: str = Field(min_length=1)
+
+
+trace_attempt: ContextVar[TraceAttemptExpectation | None] = ContextVar(
+    "trace_attempt", default=None
+)
+
+
+class TraceRunManifest(_ReviewModel):
+    """One run shares its identifier with the root trace."""
+
+    tenant_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
+    start_receipt: str = Field(min_length=1)
+    plan_digest: str = Field(min_length=1)
+    attempts: tuple[TraceAttemptExpectation, ...] = ()
+    finalized_at: datetime | None = None
+
+
+class TraceCompletenessReport(_ReviewModel):
+    run_id: str
+    status: TraceCompletenessStatus
+    expected_count: int = 0
+    observed_count: int = 0
+    missing: tuple[TraceAttemptExpectation, ...] = ()
+    unexpected: tuple[TraceAttemptExpectation, ...] = ()
+    invalid: tuple[TraceAttemptExpectation, ...] = ()
+    unattributed_events: int = 0
+    start_receipt: str | None = None
+    plan_digest: str | None = None
+
+
+class TraceReviewNote(_ReviewModel):
+    tenant_id: str
+    run_id: str
+    note_id: str
+    author: str
+    note: str = Field(min_length=1, max_length=2000)
+    created_at: datetime
+
+
+class L2RetentionGrant(_ReviewModel):
+    tenant_id: str
+    grant_id: str
+    run_id: str
+    granted_by: str
+    authorized_reviewers: tuple[str, ...] = Field(min_length=1)
+    expires_at: datetime
+    revoked_at: datetime | None = None
+
+
+class L2DetailRecord(_ReviewModel):
+    status: TraceDetailStatus
+    detail_id: str
+    payload: dict[str, Any] | None = Field(default=None, repr=False)
+
+
+class L2DestructionAudit(_ReviewModel):
+    audit_id: str
+    destroyed_count: int
+    verified_zero_remaining: bool
+    destroyed_at: datetime
+
+
+class TraceReviewStorePort(Protocol):
+    async def record_run_start(self, manifest: TraceRunManifest) -> None: ...
+
+    async def record_pre_dispatch(
+        self, *, tenant_id: str, run_id: str, attempt: TraceAttemptExpectation
+    ) -> None: ...
+
+    async def finalize_run(self, *, tenant_id: str, run_id: str) -> None: ...
+
+    async def reconcile_completeness(
+        self, *, tenant_id: str, run_id: str
+    ) -> TraceCompletenessReport: ...
+
+    async def add_review_note(self, note: TraceReviewNote) -> None: ...
+
+    async def list_review_notes(self, *, tenant_id: str, run_id: str) -> list[TraceReviewNote]: ...
+
+
+class TraceL2StorePort(Protocol):
+    async def grant(self, grant: L2RetentionGrant) -> None: ...
+
+    async def revoke(self, *, tenant_id: str, grant_id: str) -> None: ...
+
+    async def write_detail(
+        self,
+        *,
+        tenant_id: str,
+        run_id: str,
+        grant_id: str,
+        payload: dict[str, Any],
+        truncated: bool = False,
+        memory_injected: bool = False,
+    ) -> str | None: ...
+
+    async def read_detail(
+        self, *, tenant_id: str, grant_id: str, detail_id: str, reviewer: str
+    ) -> L2DetailRecord: ...
+
+    async def destroy_expired_details(self) -> L2DestructionAudit: ...
+
+
 class TraceQueryPort(Protocol):
+    async def list_events_page(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
+        limit: int = TRACE_QUERY_LIMIT,
+        cursor: str | None = None,
+        query_mode: TraceQueryMode = "in_progress",
+    ) -> TracePage: ...
+
     async def list_events_by_trace(
         self,
         trace_id: str,

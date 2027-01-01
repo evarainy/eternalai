@@ -698,7 +698,12 @@ def create_production_app(
     if components.platform_chat is not None and browser_vertical is not None:
         components.platform_chat.browser = browser_vertical.submission
     logging.getLogger("uvicorn.error.runtime").info(
-        "runtime_engine_selected engine=%s", resolved_settings.runtime_engine
+        "runtime_engine_selected engine=%s decision_config=%s trace_l2_enabled=%s "
+        "approved_llm_endpoints=%d",
+        resolved_settings.runtime_engine,
+        getattr(resolved_settings, "chat_decision_engine", "legacy_sqa"),
+        getattr(resolved_settings, "trace_l2_enabled", False),
+        len(getattr(resolved_settings, "llm_approved_endpoints", ())),
     )
     application_factory = create_app if _application_factory is None else _application_factory
     return application_factory(

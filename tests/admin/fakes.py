@@ -7,7 +7,7 @@ from typing import Any, Literal
 from app.ports.capability_registry import CapabilitySpec
 from app.ports.identity_mapping import IdentityMappingMutationError, IdentityMappingMutationResult
 from app.ports.task_store import TaskEventRecord, TaskRecord
-from app.ports.trace import TraceEvent
+from app.ports.trace import TraceEvent, TracePage
 
 
 class RecordingRegistry:
@@ -93,6 +93,9 @@ class EmptyTaskStore:
 
 
 class EmptyTraceQuery:
+    async def list_events_page(self, **kwargs: Any) -> TracePage:
+        return TracePage(items=[])
+
     async def list_events_by_trace(self, *args: Any, **kwargs: Any) -> list[Any]:
         return []
 

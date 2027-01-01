@@ -402,6 +402,17 @@ def is_card_detail_action(
     return match is not None and match[1] in exposure_for(capability).request_cues
 
 
+@dataclass(frozen=True, slots=True)
+class TurnExecutionPolicy:
+    lane: Literal["ordinary_web", "dedicated_lane"] = "ordinary_web"
+    decision_engine: Literal["legacy_sqa", "v2"] = "legacy_sqa"
+    hard_readonly_experiment: bool = False
+
+    @property
+    def experiment_isolate_memory(self) -> bool:
+        return self.hard_readonly_experiment
+
+
 @dataclass(slots=True)
 class ChatReadRequest:
     """Scope and reuse owned by one verified ordinary Chat request."""
@@ -431,6 +442,7 @@ class ChatReadRequest:
     ephemeral_sensitive_values: set[str] = field(default_factory=set, repr=False)
     # None disables discovery. Only an authorized semantic ERP read can fill this snapshot.
     erp_departments: tuple[str, ...] | None = field(default=None, repr=False)
+    policy: TurnExecutionPolicy | None = None
 
     async def issue_continuation(
         self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,

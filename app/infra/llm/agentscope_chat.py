@@ -32,6 +32,8 @@ from agentscope.state import AgentState
 from agentscope.tool import ToolChoice, Toolkit
 from pydantic import SecretStr
 
+from app.infra.llm.egress_guard import LLMEgressPolicy, guarded_http_client
+
 if TYPE_CHECKING:
     from agentscope.model import ChatModelBase
     from openai.types.chat import ChatCompletion
@@ -451,6 +453,7 @@ def build_chat_model(
     base_url: str,
     model: str,
     context_token_budget: int = DEFAULT_CONTEXT_TOKEN_BUDGET,
+    egress_policy: LLMEgressPolicy | None = None,
 ) -> OpenAIChatModel:
     """Build the single-attempt OpenAI-compatible chat model for vLLM."""
 
@@ -476,6 +479,7 @@ def build_chat_model(
         max_retries=0,
         context_size=context_token_budget,
         client_kwargs={
+            "http_client": guarded_http_client(egress_policy or LLMEgressPolicy.from_environment()),
             "timeout": _CLIENT_TIMEOUT_SECONDS,
             "max_retries": 0,
         },

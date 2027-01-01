@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
 import json
+import secrets
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -14,10 +17,13 @@ from app.ports.capability_gateway import ErrorCode
 from app.ports.trace import (
     TRACE_QUERY_LIMIT,
     SanitizerHookFn,
+    TraceCompletenessStatus,
     TraceEvent,
     TraceEventStatus,
     TraceEventType,
+    TracePage,
     TracePersistedEvent,
+    TraceQueryMode,
     redact_trace_attributes,
 )
 
@@ -29,8 +35,14 @@ class TraceSanitizationError(RuntimeError):
 class PostgreSQLTraceWriter:
     """Persist every semantic TraceEvent exactly once."""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        enforce_run_finalization: bool = False,
+    ) -> None:
         self._session_factory = session_factory
+        self._enforce_run_finalization = enforce_run_finalization
         self._sanitizer: SanitizerHookFn = redact_trace_attributes
 
     def set_sanitizer(self, hook: SanitizerHookFn) -> None:
@@ -50,6 +62,17 @@ class PostgreSQLTraceWriter:
             raise TraceSanitizationError("trace attribute sanitization failed")
 
         async with self._session_factory() as session:
+            if self._enforce_run_finalization:
+                # Share locks allow concurrent writes but serialize with finalization.
+                result = await session.execute(
+                    text("""
+                    SELECT finalized_at FROM trace_run_manifests
+                    WHERE tenant_id=:tenant AND run_id=:run FOR SHARE
+                    """),
+                    {"tenant": event.tenant_id, "run": event.trace_id},
+                )
+                if result.scalar_one_or_none() is not None:
+                    raise ValueError("trace_run_sealed")
             await session.execute(
                 text(
                     "INSERT INTO trace_events"
@@ -226,8 +249,105 @@ class PostgreSQLTraceWriter:
 class PostgreSQLTraceReader:
     """Read bounded persisted trace events through parameterized queries."""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, session_factory: async_sessionmaker[AsyncSession], *, cursor_key: bytes | None = None
+    ) -> None:
         self._session_factory = session_factory
+        self._cursor_key = cursor_key or secrets.token_bytes(32)
+
+    async def list_events_page(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
+        limit: int = TRACE_QUERY_LIMIT,
+        cursor: str | None = None,
+        query_mode: TraceQueryMode = "in_progress",
+    ) -> TracePage:
+        if query_mode not in ("in_progress", "finalized"):
+            raise ValueError("invalid_query_mode")
+        if not any((trace_id, task_id, session_id)):
+            raise ValueError("trace_filter_required")
+        size = max(1, min(limit, TRACE_QUERY_LIMIT))
+        params: dict[str, Any] = {"tenant_id": tenant_id, "limit": size + 1}
+        filters = ["tenant_id=:tenant_id"]
+        for key, value in (
+            ("trace_id", trace_id),
+            ("task_id", task_id),
+            ("session_id", session_id),
+        ):
+            if value is not None:
+                filters.append(f"{key}=:{key}")
+                params[key] = value
+        binding = json.dumps(
+            ["trace-page-v1", tenant_id, trace_id, task_id, session_id, query_mode]
+        ).encode()
+        watermark = None
+        if cursor is not None:
+            raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
+            signature, body = raw[:32], raw[32:]
+            if not hmac.compare_digest(
+                signature, hmac.digest(self._cursor_key, binding + body, "sha256")
+            ):
+                raise ValueError("invalid_cursor")
+            watermark, created, event = json.loads(body)
+            filters.append("(created_at,event_id) > (:created,:event)")
+            params.update(created=datetime.fromisoformat(created), event=event)
+        status: TraceCompletenessStatus = "in_progress"
+        if query_mode == "finalized":
+            if not trace_id:
+                raise ValueError("finalized_trace_id_required")
+            async with self._session_factory() as db:
+                seal = (
+                    await db.execute(
+                        text("""
+                    SELECT finalized_at, completeness_status FROM trace_run_manifests
+                    WHERE tenant_id=:tenant_id AND run_id=:trace_id
+                """),
+                        params,
+                    )
+                ).one_or_none()
+            if seal is None or seal[0] is None:
+                return TracePage(
+                    items=[],
+                    query_mode="in_progress",
+                    completeness_status="unknown" if seal is None else "in_progress",
+                )
+            if cursor is not None and watermark != seal[0].isoformat():
+                raise ValueError("invalid_watermark")
+            watermark = seal[0].isoformat()
+            status = seal[1] or "unknown"
+        if query_mode == "in_progress":
+            watermark = watermark or datetime.now(UTC).isoformat()
+            filters.append("created_at <= :watermark")
+            params["watermark"] = datetime.fromisoformat(watermark)
+        async with self._session_factory() as db:
+            rows = (
+                await db.execute(
+                    text(
+                        "SELECT * FROM trace_events WHERE "
+                        + " AND ".join(filters)
+                        + " ORDER BY created_at,event_id LIMIT :limit"
+                    ),
+                    params,
+                )
+            ).all()
+        items = [_persisted_event_from_row(row) for row in rows[:size]]
+        next_cursor = None
+        if len(rows) > size:
+            last = items[-1]
+            body = json.dumps([watermark, last.created_at.isoformat(), last.event_id]).encode()
+            signature = hmac.digest(self._cursor_key, binding + body, "sha256")
+            next_cursor = base64.urlsafe_b64encode(signature + body).decode()
+        return TracePage(
+            items=items,
+            next_cursor=next_cursor,
+            has_more=next_cursor is not None,
+            query_mode=query_mode,
+            completeness_status=status,
+        )
 
     async def list_events_by_trace(
         self,

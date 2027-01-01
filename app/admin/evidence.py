@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.ports.identity_mapping import (
     ExecutionIdentity,
@@ -13,6 +13,7 @@ from app.ports.identity_mapping import (
     IdentityCheckResult,
     TargetSystem,
 )
+from app.ports.knowledge_base import KnowledgeDiff, KnowledgeEntry, KnowledgeVersionRecord
 from app.ports.task_store import (
     TASK_STORE_QUERY_LIMIT,
     TaskEventRecord,
@@ -20,9 +21,15 @@ from app.ports.task_store import (
     TaskStatus,
 )
 from app.ports.trace import (
+    L2DetailRecord,
+    L2RetentionGrant,
+    TraceCompletenessReport,
+    TraceCompletenessStatus,
     TraceEventStatus,
     TraceEventType,
     TracePersistedEvent,
+    TraceQueryMode,
+    TraceReviewNote,
     redact_trace_attributes,
 )
 
@@ -247,10 +254,41 @@ class AdminTraceListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     items: list[AdminTracePersistedView]
+    next_cursor: str | None = None
+    has_more: bool | None = None
+    query_mode: TraceQueryMode | None = None
+    completeness_status: TraceCompletenessStatus | None = None
+
+
+class AdminKnowledgeDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entries: tuple[KnowledgeEntry, ...] = Field(min_length=1, max_length=500)
+
+
+class AdminReviewNoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    note: str = Field(min_length=1, max_length=2000)
+
+
+class AdminL2GrantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    run_id: str = Field(min_length=1, max_length=128)
+    authorized_reviewers: tuple[str, ...] = Field(min_length=1, max_length=100)
+    expires_at: AwareDatetime
 
 
 __all__ = (
     "TASK_STORE_QUERY_LIMIT",
+    "AdminKnowledgeDraft",
+    "AdminReviewNoteRequest",
+    "AdminL2GrantRequest",
+    "KnowledgeVersionRecord",
+    "KnowledgeDiff",
+    "TraceQueryMode",
+    "TraceCompletenessReport",
+    "TraceReviewNote",
+    "L2RetentionGrant",
+    "L2DetailRecord",
     "AdminBindingListResponse",
     "AdminBindingView",
     "AdminTaskAccountCurrentUser",

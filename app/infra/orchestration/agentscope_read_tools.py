@@ -47,6 +47,7 @@ from app.chat_sources import (
 from app.evaluator import TerminalBusinessStatus, TerminalEvaluator
 from app.evaluator.overview import OverviewPostconditionEvaluator, evaluate_required_postconditions
 from app.evaluator.trace import terminal_evaluation_attributes
+from app.evidence.disclosure_gate import DisclosureState
 from app.infra.llm.agentscope_chat import (
     TurnLimits,
     current_turn_id,
@@ -92,6 +93,7 @@ from app.ports.human_gate import (
     build_task_version_binding_manifest,
 )
 from app.ports.im_context import AuthorizedIMContext, IMContextError
+from app.ports.knowledge_base import KnowledgeBasePort
 from app.ports.policy_guard import CapabilityCandidatePolicyPort
 from app.ports.request_context import RequestOrgContext
 from app.ports.response_envelope import ResponseEnvelope
@@ -109,7 +111,7 @@ from app.ports.task_store import (
     TaskStatus,
     TaskStorePort,
 )
-from app.ports.trace import TracePort
+from app.ports.trace import TraceL2StorePort, TracePort, TraceReviewStorePort
 from app.ports.user_skills import RecordCall, RecordExclusion
 from app.runtime.document_qa import DocumentQAService
 from app.semantics.packs import zhyw
@@ -197,6 +199,11 @@ class AgentScopeRuntimeDependencies:
     personal_memory: PersonalMemory | None = None
     first_turn_reads: bool = False
     semantic_qa: str = "on"
+    chat_decision_engine: str = "legacy_sqa"
+    knowledge_base: KnowledgeBasePort | None = None
+    disclosure_state: DisclosureState | None = None
+    trace_review: TraceReviewStorePort | None = None
+    trace_l2: TraceL2StorePort | None = None
     org_audience: OrgAudienceService | None = None
 
 

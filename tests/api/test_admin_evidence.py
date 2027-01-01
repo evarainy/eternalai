@@ -31,7 +31,7 @@ from app.ports.task_store import (
     TaskRecord,
     TaskStatus,
 )
-from app.ports.trace import TRACE_QUERY_LIMIT, TracePersistedEvent
+from app.ports.trace import TRACE_QUERY_LIMIT, TracePage, TracePersistedEvent, TraceQueryMode
 from tests.admin.fakes import RecordingTrace
 from tests.auth_fakes import (
     MemorySessionRevocations,
@@ -168,6 +168,34 @@ class RecordingTraceQuery:
     def __init__(self, events: list[TracePersistedEvent] | None = None) -> None:
         self.events = events or []
         self.calls: list[tuple[str, str, dict[str, object]]] = []
+
+    async def list_events_page(
+        self,
+        *,
+        tenant_id: str,
+        trace_id: str | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
+        limit: int = TRACE_QUERY_LIMIT,
+        cursor: str | None = None,
+        query_mode: TraceQueryMode = "in_progress",
+    ) -> TracePage:
+        self.calls.append(("page", trace_id or "", {"tenant_id": tenant_id, "cursor": cursor}))
+        events = self._filtered(
+            tenant_id=tenant_id,
+            trace_id=trace_id,
+            task_id=task_id,
+            session_id=session_id,
+            limit=len(self.events),
+        )
+        start = int(cursor or "0")
+        end = start + min(limit, TRACE_QUERY_LIMIT)
+        return TracePage(
+            items=events[start:end],
+            query_mode=query_mode,
+            has_more=end < len(events),
+            next_cursor=str(end) if end < len(events) else None,
+        )
 
     async def list_events_by_trace(
         self,
