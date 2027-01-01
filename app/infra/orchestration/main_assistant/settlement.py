@@ -71,9 +71,8 @@ _CALL = re.compile(
     r"|(?<![a-zA-Z0-9_])([a-zA-Z0-9_-]+__[a-zA-Z0-9_-]+)(?![a-zA-Z0-9_])"
     r"|[\x60（]\s*([A-Za-z0-9_-]+[._][A-Za-z0-9_.-]+)\s*(?=[\x60）])"
 )
-_EXPLANATION = re.compile(
-    r"只支持|不支持|无法查询|没有历史|未取得|只能使用当前登录身份|请确认|请提供|"
-    r"无权查询|无法访问|不能代查|请明确|举例说明|例如|假设"
+_CLAIM_CONTEXT = re.compile(
+    r"举例说明|例如|假设|无法查询|未取得|上轮|刚才|此前对话|历史对话"
 )
 _BUSINESS_CLAIM = re.compile(
     r"(?:来源[*_]*\s*[:：]|(?:数据|结果)来自)\s*[*_]*(?:综合业务|指挥中心|门禁|体检|ERP|U8|OA|zhyw|zhzx)"
@@ -409,11 +408,17 @@ def _branches(
             )
         )
     order = {branch: i for i, branch in enumerate(ledger.read_call_order.values())}
-    seen: set[tuple[str | None, str, str, str | None]] = set()
+    digests = {item.branch_id: item.args_digest for item in ledger.executions if item.branch_id}
+    seen: set[tuple[str | None, str, str, str | None, str | None]] = set()
     result = []
     for branch in sorted(branches, key=lambda b: order.get(b.id, len(order))):
         if branch.status in {"blocked", "failed", "timeout"}:
-            key = (branch.capability_id, branch.target, branch.status, branch.error_code)
+            suffix = None
+            if branch.error_code not in _DENIED and branch.error_code not in {
+                "duplicate_call", "duplicate_success_call",
+            }:
+                suffix = digests.get(branch.id) or branch.summary
+            key = (branch.capability_id, branch.target, branch.status, branch.error_code, suffix)
             if key in seen:
                 continue
             seen.add(key)
@@ -610,7 +615,10 @@ async def settle(
     if (
         text and not ledger.executions and not branches
         and not isinstance(ledger.terminal, (Clarify, Unsupported))
-        and not _EXPLANATION.search(text) and _BUSINESS_CLAIM.search(text)
+        and any(
+            _BUSINESS_CLAIM.search(sentence) and not _CLAIM_CONTEXT.search(sentence)
+            for sentence in re.split(r"[。！？\n]+", text) if sentence.strip()
+        )
     ):
         _LOG.warning("v2_delivery text_withheld run_id=%s reason=ungrounded_claim", run_id)
         text = None

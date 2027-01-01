@@ -65,6 +65,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     BindingCard,
     CallSnapshot,
     Clarify,
+    LedgerExecution,
     TurnLedger,
     current_tool_call_id,
 )
@@ -327,6 +328,7 @@ class V2Middleware(MiddlewareBase):
         self._departments: dict[str, str] = {}
         self._inherited: set[str] = set()
         self._first_pages: dict[str, str] = {}
+        self._first_page_sizes: dict[str, int | None] = {}
         self._page_locks: dict[str, asyncio.Lock] = {}
         self.control_progress: set[tuple[str, str]] = set()
         self._progress = 0
@@ -434,7 +436,7 @@ class V2Middleware(MiddlewareBase):
             return True
         dimensions = previous.source_confirmed_scope
         if (
-            not previous.binding_version or not await self.request.active()
+            not await self.request.active()
             or await current_grant(self.deps, self.scope, self.request, cid, dimensions)
             != previous.binding_version
         ):
@@ -445,8 +447,20 @@ class V2Middleware(MiddlewareBase):
         # Treat a single day and an interval as alternative representations of one dimension.
         dates = {"date", "date_from", "date_to"}
         inherited = (dimensions.keys() & tool.input_schema["properties"].keys()) - args.keys()
-        if dates.intersection(args) or "effective_month" in args:
+        if "date" in args or "effective_month" in args:
             inherited -= dates
+        elif "date_from" in args or "date_to" in args:
+            inherited.discard("date")
+            if (
+                "date_from" in args and "date_to" in inherited
+                and str(args["date_from"]) > str(dimensions["date_to"])
+            ):
+                inherited.remove("date_to")
+            if (
+                "date_to" in args and "date_from" in inherited
+                and str(args["date_to"]) < str(dimensions["date_from"])
+            ):
+                inherited.remove("date_from")
         args.update({key: dimensions[key] for key in inherited})
         self._inherited.add(call_id)
         _LOG.info(
@@ -760,6 +774,7 @@ class V2Middleware(MiddlewareBase):
                         self._first_pages[call.id] = hashlib.sha256(
                             canonical_json([cid, filters]).encode()
                         ).hexdigest()
+                        self._first_page_sizes[call.id] = args.get("page_size")
                 key = (cid, call.input)
                 if key in seen:
                     self._rejected[call.id] = "duplicate_call"
@@ -888,8 +903,8 @@ class V2Middleware(MiddlewareBase):
                 kinds = [name if name in _READ_CONTROLS else "business" for name in last]
                 _LOG.warning(
                     "v2_idle_stop run_id=%s stop_reason=no_progress idle_batches=%d "
-                    "progress_delta=%d control_tool=%s",
-                    self.run_id, self._idle_batches, delta, ",".join(kinds),
+                    "control_tool=%s",
+                    self.run_id, self._idle_batches, ",".join(kinds),
                 )
         self._closing = (
             self._idle_batches >= 2
@@ -1013,6 +1028,18 @@ class V2Middleware(MiddlewareBase):
             async for item in self._act(agent, input_kwargs, next_handler, page):
                 yield item
 
+    def _page_covers(self, item: LedgerExecution, call_id: str) -> bool:
+        prev_size = self._first_page_sizes.get(item.call_id)
+        req_size = self._first_page_sizes.get(call_id)
+        if prev_size == req_size:
+            return True
+        if (
+            (record := self.evidence.by_task.get(item.task_id))
+            and record.dataset.coverage_4d.complete_rows
+        ):
+            return True
+        return isinstance(prev_size, int) and isinstance(req_size, int) and req_size <= prev_size
+
     async def _act(
         self,
         agent: Agent,
@@ -1040,7 +1067,10 @@ class V2Middleware(MiddlewareBase):
                     and not (item.envelope.data or {}).get("error_code")
                     and (
                         item.args_digest == digest
-                        or page is not None and self._first_pages.get(item.call_id) == page
+                        or (
+                            page is not None and self._first_pages.get(item.call_id) == page
+                            and self._page_covers(item, call.id)
+                        )
                     )
                 ),
                 None,
