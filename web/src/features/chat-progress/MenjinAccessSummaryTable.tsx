@@ -252,11 +252,31 @@ function extractSummaryData(branches: readonly SourceBranchView[]): {
   };
 }
 
+function filterAccessRows(
+  rows: readonly AccessRow[],
+  searchText: string,
+  selectedPerson: string,
+  stayingOnly: boolean,
+): readonly AccessRow[] {
+  const needle = searchText.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (selectedPerson && row.name !== selectedPerson) return false;
+    if (stayingOnly && row.staying !== true) return false;
+    if (needle) {
+      const hay = `${row.name} ${row.typeLabel} ${row.orgName} ${row.inGate} ${row.outGate}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
 export function MenjinAccessSummaryTable({
   branches,
+  exportableBranches = [],
   readOnly = false,
 }: {
   branches: readonly SourceBranchView[];
+  exportableBranches?: readonly SourceBranchView[];
   readOnly?: boolean;
 }) {
   const [searchText, setSearchText] = useState('');
@@ -270,19 +290,20 @@ export function MenjinAccessSummaryTable({
   }, []);
 
   const { people, rows } = useMemo(() => extractSummaryData(branches), [branches]);
+  const { rows: exportableRows } = useMemo(
+    () => extractSummaryData(exportableBranches),
+    [exportableBranches],
+  );
 
-  const filteredRows = useMemo(() => {
-    const needle = searchText.trim().toLowerCase();
-    return rows.filter((row) => {
-      if (selectedPerson && row.name !== selectedPerson) return false;
-      if (stayingOnly && row.staying !== true) return false;
-      if (needle) {
-        const hay = `${row.name} ${row.typeLabel} ${row.orgName} ${row.inGate} ${row.outGate}`.toLowerCase();
-        if (!hay.includes(needle)) return false;
-      }
-      return true;
-    });
-  }, [rows, searchText, selectedPerson, stayingOnly]);
+  const filteredRows = useMemo(
+    () => filterAccessRows(rows, searchText, selectedPerson, stayingOnly),
+    [rows, searchText, selectedPerson, stayingOnly],
+  );
+  const filteredExportRows = useMemo(
+    () => filterAccessRows(exportableRows, searchText, selectedPerson, stayingOnly),
+    [exportableRows, searchText, selectedPerson, stayingOnly],
+  );
+  const canExportNormalRows = exportableBranches.length > 0 && exportableRows.length > 0;
 
   const successCount = people.filter((p) => p.status === 'ok' && p.returnedCount > 0).length;
   const emptyCount = people.filter((p) => p.status === 'ok' && p.returnedCount === 0).length;
@@ -300,9 +321,10 @@ export function MenjinAccessSummaryTable({
   };
 
   const handleCopyTsv = async () => {
+    if (!canExportNormalRows || filteredExportRows.length === 0) return;
     const lines = [
       TABLE_HEADERS.join('\t'),
-      ...filteredRows.map((row) => rowToCells(row).map(sanitizeTsvCell).join('\t')),
+      ...filteredExportRows.map((row) => rowToCells(row).map(sanitizeTsvCell).join('\t')),
     ];
     try {
       if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
@@ -316,9 +338,10 @@ export function MenjinAccessSummaryTable({
   };
 
   const handleExportCsv = () => {
+    if (!canExportNormalRows || filteredExportRows.length === 0) return;
     const lines = [
       TABLE_HEADERS.map(sanitizeCsvCell).join(','),
-      ...filteredRows.map((row) => rowToCells(row).map(sanitizeCsvCell).join(',')),
+      ...filteredExportRows.map((row) => rowToCells(row).map(sanitizeCsvCell).join(',')),
     ];
     const blob = new Blob([`\uFEFF${lines.join('\r\n')}`], {
       type: 'text/csv;charset=utf-8;',
@@ -426,34 +449,36 @@ export function MenjinAccessSummaryTable({
           仅看当前在监
         </button>
 
-        <div className={styles.toolbarActions}>
-          {copyFeedback !== null ? (
-            <span
-              className={copyFeedback.tone === 'err'
-                ? `${styles.copyNote} ${styles.copyNoteErr}`
-                : styles.copyNote}
-              role="status"
+        {canExportNormalRows ? (
+          <div className={styles.toolbarActions}>
+            {copyFeedback !== null ? (
+              <span
+                className={copyFeedback.tone === 'err'
+                  ? `${styles.copyNote} ${styles.copyNoteErr}`
+                  : styles.copyNote}
+                role="status"
+              >
+                {copyFeedback.text}
+              </span>
+            ) : null}
+            <button
+              className="wb-btn wb-btn-sm"
+              disabled={filteredExportRows.length === 0}
+              onClick={() => { void handleCopyTsv(); }}
+              type="button"
             >
-              {copyFeedback.text}
-            </span>
-          ) : null}
-          <button
-            className="wb-btn wb-btn-sm"
-            disabled={filteredRows.length === 0}
-            onClick={() => { void handleCopyTsv(); }}
-            type="button"
-          >
-            复制表格
-          </button>
-          <button
-            className="wb-btn wb-btn-sm"
-            disabled={filteredRows.length === 0}
-            onClick={handleExportCsv}
-            type="button"
-          >
-            导出 CSV
-          </button>
-        </div>
+              复制表格
+            </button>
+            <button
+              className="wb-btn wb-btn-sm"
+              disabled={filteredExportRows.length === 0}
+              onClick={handleExportCsv}
+              type="button"
+            >
+              导出 CSV
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {!useDropdown && people.length > 0 ? (

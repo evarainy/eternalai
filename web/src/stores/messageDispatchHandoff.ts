@@ -1,4 +1,9 @@
-import type { SourceBranchView } from '../contracts/multiSourceResult';
+import {
+  getDirectlyVisibleNormalBranches,
+  hasRestrictedOrClarificationBranch,
+  multiSourceNormalSummaryText,
+  type SourceBranchView,
+} from '../contracts/multiSourceResult';
 import {
   isRecord,
   isTemporaryChatReply,
@@ -109,6 +114,11 @@ export function chatReplyDispatchText(entry: ProjectedResponse): string | null {
     || entry.multiSource?.completion === 'none'
   ) return null;
   if (!isTemporaryChatReply(entry)) {
+    if (hasRestrictedOrClarificationBranch(entry.multiSource)) {
+      return entry.multiSource === undefined
+        ? null
+        : multiSourceNormalSummaryText(entry.multiSource);
+    }
     return (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)) && entry.text.trim()
       ? entry.text
       : null;
@@ -118,18 +128,18 @@ export function chatReplyDispatchText(entry: ProjectedResponse): string | null {
     || entry.ephemeralTurn === true
     || entry.multiSource === undefined
     || entry.multiSource.hasConfirmationData
+    || entry.multiSource.clarification !== undefined
   ) return null;
-  const menjinBranches = entry.multiSource.branches.filter(
+  const normalBranches = getDirectlyVisibleNormalBranches(entry.multiSource);
+  if (normalBranches.length === 0) return null;
+  const normalMenjinBranches = normalBranches.filter(
     (branch) => branch.capabilityId === 'menjin.search_access',
   );
-  if (
-    menjinBranches.length === 0
-    || entry.multiSource.branches.some(
-      (branch) => branch.capabilityId !== 'menjin.search_access' && branch.retention === 'temporary',
-    )
-  ) return null;
-  const parts = [menjinSummaryText(menjinBranches)];
-  for (const branch of entry.multiSource.branches) {
+  if (normalMenjinBranches.length === 0) {
+    return multiSourceNormalSummaryText(entry.multiSource);
+  }
+  const parts: string[] = [menjinSummaryText(normalMenjinBranches)];
+  for (const branch of normalBranches) {
     if (branch.capabilityId !== 'menjin.search_access' && branch.summary.trim()) {
       parts.push(`${branch.target}：${branch.summary.trim()}`);
     }

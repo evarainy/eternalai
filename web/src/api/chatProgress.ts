@@ -4,17 +4,22 @@ export type ChatProgressStage =
   | 'accepted'
   | 'discovering'
   | 'reading'
+  | 'computing'
+  | 'checking'
+  | 'segment_released'
   | 'settled'
   | 'streaming'
   | 'finished'
   | 'cancelled';
 
 export interface ChatProgressEvent {
-  readonly version: 1;
+  readonly version: 1 | 2;
   readonly seq: number;
   readonly stage: ChatProgressStage;
   readonly at: string;
+  readonly segment_id?: string;
   readonly branch_id?: string;
+  readonly label?: string;
   readonly source?: string;
   readonly status?: string;
   readonly text?: string;
@@ -31,6 +36,9 @@ const PROGRESS_STAGES = new Set<ChatProgressStage>([
   'accepted',
   'discovering',
   'reading',
+  'computing',
+  'checking',
+  'segment_released',
   'settled',
   'streaming',
   'finished',
@@ -47,7 +55,7 @@ export function parseChatProgressEvent(raw: string): ChatProgressEvent | null {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
   const record = parsed as Record<string, unknown>;
   if (
-    record.version !== 1 ||
+    (record.version !== 1 && record.version !== 2) ||
     typeof record.seq !== 'number' ||
     !Number.isInteger(record.seq) ||
     record.seq < 1 ||
@@ -59,12 +67,18 @@ export function parseChatProgressEvent(raw: string): ChatProgressEvent | null {
     return null;
   }
   return {
-    version: 1,
+    version: record.version,
     seq: record.seq,
     stage: record.stage as ChatProgressStage,
     at: record.at,
+    ...(typeof record.segment_id === 'string' && record.segment_id.length > 0
+      ? { segment_id: record.segment_id }
+      : {}),
     ...(typeof record.branch_id === 'string' && record.branch_id.length > 0
       ? { branch_id: record.branch_id }
+      : {}),
+    ...(typeof record.label === 'string' && record.label.length > 0
+      ? { label: record.label }
       : {}),
     ...(typeof record.source === 'string' && record.source.length > 0
       ? { source: record.source }

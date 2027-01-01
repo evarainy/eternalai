@@ -162,6 +162,7 @@ export function TraceStreamDrawerSection({
       {/* 4. 受控 L2 明细查看面板 */}
       <TraceL2Panel
         defaultReviewer={currentUserId}
+        onForbidden={onForbidden}
         runId={effectiveRunId}
         suggestedDetailIds={suggestedDetailIds}
       />

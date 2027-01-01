@@ -15,9 +15,12 @@ import {
 } from './imBroadcastProposal';
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
 import {
+  getDirectlyVisibleNormalBranches,
+  hasRestrictedOrClarificationBranch,
   isDeterministicMultiSourceText,
   isTemporaryMultiSource,
   isValidSourceActionRef,
+  multiSourceNormalSummaryText,
   multiSourceSafeSummaryText,
   parseMultiSourceResult,
   stripDeterministicMultiSourceSuffix,
@@ -706,13 +709,35 @@ export function shouldShowMultiSourceAnswer(entry: ProjectedResponse): boolean {
 }
 
 /**
- * 助手正文展示文本：独立回答直接展示；确认卡、追问与空历史由来源/确认卡片承载；
+ * 助手回复允许复制的安全文本：
+ * - 普通非临时且无受阻/分支内澄清分支的轮次沿用原正文；
+ * - 阅后即焚临时轮严禁复制；
+ * - 混合轮、临时轮或含受阻/分支内澄清分支的轮次仅允许复制 `multiSourceNormalSummaryText()`，
+ *   不存在任何独立正常完成分支时返回 `null`（隐藏复制按钮）。
+ */
+export function safeCopyableAnswerText(entry: ProjectedResponse): string | null {
+  if (entry.ephemeralTurn === true) return null;
+  if (isTemporaryChatReply(entry) || hasRestrictedOrClarificationBranch(entry.multiSource)) {
+    return entry.multiSource === undefined
+      ? null
+      : multiSourceNormalSummaryText(entry.multiSource);
+  }
+  const trimmed = entry.text.trim();
+  return trimmed.length > 0 ? entry.text : null;
+}
+
+/**
+ * 助手正文展示文本：独立回答直接展示；确认卡与空历史由来源/确认卡片承载；
+ * 混合轮含局部追问时同时放行独立正常分支的安全摘要，不掩盖已完成正常结果；
  * 确定性来源汇总仅保留业务结论或受限提示，不把原始来源名与读取时间明细铺在折叠区外。
  */
 export function visibleAssistantText(entry: ProjectedResponse): string | null {
   if (entry.multiSource !== undefined && entry.sheetFillResult !== undefined) {
-    if (entry.confirm !== null || entry.multiSource.clarification !== undefined) {
+    if (entry.confirm !== null) {
       return null;
+    }
+    if (entry.multiSource.clarification !== undefined) {
+      return multiSourceNormalSummaryText(entry.multiSource);
     }
     const stripped = stripDeterministicMultiSourceSuffix(entry.text, entry.multiSource);
     return stripped.length > 0 ? stripped : null;
@@ -720,31 +745,38 @@ export function visibleAssistantText(entry: ProjectedResponse): string | null {
   if (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)) {
     return entry.text.trim() ? entry.text : null;
   }
-  if (
-    entry.confirm !== null
-    || entry.multiSource.clarification !== undefined
-    || entry.multiSource.branches.length === 0
-  ) {
+  if (entry.confirm !== null || entry.multiSource.branches.length === 0) {
     return null;
+  }
+  if (entry.multiSource.clarification !== undefined) {
+    return multiSourceNormalSummaryText(entry.multiSource);
   }
   if (!isDeterministicMultiSourceText(entry.text, entry.multiSource)) {
     return entry.text.trim() ? entry.text : null;
   }
-  const lines: string[] = [];
+  if (!isTemporaryChatReply(entry)) {
+    const lines = entry.multiSource.branches
+      .map((branch) => branch.summary.trim())
+      .filter(Boolean);
+    return lines.length > 0 ? lines.join('\n') : null;
+  }
+  const normalBranches = getDirectlyVisibleNormalBranches(entry.multiSource);
+  const normalIds = new Set(normalBranches.map((branch) => branch.id));
+  const lines = normalBranches
+    .map((branch) => branch.summary.trim())
+    .filter(Boolean);
   let tempCount = 0;
   let tempReturned = 0;
   let hasTempReturned = false;
   for (const branch of entry.multiSource.branches) {
+    if (normalIds.has(branch.id)) continue;
     if (branch.retention === 'temporary') {
       tempCount += 1;
       if (branch.coverage?.returnedCount != null) {
         tempReturned += branch.coverage.returnedCount;
         hasTempReturned = true;
       }
-      continue;
     }
-    const summary = branch.summary.trim();
-    if (summary) lines.push(summary);
   }
   if (tempCount > 0) {
     lines.push(
