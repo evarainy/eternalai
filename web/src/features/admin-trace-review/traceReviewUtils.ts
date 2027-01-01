@@ -144,6 +144,33 @@ export function extractUniqueTraceIds(events: readonly AdminTracePersistedView[]
   return ordered;
 }
 
+export function extractPrioritizedRunIds(events: readonly AdminTracePersistedView[]): string[] {
+  const seen = new Set<string>();
+  const prioritized: string[] = [];
+  for (const event of events) {
+    const attrs = event.attributes;
+    if (
+      attrs &&
+      typeof attrs === 'object' &&
+      attrs.decision_engine === 'v2' &&
+      typeof attrs.run_id === 'string'
+    ) {
+      const v2RunId = attrs.run_id.trim();
+      if (v2RunId && !seen.has(v2RunId)) {
+        seen.add(v2RunId);
+        prioritized.push(v2RunId);
+      }
+    }
+  }
+  for (const traceId of extractUniqueTraceIds(events)) {
+    if (!seen.has(traceId)) {
+      seen.add(traceId);
+      prioritized.push(traceId);
+    }
+  }
+  return prioritized;
+}
+
 export function extractDetailIdsFromTraceEvents(
   events: readonly AdminTracePersistedView[],
 ): string[] {

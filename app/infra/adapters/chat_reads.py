@@ -275,6 +275,20 @@ def _daily_proof(
         ),
     )
     sink.confirmed_scope.update(page=page.page, page_size=page.page_size)
+    request = chat_read_request.get()
+    if request and request.policy and request.policy.decision_engine == "v2":
+        if rows and not mismatched and "date_from" in arguments and "date_to" in arguments:
+            if start == end:
+                sink.confirmed_scope["date"] = start
+            else:
+                sink.confirmed_scope.update(date_from=start, date_to=end)
+        if unit and fuzzy:
+            prisons = {
+                row.get("prison") for row in rows
+                if isinstance(row.get("unit"), str) and row["unit"].strip() == unit
+            }
+            if len(prisons) == 1 and all(prisons):
+                sink.confirmed_scope["unit"] = unit
     for key in ("date", "period", "row_level", "unit"):
         if key == "unit" and fuzzy:
             continue
@@ -310,7 +324,7 @@ def erp_chat_handlers(reader: DeskErpReaderPort | None) -> dict[str, AdditionalR
 
     def bind(method: Callable[..., Awaitable[ErpReadResult]]) -> AdditionalRead:
         async def read(
-            principal: Principal, arguments: dict[str, Any], _: dict[str, Any],
+            principal: Principal, arguments: dict[str, Any], context: dict[str, Any],
         ) -> SourceReadView:
             request = chat_read_request.get()
             card = request.card_context if request is not None else None
@@ -336,6 +350,9 @@ def erp_chat_handlers(reader: DeskErpReaderPort | None) -> dict[str, AdditionalR
                 mode="json", exclude={"status", "dept", "synced_at", "message", "business_date"},
             )
             scope = {"kind": "system_scope", "dept": result.dept}
+            sink = context.get("evidence_sink")
+            if sink and request and request.policy and request.policy.decision_engine == "v2":
+                sink.confirmed_scope["dept"] = result.dept
             if isinstance(result, ErpDailyProgressResult) and result.business_date:
                 scope["business_date"] = result.business_date
             coverage = None

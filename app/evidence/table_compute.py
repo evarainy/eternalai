@@ -79,6 +79,9 @@ def run_table_compute(
     *,
     operation: Literal["filter", "group_by", "aggregate", "delta", "pct_change", "rank"],
     field: str = "value",
+    table: str | None = None,
+    denominator_table: str | None = None,
+    denominator_field: str | None = None,
     filters: Mapping[str, object] | None = None,
     group_by: tuple[str, ...] = (),
     aggregate: Aggregate = "count",
@@ -96,7 +99,6 @@ def run_table_compute(
 
     dataset = record.dataset
     rights = dataset.permissions
-    proof = dataset.coverage_4d
     if (
         dataset.temporary
         or not rights.allow_read
@@ -104,18 +106,23 @@ def run_table_compute(
         or not rights.allow_compute
     ):
         raise PermissionError("compute_not_allowed")
-    gaps = list(dataset.gaps)
+    if table is not None and table not in dataset.tables:
+        raise ValueError("unknown_table")
+    selected = dataset.rows if table is None else dataset.tables[table]
+    proof = dataset.table_coverage.get(table, dataset.coverage_4d) if table else dataset.coverage_4d
+    # A separately proven summary table is independent of the detail page gaps.
+    gaps = [] if table in dataset.table_coverage else list(dataset.gaps)
     if not proof.complete_rows:
         gaps.append("incomplete_rows_or_fields")
     if gaps and scope != "partial_returned_only":
         raise ValueError("partial_scope_required")
-    if len(dataset.rows) > min(max_rows, 50000):
+    if len(selected) > min(max_rows, 50000):
         raise ValueError("compute_row_limit")
     if top is not None and top < 1:
         raise ValueError("invalid_rank_limit")
 
     groups: dict[tuple[tuple[type[object], object], ...], list[Row]] = defaultdict(list)
-    for row in dataset.rows:
+    for row in selected:
         check_time()
         if filters and not all(
             k in row and _typed(row[k]) == _typed(v) for k, v in filters.items()
@@ -168,5 +175,19 @@ def run_table_compute(
                 output.append({**item, "rank": rank})
         else:
             raise ValueError("invalid_operation")
+    if denominator_table is not None or denominator_field is not None:
+        if not denominator_table or not denominator_field or operation not in ("filter", "rank"):
+            raise ValueError("invalid_denominator")
+        totals = dataset.tables.get(denominator_table, ())
+        if len(totals) != 1 or denominator_field not in totals[0]:
+            raise ValueError("invalid_denominator")
+        if not dataset.table_coverage.get(denominator_table, dataset.coverage_4d).complete_rows:
+            raise ValueError("invalid_denominator")
+        denominator = _number(totals[0][denominator_field])
+        if not denominator:
+            raise ValueError("zero_denominator")
+        for pos, item in enumerate(output):
+            check_time()
+            output[pos] = {**item, "share_pct": _number(item[field]) * 100 / denominator}
     check_time()
     return ComputeEvidence((record.evidence_id,), scope, proof, tuple(gaps), tuple(output))

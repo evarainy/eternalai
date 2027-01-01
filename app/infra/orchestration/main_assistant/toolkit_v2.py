@@ -7,7 +7,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from agentscope.message import TextBlock, ToolResultState
@@ -25,6 +25,7 @@ from agentscope.tool import (
 
 from app.chat_sources import (
     COMPOSITE_READ_SOURCES,
+    ZHYW_METRIC_LABELS,
     ChatReadRequest,
     SourceAction,
     SourceBranch,
@@ -50,6 +51,7 @@ from app.infra.orchestration.agentscope_runtime.catalog import (
     ToolCatalog,
     ToolKind,
     VisibleCatalog,
+    discovery_summary,
 )
 from app.infra.orchestration.agentscope_runtime.im_broadcast_tool import (
     IMBroadcastTurnContext,
@@ -86,6 +88,8 @@ from app.ports.capability_registry import (
     CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH,
 )
 from app.ports.runtime import chat_client_request_id
+from app.semantics.contracts import is_explicit_detail_authorized
+from app.semantics.registry import exposure_for
 
 if TYPE_CHECKING:
     from agentscope.model import ChatModelBase
@@ -97,6 +101,31 @@ _RESERVED = CONTROL_TOOLS | {
     "reset_tools",
 }
 _ALLOW = PermissionDecision(behavior=PermissionBehavior.ALLOW, message="approved read")
+
+
+_GROUP_FACTS = {
+    "zhzx_query": "指挥中心：全监及各监区指定单日态势、多日走势、日报与备勤。",
+    "zhyw_query": "综合业务：本人授权范围当前快照，无历史及分监区统计。",
+    "erp_query": "生产管理：多分公司范围见 erp.list_depts，缺省仅一家。",
+    "menjin_query": "门禁：今日或本月通行人次与当前在内人数是不同口径。",
+    "tijian_query": "体检：按活动区分报名、机构与部门统计。",
+}
+_TOOL_FACTS = {
+    "zhzx.get_situation": "全监及各单位单日官方汇总，registered_total 为在册，"
+    "in_custody_total 为实际在押，units 为各单位。",
+    "zhzx.list_daily_reports": "单日或区间原始日报、班次与备勤，daily_totals 为逐日汇总，"
+    "与分页明细 items 分开统计。",
+    "menjin.get_stats": "仅支持 today（今日）和 month（本月），无自定义区间。",
+    "tijian.get_stats": "部门报名表 departments 的 count 占同活动 totals.registrations 的比例。",
+    "zhyw.get_summary": "本人范围当前快照，无历史或分监区统计。单指标须传 metric_key，"
+    "不查未请求的其他指标。" + "；".join(f"{k}={v}" for k, v in ZHYW_METRIC_LABELS.items()),
+}
+_ERP_SCOPE = "省略 dept 仅默认一家分公司，多分公司查询先查 erp.list_depts 可见目录。"
+
+
+def _group_description(group: str, tools: list[CatalogTool]) -> str:
+    base = re.sub(r"_\d+$", "", group)
+    return _GROUP_FACTS.get(base, "") + "、".join(t.description.partition("：")[0] for t in tools)
 
 
 def build_catalog_v2(visible: VisibleCatalog, *, readonly: bool) -> ToolCatalog:
@@ -137,15 +166,43 @@ def build_catalog_v2(visible: VisibleCatalog, *, readonly: bool) -> ToolCatalog:
                 max_chars=CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH,
             )
             schema = project_tool_input_schema(spec.input_schema)
+            facts = _TOOL_FACTS.get(cid, "")
+            properties = schema["properties"]
+            if cid.startswith("erp.") and "dept" in properties:
+                properties["dept"]["description"] = _ERP_SCOPE
+                facts = _ERP_SCOPE
+            if cid == "zhyw.get_summary" and "metric_key" in properties:
+                properties["metric_key"]["description"] = "单指标必填，" + "；".join(
+                    f"{k}={v}" for k, v in ZHYW_METRIC_LABELS.items()
+                    if k in {"sf_bysf", "sf_bywsf", "sf_30"}
+                )
+            if cid == "zhzx.get_situation" and "date" in properties:
+                properties["date"]["description"] = "单日汇总日期，省略为今天。"
+            if cid == "zhzx.list_daily_reports":
+                for key in ("date_from", "date_to"):
+                    if key in properties:
+                        properties[key]["description"] = "区间起止日期成对填写，单日可用 date。"
+            if cid == "menjin.get_stats" and "period" in properties:
+                properties["period"]["description"] = facts
+            if facts:
+                schema = project_tool_input_schema(schema)
         except ToolDefinitionRejected as rejected:
             excluded[rejected.reason] += 1
             continue
+        description = spec.short_description
+        if cid in {
+            "erp.get_duty", "erp.get_staff_counts", "zhyw.search_inmates", "menjin.get_in_prison",
+            "zhzx.get_situation", "u8.get_budget", "work.list_assigned",
+        }:
+            description = discovery_summary(spec) or description
+        if facts:
+            description = description.rstrip("。") + "。" + facts
         groups[group].append(
             CatalogTool(
                 name=name,
                 capability_id=cid,
                 group=group,
-                description=f"{spec.name}：{spec.short_description}",
+                description=f"{spec.name}：{description}",
                 input_schema=schema,
                 schema_digest=hashlib.sha256(canonical_json(schema).encode()).hexdigest(),
                 binding=CandidateBinding(
@@ -169,7 +226,7 @@ def build_catalog_v2(visible: VisibleCatalog, *, readonly: bool) -> ToolCatalog:
             listing.append(
                 CatalogGroup(
                     group,
-                    "、".join(item.description.partition("：")[0] for item in chunk),
+                    _group_description(group, chunk),
                     None,
                     tuple(item.name for item in chunk),
                 )
@@ -195,10 +252,13 @@ _COMPUTE_SCHEMA = {
         "evidence_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
         "operation": {"enum": ["filter", "group_by", "aggregate", "delta", "pct_change", "rank"]},
         "field": {"type": "string", "minLength": 1},
+        "table": {"type": "string", "minLength": 1},
+        "denominator_table": {"type": "string", "minLength": 1},
+        "denominator_field": {"type": "string", "minLength": 1},
         "filters": {"type": "object"},
         "group_by": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
         "aggregate": {"enum": ["sum", "count", "avg", "min", "max", "distinct_count"]},
-        "scope": {"enum": ["complete", "partial_returned_only"]},
+        "scope": {"enum": ["完整", "本次返回"]},
         "top": {"type": "integer", "minimum": 1},
         "descending": {"type": "boolean"},
     },
@@ -326,6 +386,9 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
         tool = middleware.read_tool(capability_id)
         if not tool or not call_id or not question.strip():
             return _result("请指定可见的查询和该分支缺少的信息。", "invalid_clarification")
+        batch = ledger.response_tools.get(ledger.call_of[call_id], ())
+        if tool.name in batch or not middleware.can_clarify(tool.capability_id):
+            return _result("该能力已有调用、已追问或已受阻，不要再追问。")
         middleware.protect(tool.capability_id)
         ledger.admit_branch(call_id)
         branch_id = ledger.branch_id(call_id)
@@ -369,6 +432,10 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
             if "group_by" in options:
                 options["group_by"] = tuple(options["group_by"])
             await middleware.request.emit("computing", label="计算已授权数据")
+            if "scope" in options:
+                options["scope"] = {"完整": "complete", "本次返回": "partial_returned_only"}[
+                    options["scope"]
+                ]
             result = run_table_compute(record, **options)
         except (
             PermissionError,
@@ -380,9 +447,17 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
         ) as exc:
             reason = str(exc) if isinstance(exc, (ValueError, TimeoutError)) else ""
             code = reason if re.fullmatch(r"[a-z_]{1,64}", reason) else "compute_rejected"
-            return _result(f"计算未完成（{code}），请核对字段、口径与覆盖范围。", code)
+            return _result("计算未完成，请核对字段、口径与覆盖范围。", code)
         middleware.computed_from[call_id] = task
-        text = json.dumps(asdict(result), ensure_ascii=False, default=str, allow_nan=False)
+        text = json.dumps(
+            {
+                "evidence_id": evidence_id,
+                "计算范围": "完整" if result.compute_scope == "complete" else "仅按本次返回",
+                "result_rows": result.result_rows,
+                "说明": "分母为零，变化率未知。" if "zero_denominator" in result.gaps else "",
+            },
+            ensure_ascii=False, default=str, allow_nan=False,
+        )
         if len(text.encode()) > MAX_TOOL_RESULT_BYTES:
             return _result("计算结果过大，请缩小范围或先聚合。", "compute_output_too_large")
         return _result(text)
@@ -421,8 +496,9 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
         FunctionTool(
             compute,
             name="compute_evidence_table",
-            description="在本轮获权原表计算，filters 为字段等值条件。部分页需明确"
-            " scope=partial_returned_only。差值与变化率要求两行统计时点及口径对齐。",
+            description="table 选本轮证据表，filters 按字段等值筛选。部分页需指定范围为本次返回。"
+            "排名或筛选可传同证据单行分母表 denominator_table 和数值列 denominator_field，"
+            "返回 field 占比百分数 share_pct。差值与变化率要求两行统计时点及口径对齐。",
             input_schema=_COMPUTE_SCHEMA,
             is_read_only=True,
             permission=_ALLOW,
@@ -457,6 +533,28 @@ async def build_turn_toolkit_v2(
         for item in catalog.tools
     ):
         raise PermissionError("experiment_catalog_invalid")
+    hidden = {
+        t.name for t in catalog.tools
+        if t.kind == "read"
+        and (exposure := exposure_for(t.capability_id)).explicit_only
+        and not exposure.lookup_fields
+        and not request.continuation
+        and not is_explicit_detail_authorized(
+            request.original_message, exposure,
+            has_card_action=t.capability_id in request.card_capabilities,
+        )
+    }
+    if hidden:
+        visible = tuple(t for t in catalog.tools if t.name not in hidden)
+        kept = []
+        for group in catalog.groups:
+            selected = [t for t in visible if t.name in group.tool_names]
+            if selected:
+                kept.append(replace(
+                    group, tool_names=tuple(t.name for t in selected),
+                    description=_group_description(group.name, selected),
+                ))
+        catalog = replace(catalog, tools=visible, groups=tuple(kept))
     ledger.business_tools = {t.name: t.capability_id for t in catalog.tools}
     ledger.write_tools = {t.name: t.capability_id for t in catalog.tools if t.kind == "write"}
     ledger.browser_tools = {t.name: t.capability_id for t in catalog.tools if t.kind == "browser"}

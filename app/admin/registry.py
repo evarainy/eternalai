@@ -634,22 +634,55 @@ class AdminRegistryService:
             activate = self._knowledge.rollback if rollback else self._knowledge.publish
             return await activate(tenant_id=context.org_ctx.tenant_id, version_id=version_id)
 
+    async def _review_report(self, tenant_id: str, run_id: str) -> TraceCompletenessReport:
+        if self._review is None:
+            raise AdminEvidenceUnavailable()
+        report = await self._review.reconcile_completeness(tenant_id=tenant_id, run_id=run_id)
+        if report.status != "unknown" or report.start_receipt is not None:
+            return report
+        # Task traces can outlive several sealed decisions. Never pick the first of many.
+        candidates: set[str] = set()
+        cursor = None
+        while True:
+            page = await self._trace_query.list_events_page(
+                tenant_id=tenant_id, trace_id=run_id, cursor=cursor
+            )
+            for event in page.items:
+                linked = event.attributes.get("run_id")
+                if (
+                    event.tenant_id == tenant_id and event.trace_id == run_id
+                    and event.event_type == "intent_parsed"
+                    and event.attributes.get("decision_engine") == "v2"
+                    and isinstance(linked, str) and linked.strip()
+                ):
+                    candidates.add(linked)
+            if not page.has_more or len(candidates) > 1:
+                break
+            cursor = page.next_cursor
+            if not cursor:
+                return report
+        if len(candidates) != 1:
+            return report
+        linked_report = await self._review.reconcile_completeness(
+            tenant_id=tenant_id, run_id=candidates.pop()
+        )
+        if linked_report.status == "unknown" and linked_report.start_receipt is None:
+            return report
+        return linked_report
+
     async def completeness(
         self, context: AdminRequestContext, run_id: str
     ) -> TraceCompletenessReport:
         async with self._audited("trace_completeness", context, run_id):
-            if self._review is None:
-                raise AdminEvidenceUnavailable()
-            return await self._review.reconcile_completeness(
-                tenant_id=context.org_ctx.tenant_id, run_id=run_id
-            )
+            return await self._review_report(context.org_ctx.tenant_id, run_id)
 
     async def list_notes(self, context: AdminRequestContext, run_id: str) -> list[TraceReviewNote]:
         async with self._audited("trace_notes", context, run_id):
             if self._review is None:
                 raise AdminEvidenceUnavailable()
+            report = await self._review_report(context.org_ctx.tenant_id, run_id)
             return await self._review.list_review_notes(
-                tenant_id=context.org_ctx.tenant_id, run_id=run_id
+                tenant_id=context.org_ctx.tenant_id, run_id=report.run_id
             )
 
     async def add_note(
@@ -658,9 +691,10 @@ class AdminRegistryService:
         async with self._audited("trace_note_add", context, run_id):
             if self._review is None:
                 raise AdminEvidenceUnavailable()
+            report = await self._review_report(context.org_ctx.tenant_id, run_id)
             item = TraceReviewNote(
                 tenant_id=context.org_ctx.tenant_id,
-                run_id=run_id,
+                run_id=report.run_id,
                 note_id=uuid4().hex,
                 author=context.ai_user_id,
                 note=note,

@@ -12,7 +12,7 @@ import { TracePaginatedStream } from './TracePaginatedStream';
 import { TraceReviewNotesPanel } from './TraceReviewNotesPanel';
 import {
   extractDetailIdsFromTraceEvents,
-  extractUniqueTraceIds,
+  extractPrioritizedRunIds,
   shortReviewId,
 } from './traceReviewUtils';
 import styles from './TraceReview.module.css';
@@ -46,8 +46,8 @@ export function TraceStreamDrawerSection({
     setManualRunInput('');
   }, [taskId]);
 
-  const discoveredTraceIds = useMemo(
-    () => extractUniqueTraceIds(loadedEvents),
+  const discoveredRunIds = useMemo(
+    () => extractPrioritizedRunIds(loadedEvents),
     [loadedEvents],
   );
 
@@ -56,14 +56,14 @@ export function TraceStreamDrawerSection({
     [loadedEvents],
   );
 
-  const effectiveRunId = selectedRunId || discoveredTraceIds[0] || '';
+  const effectiveRunId = selectedRunId || discoveredRunIds[0] || '';
 
   useEffect(() => {
-    if (!selectedRunId && discoveredTraceIds[0]) {
-      setSelectedRunId(discoveredTraceIds[0]);
-      setManualRunInput(discoveredTraceIds[0]);
+    if (!selectedRunId && discoveredRunIds[0]) {
+      setSelectedRunId(discoveredRunIds[0]);
+      setManualRunInput(discoveredRunIds[0]);
     }
-  }, [discoveredTraceIds, selectedRunId]);
+  }, [discoveredRunIds, selectedRunId]);
 
   const handleApplyManualRun = () => {
     const trimmed = manualRunInput.trim();
@@ -87,10 +87,10 @@ export function TraceStreamDrawerSection({
           ) : null}
         </div>
 
-        {discoveredTraceIds.length > 0 ? (
+        {discoveredRunIds.length > 0 ? (
           <div className={styles.inlineGroup}>
             <span className={styles.mutedText}>从本任务 Trace 自动发现：</span>
-            {discoveredTraceIds.map((tid) => (
+            {discoveredRunIds.map((tid) => (
               <button
                 className={styles.codeChipBtn}
                 data-active={effectiveRunId === tid ? 'true' : 'false'}

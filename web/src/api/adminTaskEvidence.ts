@@ -187,7 +187,7 @@ export function listAdminTracesPage(
   });
 }
 
-/** 查询单次运行（run_id = root trace_id）的完整性核对报告。 */
+/** 查询单次运行（优先传 V2 决策 run_id，后端亦兼容按任务 trace_id 解析唯一 V2 运行）的完整性核对报告。 */
 export function getTraceCompleteness(
   runId: string,
   signal?: AbortSignal,

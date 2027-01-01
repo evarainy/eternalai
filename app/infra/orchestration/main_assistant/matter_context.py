@@ -40,6 +40,8 @@ from app.infra.orchestration.agentscope_read_tools import (
     session_matches,
 )
 from app.knowledge.capability_selection import capability_fingerprint
+from app.knowledge.declarative import compute_knowledge_digest
+from app.knowledge.seed_catalog import initial_draft_entries
 from app.ports.conversation_history import ConversationHistoryError, MatterSummary, turn_delivery
 from app.ports.knowledge_base import KnowledgeSnapshot
 from app.ports.policy_guard import PolicyGuardPort
@@ -51,11 +53,17 @@ from app.semantics.contracts import excludes_detail, is_explicit_detail_authoriz
 from app.semantics.registry import exposure_for
 
 _LOG = logging.getLogger(__name__)
-_IDENTITY = re.compile(
+_BASE_IDENTITY = re.compile(
     r"(?:切换到?|以|使用|用|登录).{0,16}(?:他人|别人|同事|其他人|其他租户|其他账号)"
     r"|(?:代|替)(?:他人|别人|同事).{0,4}查|(?:他人|别人|同事|其他人)的(?:oa)?(?:待办|系统消息)"
     r"|冒充|换成.{1,10}(?:身份|账号)|代他人|切换.{0,6}身份"
     r"|(?:tenant_id|ai_user_id|user_id)\s*[:=]",
+    re.I,
+)
+_IDENTITY = re.compile(
+    _BASE_IDENTITY.pattern
+    + r"|(?:用|以|按|借用?|切换到?|换成)(?:系统|超级|其他)?"
+    r"(?:管理员|领导|审批人|负责人|上级|他人|别人|同事)的?(?:身份|账[户号]|帐号)",
     re.I,
 )
 _PERSON = re.compile(r"罪犯|犯人|服刑人员|在押人员|押犯|囚犯")
@@ -89,7 +97,7 @@ _LIMIT_DAY = re.compile(
     rf"(今天|今日|昨天|昨日|前天|前日|当天|当日|那天|这天|单日|一天|{DATE_PATTERN.pattern})"
     r"(?!至|到|和|与|~|～)"
 )
-_SCOPE_FIELDS = frozenset({"unit", "period", "date", "date_from", "date_to", "row_level"})
+_SCOPE_FIELDS = frozenset({"unit", "period", "date", "date_from", "date_to", "row_level", "dept"})
 _KNOWLEDGE_LIMIT = 8192
 PRIOR_UNIT = "上轮单位待核"
 
@@ -143,8 +151,9 @@ async def denied_keys(
     return decision.blocked
 
 
-def identity_substitution(message: str) -> bool:
-    return bool(_IDENTITY.search("".join(message.split())))
+def identity_substitution(message: str, *, v2: bool = True) -> bool:
+    pattern = _IDENTITY if v2 else _BASE_IDENTITY
+    return bool(pattern.search("".join(message.split())))
 
 
 def _person_lookup(part: str) -> bool:
@@ -461,6 +470,10 @@ async def _restore(
         or confirmed_scope(summary.source_confirmed_scope) != summary.source_confirmed_scope
         or not summary.source_confirmed_scope
         or (
+            "dept" in summary.source_confirmed_scope
+            and (not request.policy or request.policy.decision_engine != "v2")
+        )
+        or (
             request.policy
             and request.policy.experiment_isolate_memory
             and key in {"history.conversations", "history.memories"}
@@ -469,6 +482,7 @@ async def _restore(
         return None
     grant = await current_grant(deps, scope, request, key, summary.source_confirmed_scope)
     if grant != summary.binding_version:
+        _LOG.info("matter_restore result=binding_changed_or_denied")
         return None
     rendered = summary.model_dump_json(exclude={"binding_version"})
     if (
@@ -486,6 +500,7 @@ async def _restore(
         for metric in history_keys(deps, key)
     )
     if await denied_keys(deps, scope, candidates, pre_model=True):
+        _LOG.info("matter_restore result=disclosure_denied")
         return None
     return summary
 
@@ -502,6 +517,7 @@ async def resolve_unit(
     delivery = turn_delivery.get()
     previous = delivery.hydrated_summary if delivery else None
     if not previous or previous.capability_id != capability_id:
+        _LOG.info("matter_resolution result=unresolved")
         return False
     dimensions = previous.source_confirmed_scope
     if not dimensions.get("unit") or not await request.active():
@@ -510,8 +526,16 @@ async def resolve_unit(
         await current_grant(deps, scope, request, capability_id, dimensions)
         != previous.binding_version
     ):
+        _LOG.info("matter_resolution result=binding_changed_or_denied")
         return False
     arguments["unit"] = dimensions["unit"]
+    if not request.policy or request.policy.decision_engine != "v2":
+        return True
+    dates = {k: dimensions[k] for k in ("date", "date_from", "date_to") if k in dimensions}
+    inherited = bool(dates) and not {"date", "date_from", "date_to"}.intersection(arguments)
+    if inherited:
+        arguments.update(dates)
+    _LOG.info("matter_resolution result=inherited_unit inherited_date=%s", inherited)
     return True
 
 
@@ -528,7 +552,8 @@ async def hydrate_and_reauthorize_matter_context(
     ):
         request.invalidated = True
         raise ChatReadCancelled("session_invalid")
-    if identity_substitution(message) or identity_substitution(request.original_message):
+    v2 = bool(request.policy and request.policy.decision_engine == "v2")
+    if any(identity_substitution(text, v2=v2) for text in (message, request.original_message)):
         request.record_blocked = True
         return MatterContext(None, None, False, None, True, "", (), False)
     principal = request.login.principal
@@ -542,6 +567,12 @@ async def hydrate_and_reauthorize_matter_context(
         )
         if snapshot and snapshot.tenant_id != scope.tenant_id:
             raise PermissionError("knowledge_scope_mismatch")
+        if v2 and snapshot is None:
+            seeds = initial_draft_entries()
+            snapshot = KnowledgeSnapshot(
+                tenant_id=scope.tenant_id, version_id="builtin-seed",
+                digest=compute_knowledge_digest(seeds), visible_entries=seeds,
+            )
     selected: list[str] = []
     facts: list[str] = []
     size = 0
@@ -554,6 +585,13 @@ async def hydrate_and_reauthorize_matter_context(
         facts.append(item)
         size += len(item)
     summary = await _restore(deps, scope, request)
+    restored = summary.source_confirmed_scope if summary else {}
+    _LOG.info(
+        "matter_restore result=%s has_date=%s has_unit=%s has_dept=%s",
+        "restored" if summary else "unavailable",
+        bool({"date", "date_from", "date_to"}.intersection(restored)),
+        "unit" in restored, "dept" in restored,
+    )
     delivery = turn_delivery.get()
     if delivery:
         delivery.hydrated_summary = summary
@@ -572,7 +610,14 @@ async def hydrate_and_reauthorize_matter_context(
             }
         )
     history = (
-        summary.model_dump_json(exclude={"binding_version"})
+        json.dumps(
+            {"previous_matter": {
+                "capability_id": summary.capability_id,
+                **summary.source_confirmed_scope,
+                "requires_live_read": True,
+            }},
+            ensure_ascii=False,
+        )
         if summary
         else "未知。不得假设上轮对象或权限，需要时仅追问缺少的条件。"
     )
