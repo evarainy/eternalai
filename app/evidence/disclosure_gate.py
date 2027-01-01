@@ -1,5 +1,6 @@
 """Set-based disclosure checks shared by model input and final delivery."""
 
+import re
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -37,6 +38,11 @@ class DisclosureCandidate:
     key: str
     permissions: EvidencePermissions
     scope_known: bool = True
+    scope_key: str = ""
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[\w.:|=-]{0,128}", self.scope_key):
+            raise ValueError("invalid_disclosure_scope")
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +57,15 @@ class DisclosureBatch:
     registry: DisclosureRuleRegistry
     history: frozenset[str] = frozenset()
     disclosed: frozenset[str] = frozenset()
+
+    @property
+    def scope_key(self) -> str:
+        # History and decisions use bare metric names within one statistical scope.
+        protected = frozenset[str]().union(*self.registry.forbidden_sets)
+        scopes = {c.scope_key for c in self.candidates if c.key in protected}
+        if len(scopes) > 1:
+            raise ValueError("mixed_disclosure_scopes")
+        return next(iter(scopes), "")
 
 
 class DisclosureState(Protocol):

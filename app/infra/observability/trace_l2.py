@@ -3,7 +3,6 @@
 import json
 import re
 import secrets
-from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -102,25 +101,25 @@ class PostgreSQLTraceL2Store:
         self._cipher = AESGCM(key) if enabled and key is not None else None
 
     async def grant(self, grant: L2RetentionGrant) -> None:
-        if (
-            self._cipher is None
-            or grant.revoked_at is not None
-            or grant.expires_at.tzinfo is None
-            or grant.expires_at <= datetime.now(UTC)
-        ):
+        if self._cipher is None or grant.revoked_at is not None or grant.expires_at.tzinfo is None:
             raise ValueError("l2_disabled_or_invalid_grant")
         async with self._sessions.begin() as db:
-            await db.execute(
+            result = await db.execute(
                 text("""
                 INSERT INTO trace_l2_grants
                 (tenant_id,grant_id,run_id,granted_by,authorized_reviewers,expires_at)
-                VALUES (:tenant_id,:grant_id,:run_id,:granted_by,
-                        CAST(:reviewers AS jsonb),:expires_at)
+                SELECT :tenant_id,:grant_id,:run_id,:granted_by,
+                       CAST(:reviewers AS jsonb),:expires_at
+                WHERE :expires_at > clock_timestamp() RETURNING grant_id
             """),
                 {**grant.model_dump(), "reviewers": json.dumps(grant.authorized_reviewers)},
             )
+            if result.scalar_one_or_none() is None:
+                raise ValueError("l2_disabled_or_invalid_grant")
 
     async def revoke(self, *, tenant_id: str, grant_id: str) -> None:
+        if self._cipher is None:
+            raise ValueError("l2_disabled_or_invalid_grant")
         async with self._sessions.begin() as db:
             result = await db.execute(
                 text("""
@@ -141,8 +140,10 @@ class PostgreSQLTraceL2Store:
         grant_id: str,
         payload: dict[str, Any],
         truncated: bool = False,
+        memory_injected: bool = False,
     ) -> str | None:
-        if self._cipher is None:
+        # Rephrased personal memory cannot be isolated by inspecting field names.
+        if self._cipher is None or memory_injected:
             return None
         params = {"tenant": tenant_id, "run": run_id, "grant": grant_id}
         async with self._sessions.begin() as db:
@@ -196,7 +197,8 @@ class PostgreSQLTraceL2Store:
                 (
                     await db.execute(
                         text("""
-                SELECT * FROM trace_l2_grants WHERE tenant_id=:tenant AND grant_id=:grant
+                SELECT *, expires_at <= clock_timestamp() AS expired FROM trace_l2_grants
+                WHERE tenant_id=:tenant AND grant_id=:grant
                 FOR SHARE
             """),
                         params,
@@ -211,7 +213,7 @@ class PostgreSQLTraceL2Store:
                 or reviewer not in row["authorized_reviewers"]
             ):
                 return L2DetailRecord(detail_id=detail_id, status="invisible")
-            if row["expires_at"] <= datetime.now(UTC):
+            if row["expired"]:
                 return L2DetailRecord(detail_id=detail_id, status="expired")
             encrypted = (
                 await db.execute(
@@ -229,13 +231,15 @@ class PostgreSQLTraceL2Store:
                 encrypted.ciphertext,
                 _aad(tenant_id, row["run_id"], grant_id, detail_id),
             )
-            if row["expires_at"] <= datetime.now(UTC):
+            if await db.scalar(
+                text("SELECT clock_timestamp() >= :expiry"), {"expiry": row["expires_at"]}
+            ):
                 return L2DetailRecord(detail_id=detail_id, status="expired")
             return L2DetailRecord.model_validate_json(data)
 
     async def destroy_expired_details(self) -> L2DestructionAudit:
         async with self._sessions.begin() as db:
-            cutoff = datetime.now(UTC)
+            cutoff = await db.scalar(text("SELECT clock_timestamp()"))
             # Wait out in-flight writers before deleting and verifying the same cohort.
             await db.execute(
                 text("""
@@ -263,7 +267,7 @@ class PostgreSQLTraceL2Store:
                 audit_id=uuid4().hex,
                 destroyed_count=deleted.scalar_one(),
                 verified_zero_remaining=not remaining,
-                destroyed_at=datetime.now(UTC),
+                destroyed_at=await db.scalar(text("SELECT clock_timestamp()")),
             )
             if audit.destroyed_count == 0 and audit.verified_zero_remaining:
                 return audit

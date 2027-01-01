@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Annotated, NoReturn
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any, NoReturn
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict
 
 from app.admin.d_form import (
@@ -212,6 +215,22 @@ _LEADER_ROSTER_HTTP = {
     "leader_roster_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
 }
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+class _PrivateEvidenceRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await original(request)
+            except RequestValidationError:
+                detail = [
+                    {"loc": ["request"], "msg": "Invalid evidence request", "type": "value_error"}
+                ]
+                raise HTTPException(422, detail, headers=_NO_STORE) from None
+
+        return handle
 
 
 def _configured_leader_roster(
@@ -577,6 +596,8 @@ def make_router(
         except RuntimeError as error:
             _raise_http(error)
         return result
+
+    router.route_class = _PrivateEvidenceRoute
 
     @router.get(
         "/traces",

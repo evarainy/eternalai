@@ -35,8 +35,14 @@ class TraceSanitizationError(RuntimeError):
 class PostgreSQLTraceWriter:
     """Persist every semantic TraceEvent exactly once."""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        enforce_run_finalization: bool = False,
+    ) -> None:
         self._session_factory = session_factory
+        self._enforce_run_finalization = enforce_run_finalization
         self._sanitizer: SanitizerHookFn = redact_trace_attributes
 
     def set_sanitizer(self, hook: SanitizerHookFn) -> None:
@@ -56,17 +62,17 @@ class PostgreSQLTraceWriter:
             raise TraceSanitizationError("trace attribute sanitization failed")
 
         async with self._session_factory() as session:
-            # Share locks let independent event writes proceed, but serialize with
-            # finalization. Legacy runs have no receipt and remain appendable.
-            sealed = await session.scalar(
-                text("""
-                SELECT finalized_at FROM trace_run_manifests
-                WHERE tenant_id=:tenant AND run_id=:run FOR SHARE
-            """),
-                {"tenant": event.tenant_id, "run": event.trace_id},
-            )
-            if sealed is not None:
-                raise ValueError("trace_run_sealed")
+            if self._enforce_run_finalization:
+                # Share locks allow concurrent writes but serialize with finalization.
+                result = await session.execute(
+                    text("""
+                    SELECT finalized_at FROM trace_run_manifests
+                    WHERE tenant_id=:tenant AND run_id=:run FOR SHARE
+                    """),
+                    {"tenant": event.tenant_id, "run": event.trace_id},
+                )
+                if result.scalar_one_or_none() is not None:
+                    raise ValueError("trace_run_sealed")
             await session.execute(
                 text(
                     "INSERT INTO trace_events"
@@ -279,6 +285,16 @@ class PostgreSQLTraceReader:
             ["trace-page-v1", tenant_id, trace_id, task_id, session_id, query_mode]
         ).encode()
         watermark = None
+        if cursor is not None:
+            raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
+            signature, body = raw[:32], raw[32:]
+            if not hmac.compare_digest(
+                signature, hmac.digest(self._cursor_key, binding + body, "sha256")
+            ):
+                raise ValueError("invalid_cursor")
+            watermark, created, event = json.loads(body)
+            filters.append("(created_at,event_id) > (:created,:event)")
+            params.update(created=datetime.fromisoformat(created), event=event)
         status: TraceCompletenessStatus = "in_progress"
         if query_mode == "finalized":
             if not trace_id:
@@ -299,21 +315,10 @@ class PostgreSQLTraceReader:
                     query_mode="in_progress",
                     completeness_status="unknown" if seal is None else "in_progress",
                 )
+            if cursor is not None and watermark != seal[0].isoformat():
+                raise ValueError("invalid_watermark")
             watermark = seal[0].isoformat()
             status = seal[1] or "unknown"
-        if cursor is not None:
-            raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
-            signature, body = raw[:32], raw[32:]
-            if not hmac.compare_digest(
-                signature, hmac.digest(self._cursor_key, binding + body, "sha256")
-            ):
-                raise ValueError("invalid_cursor")
-            mark, created, event = json.loads(body)
-            if query_mode == "finalized" and mark != watermark:
-                raise ValueError("invalid_watermark")
-            watermark = mark
-            filters.append("(created_at,event_id) > (:created,:event)")
-            params.update(created=datetime.fromisoformat(created), event=event)
         if query_mode == "in_progress":
             watermark = watermark or datetime.now(UTC).isoformat()
             filters.append("created_at <= :watermark")

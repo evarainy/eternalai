@@ -21,12 +21,12 @@ from app.evidence.disclosure_gate import (
 class InMemoryDisclosureState:
     def __init__(self, ttl_seconds: int = 3600) -> None:
         self._ttl = ttl_seconds
-        self._seen: dict[tuple[str, str], tuple[float, frozenset[str]]] = {}
+        self._seen: dict[tuple[str, str, str], tuple[float, frozenset[str]]] = {}
 
     async def check_and_record(
         self, batch: DisclosureBatch, *, tenant_id: str, audience: str, pre_model: bool = False
     ) -> DisclosureDecision:
-        key = (tenant_id, audience)
+        key = (tenant_id, audience, batch.scope_key)
         now = monotonic()
         expiry, known = self._seen.get(key, (0, frozenset()))
         if expiry <= now:
@@ -90,7 +90,9 @@ class RedisDisclosureState:
         local = DisclosureDecision(local.allowed - unknown, local.blocked | unknown)
         if not local.allowed & sensitive:
             return local
-        owner = hashlib.sha256(json.dumps([tenant_id, audience]).encode()).hexdigest()
+        scope = batch.scope_key
+        identity = [tenant_id, audience, scope] if scope else [tenant_id, audience]
+        owner = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         try:
             result = await self._script(
                 keys=["xpa:disclosure:" + owner],

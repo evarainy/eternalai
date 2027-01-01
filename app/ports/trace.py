@@ -460,6 +460,7 @@ class TraceL2StorePort(Protocol):
         grant_id: str,
         payload: dict[str, Any],
         truncated: bool = False,
+        memory_injected: bool = False,
     ) -> str | None: ...
 
     async def read_detail(

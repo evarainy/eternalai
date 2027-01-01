@@ -112,5 +112,5 @@ def guarded_http_client(policy: LLMEgressPolicy) -> httpx.AsyncClient:
             validate_llm_egress(policy, str(request.url), model)
 
     return httpx.AsyncClient(
-        follow_redirects=False, trust_env=False, event_hooks={"request": [guard]}
+        follow_redirects=False, trust_env=not policy.endpoints, event_hooks={"request": [guard]}
     )

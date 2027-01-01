@@ -1048,7 +1048,14 @@ def build_production_components(
         encryption_key=settings.credential_encryption_key,
     )
     resolved_trace_port = (
-        PostgreSQLTraceWriter(session_factory) if trace_port is None else trace_port
+        PostgreSQLTraceWriter(
+            session_factory,
+            enforce_run_finalization=(
+                settings.chat_decision_engine == "v2" or settings.trace_l2_enabled
+            ),
+        )
+        if trace_port is None
+        else trace_port
     )
     trace_query = PostgreSQLTraceReader(session_factory, cursor_key=settings.session_signing_key)
     knowledge_base = PostgreSQLKnowledgeBaseStore(session_factory)

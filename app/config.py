@@ -898,7 +898,7 @@ class ProductionSettings:
             personal_agents=PersonalAgentSettings.from_env(source),
             csrf_allowed_origins=csrf_allowed_origins,
             runtime_engine=_runtime_engine(source),
-            chat_decision_engine="v2" if decision_engine == "v2" else "legacy_sqa",
+            chat_decision_engine=cast(Literal["legacy_sqa", "v2"], decision_engine),
             trace_l2_enabled=trace_l2_enabled,
             trace_l2_key=(
                 _base64_key(source, "ETERNALAI_TRACE_L2_KEY_B64", exact_bytes=32)
@@ -1814,12 +1814,14 @@ class WorkerSettings:
     zhyw_sso_key: bytes | None = field(default=None, repr=False)
     identity_hmac_key: bytes | None = field(default=None, repr=False)
     oa_timeout_seconds: float = _DEFAULT_OA_TIMEOUT_SECONDS
+    trace_l2_enabled: bool = False
 
     @classmethod
     def from_env(cls, environment: Mapping[str, str] | None = None) -> WorkerSettings:
         source = os.environ if environment is None else environment
         oa_report = _oa_report_worker_settings(source)
         return cls(
+            trace_l2_enabled=_boolean(source, "ETERNALAI_TRACE_L2_ENABLED", default=False),
             llm_approved_endpoints=approved_llm_endpoints(source),
             database_url=get_database_url(source),
             redis_url=_redis_url(source),

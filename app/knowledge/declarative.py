@@ -29,13 +29,7 @@ _FORBIDDEN = re.compile(
 
 
 def validate_declarative_entry(entry: KnowledgeEntry) -> KnowledgeEntry:
-    for value in (
-        entry.entry_id,
-        entry.title,
-        entry.content,
-        *entry.departments,
-        *entry.required_permissions,
-    ):
+    for value in (entry.title, entry.content):
         normalized = unicodedata.normalize("NFKC", value)
         compact = "".join(normalized.split())
         if (

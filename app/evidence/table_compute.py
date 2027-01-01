@@ -102,7 +102,6 @@ def run_table_compute(
         or not rights.allow_read
         or not rights.allow_model
         or not rights.allow_compute
-        or proof.model_view_truncation != "none"
     ):
         raise PermissionError("compute_not_allowed")
     gaps = list(dataset.gaps)
@@ -127,6 +126,11 @@ def run_table_compute(
     for rows in groups.values():
         check_time()
         label = {k: rows[0][k] for k in group_by}
+        if operation in ("aggregate", "rank", "delta", "pct_change"):
+            for key in ("metric", "measure", "unit", "basis", "caliber"):
+                expected = _typed(rows[0].get(key))
+                if any(_typed(row.get(key)) != expected for row in rows):
+                    raise ValueError("incompatible_measure")
         if operation == "filter":
             output.extend(rows)
         elif operation == "group_by":

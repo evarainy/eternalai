@@ -294,17 +294,20 @@ async def run_worker(settings: WorkerSettings) -> None:
         )
         app = build_procrastinate_app(psycopg_conninfo(database_url))
 
-        @app.periodic(cron="*/5 * * * *", periodic_id="l2_expiry", queueing_lock="trace_l2.expire")
-        @app.task(name="trace_l2.expire", queue=MAINTENANCE_QUEUE, retry=False)
-        async def expire_l2(timestamp: int) -> None:
-            audit = await PostgreSQLTraceL2Store(sessions).destroy_expired_details()
-            _LOGGER.info(
-                "trace_l2_expiry destroyed_count=%d verified=%s",
-                audit.destroyed_count,
-                audit.verified_zero_remaining,
+        if settings.trace_l2_enabled:
+            @app.periodic(
+                cron="*/5 * * * *", periodic_id="l2_expiry", queueing_lock="trace_l2.expire"
             )
-            if not audit.verified_zero_remaining:
-                raise RuntimeError("trace_l2_destruction_incomplete")
+            @app.task(name="trace_l2.expire", queue=MAINTENANCE_QUEUE, retry=False)
+            async def expire_l2(timestamp: int) -> None:
+                audit = await PostgreSQLTraceL2Store(sessions).destroy_expired_details()
+                _LOGGER.info(
+                    "trace_l2_expiry destroyed_count=%d verified=%s",
+                    audit.destroyed_count,
+                    audit.verified_zero_remaining,
+                )
+                if not audit.verified_zero_remaining:
+                    raise RuntimeError("trace_l2_destruction_incomplete")
 
         async with app.open_async():
             _LOGGER.info(

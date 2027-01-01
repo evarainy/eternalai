@@ -18,6 +18,8 @@ app/contracts/sdui/*
 app/db/*
 !app/evaluator/
 app/evaluator/*
+!app/evidence/
+app/evidence/*
 !app/execution_fabric/
 app/execution_fabric/*
 !app/execution_fabric/mock_adapters/
@@ -216,6 +218,10 @@ services/decision/*
 !app/evaluator/terminal.py
 !app/evaluator/trace.py
 !app/event_loop.py
+!app/evidence/__init__.py
+!app/evidence/coverage.py
+!app/evidence/disclosure_gate.py
+!app/evidence/envelope.py
 !app/execution_fabric/mock_adapters/error_injection.py
 !app/execution_fabric/mock_adapters/hikvision_ivms/mock_hikvision_ivms_adapter.py
 !app/execution_fabric/mock_adapters/oa/mock_oa_adapter.py
@@ -318,7 +324,9 @@ services/decision/*
 !app/infra/jobs/__init__.py
 !app/infra/jobs/ledger.py
 !app/infra/jobs/queue_sql.py
+!app/infra/disclosure_state.py
 !app/infra/llm/agentscope_chat.py
+!app/infra/llm/egress_guard.py
 !app/infra/llm/json_structured_output.py
 !app/infra/llm/mock_llm/mock_llm_provider.py
 !app/infra/llm/mock_structured_output/mock_structured_output_provider.py
@@ -329,6 +337,8 @@ services/decision/*
 !app/infra/observability/noop_trace_writer.py
 !app/infra/observability/postgresql_trace.py
 !app/infra/observability/sanitizer.py
+!app/infra/observability/trace_l2.py
+!app/infra/observability/trace_review.py
 !app/infra/orchestration/__init__.py
 !app/infra/orchestration/agent_adapter.py
 !app/infra/orchestration/agentscope_read_tools.py
@@ -366,6 +376,7 @@ services/decision/*
 !app/infra/persistence/capability_registry/errors.py
 !app/infra/persistence/capability_registry/repository.py
 !app/infra/persistence/capability_registry/schema.py
+!app/infra/persistence/knowledge_base.py
 !app/infra/persistence/mcp/__init__.py
 !app/infra/persistence/mcp/repository.py
 !app/infra/persistence/file_artifacts.py
@@ -396,6 +407,7 @@ services/decision/*
 !app/knowledge/basic_knowledge.py
 !app/knowledge/bounded.py
 !app/knowledge/capability_selection.py
+!app/knowledge/declarative.py
 !app/main.py
 !app/mcp/__init__.py
 !app/mcp/connections.py
@@ -439,6 +451,7 @@ services/decision/*
 !app/ports/human_gate.py
 !app/ports/identity_mapping.py
 !app/ports/job_queue.py
+!app/ports/knowledge_base.py
 !app/ports/llm_provider.py
 !app/ports/mcp_store.py
 !app/ports/mcp.py

@@ -841,7 +841,7 @@ class CapabilityGateway:
             selected_adapter = self._adapter
 
         attempt = trace_attempt.get()
-        attempt_attributes = attempt.model_dump() if attempt else {}
+        attempt_attributes = attempt.model_dump() if attempt is not None else {}
         if self._trace_port is not None:
             await self._trace_port.record_gateway_call(
                 trace_id=trace_id,
@@ -852,7 +852,8 @@ class CapabilityGateway:
                 status="ok",
                 capability_id=capability_id,
                 error_code=None,
-                attributes={"lifecycle_phase": "dispatched", **attempt_attributes},
+                attributes={"lifecycle_phase": "dispatched", **attempt_attributes}
+                if attempt is not None else None,
             )
 
         if browser_adapter is not None:
@@ -928,7 +929,8 @@ class CapabilityGateway:
                 "failed",
                 capability_id=capability_id,
                 error_code="internal_error",
-                attributes={**attempt_attributes, "lifecycle_phase": "unknown"},
+                attributes={**attempt_attributes, "lifecycle_phase": "unknown"}
+                if attempt is not None else None,
             )
             raise
         if request is not None and not await request.active():
@@ -986,11 +988,8 @@ class CapabilityGateway:
             _map_execution_to_trace_status(result.status),
             capability_id=capability_id,
             error_code=result.error_code,
-            attributes={
-                **(trace_attributes if attempt else {}),
-                **attempt_attributes,
-                "lifecycle_phase": "returned",
-            },
+            attributes={**trace_attributes, **attempt_attributes, "lifecycle_phase": "returned"}
+            if attempt is not None else None,
         )
         if result.status not in {"completed", "running"}:
             await self._record_step(
