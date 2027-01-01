@@ -62,7 +62,7 @@ export const KNOWLEDGE_ENTRY_KIND_LABELS: Record<KnowledgeEntryKind, string> = {
   source_lineage: '数据口径来源',
 };
 
-export const KNOWLEDGE_IDENTIFIER_PATTERN = /^[\w.-]{1,96}$/;
+export const KNOWLEDGE_IDENTIFIER_MAX_LENGTH = 96;
 
 /** 查询当前租户的全部业务知识库版本（按创建时间倒序）。 */
 export function listKnowledgeVersions(

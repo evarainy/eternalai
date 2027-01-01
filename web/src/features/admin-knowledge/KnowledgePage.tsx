@@ -4,7 +4,7 @@ import { Alert, App as AntApp, Button, Drawer, Input, Modal, Select, Spin } from
 import {
   KNOWLEDGE_ENTRY_KIND_LABELS,
   KNOWLEDGE_ENTRY_KIND_ORDER,
-  KNOWLEDGE_IDENTIFIER_PATTERN,
+  KNOWLEDGE_IDENTIFIER_MAX_LENGTH,
   createKnowledgeDraft,
   listKnowledgeVersions,
   previewKnowledgeDiff,
@@ -164,8 +164,10 @@ function validateAndBuildEntries(
 
     if (!entryId) {
       errors.push(`${label}：条目编号（entry_id）不能为空。`);
-    } else if (!KNOWLEDGE_IDENTIFIER_PATTERN.test(entryId)) {
-      errors.push(`${label}：条目编号 "${entryId}" 格式无效（仅限 1–96 位字母、数字、下划线、点或连字符）。`);
+    } else if (entryId.length > KNOWLEDGE_IDENTIFIER_MAX_LENGTH) {
+      errors.push(
+        `${label}：条目编号 "${entryId}" 长度不能超过 ${KNOWLEDGE_IDENTIFIER_MAX_LENGTH} 个字符。`,
+      );
     } else if (seenIds.has(entryId)) {
       errors.push(`${label}：条目编号 "${entryId}" 与其他条目重复。`);
     } else {
@@ -185,13 +187,17 @@ function validateAndBuildEntries(
     }
 
     for (const dept of departments) {
-      if (!KNOWLEDGE_IDENTIFIER_PATTERN.test(dept)) {
-        errors.push(`${label}：部门标识 "${dept}" 格式无效（仅限 1–96 位字母、数字、下划线、点或连字符）。`);
+      if (dept.length > KNOWLEDGE_IDENTIFIER_MAX_LENGTH) {
+        errors.push(
+          `${label}：部门标识 "${dept}" 长度不能超过 ${KNOWLEDGE_IDENTIFIER_MAX_LENGTH} 个字符。`,
+        );
       }
     }
     for (const perm of permissions) {
-      if (!KNOWLEDGE_IDENTIFIER_PATTERN.test(perm)) {
-        errors.push(`${label}：权限标识 "${perm}" 格式无效（仅限 1–96 位字母、数字、下划线、点或连字符）。`);
+      if (perm.length > KNOWLEDGE_IDENTIFIER_MAX_LENGTH) {
+        errors.push(
+          `${label}：权限标识 "${perm}" 长度不能超过 ${KNOWLEDGE_IDENTIFIER_MAX_LENGTH} 个字符。`,
+        );
       }
     }
 
@@ -436,6 +442,7 @@ export default function KnowledgePage() {
   };
 
   const handleSubmitDraft = () => {
+    if (writeForbiddenNotice !== null) return;
     setDraftSubmitError(null);
     const result = validateAndBuildEntries(draftRows);
     if ('errors' in result) {
@@ -498,6 +505,7 @@ export default function KnowledgePage() {
   }, [diffQuery.data]);
 
   const listForbidden = isForbiddenError(versionsQuery.error);
+  const isReadOnly = writeForbiddenNotice !== null;
   const listErrorInfo = versionsQuery.error ? describeKnowledgeError(versionsQuery.error) : null;
   const diffErrorInfo = diffQuery.error ? describeKnowledgeError(diffQuery.error) : null;
 
@@ -525,7 +533,7 @@ export default function KnowledgePage() {
       actions={
         <div className={styles.headerActions}>
           <Button
-            disabled={paused || listForbidden}
+            disabled={paused || listForbidden || isReadOnly}
             icon={<Icon name="plus" size={15} />}
             onClick={() => openDraftEditor(activeVersion ?? selectedVersion)}
             type="primary"
@@ -574,9 +582,7 @@ export default function KnowledgePage() {
           <>
             {writeForbiddenNotice ? (
               <Alert
-                closable
                 description={writeForbiddenNotice}
-                onClose={() => setWriteForbiddenNotice(null)}
                 showIcon
                 title="当前账号为只读模式"
                 type="warning"
@@ -664,6 +670,7 @@ export default function KnowledgePage() {
                     您可以先创建首份声明式知识草稿（涵盖单位概况、部门职责、业务术语、系统目录与数据口径来源），核对无误后发布生效。
                   </p>
                   <Button
+                    disabled={paused || listForbidden || isReadOnly}
                     icon={<Icon name="plus" size={15} />}
                     onClick={() => openDraftEditor(null)}
                     type="primary"
@@ -768,6 +775,7 @@ export default function KnowledgePage() {
 
                         <div className={styles.actionRow}>
                           <Button
+                            disabled={isReadOnly}
                             icon={<Icon name="copy" size={14} />}
                             onClick={() => openDraftEditor(selectedVersion)}
                           >
@@ -781,6 +789,7 @@ export default function KnowledgePage() {
                           </Button>
                           {selectedVersion.status === 'draft' ? (
                             <Button
+                              disabled={isReadOnly}
                               loading={
                                 publishMutation.isPending &&
                                 publishMutation.variables === selectedVersion.version_id
@@ -793,11 +802,10 @@ export default function KnowledgePage() {
                               发布为当前生效版本
                             </Button>
                           ) : null}
-                          {!selectedVersion.active &&
-                          (selectedVersion.status === 'published' ||
-                            selectedVersion.status === 'archived') ? (
+                          {!selectedVersion.active && selectedVersion.status === 'published' ? (
                             <Button
                               danger
+                              disabled={isReadOnly}
                               loading={
                                 rollbackMutation.isPending &&
                                 rollbackMutation.variables === selectedVersion.version_id
@@ -937,6 +945,7 @@ export default function KnowledgePage() {
               <div className={styles.actionRow}>
                 <Button onClick={() => setDraftDrawerOpen(false)}>取消</Button>
                 <Button
+                  disabled={isReadOnly}
                   loading={createDraftMutation.isPending}
                   onClick={handleSubmitDraft}
                   type="primary"
@@ -978,7 +987,7 @@ export default function KnowledgePage() {
             </div>
 
             <Alert
-              description="每条知识须为声明式业务事实，条目编号（entry_id）仅支持 1–96 位字母/数字/._- 且同版本内不可重复；请勿写入工具路由指令、公式统计数字或敏感凭据。「部门职责」内容留空时服务端自动补全为「职责未知」。"
+              description="每条知识须为声明式业务事实，条目编号（entry_id）长度不超过 96 个字符且同版本内不可重复（具体字符规则由服务端校验）；请勿写入工具路由指令、公式统计数字或敏感凭据。「部门职责」内容留空时服务端自动补全为「职责未知」。"
               showIcon
               title={`当前编辑基准：${draftSourceLabel}`}
               type="info"
@@ -1235,11 +1244,11 @@ export default function KnowledgePage() {
           cancelText="取消"
           confirmLoading={publishMutation.isPending || rollbackMutation.isPending}
           destroyOnHidden
-          okButtonProps={{ danger: confirmAction?.mode === 'rollback' }}
+          okButtonProps={{ danger: confirmAction?.mode === 'rollback', disabled: isReadOnly }}
           okText={confirmAction?.mode === 'publish' ? '确认发布生效' : '确认回退版本'}
           onCancel={() => setConfirmAction(null)}
           onOk={() => {
-            if (!confirmAction) return;
+            if (!confirmAction || isReadOnly) return;
             if (confirmAction.mode === 'publish') {
               publishMutation.mutate(confirmAction.version.version_id);
             } else {

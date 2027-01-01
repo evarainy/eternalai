@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Button, Input } from 'antd';
 import type {
   AdminTracePersistedView,
   TraceCompletenessReport,
   TraceQueryMode,
 } from '../../api/adminTaskEvidence';
+import type { ApiError } from '../../api/mutator';
 import { TraceCompletenessPanel } from './TraceCompletenessPanel';
 import { TraceL2Panel } from './TraceL2Panel';
 import { TracePaginatedStream } from './TracePaginatedStream';
@@ -20,29 +21,29 @@ interface TraceStreamDrawerSectionProps {
   taskId: string;
   sessionId: string;
   currentUserId?: string | null;
-  onReportLoaded?: (report: TraceCompletenessReport) => void;
-  onOpenInWorkspace?: (runId: string, report?: TraceCompletenessReport) => void;
+  onAddToComparison?: (report: TraceCompletenessReport) => void;
+  onOpenInWorkspace?: (runId: string) => void;
+  onForbidden?: (error: ApiError) => void;
 }
 
 export function TraceStreamDrawerSection({
   taskId,
   sessionId,
   currentUserId,
-  onReportLoaded,
+  onAddToComparison,
   onOpenInWorkspace,
+  onForbidden,
 }: TraceStreamDrawerSectionProps) {
   const [queryMode, setQueryMode] = useState<TraceQueryMode>('in_progress');
   const [loadedEvents, setLoadedEvents] = useState<AdminTracePersistedView[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
   const [manualRunInput, setManualRunInput] = useState<string>('');
-  const [latestReport, setLatestReport] = useState<TraceCompletenessReport | undefined>(undefined);
 
   useEffect(() => {
     setQueryMode('in_progress');
     setLoadedEvents([]);
     setSelectedRunId('');
     setManualRunInput('');
-    setLatestReport(undefined);
   }, [taskId]);
 
   const discoveredTraceIds = useMemo(
@@ -64,14 +65,6 @@ export function TraceStreamDrawerSection({
     }
   }, [discoveredTraceIds, selectedRunId]);
 
-  const handleReportLoaded = useCallback(
-    (report: TraceCompletenessReport) => {
-      setLatestReport(report);
-      onReportLoaded?.(report);
-    },
-    [onReportLoaded],
-  );
-
   const handleApplyManualRun = () => {
     const trimmed = manualRunInput.trim();
     if (!trimmed) return;
@@ -86,7 +79,7 @@ export function TraceStreamDrawerSection({
           <span className={styles.sectionTitle}>当前复查运行（run_id / root trace_id）</span>
           {effectiveRunId && onOpenInWorkspace ? (
             <Button
-              onClick={() => onOpenInWorkspace(effectiveRunId, latestReport)}
+              onClick={() => onOpenInWorkspace(effectiveRunId)}
               size="small"
             >
               在同批对照工作台打开
@@ -140,6 +133,7 @@ export function TraceStreamDrawerSection({
       {/* 1. Trace 分页事件流 */}
       <TracePaginatedStream
         onEventsLoaded={setLoadedEvents}
+        onForbidden={onForbidden}
         onQueryModeChange={setQueryMode}
         onSelectRunId={(tid) => {
           setSelectedRunId(tid);
@@ -151,19 +145,19 @@ export function TraceStreamDrawerSection({
         traceId={queryMode === 'finalized' ? effectiveRunId || undefined : undefined}
       />
 
-      {/* 2. 完整性核对 */}
+      {/* 2. 完整性核对（仅用户显式点击「加入同批对照」才写入对照池） */}
       <TraceCompletenessPanel
-        onAddToComparison={
-          onOpenInWorkspace
-            ? (report) => onOpenInWorkspace(report.run_id, report)
-            : undefined
-        }
-        onReportLoaded={handleReportLoaded}
+        onAddToComparison={onAddToComparison}
+        onForbidden={onForbidden}
         runId={effectiveRunId}
       />
 
-      {/* 3. 追加式人工批注 */}
-      <TraceReviewNotesPanel runId={effectiveRunId} />
+      {/* 3. 追加式人工批注（按 run_id 隔离草稿状态） */}
+      <TraceReviewNotesPanel
+        key={effectiveRunId || '__empty__'}
+        onForbidden={onForbidden}
+        runId={effectiveRunId}
+      />
 
       {/* 4. 受控 L2 明细查看面板 */}
       <TraceL2Panel

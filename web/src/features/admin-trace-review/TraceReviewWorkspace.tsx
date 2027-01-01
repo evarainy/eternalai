@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Alert, Button, Input, Select } from 'antd';
 import { getTraceCompleteness } from '../../api/adminTaskEvidence';
@@ -7,6 +7,7 @@ import type {
   TraceCompletenessReport,
   TraceQueryMode,
 } from '../../api/adminTaskEvidence';
+import { ApiError } from '../../api/mutator';
 import { Icon } from '../../shared/ui/Icon';
 import { TraceCompletenessPanel } from './TraceCompletenessPanel';
 import { TraceL2Panel } from './TraceL2Panel';
@@ -29,6 +30,7 @@ interface TraceReviewWorkspaceProps {
   onUpsertComparisonReport: (report: TraceCompletenessReport) => void;
   onRemoveComparisonReport: (runId: string) => void;
   onClearComparisonReports: () => void;
+  onForbidden?: (error: ApiError) => void;
 }
 
 export function TraceReviewWorkspace({
@@ -38,6 +40,7 @@ export function TraceReviewWorkspace({
   onUpsertComparisonReport,
   onRemoveComparisonReport,
   onClearComparisonReports,
+  onForbidden,
 }: TraceReviewWorkspaceProps) {
   // 分页 Trace 查询条件
   const [traceIdInput, setTraceIdInput] = useState(initialRunId);
@@ -59,6 +62,24 @@ export function TraceReviewWorkspace({
   const [receiptFilter, setReceiptFilter] = useState<string>('__all__');
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
+
+  const batchRequestSeqRef = useRef(0);
+  const batchAbortRef = useRef<AbortController | null>(null);
+
+  const cancelInFlightBatch = useCallback(() => {
+    batchRequestSeqRef.current += 1;
+    batchAbortRef.current?.abort();
+    batchAbortRef.current = null;
+    setBatchLoading(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      batchRequestSeqRef.current += 1;
+      batchAbortRef.current?.abort();
+      batchAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!initialRunId) return;
@@ -99,19 +120,51 @@ export function TraceReviewWorkspace({
     setAppliedStreamFilter({ traceId: trimmed });
   }, []);
 
+  const handleClearComparison = () => {
+    cancelInFlightBatch();
+    setBatchError(null);
+    onClearComparisonReports();
+  };
+
   const loadRunsIntoComparison = async (runIds: string[]) => {
     const unique = Array.from(new Set(runIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) {
       setBatchError('请先输入至少一个 run_id，或在上方加载 Trace 后一键导入。');
       return;
     }
+
+    cancelInFlightBatch();
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+    const seq = ++batchRequestSeqRef.current;
     setBatchLoading(true);
     setBatchError(null);
-    const failed: string[] = [];
+
     try {
       const results = await Promise.allSettled(
-        unique.map(async (runId) => ({ runId, report: await getTraceCompleteness(runId) })),
+        unique.map(async (runId) => ({
+          runId,
+          report: await getTraceCompleteness(runId, controller.signal),
+        })),
       );
+      if (seq !== batchRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+
+      // 若任一完整性读请求返回 403，立即进入整页拒绝态并丢弃本批全部结果
+      for (const item of results) {
+        if (
+          item.status === 'rejected' &&
+          item.reason instanceof ApiError &&
+          item.reason.status === 403
+        ) {
+          cancelInFlightBatch();
+          onForbidden?.(item.reason);
+          return;
+        }
+      }
+
+      const failed: string[] = [];
       for (const item of results) {
         if (item.status === 'fulfilled') {
           onUpsertComparisonReport(item.value.report);
@@ -124,7 +177,10 @@ export function TraceReviewWorkspace({
         setBatchError(`部分运行完整性加载失败（${failed.length}/${unique.length}）：${failed[0]}`);
       }
     } finally {
-      setBatchLoading(false);
+      if (seq === batchRequestSeqRef.current) {
+        batchAbortRef.current = null;
+        setBatchLoading(false);
+      }
     }
   };
 
@@ -185,7 +241,7 @@ export function TraceReviewWorkspace({
               </Button>
             ) : null}
             {comparisonList.length > 0 ? (
-              <Button onClick={onClearComparisonReports} size="small">
+              <Button onClick={handleClearComparison} size="small">
                 清空对照池
               </Button>
             ) : null}
@@ -233,7 +289,7 @@ export function TraceReviewWorkspace({
 
           {filteredComparisons.length === 0 ? (
             <div className={styles.emptyInline}>
-              尚无纳入对照的运行摘要。可在上方批量输入多个 run_id、先检索 Trace 后一键导入，或在任务证据抽屉中点击「加入同批对照」。
+              尚无纳入对照的运行摘要。可在上方批量输入多个 run_id、先检索 Trace 后一键导入，或在完整性面板点击「加入同批对照」。
             </div>
           ) : (
             <div className={styles.tableWrap}>
@@ -388,6 +444,7 @@ export function TraceReviewWorkspace({
 
           <TracePaginatedStream
             onEventsLoaded={setLoadedEvents}
+            onForbidden={onForbidden}
             onQueryModeChange={setQueryMode}
             onSelectRunId={(runId) => setActiveRunId(runId)}
             queryMode={queryMode}
@@ -427,10 +484,14 @@ export function TraceReviewWorkspace({
         <div className={styles.sectionBody}>
           <TraceCompletenessPanel
             onAddToComparison={onUpsertComparisonReport}
-            onReportLoaded={onUpsertComparisonReport}
+            onForbidden={onForbidden}
             runId={activeRunId}
           />
-          <TraceReviewNotesPanel runId={activeRunId} />
+          <TraceReviewNotesPanel
+            key={activeRunId || '__empty__'}
+            onForbidden={onForbidden}
+            runId={activeRunId}
+          />
           <TraceL2Panel
             defaultReviewer={currentUserId}
             runId={activeRunId}

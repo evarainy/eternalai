@@ -6,6 +6,7 @@ import type {
   AdminTracePersistedView,
   TraceQueryMode,
 } from '../../api/adminTaskEvidence';
+import { ApiError } from '../../api/mutator';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import {
@@ -27,6 +28,7 @@ interface TracePaginatedStreamProps {
   selectedRunId?: string;
   onSelectRunId?: (runId: string) => void;
   onEventsLoaded?: (events: AdminTracePersistedView[]) => void;
+  onForbidden?: (error: ApiError) => void;
   enabled?: boolean;
 }
 
@@ -39,6 +41,7 @@ export function TracePaginatedStream({
   selectedRunId,
   onSelectRunId,
   onEventsLoaded,
+  onForbidden,
   enabled = true,
 }: TracePaginatedStreamProps) {
   const generation = useAuthStore((state) => state.generation);
@@ -101,6 +104,12 @@ export function TracePaginatedStream({
       onEventsLoaded(allEvents);
     }
   }, [allEvents, onEventsLoaded]);
+
+  useEffect(() => {
+    if (streamQuery.error instanceof ApiError && streamQuery.error.status === 403) {
+      onForbidden?.(streamQuery.error);
+    }
+  }, [onForbidden, streamQuery.error]);
 
   const pages = streamQuery.data?.pages ?? [];
   const latestPage = pages.length > 0 ? pages[pages.length - 1] : undefined;

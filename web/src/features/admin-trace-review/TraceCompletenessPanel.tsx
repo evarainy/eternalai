@@ -6,6 +6,7 @@ import type {
   TraceAttemptExpectation,
   TraceCompletenessReport,
 } from '../../api/adminTaskEvidence';
+import { ApiError } from '../../api/mutator';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import {
@@ -17,8 +18,8 @@ import styles from './TraceReview.module.css';
 
 interface TraceCompletenessPanelProps {
   runId: string;
-  onReportLoaded?: (report: TraceCompletenessReport) => void;
   onAddToComparison?: (report: TraceCompletenessReport) => void;
+  onForbidden?: (error: ApiError) => void;
 }
 
 function renderAttemptTable(
@@ -73,8 +74,8 @@ function renderAttemptTable(
 
 export function TraceCompletenessPanel({
   runId,
-  onReportLoaded,
   onAddToComparison,
+  onForbidden,
 }: TraceCompletenessPanelProps) {
   const generation = useAuthStore((state) => state.generation);
   const trimmedRunId = runId.trim();
@@ -88,10 +89,10 @@ export function TraceCompletenessPanel({
   });
 
   useEffect(() => {
-    if (completenessQuery.data && onReportLoaded) {
-      onReportLoaded(completenessQuery.data);
+    if (completenessQuery.error instanceof ApiError && completenessQuery.error.status === 403) {
+      onForbidden?.(completenessQuery.error);
     }
-  }, [completenessQuery.data, onReportLoaded]);
+  }, [completenessQuery.error, onForbidden]);
 
   if (!trimmedRunId) {
     return (

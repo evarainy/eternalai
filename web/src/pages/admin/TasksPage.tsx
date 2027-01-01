@@ -618,8 +618,11 @@ export default function TasksPage() {
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const reviewBlockedRef = useRef(false);
+  reviewBlockedRef.current = paused || authDeniedError !== null;
 
   const upsertComparisonReport = useCallback((report: TraceCompletenessReport) => {
+    if (reviewBlockedRef.current) return;
     setComparisonReports((current) => ({ ...current, [report.run_id]: report }));
   }, []);
 
@@ -641,17 +644,20 @@ export default function TasksPage() {
     setDrawerTab('evidence');
   }, []);
 
-  const openRunInWorkspace = useCallback(
-    (runId: string, report?: TraceCompletenessReport) => {
-      if (report) {
-        upsertComparisonReport(report);
-      }
-      setWorkspaceInitialRunId(runId);
-      setSelectedTask(null);
-      setActiveView('trace-review');
-    },
-    [upsertComparisonReport],
-  );
+  const openRunInWorkspace = useCallback((runId: string) => {
+    setWorkspaceInitialRunId(runId);
+    setSelectedTask(null);
+    setActiveView('trace-review');
+  }, []);
+
+  const handleTraceReviewForbidden = useCallback((error: ApiError) => {
+    reviewBlockedRef.current = true;
+    setAuthDeniedError(error);
+    setIsRetryingAuth(false);
+    setSelectedTask(null);
+    setActiveView('tasks');
+    setComparisonReports({});
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1044,6 +1050,7 @@ export default function TasksPage() {
             currentUserId={currentUser?.ai_user_id}
             initialRunId={workspaceInitialRunId}
             onClearComparisonReports={clearComparisonReports}
+            onForbidden={handleTraceReviewForbidden}
             onRemoveComparisonReport={removeComparisonReport}
             onUpsertComparisonReport={upsertComparisonReport}
           />
@@ -1598,8 +1605,9 @@ export default function TasksPage() {
             {drawerTab === 'trace-review' && activeSelectedTask ? (
               <TraceStreamDrawerSection
                 currentUserId={currentUser?.ai_user_id}
+                onAddToComparison={upsertComparisonReport}
+                onForbidden={handleTraceReviewForbidden}
                 onOpenInWorkspace={openRunInWorkspace}
-                onReportLoaded={upsertComparisonReport}
                 sessionId={activeSelectedTask.session_id}
                 taskId={activeSelectedTask.task_id}
               />

@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Button, Input, Spin } from 'antd';
 import { addTraceReviewNote, listTraceReviewNotes } from '../../api/adminTaskEvidence';
+import { ApiError } from '../../api/mutator';
 import { Icon } from '../../shared/ui/Icon';
 import { useAuthStore } from '../../stores/authStore';
 import {
@@ -15,9 +16,10 @@ const { TextArea } = Input;
 
 interface TraceReviewNotesPanelProps {
   runId: string;
+  onForbidden?: (error: ApiError) => void;
 }
 
-export function TraceReviewNotesPanel({ runId }: TraceReviewNotesPanelProps) {
+export function TraceReviewNotesPanel({ runId, onForbidden }: TraceReviewNotesPanelProps) {
   const generation = useAuthStore((state) => state.generation);
   const queryClient = useQueryClient();
   const trimmedRunId = runId.trim();
@@ -25,6 +27,9 @@ export function TraceReviewNotesPanel({ runId }: TraceReviewNotesPanelProps) {
   const [draftNote, setDraftNote] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState(false);
+
+  const currentRunIdRef = useRef(trimmedRunId);
+  currentRunIdRef.current = trimmedRunId;
 
   const notesQueryKey = ['admin', 'trace-review', generation, 'notes', trimmedRunId] as const;
 
@@ -36,18 +41,40 @@ export function TraceReviewNotesPanel({ runId }: TraceReviewNotesPanelProps) {
     retry: false,
   });
 
+  useEffect(() => {
+    if (notesQuery.error instanceof ApiError && notesQuery.error.status === 403) {
+      onForbidden?.(notesQuery.error);
+    }
+  }, [notesQuery.error, onForbidden]);
+
   const addMutation = useMutation({
-    mutationFn: (note: string) => addTraceReviewNote(trimmedRunId, note),
-    onSuccess: async () => {
-      setDraftNote('');
-      setLocalError(null);
-      setSubmitSuccess(true);
-      await queryClient.invalidateQueries({ queryKey: notesQueryKey });
+    mutationFn: ({ targetRunId, note }: { targetRunId: string; note: string }) =>
+      addTraceReviewNote(targetRunId, note),
+    onSuccess: async (_, variables) => {
+      await queryClient.invalidateQueries({
+        queryKey: ['admin', 'trace-review', generation, 'notes', variables.targetRunId],
+      });
+      if (currentRunIdRef.current === variables.targetRunId) {
+        setDraftNote('');
+        setLocalError(null);
+        setSubmitSuccess(true);
+      }
     },
-    onError: () => {
-      setSubmitSuccess(false);
+    onError: (_, variables) => {
+      if (currentRunIdRef.current === variables.targetRunId) {
+        setSubmitSuccess(false);
+      }
     },
   });
+
+  // 切换 run_id 时立即隔离并重置本地批注草稿与提交反馈，防止将 A 的批注误提交给 B
+  const resetAddMutation = addMutation.reset;
+  useEffect(() => {
+    setDraftNote('');
+    setLocalError(null);
+    setSubmitSuccess(false);
+    resetAddMutation();
+  }, [resetAddMutation, trimmedRunId]);
 
   if (!trimmedRunId) {
     return (
@@ -60,9 +87,13 @@ export function TraceReviewNotesPanel({ runId }: TraceReviewNotesPanelProps) {
   const listErrorInfo = notesQuery.error
     ? describeTraceReviewError(notesQuery.error, 'notes')
     : null;
-  const addErrorInfo = addMutation.error
+  const isAddErrorForCurrentRun =
+    addMutation.error !== null && addMutation.variables?.targetRunId === trimmedRunId;
+  const addErrorInfo = isAddErrorForCurrentRun
     ? describeTraceReviewError(addMutation.error, 'note_add')
     : null;
+  const isPendingForCurrentRun =
+    addMutation.isPending && addMutation.variables?.targetRunId === trimmedRunId;
   const notes = notesQuery.data ?? [];
 
   const handleAppend = () => {
@@ -77,7 +108,7 @@ export function TraceReviewNotesPanel({ runId }: TraceReviewNotesPanelProps) {
     }
     setLocalError(null);
     setSubmitSuccess(false);
-    addMutation.mutate(cleaned);
+    addMutation.mutate({ targetRunId: trimmedRunId, note: cleaned });
   };
 
   return (
@@ -180,7 +211,7 @@ export function TraceReviewNotesPanel({ runId }: TraceReviewNotesPanelProps) {
           <span className={styles.mutedText}>目标运行：{trimmedRunId}</span>
           <Button
             disabled={!draftNote.trim()}
-            loading={addMutation.isPending}
+            loading={isPendingForCurrentRun}
             onClick={handleAppend}
             type="primary"
           >

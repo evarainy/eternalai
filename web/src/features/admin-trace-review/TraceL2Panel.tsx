@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Alert, Button, Input, Modal, Select } from 'antd';
 import {
@@ -22,6 +22,13 @@ interface TraceL2PanelProps {
   runId: string;
   defaultReviewer?: string | null;
   suggestedDetailIds?: readonly string[];
+}
+
+interface LoadedL2Detail {
+  grantId: string;
+  detailId: string;
+  expiresAt: string | null;
+  record: L2DetailRecord;
 }
 
 const TTL_OPTIONS = [
@@ -50,23 +57,91 @@ export function TraceL2Panel({
   const [manualRevokeGrantId, setManualRevokeGrantId] = useState('');
   const [revokedNotice, setRevokedNotice] = useState<string | null>(null);
 
-  // 读取明细表单
+  // 读取明细表单与受控展示结果（绑定实际读取时的 grantId / detailId / expiresAt）
   const [readGrantId, setReadGrantId] = useState('');
   const [readDetailId, setReadDetailId] = useState('');
   const [readValidationError, setReadValidationError] = useState<string | null>(null);
-  const [detailResult, setDetailResult] = useState<L2DetailRecord | null>(null);
+  const [readError, setReadError] = useState<unknown>(null);
+  const [isReadingDetail, setIsReadingDetail] = useState(false);
+  const [loadedDetail, setLoadedDetail] = useState<LoadedL2Detail | null>(null);
+
+  const readRequestSeqRef = useRef(0);
+  const readAbortRef = useRef<AbortController | null>(null);
+  const inFlightReadGrantIdRef = useRef<string | null>(null);
+  const inFlightReadDetailIdRef = useRef<string | null>(null);
+  const revokedGrantIdsRef = useRef<Set<string>>(new Set());
+  const sessionGrantsRef = useRef<L2RetentionGrant[]>([]);
+  sessionGrantsRef.current = sessionGrants;
+
+  const cancelInFlightRead = useCallback(() => {
+    readRequestSeqRef.current += 1;
+    readAbortRef.current?.abort();
+    readAbortRef.current = null;
+    inFlightReadGrantIdRef.current = null;
+    inFlightReadDetailIdRef.current = null;
+    setIsReadingDetail(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      readAbortRef.current?.abort();
+      readAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (runId.trim()) {
       setGrantRunId(runId.trim());
     }
-  }, [runId]);
+    cancelInFlightRead();
+    setLoadedDetail(null);
+    setReadError(null);
+  }, [cancelInFlightRead, runId]);
 
   useEffect(() => {
     if (defaultReviewer && !reviewersText.trim()) {
       setReviewersText(defaultReviewer);
     }
   }, [defaultReviewer, reviewersText]);
+
+  // 切换 grant_id 或 detail_id 输入时，立即中止不匹配的在途读取并清除已展示明细，避免错配或迟到响应回填
+  useEffect(() => {
+    const trimmedGrant = readGrantId.trim();
+    const trimmedDetail = readDetailId.trim();
+    if (
+      inFlightReadGrantIdRef.current !== null &&
+      (inFlightReadGrantIdRef.current !== trimmedGrant ||
+        inFlightReadDetailIdRef.current !== trimmedDetail)
+    ) {
+      cancelInFlightRead();
+    }
+    setLoadedDetail((current) => {
+      if (current === null) return null;
+      return current.grantId === trimmedGrant && current.detailId === trimmedDetail
+        ? current
+        : null;
+    });
+    setReadError(null);
+  }, [cancelInFlightRead, readDetailId, readGrantId]);
+
+  // 到达已知授权到期时间时自动清除已展示明细
+  useEffect(() => {
+    if (!loadedDetail?.expiresAt) return;
+    const expiryMs = Date.parse(loadedDetail.expiresAt);
+    if (Number.isNaN(expiryMs)) return;
+    const remainingMs = expiryMs - Date.now();
+    if (remainingMs <= 0) {
+      setLoadedDetail(null);
+      return;
+    }
+    const targetGrantId = loadedDetail.grantId;
+    const timer = window.setTimeout(() => {
+      setLoadedDetail((current) =>
+        current && current.grantId === targetGrantId ? null : current,
+      );
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [loadedDetail]);
 
   const grantMutation = useMutation({
     mutationFn: grantTraceL2,
@@ -80,7 +155,13 @@ export function TraceL2Panel({
 
   const revokeMutation = useMutation({
     mutationFn: revokeTraceL2,
+    onMutate: (grantId) => {
+      if (inFlightReadGrantIdRef.current === grantId) {
+        cancelInFlightRead();
+      }
+    },
     onSuccess: (_, grantId) => {
+      revokedGrantIdsRef.current.add(grantId);
       setRevokeTargetGrantId(null);
       setSessionGrants((current) =>
         current.map((item) =>
@@ -90,24 +171,15 @@ export function TraceL2Panel({
         ),
       );
       setRevokedNotice(`授权 ${shortReviewId(grantId, 12)} 已撤销（204 No Content）。`);
-      if (readGrantId.trim() === grantId) {
-        setDetailResult(null);
+      // 若在途读取对应的正是被撤销授权，立刻中止并使旧请求序号失效
+      if (inFlightReadGrantIdRef.current === grantId) {
+        cancelInFlightRead();
       }
+      // 仅按已展示明细实际绑定的 grantId 匹配清理，不依赖当前输入框值
+      setLoadedDetail((current) => (current?.grantId === grantId ? null : current));
     },
     onError: () => {
       setRevokeTargetGrantId(null);
-    },
-  });
-
-  const readMutation = useMutation({
-    mutationFn: ({ grantId, detailId }: { grantId: string; detailId: string }) =>
-      readTraceL2Detail(grantId, detailId),
-    onSuccess: (record) => {
-      setReadValidationError(null);
-      setDetailResult(record);
-    },
-    onError: () => {
-      setDetailResult(null);
     },
   });
 
@@ -131,7 +203,7 @@ export function TraceL2Panel({
     });
   };
 
-  const handleReadSubmit = () => {
+  const handleReadSubmit = async () => {
     const grantId = readGrantId.trim();
     const detailId = readDetailId.trim();
     if (!grantId || !detailId) {
@@ -139,7 +211,52 @@ export function TraceL2Panel({
       return;
     }
     setReadValidationError(null);
-    readMutation.mutate({ grantId, detailId });
+    setReadError(null);
+    setLoadedDetail(null);
+
+    cancelInFlightRead();
+    const controller = new AbortController();
+    readAbortRef.current = controller;
+    inFlightReadGrantIdRef.current = grantId;
+    inFlightReadDetailIdRef.current = detailId;
+    const seq = ++readRequestSeqRef.current;
+    setIsReadingDetail(true);
+
+    try {
+      const record = await readTraceL2Detail(grantId, detailId, controller.signal);
+      if (seq !== readRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+      // 若在读取完成前该授权已被撤销或已知到期，直接丢弃，绝不回填旧原文
+      if (revokedGrantIdsRef.current.has(grantId)) {
+        return;
+      }
+      const matchedGrant = sessionGrantsRef.current.find((item) => item.grant_id === grantId);
+      if (matchedGrant?.revoked_at) {
+        return;
+      }
+      const expiresAt = matchedGrant?.expires_at ?? null;
+      if (expiresAt) {
+        const expiryMs = Date.parse(expiresAt);
+        if (!Number.isNaN(expiryMs) && expiryMs <= Date.now()) {
+          return;
+        }
+      }
+      setLoadedDetail({ grantId, detailId, expiresAt, record });
+    } catch (error) {
+      if (seq !== readRequestSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+      setLoadedDetail(null);
+      setReadError(error);
+    } finally {
+      if (seq === readRequestSeqRef.current) {
+        readAbortRef.current = null;
+        inFlightReadGrantIdRef.current = null;
+        inFlightReadDetailIdRef.current = null;
+        setIsReadingDetail(false);
+      }
+    }
   };
 
   const grantErrorInfo = grantMutation.error
@@ -148,10 +265,9 @@ export function TraceL2Panel({
   const revokeErrorInfo = revokeMutation.error
     ? describeTraceReviewError(revokeMutation.error, 'l2')
     : null;
-  const readErrorInfo = readMutation.error
-    ? describeTraceReviewError(readMutation.error, 'l2')
-    : null;
+  const readErrorInfo = readError ? describeTraceReviewError(readError, 'l2') : null;
 
+  const detailResult = loadedDetail?.record ?? null;
   const detailStatusMeta = detailResult ? L2_DETAIL_STATUS_META[detailResult.status] : null;
   const canRenderPayload = Boolean(
     detailResult && detailStatusMeta?.allowPayload && detailResult.payload !== null,
@@ -282,6 +398,7 @@ export function TraceL2Panel({
                     </div>
                     <div className={styles.inlineGroup}>
                       <Button
+                        disabled={Boolean(grant.revoked_at)}
                         onClick={() => setReadGrantId(grant.grant_id)}
                         size="small"
                       >
@@ -389,8 +506,8 @@ export function TraceL2Panel({
                 />
               </div>
               <Button
-                loading={readMutation.isPending}
-                onClick={handleReadSubmit}
+                loading={isReadingDetail}
+                onClick={() => void handleReadSubmit()}
                 type="primary"
               >
                 读取受控明细
@@ -415,13 +532,16 @@ export function TraceL2Panel({
               />
             ) : null}
 
-            {detailResult && detailStatusMeta ? (
+            {loadedDetail && detailResult && detailStatusMeta ? (
               <div className={styles.subCard} style={{ background: 'var(--paper)' }}>
                 <div className={styles.traceEventHead}>
                   <div className={styles.inlineGroup}>
                     <span className={styles.statusBadge} data-tone={detailStatusMeta.tone}>
                       <span aria-hidden="true" className={styles.statusDot} />
                       {detailStatusMeta.label}
+                    </span>
+                    <span className={styles.codeChip} title={loadedDetail.grantId}>
+                      grant: {shortReviewId(loadedDetail.grantId, 12)}
                     </span>
                     <span className={styles.codeChip}>{detailResult.detail_id}</span>
                   </div>
