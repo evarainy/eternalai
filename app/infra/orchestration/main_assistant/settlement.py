@@ -1,0 +1,672 @@
+"""Settle current, authorized V2 reads, including owner-bound source continuations."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections import defaultdict
+from collections.abc import Collection, Sequence
+from typing import Any
+
+from app.chat_sources import (
+    COMPOSITE_READ_SOURCES,
+    LOCAL_READS,
+    ChatReadCancelled,
+    ChatReadRequest,
+    MultiSourceResult,
+    SourceAction,
+    SourceBranch,
+    SourceBranchStatus,
+    SourceClarification,
+    SourceReadView,
+    SourceRetention,
+    has_personal_number,
+    mcp_page_coverage,
+    source_branch_text,
+    source_retention,
+)
+from app.credential_markers import has_credential_assignment, has_display_text_credential_marker
+from app.evidence.disclosure_gate import DisclosureCandidate
+from app.infra.orchestration.agentscope_read_tools import (
+    AgentScopeRuntimeDependencies,
+    ReadEvidenceDataset,
+    ReadToolScope,
+    TurnReadEvidence,
+    session_matches,
+)
+from app.infra.orchestration.agentscope_runtime.ledger import (
+    Clarify,
+    LedgerExecution,
+    TurnLedger,
+    Unsupported,
+)
+from app.infra.orchestration.main_assistant import matter_context
+from app.infra.orchestration.main_assistant.matter_context import (
+    MatterContext,
+    confirmed_scope,
+    current_grant,
+    denied_keys,
+    disclosure_scope,
+)
+from app.ports.conversation_history import MatterSummary, turn_delivery
+from app.ports.response_envelope import ResponseEnvelope, ResponseEnvelopeStatus
+
+_LOG = logging.getLogger(__name__)
+_PROTOCOL = re.compile(
+    r"<(?:tool_call|tool_code|function(?:=|>))|(?:^|\s)tool_code>"
+    r"|<\|(?:tool_call|tool_calls|function_call|assistant|observation|begin_of_tool)",
+    re.I,
+)
+_CALL = re.compile(
+    r"""(?:["'](?:name|function)["']\s*:\s*["']|(?:^|[\s(]))([\w.-]+)(?=["']|\s*\()"""
+)
+_DENIED = frozenset(
+    {
+        "policy_denied",
+        "identity_unbound",
+        "identity_revoked",
+        "identity_expired",
+        "needs_binding_scope",
+        "source_session_required",
+        "source_account_mismatch",
+        "u8_captcha_required",
+        "upstream_permission_denied",
+        "source_not_configured",
+    }
+)
+_INCOMPLETE = "本轮查询未全部完成，未取得的结果仍未知。"
+
+
+def _names(ledger: TurnLedger, exposed_names: Collection[str]) -> set[str]:
+    names = set(exposed_names)
+    for call in ledger.calls.values():
+        names.update(call.tool_digests)
+    for name in tuple(names):
+        capability = ledger.business_tools.get(name, name.replace("__", "."))
+        names.update((capability, capability.rsplit(".", 1)[-1]))
+    return names
+
+
+def _unsafe(text: str, names: set[str]) -> bool:
+    compact = "".join(text.split())
+    return bool(
+        has_display_text_credential_marker(text)
+        or has_credential_assignment(text)
+        or has_personal_number(text)
+        or _PROTOCOL.search(text)
+        or _PROTOCOL.search(compact)
+        or any(name in names for name in _CALL.findall(text))
+        or compact != text
+        and (
+            has_display_text_credential_marker(compact)
+            or has_personal_number(compact)
+            or has_credential_assignment(compact)
+            or any(name in names for name in _CALL.findall(compact))
+        )
+    )
+
+
+def safe_progress_text(text: str, ledger: TurnLedger) -> bool:
+    return not _unsafe(text, _names(ledger, ()))
+
+
+def _field_present(value: Any, path: list[str]) -> bool:
+    if not path:
+        # A null value still discloses that this field exists.
+        return True
+    if isinstance(value, list):
+        return any(_field_present(item, path) for item in value)
+    return isinstance(value, dict) and path[0] in value and _field_present(value[path[0]], path[1:])
+
+
+def _keys(deps: AgentScopeRuntimeDependencies, data: ReadEvidenceDataset) -> set[str]:
+    result = {data.source}
+    prefix = data.source + "."
+    for rule in matter_context.disclosure_rules(deps).forbidden_sets:
+        for key in rule:
+            if key.startswith(prefix) and _field_present(
+                data.projection,
+                key.removeprefix(prefix).split("."),
+            ):
+                result.add(key)
+    return result
+
+
+async def blocked_tasks(
+    deps: AgentScopeRuntimeDependencies,
+    scope: ReadToolScope,
+    request: ChatReadRequest,
+    ledger: TurnLedger,
+    evidence: TurnReadEvidence,
+    *,
+    pre_model: bool,
+    export_task: str | None = None,
+) -> frozenset[str]:
+    """Recheck the selected export or all results, including parents of calculations."""
+    if (
+        request.session_id != scope.session_id
+        or not session_matches(scope)
+        or not await request.active()
+    ):
+        request.invalidated = True
+        raise ChatReadCancelled("session_invalid")
+    delivery = turn_delivery.get()
+    history = delivery.hydrated_summary if delivery else None
+    batches: dict[str, list[tuple[str, DisclosureCandidate]]] = defaultdict(list)
+    blocked: set[str] = set()
+    executions = {item.task_id: item for item in ledger.executions}
+    for task_id, record in tuple(evidence.by_task.items()):
+        if export_task is not None and task_id != export_task:
+            continue
+        data = record.dataset
+        item = executions.get(task_id)
+        if (
+            not isinstance(data, ReadEvidenceDataset)
+            or item is None
+            or (record.tenant_id, record.ai_user_id, record.session_id, record.turn_id)
+            != (scope.tenant_id, scope.ai_user_id, scope.session_id, ledger.turn_id)
+            or data.source != item.capability_id
+            or data.version != item.capability_version
+        ):
+            blocked.add(task_id)
+            continue
+        dimensions = confirmed_scope(data.display_meta.get("source_confirmed_scope") or {})
+        if not dimensions:
+            dimensions = confirmed_scope(data.display_meta.get("summary_confirmed_scope") or {})
+        grant = await current_grant(
+            deps,
+            scope,
+            request,
+            data.source,
+            dimensions,
+            fingerprint=item.exposed_fingerprint,
+        )
+        if (
+            not grant
+            or (delivery and delivery.grants.setdefault(task_id, grant) != grant)
+            or pre_model
+            and data.temporary
+        ):
+            blocked.add(task_id)
+            continue
+        group = disclosure_scope(dimensions)
+        for key in _keys(deps, data):
+            batches[group].append(
+                (
+                    task_id,
+                    DisclosureCandidate(key, data.permissions, scope_key=group),
+                )
+            )
+    # One atomic decision per statistical scope. Page numbers and model-requested
+    # filters never partition what the same audience can infer from the result.
+    for group, pairs in batches.items():
+        prior = frozenset[str]()
+        if history and disclosure_scope(history.source_confirmed_scope) == group:
+            prior = matter_context.history_keys(deps, history.capability_id)
+        denied = await denied_keys(
+            deps,
+            scope,
+            tuple(c for _, c in pairs),
+            pre_model=pre_model,
+            history=prior,
+        )
+        blocked.update(task_id for task_id, candidate in pairs if candidate.key in denied)
+    if not await request.active():
+        raise ChatReadCancelled("session_invalid")
+    return frozenset(blocked)
+
+
+async def check_delivery(
+    deps: AgentScopeRuntimeDependencies,
+    scope: ReadToolScope,
+    request: ChatReadRequest,
+    ledger: TurnLedger,
+    evidence: TurnReadEvidence,
+    *,
+    text: str,
+    exposed_names: Collection[str],
+) -> bool:
+    """For deterministic terminal cards. The caller supplies only their visible fields."""
+    return not _unsafe(text, _names(ledger, exposed_names)) and not await blocked_tasks(
+        deps,
+        scope,
+        request,
+        ledger,
+        evidence,
+        pre_model=False,
+    )
+
+
+def _branch(
+    ledger: TurnLedger,
+    item: LedgerExecution,
+    branch_id: str,
+    dataset: ReadEvidenceDataset | None,
+    *,
+    denied: bool,
+) -> SourceBranch:
+    cid = item.capability_id
+    name = next((name for name, key in ledger.business_tools.items() if key == cid), "")
+    source = ledger.read_sources.get(name, COMPOSITE_READ_SOURCES.get(cid, cid.partition(".")[0]))
+    definition = LOCAL_READS.get(cid)
+    target = definition.spec.name if definition else ledger.read_labels.get(cid, source)
+    retention: SourceRetention = (
+        "temporary" if dataset and dataset.temporary else source_retention(cid)
+    )
+    view = SourceReadView(summary="该来源未能完成查询。")
+    error: str | None = item.execution.error_code
+    status: SourceBranchStatus = "failed"
+    completed = item.execution.status == "completed" and not error
+    if denied or (completed and not dataset):
+        status = "blocked"
+        error = "policy_denied" if denied else "adapter_missing_required_field"
+        view.summary = "当前权限或证据不足，无法展示该来源。"
+    else:
+        payload = item.envelope.data or {}
+        if definition and "summary" in payload:
+            view = SourceReadView.model_validate(payload)
+            if dataset and "data" not in dataset.projection:
+                # A summary-only capability has no approved structured fields.
+                view.data = None
+        elif completed:
+            data = dict(payload)
+            reference = data.pop("source_page_reference", None)
+            view = SourceReadView(
+                summary=item.envelope.message,
+                data=data,
+                read_at=item.read_at,
+                coverage=mcp_page_coverage(data) if source == "business_platform" else None,
+            )
+            if isinstance(reference, str):
+                view.actions.append(
+                    SourceAction(
+                        kind="next_page",
+                        label="继续查询下一页",
+                        reference=reference,
+                    )
+                )
+        error = view.error_code or error
+        if completed and not error:
+            status = "stale" if view.stale else "completed"
+        elif item.execution.status == "timeout":
+            status = "timeout"
+        elif item.execution.status in {"binding_required", "denied"} or error in _DENIED:
+            status = "blocked"
+    allowed = status in {"completed", "stale"}
+    return SourceBranch(
+        id=branch_id,
+        source=source,
+        target=target,
+        capability_id=cid,
+        capability_version=item.capability_version,
+        status=status,
+        error_code=error,
+        summary=view.summary
+        if allowed
+        else ("需要先完成来源验证。" if error == "u8_captcha_required" else "该来源未能完成查询。"),
+        scope=view.scope if allowed else {},
+        observed_at=view.observed_at if allowed else None,
+        read_at=view.read_at or item.read_at,
+        data=view.data if allowed else None,
+        coverage=view.coverage if allowed else None,
+        actions=view.actions
+        if allowed
+        else [action for action in view.actions if action.kind == "u8_verify"],
+        retention=retention,
+        display_meta=(
+            dataset.display_meta if allowed and dataset and retention == "normal" else None
+        ),
+    )
+
+
+def _branches(
+    ledger: TurnLedger,
+    evidence: TurnReadEvidence,
+    blocked: frozenset[str],
+    names: set[str],
+) -> list[SourceBranch]:
+    branches = list(ledger.blocked_read_branches)
+    for index, item in enumerate(ledger.executions, 1):
+        record = evidence.by_task.get(item.task_id)
+        data = record.dataset if record else None
+        branch = _branch(
+            ledger,
+            item,
+            item.branch_id or f"read-{index}",
+            data if isinstance(data, ReadEvidenceDataset) else None,
+            denied=item.task_id in blocked,
+        )
+        if _unsafe(branch.model_dump_json(exclude={"actions": {"__all__": {"reference"}}}), names):
+            branch = _branch(ledger, item, branch.id, None, denied=True)
+        branches.append(branch)
+    represented = {branch.id for branch in branches}
+    for failure in ledger.failures:
+        branch_id = ledger.read_call_order.get(failure.call_id)
+        cid = ledger.business_tools.get(failure.name)
+        if not branch_id or not cid or branch_id in represented:
+            continue
+        represented.add(branch_id)
+        branches.append(
+            SourceBranch(
+                id=branch_id,
+                target=ledger.read_labels.get(cid, "查询"),
+                source=ledger.read_sources.get(failure.name, cid.partition(".")[0]),
+                capability_id=cid,
+                capability_version=None,
+                status="blocked" if failure.error_code in _DENIED else "failed",
+                error_code=failure.error_code,
+                summary="该项查询未执行。",
+                retention=source_retention(cid),
+            )
+        )
+    order = {branch: i for i, branch in enumerate(ledger.read_call_order.values())}
+    return sorted(branches, key=lambda branch: order.get(branch.id, len(order)))
+
+
+def _summary(
+    request: ChatReadRequest,
+    context: MatterContext | None,
+    ledger: TurnLedger,
+    evidence: TurnReadEvidence,
+    branches: Sequence[SourceBranch],
+) -> MatterSummary | None:
+    delivery = turn_delivery.get()
+    if request.temporary or not delivery:
+        return None
+    reads = {item.branch_id: item for item in ledger.executions}
+    for branch in reversed(branches):
+        item = reads.get(branch.id)
+        if (
+            branch.status != "completed"
+            or branch.retention != "normal"
+            or not item
+            or item.capability_id not in LOCAL_READS
+            or not branch.display_meta
+        ):
+            continue
+        grant = delivery.grants.get(item.task_id)
+        record = evidence.by_task.get(item.task_id)
+        if not grant or not record or not record.dataset.permissions.allow_persist:
+            continue
+        dimensions = confirmed_scope(branch.display_meta.get("source_confirmed_scope") or {})
+        if not dimensions:
+            dimensions = confirmed_scope(branch.display_meta.get("summary_confirmed_scope") or {})
+        if not dimensions:
+            continue
+        # Record only a confirmed correction, never a free-text extract of the question.
+        previous = delivery.hydrated_summary
+        correction = None
+        if (
+            previous
+            and previous.capability_id == item.capability_id
+            and re.search(r"更正|改为|改成|应该是|说错了|不是.+是", request.original_message)
+        ):
+            changed = {
+                key: value
+                for key, value in dimensions.items()
+                if previous.source_confirmed_scope.get(key) != value
+            }
+            if changed:
+                correction = json.dumps(changed, ensure_ascii=False)
+        return MatterSummary(
+            capability_id=item.capability_id,
+            source_confirmed_scope=dimensions,
+            observed_at=branch.observed_at,
+            first_line=branch.summary.partition("\n")[0][:160],
+            correction=correction,
+            binding_version=grant,
+            knowledge_version_id=(
+                context.snapshot.version_id if context and context.snapshot else ""
+            ),
+        )
+    return None
+
+
+def _answer(
+    deps: AgentScopeRuntimeDependencies,
+    scope: ReadToolScope,
+    request: ChatReadRequest,
+    ledger: TurnLedger,
+    branches: list[SourceBranch],
+    text: str | None,
+    clarification: SourceClarification | None,
+    partial: bool,
+) -> ResponseEnvelope:
+    status: ResponseEnvelopeStatus = "completed"
+    payload = None
+    if branches:
+        delivered = [b for b in branches if b.status in {"completed", "stale"}]
+        complete = (
+            not partial
+            and not clarification
+            and all(b.status == "completed" and not b.error_code for b in branches)
+            and (not request.temporary or any(b.retention == "temporary" for b in branches))
+        )
+        if not delivered and not clarification:
+            status = "blocked"
+        result = MultiSourceResult(
+            branches=branches,
+            retention="temporary" if request.temporary else "normal",
+            completion="complete" if complete else "partial" if delivered else "none",
+            clarification=clarification,
+        )
+        payload = result.model_dump(mode="json")
+        lines = [
+            source_branch_text(b) if b.retention == "normal" else "临时查询结果仅供本轮查看。"
+            for b in branches
+            if b.status != "not_run"
+        ]
+        if clarification:
+            lines.append(clarification.question)
+        fallback = "\n".join(lines) or _INCOMPLETE
+        if not delivered or request.temporary:
+            text = None
+    elif isinstance(ledger.terminal, Unsupported):
+        status = "no_capability_found"
+        fallback = "当前可用能力无法完成这项请求。"
+        text = None
+    elif isinstance(ledger.terminal, Clarify) and text:
+        fallback = text
+    else:
+        fallback = _INCOMPLETE
+        if not text or partial or ledger.model_error or ledger.failures:
+            status = "failed"
+            text = None
+    if request.temporary and not payload:
+        payload = MultiSourceResult(
+            completion="none",
+            branches=[],
+            retention="temporary",
+            clarification=clarification,
+        ).model_dump(mode="json")
+    message = text or fallback
+    if partial and message != _INCOMPLETE:
+        message += "\n" + _INCOMPLETE
+    return deps.response_builder.build_message(
+        ledger.response_id,
+        ledger.task_id,
+        scope.session_id,
+        message,
+        fallback,
+        ledger.trace_id,
+        status=status,
+        data=payload,
+    )
+
+
+def _segments(text: str) -> list[str]:
+    """Use complete paragraphs, avoiding a new permission round trip per token."""
+    parts = text.splitlines(keepends=True)
+    if len(parts) > 4:
+        return [*parts[:3], "".join(parts[3:])]
+    return parts
+
+
+async def settle(
+    deps: AgentScopeRuntimeDependencies,
+    scope: ReadToolScope,
+    request: ChatReadRequest,
+    ledger: TurnLedger,
+    evidence: TurnReadEvidence,
+    *,
+    text: str | None,
+    context: MatterContext,
+    exposed_names: Collection[str],
+    clarifications: Sequence[SourceClarification] = (),
+    partial: bool = False,
+) -> ResponseEnvelope:
+    await request.emit("checking", label="核对披露范围")
+    names = _names(ledger, exposed_names)
+    if isinstance(ledger.terminal, Clarify):
+        text = ledger.terminal.question
+    if text and _unsafe(text, names):
+        _LOG.warning("v2_delivery text_withheld reason=unsafe_content")
+        text = None
+        ledger.model_error = "tool_protocol_text"
+    blocked = await blocked_tasks(deps, scope, request, ledger, evidence, pre_model=False)
+    branches = _branches(ledger, evidence, blocked, names)
+    if any(b.retention == "temporary" for b in branches):
+        request.temporary = request.record_blocked = True
+    known = {b.id: b for b in branches}
+    clarification = next(
+        (
+            c
+            for c in clarifications
+            if c.branch_id and c.branch_id in known and known[c.branch_id].retention == "temporary"
+        ),
+        next(iter(clarifications), None),
+    )
+    if clarification and _unsafe(clarification.question, names):
+        clarification = clarification.model_copy(update={"question": "请补充该项查询所需信息。"})
+    if clarification and clarification.branch_id not in known:
+        clarification = None
+    if blocked or any(b.error_code == "policy_denied" for b in branches):
+        # Free text has no reliable provenance after a permission change.
+        text = None
+        request.record_blocked = True
+    envelope = _answer(
+        deps,
+        scope,
+        request,
+        ledger,
+        branches,
+        text,
+        clarification,
+        partial,
+    )
+    if (
+        envelope.status == "completed"
+        and not request.temporary
+        and request.progress
+        and request.progress_version == 2
+        and not _unsafe(envelope.message, names)
+    ):
+        released = ""
+        for index, segment in enumerate(_segments(envelope.message), 1):
+            if _unsafe(segment, names) or _unsafe(released + segment, names):
+                break
+            denied = await blocked_tasks(deps, scope, request, ledger, evidence, pre_model=False)
+            if denied - blocked:
+                blocked |= denied
+                break
+            await request.emit(
+                "segment_released",
+                segment_id=f"{ledger.turn_id}-{index}",
+                text=segment,
+            )
+            released += segment
+    final = await blocked_tasks(deps, scope, request, ledger, evidence, pre_model=False)
+    if blocked or final:
+        blocked |= final
+        request.record_blocked = True
+        branches = _branches(ledger, evidence, blocked, names)
+        envelope = _answer(deps, scope, request, ledger, branches, None, clarification, True)
+        _LOG.warning("v2_delivery withheld_tasks=%d", len(blocked))
+    if _unsafe(envelope.message, names) or _unsafe(envelope.fallback_text, names):
+        request.record_blocked = True
+        envelope = deps.response_builder.build_message(
+            ledger.response_id,
+            ledger.task_id,
+            scope.session_id,
+            _INCOMPLETE,
+            _INCOMPLETE,
+            ledger.trace_id,
+            status="failed",
+        )
+    delivery = turn_delivery.get()
+    if (
+        delivery
+        and envelope.status == "completed"
+        and not request.temporary
+        and not blocked
+        and not clarification
+    ):
+        delivery.matter_summary = _summary(request, context, ledger, evidence, branches)
+        if not request.record_blocked:
+            delivery.pending_writes = evidence
+    if not delivery or delivery.pending_writes is not evidence:
+        evidence.take_pending(persist=False)
+    return envelope
+
+
+async def stage_legacy_summary(
+    deps: AgentScopeRuntimeDependencies,
+    scope: ReadToolScope,
+    request: ChatReadRequest,
+    ledger: TurnLedger,
+    envelope: ResponseEnvelope,
+) -> None:
+    """Experiment parity: only retain a scope actually delivered and confirmed upstream."""
+    delivery = turn_delivery.get()
+    if (
+        not delivery
+        or request.temporary
+        or envelope.status != "completed"
+        or not request.policy
+        or not request.policy.hard_readonly_experiment
+        or not envelope.data
+        or envelope.data.get("kind") != "multi_source_result"
+    ):
+        return
+    result = MultiSourceResult.model_validate(envelope.data)
+    if result.retention != "normal" or result.clarification:
+        return
+    names = _names(ledger, ())
+    for item in reversed(ledger.executions):
+        branch = next(
+            (
+                b
+                for b in result.branches
+                if b.id == item.branch_id
+                and b.status == "completed"
+                and b.retention == "normal"
+                and b.capability_id == item.capability_id
+            ),
+            None,
+        )
+        if not branch or _unsafe(branch.summary, names):
+            continue
+        for evidence in ledger.unrestricted_evidence:
+            record = evidence.by_task.get(item.task_id)
+            if not record or not isinstance(record.dataset, ReadEvidenceDataset):
+                continue
+            if item.task_id in await blocked_tasks(
+                deps,
+                scope,
+                request,
+                ledger,
+                evidence,
+                pre_model=False,
+            ):
+                continue
+            approved = branch.model_copy(update={"display_meta": record.dataset.display_meta})
+            delivery.matter_summary = _summary(
+                request,
+                None,
+                ledger,
+                evidence,
+                [approved],
+            )
+            if delivery.matter_summary:
+                return

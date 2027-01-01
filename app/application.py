@@ -3,7 +3,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import AsyncIterator
+from typing import AsyncIterator, Literal
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -140,6 +140,8 @@ def create_app(
     work_object_service: WorkObjectService | None = None,
     credential_binding_service: CredentialBindingService | None = None,
     *,
+    decision_engine: Literal["legacy_sqa", "v2"] = "legacy_sqa",
+    hard_readonly_experiment: bool = False,
     desk_oa: DeskOAReaderPort | None = None,
     desk_zhyw: DeskZhywReaderPort | None = None,
     desk_u8: DeskU8ReaderPort | None = None,
@@ -404,6 +406,10 @@ def create_app(
             chat_attachments=file_artifact_service,
             chat_history=chat_history,
             session_revocations=session_revocations,
+            sheet_workbench=sheet_workbench,
+            decision_engine=decision_engine,
+            hard_readonly_experiment=hard_readonly_experiment,
+            dedicated_probe=getattr(runtime, "dedicated_probe", None),
             chat_progress=chat_progress,
             chat_continuations=chat_continuations,
             desk_memos=desk_memos,
@@ -690,6 +696,11 @@ def create_production_app(
     if (d_form_execution_without_sync
             and type(browser_supervisor) is not BrowserWorkerSupervisor):
         raise RuntimeError("browser_d_form_execution_without_sync_invalid")
+    if (
+        getattr(resolved_settings, "hard_readonly_experiment", False)
+        and resolved_settings.runtime_engine != "agentscope"
+    ):
+        raise RuntimeError("hard_readonly_requires_agentscope")
     runtime: RuntimePort = components.runtime
     if resolved_settings.runtime_engine == "agentscope":
         if components.agentscope_runtime is None:
@@ -708,6 +719,8 @@ def create_production_app(
     application_factory = create_app if _application_factory is None else _application_factory
     return application_factory(
         runtime=runtime,
+        decision_engine=getattr(resolved_settings, "chat_decision_engine", "legacy_sqa"),
+        hard_readonly_experiment=getattr(resolved_settings, "hard_readonly_experiment", False),
         admin_registry_service=components.admin_registry_service,
         work_object_service=components.work_object_service,
         work_object_series_service=components.work_object_series_service,

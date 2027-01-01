@@ -147,7 +147,8 @@ def _provenance(op: str, params: _Params, data: _Json | None) -> None:
     else:
         # Only echoed filters and verified response dimensions are evidence of effective scope.
         for key in sorted(sent.keys() & data.keys()):
-            if not _filter_matches(key, data[key], sent[key]):
+            actual = _count(data[key]) if key in {"page", "page_size"} else data[key]
+            if not _filter_matches(key, actual, sent[key]):
                 note = f"指挥中心 {op} 回显的 {key} 与实发值不一致。"
                 if note not in sink.gaps:
                     sink.gaps.append(note)
@@ -155,8 +156,8 @@ def _provenance(op: str, params: _Params, data: _Json | None) -> None:
                     context.errors += 1
                 if key in _FREE_TEXT_KEYS:
                     continue
-            if _valid_scope_value(key, data[key]):
-                effective[key] = data[key]
+            if _valid_scope_value(key, actual):
+                effective[key] = actual
         rows = data.get("results")
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             rows = None
@@ -837,8 +838,10 @@ class DeskZhzxReader:
             )
         elif not isinstance(has_more, bool):
             raise _ReadError("protocol_error")
+        end = (page - 1) * actual_size + len(items)
+        if op != _DAILY_REPORTS and total is not None and total > end:
+            has_more = True
         if context and op == _DAILY_REPORTS:
-            end = (page - 1) * actual_size + len(items)
             context.daily_terminal = not has_more and (
                 data.get("has_more") is False or total is not None
             ) and total in (None, end) and len(items) <= actual_size

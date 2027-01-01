@@ -4,14 +4,18 @@ import re
 from dataclasses import dataclass
 from typing import Protocol
 
+from pydantic import ConfigDict, with_config
+
 from app.evidence.envelope import EvidencePermissions
 
 
+@with_config(ConfigDict(extra="forbid"))
 @dataclass(frozen=True, slots=True)
 class StaticExclusionRule:
     keys: frozenset[str]
 
 
+@with_config(ConfigDict(extra="forbid"))
 @dataclass(frozen=True, slots=True)
 class ProtectedMetricRelation:
     protected_metric: str
@@ -19,6 +23,7 @@ class ProtectedMetricRelation:
     complement_metrics: tuple[str, ...]
 
 
+@with_config(ConfigDict(extra="forbid"))
 @dataclass(frozen=True, slots=True)
 class DisclosureRuleRegistry:
     exclusions: tuple[StaticExclusionRule, ...] = ()
@@ -38,10 +43,12 @@ class DisclosureCandidate:
     key: str
     permissions: EvidencePermissions
     scope_known: bool = True
-    scope_key: str = ""
+    scope_key: str | None = ""
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"[\w.:|=-]{0,128}", self.scope_key):
+        if self.scope_key is None or self.scope_key == "":
+            object.__setattr__(self, "scope_known", False)
+        elif not re.fullmatch(r"[\w.:|=-]{1,128}", self.scope_key):
             raise ValueError("invalid_disclosure_scope")
 
 
@@ -62,13 +69,16 @@ class DisclosureBatch:
     def scope_key(self) -> str:
         # History and decisions use bare metric names within one statistical scope.
         protected = frozenset[str]().union(*self.registry.forbidden_sets)
-        scopes = {c.scope_key for c in self.candidates if c.key in protected}
+        scopes = {c.scope_key for c in self.candidates if c.key in protected and c.scope_key}
         if len(scopes) > 1:
             raise ValueError("mixed_disclosure_scopes")
         return next(iter(scopes), "")
 
 
 class DisclosureState(Protocol):
+    @property
+    def registry(self) -> DisclosureRuleRegistry: ...
+
     async def check_and_record(
         self, batch: DisclosureBatch, *, tenant_id: str, audience: str, pre_model: bool = False
     ) -> DisclosureDecision: ...

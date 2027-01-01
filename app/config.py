@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
 
 from app.db.config import get_database_url
+from app.evidence.disclosure_gate import DisclosureRuleRegistry
 
 if TYPE_CHECKING:
     # Runtime import stays in _mcp_services so WorkerSettings never loads MCP modules.
@@ -594,6 +595,8 @@ class ProductionSettings:
     # Runtime behind /api/v1/runtime; AgentScope is the default, legacy stays selectable.
     runtime_engine: RuntimeEngine = "agentscope"
     chat_decision_engine: Literal["legacy_sqa", "v2"] = "legacy_sqa"
+    hard_readonly_experiment: bool = False
+    disclosure_rules: DisclosureRuleRegistry = DisclosureRuleRegistry()
     trace_l2_enabled: bool = False
     trace_l2_key: bytes | None = field(default=None, repr=False)
     llm_approved_endpoints: tuple[str, ...] = ()
@@ -711,6 +714,20 @@ class ProductionSettings:
         environment: Mapping[str, str] | None = None,
     ) -> ProductionSettings:
         source = os.environ if environment is None else environment
+        try:
+            disclosure_rules = TypeAdapter(DisclosureRuleRegistry).validate_json(
+                source.get("ETERNALAI_DISCLOSURE_RULES", "{}"), strict=True,
+            )
+            for relation in disclosure_rules.relations:
+                rest = relation.complement_metrics
+                keys = {relation.protected_metric, relation.whole_metric, *rest}
+                if not rest or len(keys) != 2 + len(rest):
+                    raise ValueError
+            for rule in disclosure_rules.forbidden_sets:
+                if not rule or any(not re.fullmatch(r"\w+(?:\.\w+)+", key) for key in rule):
+                    raise ValueError
+        except ValueError:
+            raise RuntimeError("ETERNALAI_DISCLOSURE_RULES is invalid") from None
         decision_engine = source.get("ETERNALAI_CHAT_DECISION_ENGINE", "legacy_sqa")
         if decision_engine not in ("legacy_sqa", "v2"):
             raise RuntimeError("ETERNALAI_CHAT_DECISION_ENGINE must be legacy_sqa or v2")
@@ -898,6 +915,10 @@ class ProductionSettings:
             personal_agents=PersonalAgentSettings.from_env(source),
             csrf_allowed_origins=csrf_allowed_origins,
             runtime_engine=_runtime_engine(source),
+            disclosure_rules=disclosure_rules,
+            hard_readonly_experiment=_boolean(
+                source, "ETERNALAI_HARD_READONLY_EXPERIMENT", default=False,
+            ),
             chat_decision_engine=cast(Literal["legacy_sqa", "v2"], decision_engine),
             trace_l2_enabled=trace_l2_enabled,
             trace_l2_key=(

@@ -18,6 +18,7 @@ from pymysql.cursors import DictCursor
 
 from app.chat_sources import chat_read_request
 from app.config import ErpSettings
+from app.evidence.attempt import evidence_attempt
 from app.infra.adapters.erp.people import PeopleQueries
 from app.infra.adapters.erp.production import (
     VALID_STOCK,
@@ -347,6 +348,9 @@ class DeskErpReader:
         if date_from is not None and date_to is not None and date_from > date_to:
             raise ErpInvalidQuery("ERP 查询起始日期须早于或等于结束日期。")
 
+        attempt = evidence_attempt.get()
+        strict_day = attempt is not None and attempt.strict_single_day
+
         def read(
             sql: Sql, selected: str, today: date, synced: str, _: list[str],
         ) -> ErpStageSearchResult:
@@ -357,7 +361,7 @@ class DeskErpReader:
             )
             return ErpStageSearchResult(
                 status="ok", dept=selected,
-                active_customer_initials=people.customer_initials(today),
+                active_customer_initials="" if strict_day else people.customer_initials(today),
                 items=items, total=total, page=page, page_size=page_size,
                 has_more=page * page_size < total, synced_at=synced,
             )

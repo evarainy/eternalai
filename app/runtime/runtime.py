@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
+from app.chat_sources import ChatReadCancelled, chat_read_request
 from app.contracts.sdui.models import UserAction
 from app.evaluator import TerminalBusinessStatus, TerminalEvaluator
 from app.evaluator.overview import (
@@ -1451,6 +1452,12 @@ class RuntimeImpl:
         pending = self._pending_workflows.get(pending_key)
         owned = pending if pending is not None and pending.owner == memory_key else None
         explicit = owned is not None and _is_explicit_workflow_confirmation(message, owned)
+        if explicit:
+            # Publication can race the API probe. Seal before either claim path,
+            # then let the locked identity check reject a replaced pending item.
+            request = chat_read_request.get()
+            if request and request.progress and not await request.progress.seal():
+                raise ChatReadCancelled("chat_read_cancelled")
         claim_outcome: UserActionOutcome | None = None
         receipt: _ConfirmationReceipt | None = None
         if client_request_id is not None and (

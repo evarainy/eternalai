@@ -10,6 +10,7 @@ from hashlib import sha256
 from typing import Any, cast
 from uuid import uuid4
 
+from pydantic import ValidationError
 from sqlalchemy import RowMapping, bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -28,6 +29,7 @@ from app.ports.conversation_history import (
     HistoryCard,
     HistoryCursor,
     HistoryEnvelope,
+    MatterSummary,
     MessageRole,
     continuable_client_session_id,
 )
@@ -150,6 +152,7 @@ class PostgreSQLConversationHistory:
         envelope: ResponseEnvelope,
         *,
         client_session_id: str | None,
+        matter_summary: MatterSummary | None = None,
     ) -> None:
         async with self._transaction() as session:
             result = await self._append(
@@ -160,6 +163,7 @@ class PostgreSQLConversationHistory:
                 user_text,
                 envelope,
                 client_session_id=client_session_id,
+                matter_summary=matter_summary,
             )
         _LOG.info("chat_history.append result=%s", result)
 
@@ -173,6 +177,7 @@ class PostgreSQLConversationHistory:
         envelope: ResponseEnvelope,
         *,
         client_session_id: str | None,
+        matter_summary: MatterSummary | None,
     ) -> str:
         params = _session_params(owner, session_id)
         clean_text = _sanitize_history_text(user_text)
@@ -210,6 +215,10 @@ class PostgreSQLConversationHistory:
         )
         seq = position.scalar_one()
         display = _display_envelope(envelope)
+        if matter_summary is not None:
+            display["matter_summary"] = _mask_assignments(
+                sanitize_response_data(matter_summary.model_dump(mode="json", exclude_none=True))
+            )
         await session.execute(
             text(
                 "INSERT INTO chat_messages (conversation_id, seq, role, text, envelope, "
@@ -236,6 +245,29 @@ class PostgreSQLConversationHistory:
             {"id": conversation_id, "client_session_id": client_session_id},
         )
         return "ok"
+
+    async def latest_matter_summary(
+        self, owner: UserSkillOwner, session_id: str
+    ) -> MatterSummary | None:
+        # A later turn without context breaks the chain. Never resurrect an
+        # older scope across e.g. a temporary turn or a permissions change.
+        async with self._transaction() as session:
+            result = await session.execute(
+                text(
+                    "SELECT m.envelope->'matter_summary' FROM chat_messages m "
+                    "JOIN chat_conversations c ON c.id = m.conversation_id "
+                    "WHERE " + _SESSION + " AND " + _LIVE + " AND m.role = 'assistant' "
+                    "ORDER BY m.seq DESC LIMIT 1"
+                ),
+                _session_params(owner, session_id),
+            )
+            payload = result.scalar_one_or_none()
+        if payload is None:
+            return None
+        try:
+            return MatterSummary.model_validate(payload)
+        except ValidationError:
+            raise ConversationHistoryError("matter_summary_invalid") from None
 
     async def recent_turns(
         self, owner: UserSkillOwner, session_id: str, limit: int

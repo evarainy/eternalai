@@ -137,9 +137,13 @@ SourceBranchStatus = Literal[
     "completed", "stale", "blocked", "failed", "timeout", "cancelled", "not_run"
 ]
 ProgressStage = Literal[
-    "accepted", "discovering", "reading", "settled", "streaming", "finished", "cancelled"
+    "accepted", "discovering", "reading", "settled", "streaming",
+    "computing", "checking", "segment_released",
+    "finished", "cancelled",
 ]
-ProgressControlState = Literal["running", "finished", "cancelled", "missing", "unavailable"]
+ProgressControlState = Literal[
+    "running", "sealed", "finished", "cancelled", "missing", "unavailable",
+]
 
 
 class ChatTurnProgressPort(Protocol):
@@ -150,11 +154,13 @@ class ChatTurnProgressPort(Protocol):
 
     async def seal(self) -> bool: ...
 
-    async def emit(
+    async def emit_if_active(
         self,
         stage: ProgressStage,
         *,
+        segment_id: str | None = None,
         branch_id: str | None = None,
+        label: str | None = None,
         source: str | None = None,
         status: str | None = None,
         text: str | None = None,
@@ -171,7 +177,7 @@ class ChatReadRequestConflict(RuntimeError):
 
 
 class ChatRequestProgressPort(ChatTurnProgressPort, Protocol):
-    async def finish(self) -> ProgressControlState: ...
+    async def transition_and_emit_terminal(self, *, status: str) -> ProgressControlState: ...
 
     async def cancel(self) -> ProgressControlState: ...
 
@@ -186,6 +192,8 @@ class ChatProgressStorePort(Protocol):
         login: AuthenticatedSessionContext,
         bound_session: str,
         client_request_id: str,
+        *,
+        version: Literal[1, 2] = 1,
     ) -> ChatRequestProgressPort: ...
 
 
@@ -203,6 +211,7 @@ class SourceContinuation(BaseModel):
     request_id: str | None = Field(default=None, repr=False)
     branch_id: str | None = None
     action_kind: Literal["next_page", "u8_verify"] | None = None
+    decision_engine: Literal["legacy_sqa", "v2"] = "legacy_sqa"
 
 
 class SourceContinuationUnavailable(RuntimeError):
@@ -443,6 +452,7 @@ class ChatReadRequest:
     # None disables discovery. Only an authorized semantic ERP read can fill this snapshot.
     erp_departments: tuple[str, ...] | None = field(default=None, repr=False)
     policy: TurnExecutionPolicy | None = None
+    progress_version: Literal[1, 2] = 1
 
     async def issue_continuation(
         self, continuation: SourceContinuation, binding_version: str, *, branch_id: str | None,
@@ -450,10 +460,16 @@ class ChatReadRequest:
     ) -> str | None:
         if self.continuations is None or branch_id is None:
             return None
+        engine = continuation.decision_engine
+        if self.continuation is not None:
+            engine = self.continuation.decision_engine
+        elif self.policy is not None and self.policy.lane == "ordinary_web":
+            engine = self.policy.decision_engine
         return await self.continuations.issue(
             self.login, self.session_id,
             continuation.model_copy(update={
                 "request_id": self.receipt_id, "branch_id": branch_id, "action_kind": action,
+                "decision_engine": engine,
             }),
             binding_version,
         )
@@ -477,16 +493,28 @@ class ChatReadRequest:
         self,
         stage: ProgressStage,
         *,
+        segment_id: str | None = None,
         branch_id: str | None = None,
+        label: str | None = None,
         source: str | None = None,
         status: str | None = None,
         text: str | None = None,
         reset: bool = False,
     ) -> None:
         if self.progress is not None:
-            await self.progress.emit(
+            if stage in {"computing", "checking"} and self.progress_version != 2:
+                return
+            if stage == "segment_released" and (self.temporary or self.progress_version != 2):
+                return
+            if stage == "streaming" and (
+                self.progress_version != 1 or (self.temporary and (text or not reset))
+            ):
+                return
+            await self.progress.emit_if_active(
                 stage,
+                segment_id=segment_id,
                 branch_id=branch_id,
+                label=label,
                 source=source,
                 status=status,
                 text=text,

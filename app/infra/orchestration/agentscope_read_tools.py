@@ -504,14 +504,31 @@ class TurnReadEvidence:
         return (records, snapshots) if persist else ([], [])
 
     def admit_day(self, capability_id: str, arguments: dict[str, Any]) -> bool:
-        # Monthly/annual endpoints cannot honour a single-day request.
-        if capability_id in {"zhzx.get_duty_roster", "zhzx.list_hazards"}:
+        # An as-of date can select a whole month or week. Only accept a
+        # day filter actually supported by the source.
+        spec = DEFAULT_REGISTRY.get(capability_id)
+        if spec is None or capability_id == "zhzx.get_duty_roster":
+            return False
+        if {"as_of_date", "effective_month"} & arguments.keys() or any(
+            key.startswith("compare_") for key in arguments
+        ):
+            return False
+        if capability_id == "erp.get_duty" and arguments.get("mode") != "today":
+            return False
+        if capability_id == "erp.search_stage_targets" and (
+            arguments.get("measure_days") != 0 or arguments.get("keyword")
+        ):
             return False
         day = arguments.get("date")
         if "date_from" in arguments or "date_to" in arguments:
-            if "date" in arguments or arguments.get("date_from") != arguments.get("date_to"):
+            if (
+                not {"date_from", "date_to"}.issubset(spec.time.parameters)
+                or "date" in arguments or arguments.get("date_from") != arguments.get("date_to")
+            ):
                 return False
             day = arguments.get("date_from")
+        elif "date" not in spec.time.parameters:
+            return False
         if not isinstance(day, str):
             return False
         try:
@@ -585,7 +602,7 @@ def _read_evidence(
         else:
             rows = next((tuple(items) for _, items in _dataset_paths(payload) if items), ())
     meta: dict[str, Any] = {"coverage_4d": asdict(proof)}
-    if observations:
+    if exposure.allow_card and not temporary and observations:
         meta["field_observations"] = [
             {
                 key: {"kind": obs.kind} if obs.kind == "field_missing_or_invisible"
@@ -1295,7 +1312,7 @@ class ToolExecutor:
         sink = None
         if capability.type == "query" or capability_id in READ_WORKFLOW_IDS:
             if (
-                self._strict_single_day and capability_id.startswith("zhzx.")
+                self._strict_single_day and capability_id.startswith(("zhzx.", "erp."))
                 and not self.turn_evidence.admit_day(capability_id, arguments)
             ):
                 return self._failed_outcome(
