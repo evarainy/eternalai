@@ -46,7 +46,6 @@ class EvidenceDataset:
     measure_kind: Literal["stock", "flow", "unknown"] = "unknown"
     gaps: tuple[str, ...] = ()
     tables: Mapping[str, tuple[Mapping[str, object], ...]] = field(default_factory=dict, repr=False)
-    table_coverage: Mapping[str, CoverageProof4D] = field(default_factory=dict)
     summary_fields: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
 

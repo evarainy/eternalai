@@ -787,9 +787,9 @@ class V2Middleware(MiddlewareBase):
                                     "table": name, "行数": len(rows),
                                     "列": sorted({key for row in rows for key in row}),
                                     "全量汇总列": sorted(data.summary_fields.get(name, ())),
-                                    "覆盖": "完整" if data.table_coverage.get(
-                                        name, data.coverage_4d
-                                    ).complete_rows else "未证实完整",
+                                    "覆盖": (
+                                        "完整" if data.coverage_4d.complete_rows else "未证实完整"
+                                    ),
                                 }
                                 for name, rows in data.tables.items()
                             ],

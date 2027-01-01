@@ -682,14 +682,11 @@ class AdminRegistryService:
                 raise AdminEvidenceUnavailable()
             tenant_id = context.org_ctx.tenant_id
             report = await self._review_report(tenant_id, run_id)
-            notes = await self._review.list_review_notes(tenant_id=tenant_id, run_id=run_id)
-            if report.run_id == run_id:
-                return notes
-            # Older notes were keyed by task trace. New notes belong to the resolved run.
-            current = await self._review.list_review_notes(
-                tenant_id=tenant_id, run_id=report.run_id
-            )
-            merged = {note.note_id: note for note in (*notes, *current)}
+            # A resolved run can already include notes from the requested task trace.
+            merged: dict[str, TraceReviewNote] = {}
+            for key in dict.fromkeys((run_id, report.run_id)):
+                notes = await self._review.list_review_notes(tenant_id=tenant_id, run_id=key)
+                merged.update((note.note_id, note) for note in notes)
             return sorted(merged.values(), key=lambda note: (note.created_at, note.note_id))
 
     async def add_note(
