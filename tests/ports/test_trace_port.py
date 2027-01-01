@@ -22,6 +22,7 @@ from app.ports.trace import (
     TraceEvent,
     TraceEventStatus,
     TraceEventType,
+    TracePage,
     TracePersistedEvent,
     TracePort,
     TraceQueryPort,
@@ -383,6 +384,7 @@ def test_trace_query_port_defines_only_bounded_read_methods() -> None:
         "list_events_by_trace",
         "list_events_by_task",
         "list_events_by_session",
+        "list_events_page",
     }
     for method_name in TraceQueryPort.__protocol_attrs__:
         method = getattr(TraceQueryPort, method_name)
@@ -391,7 +393,12 @@ def test_trace_query_port_defines_only_bounded_read_methods() -> None:
         assert signature.parameters["tenant_id"].kind is inspect.Parameter.KEYWORD_ONLY
         assert signature.parameters["tenant_id"].default is inspect.Parameter.empty
         assert signature.parameters["limit"].default == TRACE_QUERY_LIMIT
-        assert get_type_hints(method)["return"] == list[TracePersistedEvent]
+        if method_name == "list_events_page":
+            assert get_type_hints(method)["return"] is TracePage
+            assert signature.parameters["cursor"].default is None
+            assert signature.parameters["query_mode"].default == "in_progress"
+        else:
+            assert get_type_hints(method)["return"] == list[TracePersistedEvent]
 
 
 def test_set_sanitizer_is_sync_not_coroutine() -> None:

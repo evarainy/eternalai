@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal, cast, get_args
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,6 +20,8 @@ from app.admin.actions import (
 from app.admin.evidence import (
     AdminBindingListResponse,
     AdminBindingView,
+    AdminKnowledgeDraft,
+    AdminL2GrantRequest,
     AdminTaskAccountCurrentUser,
     AdminTaskAccountListResponse,
     AdminTaskAccountView,
@@ -24,6 +29,7 @@ from app.admin.evidence import (
     AdminTaskEvidenceItemView,
     AdminTaskEvidenceListResponse,
     AdminTaskView,
+    AdminTraceListResponse,
     AdminTracePersistedView,
 )
 from app.ports.auth import PrincipalOrgContext
@@ -49,6 +55,7 @@ from app.ports.identity_mapping import (
     IdentityMappingPort,
     TargetSystem,
 )
+from app.ports.knowledge_base import KnowledgeBasePort, KnowledgeDiff, KnowledgeVersionRecord
 from app.ports.policy_guard import ManagementPlanePolicyContext, PolicyDecision, PolicyGuardPort
 from app.ports.task_store import (
     TASK_STORE_QUERY_LIMIT,
@@ -59,10 +66,17 @@ from app.ports.task_store import (
 )
 from app.ports.trace import (
     TRACE_QUERY_LIMIT,
+    L2DetailRecord,
+    L2RetentionGrant,
+    TraceCompletenessReport,
     TraceEvent,
     TraceEventStatus,
+    TraceL2StorePort,
     TracePort,
+    TraceQueryMode,
     TraceQueryPort,
+    TraceReviewNote,
+    TraceReviewStorePort,
 )
 from app.ports.work_object_handling import WorkObjectHandlingSelector
 
@@ -192,6 +206,14 @@ class AdminTraceFilterRequiredError(RuntimeError):
     """Raised after authorization when no bounded Trace filter was supplied."""
 
 
+class AdminEvidenceUnavailable(RuntimeError):
+    pass
+
+
+class AdminEvidenceInvalid(RuntimeError):
+    pass
+
+
 class AdminRegistryService:
     """Role-guarded Registry actions with no execution-surface dependency."""
 
@@ -204,6 +226,9 @@ class AdminRegistryService:
         policy_guard: PolicyGuardPort,
         trace_port: TracePort,
         trace_query: TraceQueryPort,
+        knowledge_base: KnowledgeBasePort | None = None,
+        trace_review: TraceReviewStorePort | None = None,
+        trace_l2: TraceL2StorePort | None = None,
         task_browse_store: AdminTaskBrowseStorePort | None = None,
         account_user_id_resolver: Callable[[str], str] | None = None,
     ) -> None:
@@ -213,6 +238,9 @@ class AdminRegistryService:
         self._policy_guard = policy_guard
         self._trace_port = trace_port
         self._trace_query = trace_query
+        self._knowledge = knowledge_base
+        self._review = trace_review
+        self._l2 = trace_l2
         self._task_browse_store = task_browse_store
         self._account_user_id_resolver = account_user_id_resolver
 
@@ -537,6 +565,150 @@ class AdminRegistryService:
         )
         return AdminBindingListResponse(ai_user_id=ai_user_id, items=views)
 
+    @asynccontextmanager
+    async def _audited(
+        self, action: AdminAction, context: AdminRequestContext, target: str | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
+        await self._authorize(action, context)
+        facts: dict[str, Any] = {}
+        if target:
+            facts["target_digest"] = hashlib.sha256(target.encode()).hexdigest()
+        try:
+            yield facts
+        except (ValueError, AdminEvidenceUnavailable) as error:
+            await self._record(
+                action=action, context=context, status="failed", decision="allow", attributes=facts
+            )
+            if isinstance(error, AdminEvidenceUnavailable):
+                raise
+            raise AdminEvidenceInvalid("invalid_evidence_request") from None
+        denied = facts.get("detail_status") in ("invisible", "expired", "not_recorded")
+        await self._record(
+            action=action,
+            context=context,
+            status="blocked" if denied else "ok",
+            decision="deny" if denied else "allow",
+            attributes=facts,
+        )
+
+    async def list_knowledge(self, context: AdminRequestContext) -> list[KnowledgeVersionRecord]:
+        async with self._audited("knowledge_list", context):
+            if self._knowledge is None:
+                raise AdminEvidenceUnavailable()
+            return await self._knowledge.list_versions(tenant_id=context.org_ctx.tenant_id)
+
+    async def create_draft(
+        self, context: AdminRequestContext, body: AdminKnowledgeDraft
+    ) -> KnowledgeVersionRecord:
+        async with self._audited("knowledge_create", context) as facts:
+            if self._knowledge is None:
+                raise AdminEvidenceUnavailable()
+            record = await self._knowledge.create_draft(
+                tenant_id=context.org_ctx.tenant_id,
+                created_by=context.ai_user_id,
+                entries=body.entries,
+            )
+            facts["version_id"] = record.version_id
+            return record
+
+    async def preview_diff(
+        self, context: AdminRequestContext, version_id: str, base_version_id: str | None
+    ) -> KnowledgeDiff:
+        async with self._audited("knowledge_diff", context, version_id):
+            if self._knowledge is None:
+                raise AdminEvidenceUnavailable()
+            return await self._knowledge.preview_diff(
+                tenant_id=context.org_ctx.tenant_id,
+                version_id=version_id,
+                base_version_id=base_version_id,
+            )
+
+    async def activate_knowledge(
+        self, context: AdminRequestContext, version_id: str, *, rollback: bool
+    ) -> KnowledgeVersionRecord:
+        async with self._audited(
+            "knowledge_rollback" if rollback else "knowledge_publish", context, version_id
+        ):
+            if self._knowledge is None:
+                raise AdminEvidenceUnavailable()
+            activate = self._knowledge.rollback if rollback else self._knowledge.publish
+            return await activate(tenant_id=context.org_ctx.tenant_id, version_id=version_id)
+
+    async def completeness(
+        self, context: AdminRequestContext, run_id: str
+    ) -> TraceCompletenessReport:
+        async with self._audited("trace_completeness", context, run_id):
+            if self._review is None:
+                raise AdminEvidenceUnavailable()
+            return await self._review.reconcile_completeness(
+                tenant_id=context.org_ctx.tenant_id, run_id=run_id
+            )
+
+    async def list_notes(self, context: AdminRequestContext, run_id: str) -> list[TraceReviewNote]:
+        async with self._audited("trace_notes", context, run_id):
+            if self._review is None:
+                raise AdminEvidenceUnavailable()
+            return await self._review.list_review_notes(
+                tenant_id=context.org_ctx.tenant_id, run_id=run_id
+            )
+
+    async def add_note(
+        self, context: AdminRequestContext, run_id: str, note: str
+    ) -> TraceReviewNote:
+        async with self._audited("trace_note_add", context, run_id):
+            if self._review is None:
+                raise AdminEvidenceUnavailable()
+            item = TraceReviewNote(
+                tenant_id=context.org_ctx.tenant_id,
+                run_id=run_id,
+                note_id=uuid4().hex,
+                author=context.ai_user_id,
+                note=note,
+                created_at=datetime.now(UTC),
+            )
+            await self._review.add_review_note(item)
+            return item
+
+    async def grant_l2(
+        self, context: AdminRequestContext, body: AdminL2GrantRequest
+    ) -> L2RetentionGrant:
+        async with self._audited("l2_grant", context, body.run_id) as facts:
+            if self._l2 is None:
+                raise AdminEvidenceUnavailable()
+            grant = L2RetentionGrant(
+                tenant_id=context.org_ctx.tenant_id,
+                granted_by=context.ai_user_id,
+                grant_id=uuid4().hex,
+                **body.model_dump(),
+            )
+            await self._l2.grant(grant)
+            facts["grant_id"] = grant.grant_id
+            return grant
+
+    async def revoke_l2(self, context: AdminRequestContext, grant_id: str) -> None:
+        async with self._audited("l2_revoke", context, grant_id):
+            if self._l2 is None:
+                raise AdminEvidenceUnavailable()
+            await self._l2.revoke(tenant_id=context.org_ctx.tenant_id, grant_id=grant_id)
+
+    async def read_l2(
+        self, context: AdminRequestContext, grant_id: str, detail_id: str
+    ) -> L2DetailRecord:
+        async with self._audited("l2_read", context, grant_id) as facts:
+            if self._l2 is None:
+                raise AdminEvidenceUnavailable()
+            detail = await self._l2.read_detail(
+                tenant_id=context.org_ctx.tenant_id,
+                grant_id=grant_id,
+                detail_id=detail_id,
+                reviewer=context.ai_user_id,
+            )
+            facts.update(
+                detail_digest=hashlib.sha256(detail_id.encode()).hexdigest(),
+                detail_status=detail.status,
+            )
+            return detail
+
     async def list_traces(
         self,
         context: AdminRequestContext,
@@ -544,7 +716,9 @@ class AdminRegistryService:
         trace_id: str | None = None,
         task_id: str | None = None,
         session_id: str | None = None,
-    ) -> list[AdminTracePersistedView]:
+        cursor: str | None = None,
+        query_mode: TraceQueryMode | None = None,
+    ) -> AdminTraceListResponse:
         await self._authorize("traces_list", context)
         trace_id = _non_blank_filter(trace_id)
         task_id = _non_blank_filter(task_id)
@@ -559,6 +733,39 @@ class AdminRegistryService:
             )
             raise AdminTraceFilterRequiredError("trace_id, task_id, or session_id is required")
 
+        if query_mode is not None or cursor is not None:
+            try:
+                page = await self._trace_query.list_events_page(
+                    tenant_id=context.org_ctx.tenant_id,
+                    trace_id=trace_id,
+                    task_id=task_id,
+                    session_id=session_id,
+                    cursor=cursor,
+                    query_mode=query_mode or "in_progress",
+                )
+            except ValueError:
+                await self._record(
+                    action="traces_list",
+                    context=context,
+                    status="failed",
+                    decision="allow",
+                    attributes={"reason_code": "invalid_page"},
+                )
+                raise AdminEvidenceInvalid() from None
+            await self._record(
+                action="traces_list",
+                context=context,
+                status="ok",
+                decision="allow",
+                attributes={"result_count": len(page.items)},
+            )
+            return AdminTraceListResponse(
+                items=[AdminTracePersistedView.from_record(e) for e in page.items],
+                next_cursor=page.next_cursor,
+                has_more=page.has_more,
+                query_mode=page.query_mode,
+                completeness_status=page.completeness_status,
+            )
         if trace_id is not None:
             events = await self._trace_query.list_events_by_trace(
                 trace_id,
@@ -587,7 +794,7 @@ class AdminRegistryService:
             decision="allow",
             attributes={"result_count": len(views)},
         )
-        return views
+        return AdminTraceListResponse(items=views)
 
     async def _record_invalid_binding_query(
         self,
@@ -1027,6 +1234,9 @@ class AdminRegistryServiceWithBindingMutations(AdminRegistryService):
         trace_port: TracePort,
         trace_query: TraceQueryPort,
         binding_mutations: AdminBindingMutationService,
+        knowledge_base: KnowledgeBasePort | None = None,
+        trace_review: TraceReviewStorePort | None = None,
+        trace_l2: TraceL2StorePort | None = None,
         task_browse_store: AdminTaskBrowseStorePort | None = None,
         account_user_id_resolver: Callable[[str], str] | None = None,
     ) -> None:
@@ -1037,6 +1247,9 @@ class AdminRegistryServiceWithBindingMutations(AdminRegistryService):
             policy_guard=policy_guard,
             trace_port=trace_port,
             trace_query=trace_query,
+            knowledge_base=knowledge_base,
+            trace_review=trace_review,
+            trace_l2=trace_l2,
             task_browse_store=task_browse_store,
             account_user_id_resolver=account_user_id_resolver,
         )

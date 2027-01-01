@@ -16,12 +16,22 @@ from app.admin.d_form import (
 )
 from app.admin.evidence import (
     AdminBindingListResponse,
+    AdminKnowledgeDraft,
+    AdminL2GrantRequest,
+    AdminReviewNoteRequest,
     AdminTaskAccountListResponse,
     AdminTaskEventListResponse,
     AdminTaskEvidenceListResponse,
     AdminTaskEvidenceQueryRequest,
     AdminTaskListResponse,
     AdminTraceListResponse,
+    KnowledgeDiff,
+    KnowledgeVersionRecord,
+    L2DetailRecord,
+    L2RetentionGrant,
+    TraceCompletenessReport,
+    TraceQueryMode,
+    TraceReviewNote,
 )
 from app.admin.leader_roster import (
     AdminLeaderRosterError,
@@ -40,6 +50,8 @@ from app.admin.registry import (
     AdminCapabilityCreate,
     AdminCapabilityNotFoundError,
     AdminCapabilityView,
+    AdminEvidenceInvalid,
+    AdminEvidenceUnavailable,
     AdminInvalidStatusTransitionError,
     AdminRegistryService,
     AdminRegistryServiceWithBindingMutations,
@@ -100,6 +112,10 @@ def _configured_binding_mutations(
 
 
 def _raise_http(error: RuntimeError) -> NoReturn:
+    if isinstance(error, AdminEvidenceInvalid):
+        raise HTTPException(422, {"code": "invalid_evidence_request"}, headers=_NO_STORE) from None
+    if isinstance(error, AdminEvidenceUnavailable):
+        raise HTTPException(503, {"code": "evidence_unavailable"}, headers=_NO_STORE) from None
     if isinstance(error, AdminRoleNotAllowedError):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -572,16 +588,154 @@ def make_router(
         trace_id: Annotated[str | None, Query()] = None,
         task_id: Annotated[str | None, Query()] = None,
         session_id: Annotated[str | None, Query()] = None,
+        cursor: Annotated[str | None, Query(max_length=2048)] = None,
+        query_mode: TraceQueryMode | None = None,
     ) -> AdminTraceListResponse:
         try:
-            traces = await _configured(service).list_traces(
-                context,
+            return await _configured(service).list_traces(
+                context=context,
+                cursor=cursor,
+                query_mode=query_mode,
                 trace_id=trace_id,
                 task_id=task_id,
                 session_id=session_id,
             )
         except RuntimeError as error:
             _raise_http(error)
-        return AdminTraceListResponse(items=traces)
+
+    @router.get("/knowledge/versions")
+    async def list_knowledge(
+        response: Response, context: AdminRequestContext = Depends(authenticated_context)
+    ) -> list[KnowledgeVersionRecord]:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).list_knowledge(context)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.post("/knowledge/versions")
+    async def create_draft(
+        response: Response,
+        body: AdminKnowledgeDraft,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> KnowledgeVersionRecord:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).create_draft(context, body)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.get("/knowledge/versions/{version_id}/diff")
+    async def preview_diff(
+        response: Response,
+        version_id: str,
+        base_version_id: str | None = None,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> KnowledgeDiff:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).preview_diff(context, version_id, base_version_id)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.post("/knowledge/versions/{version_id}/publish")
+    async def publish_knowledge(
+        response: Response,
+        version_id: str,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> KnowledgeVersionRecord:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).activate_knowledge(
+                context, version_id, rollback=False
+            )
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.post("/knowledge/versions/{version_id}/rollback")
+    async def rollback_knowledge(
+        response: Response,
+        version_id: str,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> KnowledgeVersionRecord:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).activate_knowledge(context, version_id, rollback=True)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.get("/traces/{run_id}/completeness")
+    async def completeness(
+        response: Response,
+        run_id: str,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> TraceCompletenessReport:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).completeness(context, run_id)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.get("/traces/{run_id}/notes")
+    async def list_notes(
+        response: Response,
+        run_id: str,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> list[TraceReviewNote]:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).list_notes(context, run_id)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.post("/traces/{run_id}/notes")
+    async def add_note(
+        response: Response,
+        run_id: str,
+        body: AdminReviewNoteRequest,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> TraceReviewNote:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).add_note(context, run_id, body.note)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.post("/traces/l2/grants")
+    async def grant_l2(
+        response: Response,
+        body: AdminL2GrantRequest,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> L2RetentionGrant:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).grant_l2(context, body)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.post("/traces/l2/grants/{grant_id}/revoke", status_code=204)
+    async def revoke_l2(
+        response: Response,
+        grant_id: str,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> None:
+        response.headers.update(_NO_STORE)
+        try:
+            await _configured(service).revoke_l2(context, grant_id)
+        except RuntimeError as error:
+            _raise_http(error)
+
+    @router.get("/traces/l2/grants/{grant_id}/details/{detail_id}")
+    async def read_l2(
+        response: Response,
+        grant_id: str,
+        detail_id: str,
+        context: AdminRequestContext = Depends(authenticated_context),
+    ) -> L2DetailRecord:
+        response.headers.update(_NO_STORE)
+        try:
+            return await _configured(service).read_l2(context, grant_id, detail_id)
+        except RuntimeError as error:
+            _raise_http(error)
 
     return router

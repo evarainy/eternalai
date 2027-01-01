@@ -13,8 +13,9 @@ from http.client import HTTPResponse
 from time import monotonic
 from typing import Any, Literal, NamedTuple, cast
 from urllib.error import HTTPError, URLError
-from urllib.request import OpenerDirector, Request, build_opener
+from urllib.request import OpenerDirector, ProxyHandler, Request, build_opener
 
+from app.infra.llm.egress_guard import LLMEgressPolicy, RejectRedirects, validate_llm_egress
 from app.ports.llm_provider import (
     LLMCompletionResponse,
     LLMMessage,
@@ -183,6 +184,7 @@ class OpenAICompatibleLLMProvider:
         top_k: int,
         enable_thinking: bool,
         opener: OpenerDirector | None = None,
+        egress_policy: LLMEgressPolicy | None = None,
     ) -> None:
         normalized_base_url = base_url.rstrip("/")
         if not normalized_base_url.startswith(("http://", "https://")):
@@ -198,7 +200,13 @@ class OpenAICompatibleLLMProvider:
         self._top_p = top_p
         self._top_k = top_k
         self._enable_thinking = enable_thinking
-        self._opener = opener or build_opener()
+        self._egress = egress_policy or LLMEgressPolicy.from_environment()
+        self._opener = opener or (
+            build_opener(ProxyHandler({}), RejectRedirects())
+            if self._egress.endpoints else build_opener(RejectRedirects())
+        )
+        if isinstance(opener, OpenerDirector):
+            opener.add_handler(RejectRedirects())
 
     async def complete(
         self,
@@ -235,6 +243,7 @@ class OpenAICompatibleLLMProvider:
             method="GET",
         )
         try:
+            validate_llm_egress(self._egress, request.full_url, expected_model)
             payload = await asyncio.to_thread(
                 self._open_json,
                 request,
@@ -287,6 +296,7 @@ class OpenAICompatibleLLMProvider:
         )
         started = monotonic()
         try:
+            validate_llm_egress(self._egress, request.full_url, normalized_model)
             response_payload = await asyncio.to_thread(
                 self._open_json,
                 request,

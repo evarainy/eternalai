@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -41,7 +42,7 @@ from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.mcp import McpAuthorizationContext
 from app.ports.policy_guard import PolicyGuardPort
 from app.ports.request_context import GovernedPolicyContext
-from app.ports.trace import TraceEventStatus, TraceEventType, TracePort
+from app.ports.trace import TraceEventStatus, TraceEventType, TracePort, trace_attempt
 from app.ports.workflow_store import GovernedWorkflowAuthorization
 from app.version_binding import capability_version_bindings
 
@@ -839,6 +840,8 @@ class CapabilityGateway:
                 )
             selected_adapter = self._adapter
 
+        attempt = trace_attempt.get()
+        attempt_attributes = attempt.model_dump() if attempt else {}
         if self._trace_port is not None:
             await self._trace_port.record_gateway_call(
                 trace_id=trace_id,
@@ -849,6 +852,7 @@ class CapabilityGateway:
                 status="ok",
                 capability_id=capability_id,
                 error_code=None,
+                attributes={"lifecycle_phase": "dispatched", **attempt_attributes},
             )
 
         if browser_adapter is not None:
@@ -895,11 +899,38 @@ class CapabilityGateway:
                 _record_chat_stage(trace_id, "oa_result", "blocked", reason="policy_denied",
                                    capability_id=capability_id)
             return ExecutionResult(status="denied", error_code="policy_denied", trace_id=trace_id)
-        adapter_result = await selected_adapter.execute(
-            capability_id,
-            arguments,
-            execution_context,
-        )
+        if attempt is not None:
+            await self._record_step(
+                trace_id,
+                task_id,
+                session_id,
+                request_context.tenant_id,
+                ai_user_id,
+                "adapter_called",
+                "ok",
+                capability_id=capability_id,
+                attributes={**attempt_attributes, "lifecycle_phase": "executing"},
+            )
+        try:
+            adapter_result = await selected_adapter.execute(
+                capability_id,
+                arguments,
+                execution_context,
+            )
+        except (Exception, asyncio.CancelledError):
+            await self._record_step(
+                trace_id,
+                task_id,
+                session_id,
+                request_context.tenant_id,
+                ai_user_id,
+                "gateway_post_recorded",
+                "failed",
+                capability_id=capability_id,
+                error_code="internal_error",
+                attributes={**attempt_attributes, "lifecycle_phase": "unknown"},
+            )
+            raise
         if request is not None and not await request.active():
             adapter_result = AdapterResult(status="permission_denied", error_code="policy_denied")
         if adapter_result.status == "accepted" and (
@@ -931,18 +962,20 @@ class CapabilityGateway:
         )
         if result.browser_diagnostic is not None:
             trace_attributes.update(result.browser_diagnostic.attributes())
-        await self._record_step(
-            trace_id,
-            task_id,
-            session_id,
-            request_context.tenant_id,
-            ai_user_id,
-            "adapter_called",
-            "ok",
-            capability_id=capability_id,
-            error_code=result.error_code,
-            attributes=trace_attributes or None,
-        )
+        if attempt is None:
+            # Keep the legacy adapter result metadata and event order intact.
+            await self._record_step(
+                trace_id,
+                task_id,
+                session_id,
+                request_context.tenant_id,
+                ai_user_id,
+                "adapter_called",
+                "ok",
+                capability_id=capability_id,
+                error_code=result.error_code,
+                attributes=trace_attributes or None,
+            )
         await self._record_step(
             trace_id,
             task_id,
@@ -953,6 +986,11 @@ class CapabilityGateway:
             _map_execution_to_trace_status(result.status),
             capability_id=capability_id,
             error_code=result.error_code,
+            attributes={
+                **(trace_attributes if attempt else {}),
+                **attempt_attributes,
+                "lifecycle_phase": "returned",
+            },
         )
         if result.status not in {"completed", "running"}:
             await self._record_step(

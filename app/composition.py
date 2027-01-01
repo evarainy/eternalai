@@ -71,6 +71,7 @@ from app.dependency_checks import build_readonly_checks
 from app.emobile import EMobileService
 from app.evaluator import TerminalEvaluator
 from app.evaluator.overview import OverviewPostconditionEvaluator
+from app.evidence.disclosure_gate import DisclosureState
 from app.execution_fabric.mock_adapters.oa.mock_oa_adapter import MockOAAdapter
 from app.file_artifacts import FileArtifactService
 from app.im_client import IMClientService
@@ -135,6 +136,7 @@ from app.infra.chat_progress import ChatProgressStore
 from app.infra.communication.composition import build_im_delivery, build_personal_agents
 from app.infra.communication.emobile import EMobileConnector
 from app.infra.communication.zulip import ZulipCommunicationAdapter
+from app.infra.disclosure_state import InMemoryDisclosureState, RedisDisclosureState
 from app.infra.fixed_txt import build_document_qa_service
 from app.infra.gateway.capability_gateway import CapabilityGateway
 from app.infra.human_gate import PostgreSQLHumanGate
@@ -145,6 +147,7 @@ from app.infra.jobs.ai_schedules import AIScheduleSkillOptions
 from app.infra.jobs.ledger import PostgreSQLBackgroundJobLedger
 from app.infra.jobs.sheet_fill_table import HostExecutor
 from app.infra.jobs.user_skill_report import user_skill_report_kind
+from app.infra.llm.egress_guard import LLMEgressPolicy
 from app.infra.llm.json_structured_output import JSONStructuredOutputProvider
 from app.infra.llm.openai_compatible import OpenAICompatibleLLMProvider
 from app.infra.mcp.driver import McpDriver
@@ -154,6 +157,8 @@ from app.infra.observability.postgresql_trace import (
     PostgreSQLTraceReader,
     PostgreSQLTraceWriter,
 )
+from app.infra.observability.trace_l2 import PostgreSQLTraceL2Store
+from app.infra.observability.trace_review import PostgreSQLTraceReviewStore
 from app.infra.orchestration.agent_adapter import AgentOrchestrationAdapter
 from app.infra.organization_directory.oa_source import make_oa_directory_transport_factory
 from app.infra.organization_directory.postgresql import PostgreSQLOrganizationDirectory
@@ -169,6 +174,10 @@ from app.infra.persistence.chat_history import PostgreSQLConversationHistory
 from app.infra.persistence.desk_memos import PostgreSQLDeskMemoStore
 from app.infra.persistence.file_artifacts import build_file_artifact_service
 from app.infra.persistence.im_context import PostgreSQLIMAccountBindingStore
+from app.infra.persistence.knowledge_base import (
+    InMemoryKnowledgeBaseStore,
+    PostgreSQLKnowledgeBaseStore,
+)
 from app.infra.persistence.mcp.repository import PostgreSQLMcpStore
 from app.infra.persistence.mcp.workflow_repository import PostgreSQLWorkflowStore
 from app.infra.persistence.personal_agents import (
@@ -251,6 +260,7 @@ from app.ports.desk_zhzx import DeskZhzxReaderPort
 from app.ports.human_gate import HumanGatePort
 from app.ports.identity_mapping import IdentityMappingPort
 from app.ports.job_queue import JobQueuePort
+from app.ports.knowledge_base import KnowledgeBasePort
 from app.ports.llm_provider import LLMProviderPort
 from app.ports.mcp import McpSubmitPreconditionPort, McpTaskRulesPort
 from app.ports.mcp_store import IdentityAssertionPort
@@ -272,7 +282,7 @@ from app.ports.task_store import (
     SessionStorePort,
     TaskStorePort,
 )
-from app.ports.trace import TracePort, TraceQueryPort
+from app.ports.trace import TraceL2StorePort, TracePort, TraceQueryPort, TraceReviewStorePort
 from app.ports.user_memories import UserMemoryStore
 from app.ports.user_preferences import UserPreferencesPort
 from app.ports.user_profile import UserProfilePort
@@ -613,6 +623,9 @@ def build_admin_registry_service(
     identity_mapping: IdentityMappingPort,
     trace_port: TracePort,
     trace_query: TraceQueryPort,
+    knowledge_base: KnowledgeBasePort | None = None,
+    trace_review: TraceReviewStorePort | None = None,
+    trace_l2: TraceL2StorePort | None = None,
     task_browse_store: AdminTaskBrowseStorePort | None = None,
     account_user_id_resolver: Callable[[str], str] | None = None,
 ) -> AdminRegistryService:
@@ -633,6 +646,11 @@ def build_admin_registry_service(
         policy_guard=policy_guard,
         trace_port=trace_port,
         trace_query=trace_query,
+        trace_review=trace_review,
+        trace_l2=trace_l2,
+        knowledge_base=knowledge_base
+        if knowledge_base is not None
+        else InMemoryKnowledgeBaseStore(),
         binding_mutations=binding_mutations,
         task_browse_store=task_browse_store,
         account_user_id_resolver=account_user_id_resolver,
@@ -849,6 +867,11 @@ def _build_agentscope_runtime(
     org_audience: OrgAudienceService | None = None,
     first_turn_reads: bool = False,
     semantic_qa: str = "on",
+    knowledge_base: KnowledgeBasePort | None = None,
+    trace_review: TraceReviewStorePort | None = None,
+    trace_l2: TraceL2StorePort | None = None,
+    disclosure_state: DisclosureState | None = None,
+    chat_decision_engine: str = "legacy_sqa",
 ) -> tuple[RuntimePort, Callable[..., None]]:
     """The single wiring of the AgentScope path; AgentScope is imported only here.
 
@@ -919,6 +942,13 @@ def _build_agentscope_runtime(
             org_audience=org_audience,
             first_turn_reads=first_turn_reads,
             semantic_qa=semantic_qa,
+            chat_decision_engine=chat_decision_engine,
+            knowledge_base=knowledge_base
+            if knowledge_base is not None
+            else InMemoryKnowledgeBaseStore(),
+            disclosure_state=disclosure_state or InMemoryDisclosureState(),
+            trace_review=trace_review,
+            trace_l2=trace_l2,
         )
     )
     return runtime, runtime.install_browser
@@ -1020,7 +1050,20 @@ def build_production_components(
     resolved_trace_port = (
         PostgreSQLTraceWriter(session_factory) if trace_port is None else trace_port
     )
-    trace_query = build_trace_query(session_factory=session_factory)
+    trace_query = PostgreSQLTraceReader(session_factory, cursor_key=settings.session_signing_key)
+    knowledge_base = PostgreSQLKnowledgeBaseStore(session_factory)
+    trace_review = PostgreSQLTraceReviewStore(session_factory)
+    if settings.trace_l2_enabled and settings.trace_l2_key in (
+        settings.session_binding_key,
+        settings.credential_encryption_key,
+        settings.session_signing_key,
+        settings.identity_hmac_key,
+    ):
+        raise ValueError("independent_l2_key_required")
+    trace_l2 = PostgreSQLTraceL2Store(
+        session_factory, enabled=settings.trace_l2_enabled, key=settings.trace_l2_key
+    )
+    egress_policy = LLMEgressPolicy.from_config(settings.llm_approved_endpoints)
     resolved_identity_mapping = (
         PostgreSQLOAIdentityMapping(session_factory=session_factory)
         if identity_mapping is None
@@ -1309,6 +1352,7 @@ def build_production_components(
     )
     workflow_engine.configure_governed_validation(validate_workflow)
     production_llm = OpenAICompatibleLLMProvider(
+        egress_policy=egress_policy,
         base_url=settings.llm_base_url,
         timeout_seconds=min(settings.llm_timeout_seconds, 120)
         if settings.browser.enabled
@@ -1378,6 +1422,7 @@ def build_production_components(
         }[settings.oa_read_adapter_mode]
         + POLICY_TEMPLATE_ITEMS
     )
+    basic_knowledge = BasicKnowledge(static_items=knowledge_items)
     runtime = build_runtime(
         task_store=task_store,
         d_form_collection_store=task_store,
@@ -1393,7 +1438,7 @@ def build_production_components(
         validate_workflow=validate_workflow,
         overview_evaluator=overview_evaluator,
         evaluator=terminal_evaluator,
-        semantic_knowledge=BasicKnowledge(static_items=knowledge_items),
+        semantic_knowledge=basic_knowledge,
         human_gate_port=human_gate_port,
         candidate_policy=policy_guard,
         capability_formatters=capability_formatters,
@@ -1511,6 +1556,12 @@ def build_production_components(
         im_client=im_client,
         encryption_key=settings.credential_encryption_key,
     )
+    chat_redis = (
+        make_entry_redis(settings.redis_url) if settings.runtime_engine == "agentscope" else None
+    )
+    disclosure_state: DisclosureState = (
+        RedisDisclosureState(chat_redis) if chat_redis is not None else InMemoryDisclosureState()
+    )
     # The M1 AgentScope runtime reuses the same production instances and
     # result mappings; with the legacy engine AgentScope is never imported.
     agentscope_runtime: RuntimePort | None = None
@@ -1522,7 +1573,10 @@ def build_production_components(
         from app.infra.orchestration.agentscope_runtime.personal_memory import PersonalMemory
 
         chat_model_factory = partial(
-            build_chat_model, base_url=settings.llm_base_url, model=settings.llm_model
+            build_chat_model,
+            base_url=settings.llm_base_url,
+            model=settings.llm_model,
+            egress_policy=egress_policy,
         )
         agentscope_runtime, install_browser_handoff = _build_agentscope_runtime(
             runtime,
@@ -1533,7 +1587,12 @@ def build_production_components(
             trace_port=resolved_trace_port,
             workflow_engine=workflow_engine,
             validate_workflow=validate_workflow,
-            knowledge=BasicKnowledge(static_items=knowledge_items),
+            knowledge=basic_knowledge,
+            knowledge_base=knowledge_base,
+            disclosure_state=disclosure_state,
+            trace_review=trace_review,
+            trace_l2=trace_l2,
+            chat_decision_engine=settings.chat_decision_engine,
             evaluator=terminal_evaluator,
             overview_evaluator=overview_evaluator,
             human_gate_port=human_gate_port,
@@ -1595,6 +1654,9 @@ def build_production_components(
         identity_mapping=resolved_identity_mapping,
         trace_port=resolved_trace_port,
         trace_query=trace_query,
+        knowledge_base=knowledge_base,
+        trace_review=trace_review,
+        trace_l2=trace_l2,
         task_browse_store=task_store,
         account_user_id_resolver=lambda login_id: identity_surrogate(
             login_id, key=identity_hmac_key,
@@ -1717,9 +1779,6 @@ def build_production_components(
         )
         desk_zhyw = DeskZhywReader(entry=zhyw_entry, timeout_seconds=settings.oa_timeout_seconds)
 
-    chat_redis = (
-        make_entry_redis(settings.redis_url) if settings.runtime_engine == "agentscope" else None
-    )
     chat_progress = ChatProgressStore(chat_redis) if chat_redis is not None else None
 
     async def continuation_binding(principal: Principal, source: str) -> str | None:
@@ -2155,7 +2214,8 @@ def build_production_components(
         files=file_artifacts,
         jobs=background_jobs,
         memos=desk_memo_store,
-        knowledge=BasicKnowledge(static_items=knowledge_items),
+        knowledge=basic_knowledge,
+        knowledge_base=knowledge_base,
         fixed_document=read_fixed_document,
         skills=user_skills,
         deliveries=im_deliveries,

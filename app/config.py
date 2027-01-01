@@ -593,6 +593,10 @@ class ProductionSettings:
     session_renew_min_interval_seconds: int = _DEFAULT_SESSION_RENEW_MIN_INTERVAL_SECONDS
     # Runtime behind /api/v1/runtime; AgentScope is the default, legacy stays selectable.
     runtime_engine: RuntimeEngine = "agentscope"
+    chat_decision_engine: Literal["legacy_sqa", "v2"] = "legacy_sqa"
+    trace_l2_enabled: bool = False
+    trace_l2_key: bytes | None = field(default=None, repr=False)
+    llm_approved_endpoints: tuple[str, ...] = ()
     semantic_qa: Literal["off", "on"] = "on"
     agentscope_first_turn_reads: bool = True
     oa_read_adapter_mode: OAReadAdapterMode = "mock"
@@ -707,6 +711,10 @@ class ProductionSettings:
         environment: Mapping[str, str] | None = None,
     ) -> ProductionSettings:
         source = os.environ if environment is None else environment
+        decision_engine = source.get("ETERNALAI_CHAT_DECISION_ENGINE", "legacy_sqa")
+        if decision_engine not in ("legacy_sqa", "v2"):
+            raise RuntimeError("ETERNALAI_CHAT_DECISION_ENGINE must be legacy_sqa or v2")
+        trace_l2_enabled = _boolean(source, "ETERNALAI_TRACE_L2_ENABLED", default=False)
         environment_name = (
             source.get("ENV", "production").strip().casefold()
             or "production"
@@ -890,6 +898,14 @@ class ProductionSettings:
             personal_agents=PersonalAgentSettings.from_env(source),
             csrf_allowed_origins=csrf_allowed_origins,
             runtime_engine=_runtime_engine(source),
+            chat_decision_engine="v2" if decision_engine == "v2" else "legacy_sqa",
+            trace_l2_enabled=trace_l2_enabled,
+            trace_l2_key=(
+                _base64_key(source, "ETERNALAI_TRACE_L2_KEY_B64", exact_bytes=32)
+                if trace_l2_enabled
+                else None
+            ),
+            llm_approved_endpoints=approved_llm_endpoints(source),
             semantic_qa=_semantic_qa(source),
             agentscope_first_turn_reads=_boolean(
                 source, "AGENTSCOPE_FIRST_TURN_READS", default=True,
@@ -1233,6 +1249,16 @@ def _semantic_qa(source: Mapping[str, str]) -> Literal["off", "on"]:
     if value not in {"off", "on"}:
         raise RuntimeError("ETERNALAI_SEMANTIC_QA must be off or on")
     return cast(Literal["off", "on"], value)
+
+
+def approved_llm_endpoints(source: Mapping[str, str]) -> tuple[str, ...]:
+    raw = source.get("ETERNALAI_LLM_APPROVED_ENDPOINTS", "").strip()
+    if not raw:
+        return ()
+    entries = tuple(item.strip() for item in raw.split(","))
+    if any(item.count("|") != 1 for item in entries):
+        raise RuntimeError("ETERNALAI_LLM_APPROVED_ENDPOINTS requires URL|model entries")
+    return entries
 
 
 def _runtime_engine(source: Mapping[str, str]) -> RuntimeEngine:
@@ -1767,6 +1793,7 @@ class WorkerSettings:
     organization_directory_max_age_s: int
     concurrency: int
     self_check_max_hold_seconds: int
+    llm_approved_endpoints: tuple[str, ...] = ()
     file_artifacts: FileArtifactSettings | None = field(default=None, repr=False)
     im_delivery: IMDeliverySettings | None = field(default=None, repr=False)
     personal_agents: PersonalAgentSettings | None = field(default=None, repr=False)
@@ -1793,6 +1820,7 @@ class WorkerSettings:
         source = os.environ if environment is None else environment
         oa_report = _oa_report_worker_settings(source)
         return cls(
+            llm_approved_endpoints=approved_llm_endpoints(source),
             database_url=get_database_url(source),
             redis_url=_redis_url(source),
             health_timeout_seconds=_bounded_float(

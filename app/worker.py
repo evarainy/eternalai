@@ -53,6 +53,8 @@ from app.infra.jobs.procrastinate_app import (
 )
 from app.infra.jobs.queue_sql import GENERAL_QUEUE, MAINTENANCE_QUEUE
 from app.infra.jobs.sheet_fill_table import FillTableHandler, HostExecutor
+from app.infra.llm.egress_guard import LLMEgressPolicy
+from app.infra.observability.trace_l2 import PostgreSQLTraceL2Store
 from app.infra.organization_directory.postgresql import PostgreSQLOrganizationDirectory
 from app.infra.organization_directory.sync_state import PostgreSQLOrganizationDirectorySync
 from app.infra.persistence.capability_registry.repository import PostgreSQLCapabilityRegistry
@@ -98,6 +100,7 @@ async def run_worker(settings: WorkerSettings) -> None:
         engine = make_async_engine(database_url)
         resources.push_async_callback(engine.dispose)
         sessions = make_async_session_factory(engine)
+        egress_policy = LLMEgressPolicy.from_config(settings.llm_approved_endpoints)
         file_artifacts = build_file_artifact_service(settings.file_artifacts, sessions)
         delivery_service, delivery_client = build_im_delivery(
             settings.im_delivery, sessions, settings.personal_agents, files=file_artifacts,
@@ -228,6 +231,7 @@ async def run_worker(settings: WorkerSettings) -> None:
                 partial(
                     build_chat_model, base_url=settings.personal_agents.llm_base_url,
                     model=settings.personal_agents.llm_model,
+                    egress_policy=egress_policy,
                 ),
                 live_queries=query_adapter, store=personal_store,
             )
@@ -289,6 +293,19 @@ async def run_worker(settings: WorkerSettings) -> None:
             job_outputs=None if file_artifacts is None else file_artifacts.job_outputs,
         )
         app = build_procrastinate_app(psycopg_conninfo(database_url))
+
+        @app.periodic(cron="*/5 * * * *", periodic_id="l2_expiry", queueing_lock="trace_l2.expire")
+        @app.task(name="trace_l2.expire", queue=MAINTENANCE_QUEUE, retry=False)
+        async def expire_l2(timestamp: int) -> None:
+            audit = await PostgreSQLTraceL2Store(sessions).destroy_expired_details()
+            _LOGGER.info(
+                "trace_l2_expiry destroyed_count=%d verified=%s",
+                audit.destroyed_count,
+                audit.verified_zero_remaining,
+            )
+            if not audit.verified_zero_remaining:
+                raise RuntimeError("trace_l2_destruction_incomplete")
+
         async with app.open_async():
             _LOGGER.info(
                 "background_worker_started queues=%s,%s concurrency=%s",

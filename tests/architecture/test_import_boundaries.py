@@ -133,6 +133,17 @@ def _boundary_rules() -> list[BoundaryRule]:
             forbidden_imports=("app.infra", "app.execution_fabric"),
         ),
         BoundaryRule(
+            name="evidence_no_infra_agentscope_or_sqa",
+            source="app.evidence",
+            forbidden_imports=(
+                "app.infra",
+                "agentscope",
+                "app.semantics.planner",
+                "app.semantics.kernel",
+                "app.semantics.render",
+            ),
+        ),
+        BoundaryRule(
             name="knowledge_no_infra_runtime_gateway_or_trace_imports",
             source="app.knowledge",
             forbidden_imports=(

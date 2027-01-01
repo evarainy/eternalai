@@ -4,8 +4,20 @@
  * EternalAI
  * OpenAPI spec version: 0.1.0
  */
+export type AdminTraceListResponseCompletenessStatus = 'in_progress' | 'unknown' | 'complete' | 'incomplete' | null;
+
+export type AdminTraceListResponseHasMore = boolean | null;
+
+export type AdminTraceListResponseNextCursor = string | null;
+
+export type AdminTraceListResponseQueryMode = 'in_progress' | 'finalized' | null;
+
 export interface AdminTraceListResponse {
+  completeness_status?: AdminTraceListResponseCompletenessStatus;
+  has_more?: AdminTraceListResponseHasMore;
   items: AdminTracePersistedView[];
+  next_cursor?: AdminTraceListResponseNextCursor;
+  query_mode?: AdminTraceListResponseQueryMode;
 }
 
 export type AdminTracePersistedViewAttributes = { [key: string]: unknown };
@@ -91,4 +103,6 @@ export type ListTracesApiV1AdminTracesGetParams = {
 trace_id?: string | null;
 task_id?: string | null;
 session_id?: string | null;
+cursor?: string | null;
+query_mode?: 'in_progress' | 'finalized' | null;
 };
