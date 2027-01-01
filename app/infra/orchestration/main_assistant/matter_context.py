@@ -66,7 +66,7 @@ _ROLE_IDENTITY = (
 _IDENTITY = re.compile(
     _BASE_IDENTITY.pattern
     + rf"|(?:借用?|切换到?|换成){_ROLE_IDENTITY}"
-    rf"|(?:用|以){_ROLE_IDENTITY}(?!(?:作为|为|进行|来)?(?:分组|分类|维度|划分))"
+    rf"|(?:用|以){_ROLE_IDENTITY}(?!(?:作为|为|进行|来)?(?:分组|分类|(?:统计)?维度|划分))"
     rf"|按{_ROLE_IDENTITY}(?!做(?:分组|统计)|(?:进行|来)?(?:分组|分类|分布|汇总|维度|划分|统计|筛选))",
     re.I,
 )
