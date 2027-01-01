@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.browser_skill.models import BrowserOwner
 from app.browser_skill.publication_contracts import BrowserPublicationManifest, canonical_json
+from app.config import _DEFAULT_LLM_BASE_URL, _DEFAULT_LLM_MODEL
 from app.infra.auth.crypto import HMACSessionToken, PrincipalSessionBinder
 from app.infra.auth.session_revocations import PostgreSQLSessionRevocationStore
 from app.infra.browser.composition import BrowserVerticalComponents
@@ -460,12 +461,12 @@ async def open_synthetic_operator(
                 input_digest_key=_key(bundle.input_digest_key),
                 result_digest_key=_key(bundle.result_digest_key),
                 llm_provider=OpenAICompatibleLLMProvider(
-                    base_url="http://34.74.11.38:8011/v1", timeout_seconds=20,
+                    base_url=_DEFAULT_LLM_BASE_URL, timeout_seconds=20,
                     max_tokens=2048, temperature=0.6, top_p=0.95, top_k=20,
                     enable_thinking=False, opener=build_opener(ProxyHandler({})),
                 ) if input_mode == "chat" else None,
                 structured_output=JSONStructuredOutputProvider() if input_mode == "chat" else None,
-                intent_model="glm-4.7" if input_mode == "chat" else None,
+                intent_model=_DEFAULT_LLM_MODEL if input_mode == "chat" else None,
                 input_mode=input_mode,
                 execution_timeout_seconds=(300 if full_run else 120)
                 if trial_id == OBSERVE_TRIAL else None,

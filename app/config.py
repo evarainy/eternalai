@@ -28,8 +28,8 @@ if TYPE_CHECKING:
     # Runtime import stays in _mcp_services so WorkerSettings never loads MCP modules.
     from app.mcp.models import ServiceConfig
 
-_DEFAULT_LLM_BASE_URL = "http://34.74.11.38:8011/v1"
-_DEFAULT_LLM_MODEL = "glm-4.7"
+_DEFAULT_LLM_BASE_URL = "http://34.64.8.15:8938/v1"
+_DEFAULT_LLM_MODEL = "qwen3.8-27b"
 _DEFAULT_LLM_TIMEOUT_SECONDS = 120.0
 _DEFAULT_LLM_MAX_TOKENS = 2048
 _DEFAULT_LLM_TEMPERATURE = 0.6

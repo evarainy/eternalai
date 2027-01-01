@@ -81,8 +81,8 @@ def test_production_settings_apply_approved_llm_defaults() -> None:
     settings = ProductionSettings.from_environment(_environment())
 
     assert settings.environment_name == "production"
-    assert settings.llm_base_url == "http://34.74.11.38:8011/v1"
-    assert settings.llm_model == "glm-4.7"
+    assert settings.llm_base_url == "http://34.64.8.15:8938/v1"
+    assert settings.llm_model == "qwen3.8-27b"
     assert settings.llm_timeout_seconds == 120
     assert settings.llm_max_tokens == 2048
     assert settings.llm_temperature == 0.6

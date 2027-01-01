@@ -12,6 +12,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
+from app.config import _DEFAULT_LLM_MODEL
 from app.knowledge import BasicKnowledge
 from app.knowledge.bounded import (
     KNOWLEDGE_SYSTEM_PROMPT as _KNOWLEDGE_SYSTEM_PROMPT,
@@ -170,7 +171,11 @@ class IntentRouter:
         self._semantic_knowledge = semantic_knowledge or BasicKnowledge()
 
     def install_browser_checks(self, *, configured_d_form_model: str | None = None) -> None:
-        expected = "glm-4.7" if configured_d_form_model is None else configured_d_form_model.strip()
+        expected = (
+            _DEFAULT_LLM_MODEL
+            if configured_d_form_model is None
+            else configured_d_form_model.strip()
+        )
         if not expected or self._model != expected:
             raise ValueError("browser_intent_model_invalid")
         self._browser_checks = True

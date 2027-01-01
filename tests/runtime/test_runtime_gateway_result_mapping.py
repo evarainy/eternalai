@@ -472,7 +472,7 @@ def _chat_browser_fixture(*, failure: str | None = None, principal: Any = None) 
         "match": "capability", "capability_id": spec.capability_id,
         "target_system": "oa", "capability_type": "query",
         "arguments": {"business_key": "DEMO-731"},
-    }), model_used="glm-4.7"))
+    }), model_used="qwen3.8-27b"))
 
     class Submission:
         def __init__(self) -> None:
@@ -551,7 +551,7 @@ def _chat_browser_fixture(*, failure: str | None = None, principal: Any = None) 
         orchestration=AgentOrchestrationAdapter(capability_registry=registry, gateway=gateway,
                                               workflow_engine=None, response_builder=builder),
         trace_port=trace, llm_provider=llm, structured_output=JSONStructuredOutputProvider(),
-        intent_model="glm-4.7", response_builder=builder,
+        intent_model="qwen3.8-27b", response_builder=builder,
     )
     runtime.install_browser_handoff(handoff, submission)
     return SimpleNamespace(runtime=runtime, gateway=gateway, principal=principal, spec=spec,
@@ -691,7 +691,7 @@ def test_chat_browser_invalid_model_output_never_admits(condition: str) -> None:
             fixture.llm.register(fixture.message, LLMCompletionResponse(
                 content=None if condition == "provider_error" else "not-json"
                 if condition == "invalid_json" else content,
-                model_used="wrong-model" if condition == "model_mismatch" else "glm-4.7",
+                model_used="wrong-model" if condition == "model_mismatch" else "qwen3.8-27b",
                 error_code="timeout" if condition == "provider_error" else None,
             ))
         with _chat_browser_scope(fixture.principal) as scope:
@@ -706,7 +706,7 @@ def test_chat_browser_invalid_model_output_never_admits(condition: str) -> None:
                 assert fixture.llm.complete.await_count == 1
             else:
                 assert len(fixture.llm.calls) == 1
-                assert fixture.llm.calls[0]["model"] == "glm-4.7"
+                assert fixture.llm.calls[0]["model"] == "qwen3.8-27b"
                 assert fixture.llm.calls[0]["response_format"] == {"type": "json_object"}
 
     asyncio.run(scenario())
