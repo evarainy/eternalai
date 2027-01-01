@@ -545,6 +545,25 @@ export function isTemporaryMultiSource(result: MultiSourceResultView | undefined
 }
 
 /**
+ * True when a multi-source result has top-level temporary retention / top-level clarification OR
+ * any blocked / in-branch scope-clarification / candidate-list branch whose raw summary must not
+ * leak through copy, forward/delivery, broadcast, or work-dispatch exits.
+ */
+export function hasRestrictedOrClarificationBranch(
+  result: MultiSourceResultView | undefined,
+): boolean {
+  if (result === undefined) return false;
+  if (isTemporaryMultiSource(result)) return true;
+  return result.branches.some(
+    (branch) =>
+      branch === null ||
+      typeof branch !== 'object' ||
+      branch.status === 'blocked' ||
+      hasBranchClarificationOrCandidates(branch),
+  );
+}
+
+/**
  * Single authoritative selector for independently deliverable normal branches across mixed and
  * ordinary turns. Excludes every temporary branch, non-completed/errored branch, branch with
  * in-branch scope clarification or candidates, and any branch bound to a local clarification.

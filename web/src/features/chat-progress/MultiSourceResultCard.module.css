@@ -583,6 +583,7 @@
 .obsRawCode {
   padding: 0.04rem 0.28rem;
   font-size: 0.78rem;
+  white-space: pre-wrap;
   background: var(--paper-2, #f8f9fc);
   border-radius: 4px;
   box-shadow: inset 0 0 0 1px var(--line);

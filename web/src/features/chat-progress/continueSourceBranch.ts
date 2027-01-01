@@ -136,12 +136,14 @@ export async function continueSourceBranch({
     const latestEntry = useAIDockStore
       .getState()
       .transcript.find((item) => item === entry);
-    const currentEntry =
-      latestEntry !== undefined && latestEntry.role === 'assistant'
-        ? latestEntry
-        : entry;
-    const baseMulti =
-      currentEntry.multiSource !== undefined ? currentEntry.multiSource : entry.multiSource;
+    if (
+      latestEntry === undefined ||
+      latestEntry.role !== 'assistant' ||
+      latestEntry.multiSource === undefined
+    ) {
+      return { status: 'stale', message: '原查询结果已变化，请重新发起查询。' };
+    }
+    const baseMulti = latestEntry.multiSource;
     const previousBranch = baseMulti.branches.find((branch) => branch.id === branchId);
     if (previousBranch === undefined) {
       return { status: 'stale', message: '原来源分支已变化，请重新发起查询。' };
@@ -152,20 +154,20 @@ export async function continueSourceBranch({
     }
     const updatedBranch = merged.branches.find((branch) => branch.id === branchId);
     const isPageContinuation =
-      previousBranch?.actions.find((action) => action.reference === reference)?.kind === 'next_page';
+      previousBranch.actions.find((action) => action.reference === reference)?.kind === 'next_page';
     const keepOriginalAnswer =
-      shouldShowMultiSourceAnswer(currentEntry) &&
+      shouldShowMultiSourceAnswer(latestEntry) &&
       !isTemporaryMultiSource(merged) &&
       merged.completion !== 'none' &&
       !merged.hasConfirmationData;
     const nextText = keepOriginalAnswer
       ? isPageContinuation && updatedBranch !== undefined
-        ? annotateAnswerForPageContinuation(currentEntry.text, merged.branches.length, updatedBranch)
-        : currentEntry.text
+        ? annotateAnswerForPageContinuation(latestEntry.text, merged.branches.length, updatedBranch)
+        : latestEntry.text
       : multiSourceSafeSummaryText(merged);
     useAIDockStore
       .getState()
-      .updateMultiSourceEntry(entry, merged, nextText, keepOriginalAnswer);
+      .updateMultiSourceEntry(latestEntry, merged, nextText, keepOriginalAnswer);
     return { status: 'updated' };
   } catch (error) {
     if (!stillCurrent()) {

@@ -1,5 +1,7 @@
 import {
   getDirectlyVisibleNormalBranches,
+  hasRestrictedOrClarificationBranch,
+  multiSourceNormalSummaryText,
   type SourceBranchView,
 } from '../contracts/multiSourceResult';
 import {
@@ -112,6 +114,11 @@ export function chatReplyDispatchText(entry: ProjectedResponse): string | null {
     || entry.multiSource?.completion === 'none'
   ) return null;
   if (!isTemporaryChatReply(entry)) {
+    if (hasRestrictedOrClarificationBranch(entry.multiSource)) {
+      return entry.multiSource === undefined
+        ? null
+        : multiSourceNormalSummaryText(entry.multiSource);
+    }
     return (entry.multiSource === undefined || shouldShowMultiSourceAnswer(entry)) && entry.text.trim()
       ? entry.text
       : null;
@@ -128,14 +135,14 @@ export function chatReplyDispatchText(entry: ProjectedResponse): string | null {
   const normalMenjinBranches = normalBranches.filter(
     (branch) => branch.capabilityId === 'menjin.search_access',
   );
-  const parts: string[] = [];
-  if (normalMenjinBranches.length > 0) {
-    parts.push(menjinSummaryText(normalMenjinBranches));
+  if (normalMenjinBranches.length === 0) {
+    return multiSourceNormalSummaryText(entry.multiSource);
   }
+  const parts: string[] = [menjinSummaryText(normalMenjinBranches)];
   for (const branch of normalBranches) {
     if (branch.capabilityId !== 'menjin.search_access' && branch.summary.trim()) {
       parts.push(`${branch.target}：${branch.summary.trim()}`);
     }
   }
-  return parts.length > 0 ? parts.join('\n') : null;
+  return parts.join('\n');
 }

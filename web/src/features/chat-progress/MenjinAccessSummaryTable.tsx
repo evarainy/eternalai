@@ -272,7 +272,7 @@ function filterAccessRows(
 
 export function MenjinAccessSummaryTable({
   branches,
-  exportableBranches,
+  exportableBranches = [],
   readOnly = false,
 }: {
   branches: readonly SourceBranchView[];
@@ -290,16 +290,9 @@ export function MenjinAccessSummaryTable({
   }, []);
 
   const { people, rows } = useMemo(() => extractSummaryData(branches), [branches]);
-  const normalExportBranches = useMemo(
-    () =>
-      (exportableBranches ?? []).filter(
-        (branch) => branch.retention === 'normal' && branch.status === 'completed' && branch.errorCode === null,
-      ),
-    [exportableBranches],
-  );
   const { rows: exportableRows } = useMemo(
-    () => extractSummaryData(normalExportBranches),
-    [normalExportBranches],
+    () => extractSummaryData(exportableBranches),
+    [exportableBranches],
   );
 
   const filteredRows = useMemo(
@@ -310,7 +303,7 @@ export function MenjinAccessSummaryTable({
     () => filterAccessRows(exportableRows, searchText, selectedPerson, stayingOnly),
     [exportableRows, searchText, selectedPerson, stayingOnly],
   );
-  const canExportNormalRows = normalExportBranches.length > 0 && exportableRows.length > 0;
+  const canExportNormalRows = exportableBranches.length > 0 && exportableRows.length > 0;
 
   const successCount = people.filter((p) => p.status === 'ok' && p.returnedCount > 0).length;
   const emptyCount = people.filter((p) => p.status === 'ok' && p.returnedCount === 0).length;

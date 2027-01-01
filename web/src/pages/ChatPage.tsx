@@ -33,6 +33,10 @@ import { randomUuid } from '../shared/lib/randomUuid';
 import { Icon } from '../shared/ui/Icon';
 import { ApiError, isDFormCollectionError } from '../api/mutator';
 import {
+  hasRestrictedOrClarificationBranch,
+  multiSourceNormalSummaryText,
+} from '../contracts/multiSourceResult';
+import {
   incompatibleResponse,
   projectHistoryReply,
   projectResponse,
@@ -2389,6 +2393,12 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                         {(() => {
                           if (entry.role !== 'assistant' || entry.imBroadcastProposal !== undefined) return null;
                           const hasText = Boolean(entry.text.trim());
+                          const hasRestrictedBranch = hasRestrictedOrClarificationBranch(entry.multiSource);
+                          const deliveryText = hasRestrictedBranch
+                            ? (entry.multiSource === undefined
+                              ? null
+                              : multiSourceNormalSummaryText(entry.multiSource))
+                            : (hasText ? entry.text : null);
                           const canSaveSkill = entry.presentationKind === 'completed'
                             && entry.readOnly === undefined
                             && !isTemporaryChatReply(entry)
@@ -2407,14 +2417,16 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             && entry.sheetFillPlan === undefined
                             && entry.sheetFillResult === undefined
                             && entry.userSkill === undefined
-                            && hasText;
+                            && deliveryText !== null;
                           const copyText = safeCopyableAnswerText(
                             turnTempInfo.temporaryEntryIndices.has(index)
                               ? { ...entry, temporaryTurn: true }
                               : entry,
                           );
                           const dispatchText = chatReplyDispatchText(entry);
-                          const broadcastText = canDeliver && allowEntryBroadcast ? assistantText : null;
+                          const broadcastText = canDeliver && allowEntryBroadcast
+                            ? (hasRestrictedBranch ? deliveryText : assistantText)
+                            : null;
                           if (
                             copyText === null &&
                             !canSaveSkill &&
@@ -2437,13 +2449,13 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                                   <span>保存为功能</span>
                                 </button>
                               ) : null}
-                              {canDeliver ? (
+                              {canDeliver && deliveryText !== null ? (
                                 <DeliveryComposerButton
                                   attachments={deliveryAttachments}
                                   className={styles.actionBtn}
                                   compact
                                   key={`${authGeneration}/${currentSessionId}/${index}`}
-                                  text={entry.text}
+                                  text={deliveryText}
                                 />
                               ) : null}
                               {broadcastText !== null ? (

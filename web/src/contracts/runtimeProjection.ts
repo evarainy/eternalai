@@ -16,6 +16,7 @@ import {
 import { parseUserSkillPayload, type UserSkillPayload } from './userSkill';
 import {
   getDirectlyVisibleNormalBranches,
+  hasRestrictedOrClarificationBranch,
   isDeterministicMultiSourceText,
   isTemporaryMultiSource,
   isValidSourceActionRef,
@@ -709,14 +710,14 @@ export function shouldShowMultiSourceAnswer(entry: ProjectedResponse): boolean {
 
 /**
  * 助手回复允许复制的安全文本：
- * - 普通非临时轮沿用原正文；
+ * - 普通非临时且无受阻/分支内澄清分支的轮次沿用原正文；
  * - 阅后即焚临时轮严禁复制；
- * - 混合轮或临时轮仅允许复制 `getDirectlyVisibleNormalBranches()` 投影出的正常分支安全文本，
- *   不存在任何允许直接展示的正常分支时返回 `null`（隐藏复制按钮）。
+ * - 混合轮、临时轮或含受阻/分支内澄清分支的轮次仅允许复制 `multiSourceNormalSummaryText()`，
+ *   不存在任何独立正常完成分支时返回 `null`（隐藏复制按钮）。
  */
 export function safeCopyableAnswerText(entry: ProjectedResponse): string | null {
   if (entry.ephemeralTurn === true) return null;
-  if (isTemporaryChatReply(entry)) {
+  if (isTemporaryChatReply(entry) || hasRestrictedOrClarificationBranch(entry.multiSource)) {
     return entry.multiSource === undefined
       ? null
       : multiSourceNormalSummaryText(entry.multiSource);
