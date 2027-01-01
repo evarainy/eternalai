@@ -756,12 +756,16 @@ def make_router(
                     read_scope.login, session_id, references, settled_sources=settled,
                     started_at=read_scope.started_at.timestamp(),
                 )
-            if result.status != "completed":
+            if result.status not in {"completed", "blocked", "failed"}:
                 return result
+            completed = result.status == "completed"
             temporary = _temporary_turn(read_scope, result, sources)
             if read_scope is not None and not await read_scope.active():
                 raise HTTPException(401, {"code": "chat_session_invalid"})
-            if read_scope is not None and not temporary and not policy.hard_readonly_experiment:
+            if (
+                completed and read_scope is not None and not temporary
+                and not policy.hard_readonly_experiment
+            ):
                 if delivery.submit_memory is not None:
                     delivery.submit_memory()
                 if delivery.pending_writes is not None:
@@ -784,15 +788,14 @@ def make_router(
                         )
                     except UserSkillError as exc:
                         _HISTORY_LOG.info("user_skill.record_failed error=%s", type(exc).__name__)
-            summary = None if temporary else delivery.matter_summary
-            if policy.hard_readonly_experiment:
-                if summary is None:
-                    return result
-                # Keep the required adjacent pair, never the experimental input,
-                # response, source cards or clarification text.
-                stored_message = "只读查询"
+            summary = delivery.matter_summary if completed and not temporary else None
+            if not completed or policy.hard_readonly_experiment:
+                # The latest assistant row without a summary ends cold restoration.
+                # Retain only fixed text, including for protected experimental turns.
+                stored_message = "只读查询" if policy.hard_readonly_experiment else "会话请求"
+                notice = "本轮未完成。" if not completed else "只读查询已完成。"
                 stored_result = result.model_copy(update={
-                    "message": "只读查询已完成。", "fallback_text": "只读查询已完成。",
+                    "message": notice, "fallback_text": notice,
                     "data": None, "trace_summary": None, "ui": UIComponent(component_type="none"),
                 })
             else:

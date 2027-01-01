@@ -67,6 +67,7 @@ from app.infra.orchestration.agentscope_runtime.toolkit import (
     EXPORT_OA_PENDING_REPORT,
 )
 from app.infra.orchestration.main_assistant.matter_context import (
+    LookupIntent,
     detail_authorized,
     lookup_uses_verb,
     resolve_unit,
@@ -111,7 +112,8 @@ def export_requested(message: str) -> bool:
         r"(?:不|别|禁止|取消|无需|能否|是否|怎么|怎样|如何|支持|已经|已|上次|正在|等待|哪些|能不能)"
         r".{0,12}(?:导出|下载|生成|excel|xlsx)|导出(?:记录|历史|功能|权限|日志|失败|过的|的|状态|进度|任务|结果|情况|详情|问题)"
         r"|(?:导出|下载|生成|excel|xlsx)[^。；;]*"
-        r"(?:多久|多长的?时间|多少(?:时间|秒|分钟|小时|天)|耗时|用时|怎么|怎样|如何|"
+        r"(?:多久|多长的?时间|多少(?:时间|秒|分钟|小时|天)|"
+        r"(?<!近)(?<!过去)几(?:秒|分钟|小时|天)|耗时|用时|怎么|怎样|如何|"
         r"方式|方法|步骤|流程|教程|指南|能否|是否|吗[。]?$|[？?])",
         text,
     ):
@@ -230,7 +232,7 @@ class _CheckedDispatch:
         if (
             not await turn.active(self.state)
             or not turn.read_allowed(capability_id)
-            or not detail_authorized(turn.request, capability_id, kwargs["arguments"])
+            or not detail_authorized(turn.request, capability_id, kwargs["arguments"], turn.lookup)
             or not turn._day_allowed(capability_id, kwargs["arguments"])
         ):
             return ExecutionResult(
@@ -277,6 +279,7 @@ class V2Middleware(MiddlewareBase):
     ) -> None:
         self.scope, self.deps, self.ledger = scope, deps, ledger
         self.request, self.evidence, self.limits = request, evidence, limits
+        self.lookup = LookupIntent.parse(request.original_message)
         self.tools, self.model_name = tools, model_name
         self.prompt_version, self.knowledge_digest = prompt_version, knowledge_digest
         self.deadline, self.strict_single_day = deadline, strict_single_day
@@ -338,6 +341,21 @@ class V2Middleware(MiddlewareBase):
             self.ledger,
             self.evidence,
             pre_model=True,
+        )
+
+    async def authorize_export(self, task_id: str) -> bool:
+        # Only the dataset selected by the validated proposal is being persisted.
+        record = self.evidence.by_task.get(task_id)
+        if self.request.temporary or not record or not record.dataset.permissions.allow_persist:
+            return False
+        return not await blocked_tasks(
+            self.deps,
+            self.scope,
+            self.request,
+            self.ledger,
+            self.evidence,
+            pre_model=False,
+            export_task=task_id,
         )
 
     def _remaining(self) -> float:
@@ -605,7 +623,7 @@ class V2Middleware(MiddlewareBase):
                     continue
                 self.protect(tool.capability_id)
                 ledger.admit_branch(call.id)
-                if not detail_authorized(self.request, tool.capability_id, args):
+                if not detail_authorized(self.request, tool.capability_id, args, self.lookup):
                     self._rejected[call.id] = "detail_not_requested"
                     if tool.capability_id == "zhyw.search_inmates":
                         self._clarify_person(call.id, tool)

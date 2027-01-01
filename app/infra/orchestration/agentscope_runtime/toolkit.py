@@ -802,11 +802,12 @@ class ExportOAPendingReport(_ControlTool):
 
 def _collect_turn_datasets(
     ledger: TurnLedger, capability_names: Mapping[str, str]
-) -> tuple[bool, list[tuple[int, str, str, dict[str, Any], bool]]]:
+) -> tuple[bool, list[tuple[int, str, str, dict[str, Any], bool]], dict[int, str]]:
     request = chat_read_request.get()
     temporary = request is not None and request.temporary
     selected_memo = request is not None and request.selected_memo is not None
     eligible: list[tuple[int, str, str, dict[str, Any], bool]] = []
+    task_ids: dict[int, str] = {}
     if not temporary:
         def _order_key(pair: tuple[int, Any]) -> tuple[int, int]:
             fallback_idx, exec_item = pair
@@ -844,6 +845,7 @@ def _collect_turn_datasets(
                 or (selected_memo and capability == "desk.list_memos")
             ):
                 continue
+            task_ids[call_index] = item.task_id
             eligible.append((
                 call_index,
                 capability,
@@ -851,7 +853,7 @@ def _collect_turn_datasets(
                 source_display_data(item.projected),
                 capability in LOCAL_READS,
             ))
-    return temporary, eligible
+    return temporary, eligible, task_ids
 
 
 class ExportDatasetReport(_ControlTool):
@@ -883,6 +885,7 @@ class ExportDatasetReport(_ControlTool):
         client_request_id: str,
         *,
         capability_names: Mapping[str, str],
+        authorize_export: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         super().__init__(ledger)
         self._scope = scope
@@ -890,6 +893,7 @@ class ExportDatasetReport(_ControlTool):
         self._admission = admission
         self._client_request_id = client_request_id
         self._capability_names = capability_names
+        self._authorize_export = authorize_export
         self._attempts = 0
 
     async def call(self, _agent_state: AgentState, **kwargs: Any) -> ToolChunk:
@@ -908,7 +912,8 @@ class ExportDatasetReport(_ControlTool):
             proposal = DatasetExportProposal.model_validate(kwargs)
         except ValidationError:
             return _error(_PROPOSAL_FORMAT_TEXT, "dataset_export_rejected")
-        temporary, eligible = _collect_turn_datasets(ledger, self._capability_names)
+        temporary, eligible, task_ids = _collect_turn_datasets(ledger, self._capability_names)
+        authorize = self._authorize_export
         try:
             plan = await self._admission.prepare(
                 session.principal,
@@ -918,6 +923,9 @@ class ExportDatasetReport(_ControlTool):
                 blocked_temporary=temporary,
                 dataset_calls={index: capability for index, capability, *_ in eligible},
                 idempotency_seed=self._client_request_id,
+                authorize_export=(
+                    (lambda index: authorize(task_ids[index])) if authorize is not None else None
+                ),
             )
         except SheetFillRejected as rejected:
             _REPORT_LOGGER.info(

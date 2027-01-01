@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -209,8 +209,6 @@ _COMPUTE_SCHEMA = {
 class TurnToolkitV2:
     toolkit: Toolkit
     middleware: V2Middleware
-    group_of: Mapping[str, str]
-    evidence: TurnReadEvidence
 
 
 class _ResetGroups(ResetTools):
@@ -548,6 +546,7 @@ async def build_turn_toolkit_v2(
                     deps.dataset_export,
                     client_request_id,
                     capability_names=ledger.read_labels,
+                    authorize_export=middleware.authorize_export,
                 )
             )
     if not readonly and im_broadcast is not None and not request.temporary:
@@ -564,4 +563,4 @@ async def build_turn_toolkit_v2(
     toolkit.builtin_meta_tool = RegisteredTool(tool=reset)
     if groups and await toolkit.get_tool("reset_tools") is not reset:
         raise RuntimeError("reset_tools_binding_invalid")
-    return TurnToolkitV2(toolkit, middleware, {t.name: t.group for t in catalog.tools}, evidence)
+    return TurnToolkitV2(toolkit, middleware)

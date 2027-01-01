@@ -47,7 +47,7 @@ from app.ports.request_context import RequestOrgContext
 from app.ports.response_projection_contract import canonical_schema_digest
 from app.ports.user_skills import UserSkillOwner
 from app.semantics.clock_time import DATE_PATTERN, parse_days
-from app.semantics.contracts import is_explicit_detail_authorized
+from app.semantics.contracts import excludes_detail, is_explicit_detail_authorized
 from app.semantics.registry import exposure_for
 
 _LOG = logging.getLogger(__name__)
@@ -60,6 +60,17 @@ _IDENTITY = re.compile(
 )
 _PERSON = re.compile(r"罪犯|犯人|服刑人员|在押人员|押犯|囚犯")
 _LOOKUP_VERB = re.compile(r"(?:请|麻烦|帮我|给我|看看|查查|问问|找找|搜搜|查一下|看一下|问一下)+")
+_REFUSE_LOOKUP = re.compile(
+    r"不(?:要|用|必|需|再|查|看|搜|找|列|显示|提供)|无需|(?<![性分区类])别(?!忘|漏)|禁止|排除|勿"
+)
+_UNQUALIFIED_REFUSAL = re.compile(
+    rf"(?:请)?(?:{_REFUSE_LOOKUP.pattern})(?:再|去|继续)?(?:查询?|看|搜|显示|提供)?"
+    rf"(?:(?:这|那|该)(?:名|个)?|此人|他|她)?(?:{_PERSON.pattern})?的?"
+    r"(?:个人信息|个人资料|资料|详情|明细|档案|名单|记录|姓名)?了?"
+)
+_REQUEST_LOOKUP = re.compile(
+    r"查|看|搜|找|核实|核对|调取|列出|提供|显示|给我|告诉我|何时|什么时候|在哪|是哪|是多少"
+)
 _INDIVIDUAL = re.compile(
     r"资料|档案|个人|快查|姓名|编号|犯号|所在监区|所属监区|"
     r"(?:入监|收押|释放)(?:日期|时间|日|是?何时|是?什么时候)|(?:什么时候|何时)(?:入监|收押|释放)"
@@ -102,6 +113,9 @@ def disclosure_scope(values: dict[str, Any]) -> str:
     dimensions = confirmed_scope(values)
     if not dimensions:
         return ""
+    if dimensions.get("date_from") and dimensions["date_from"] == dimensions.get("date_to"):
+        dimensions["date"] = dimensions.pop("date_from")
+        del dimensions["date_to"]
     return sha256(json.dumps(dimensions, sort_keys=True).encode()).hexdigest()
 
 
@@ -172,6 +186,45 @@ def protect_original(request: ChatReadRequest, message: str) -> None:
         request.temporary = request.record_blocked = True
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class LookupIntent:
+    requested: tuple[str, ...]
+    refused: tuple[str, ...]
+
+    @classmethod
+    def parse(cls, message: str) -> LookupIntent:
+        requested, refused = [], []
+        text = "".join(message.split())
+        for part in re.split(r"[，,。；;！？?!]|同时|另外|以及|顺便|并且", text):
+            if _UNQUALIFIED_REFUSAL.fullmatch(part) or (
+                excludes_detail(part) and not _REFUSE_LOOKUP.search(part)
+            ):
+                return cls((), ())
+            if _REFUSE_LOOKUP.search(part):
+                refused.append(part)
+            elif part and not re.search(r"(?:怎么|如何|怎样|能否|是否).{0,8}(?:查|看|搜)", part):
+                requested.append(part)
+        return cls(tuple(requested), tuple(refused))
+
+    def permits(self, value: str, capability_id: str, on_card: bool) -> bool:
+        target = re.compile(r"(?<![0-9a-zA-Z])" + re.escape(value) + r"(?![0-9a-zA-Z])", re.I)
+        if any(target.search(part) for part in self.refused):
+            return False
+        for part in self.requested:
+            if not target.search(part):
+                continue
+            if capability_id == "zhyw.search_inmates":
+                if on_card or (
+                    (_PERSON.search(part) or _INDIVIDUAL.search(part))
+                    and (_INDIVIDUAL.search(part) or not _AGGREGATE.search(part))
+                    and _REQUEST_LOOKUP.search(part)
+                ):
+                    return True
+            elif on_card or any(t in part for t in exposure_for(capability_id).request_topics):
+                return True
+        return False
+
+
 def lookup_uses_verb(capability_id: str, arguments: dict[str, Any] | None) -> bool:
     if not arguments:
         return False
@@ -191,6 +244,7 @@ def detail_authorized(
     request: ChatReadRequest,
     capability_id: str,
     arguments: dict[str, Any] | None,
+    intent: LookupIntent | None = None,
 ) -> bool:
     continuation = request.continuation
     if continuation:
@@ -205,6 +259,9 @@ def detail_authorized(
         )
     if lookup_uses_verb(capability_id, arguments):
         return False
+    card = request.card_context
+    on_card = capability_id in request.card_capabilities
+    policy = exposure_for(capability_id)
     if capability_id == "zhyw.search_inmates":
         query = (arguments or {}).get("query")
         if not isinstance(query, str) or not re.fullmatch(r"[\w·-]{2,40}", query.strip()):
@@ -212,32 +269,33 @@ def detail_authorized(
         query = query.strip()
         if re.search(
             r"门禁|监区|姓名|编号|犯号|罪犯|犯人|查询|在押|服刑|人员|档案|资料|"
-            r"详情|个人|信息|今天|今日|人次|统计|一下|帮我|同时|另外|顺便|一个|某某",
+            r"详情|个人|信息|今天|今日|人次|统计|一下|帮我|同时|另外|顺便|一个|某某|[这那某该]名",
             query,
         ):
             return False
-        return any(
-            re.search(r"(?<![0-9a-zA-Z])" + re.escape(query) + r"(?![0-9a-zA-Z])", clause)
-            and (
-                _PERSON.search(clause)
-                or _INDIVIDUAL.search(clause)
-                or bool(request.card_context and request.card_context.card_id == "zhyw_search")
-            )
-            for clause in re.split(
-                r"[，,。；;！？?!、]|同时|另外|以及|顺便|并且", request.original_message
-            )
+        intent = intent or LookupIntent.parse(request.original_message)
+        return intent.permits(
+            query, capability_id, bool(card and card.card_id == "zhyw_search")
         )
-    card = request.card_context
-    on_card = capability_id in request.card_capabilities
+    for field in policy.lookup_fields:
+        value = (arguments or {}).get(field)
+        if value is None:
+            continue
+        intent = intent or LookupIntent.parse(request.original_message)
+        for name in value if isinstance(value, list) else (value,):
+            if not isinstance(name, str) or not name.strip() or not intent.permits(
+                name.strip(), capability_id, on_card
+            ):
+                return False
     if not is_explicit_detail_authorized(
         request.original_message,
-        exposure_for(capability_id),
+        policy,
         has_card_action=on_card,
         arguments=arguments,
     ):
         return False
     if (
-        exposure_for(capability_id).explicit_only
+        policy.explicit_only
         and on_card
         and card
         and card.metric

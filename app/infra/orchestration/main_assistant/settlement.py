@@ -141,8 +141,9 @@ async def blocked_tasks(
     evidence: TurnReadEvidence,
     *,
     pre_model: bool,
+    export_task: str | None = None,
 ) -> frozenset[str]:
-    """Recheck every sibling and prior tool result, including parents of calculations."""
+    """Recheck the selected export or all results, including parents of calculations."""
     if (
         request.session_id != scope.session_id
         or not session_matches(scope)
@@ -156,6 +157,8 @@ async def blocked_tasks(
     blocked: set[str] = set()
     executions = {item.task_id: item for item in ledger.executions}
     for task_id, record in tuple(evidence.by_task.items()):
+        if export_task is not None and task_id != export_task:
+            continue
         data = record.dataset
         item = executions.get(task_id)
         if (
@@ -197,8 +200,6 @@ async def blocked_tasks(
             )
     # One atomic decision per statistical scope. Page numbers and model-requested
     # filters never partition what the same audience can infer from the result.
-    if not batches:
-        batches[""] = []
     for group, pairs in batches.items():
         prior = frozenset[str]()
         if history and disclosure_scope(history.source_confirmed_scope) == group:

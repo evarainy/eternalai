@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import json
 import secrets
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
@@ -168,6 +168,7 @@ class DatasetExportAdmission:
         blocked_temporary: bool,
         dataset_calls: Mapping[int, str],
         idempotency_seed: str | None = None,
+        authorize_export: Callable[[int], Awaitable[bool]] | None = None,
     ) -> DatasetExportPlan:
         if blocked_temporary:
             raise SheetFillRejected("sheet_fill_proposal_invalid", "受限临时来源不支持导出保存。")
@@ -247,6 +248,8 @@ class DatasetExportAdmission:
         )
         digest = _export_plan_sha256(plan)
         owner = FileArtifactOwner(principal.org_ctx.tenant_id, principal.ai_user_id)
+        if authorize_export is not None and not await authorize_export(dataset.call_index):
+            raise SheetFillRejected("export_rejected", "所选查询结果受限，未保存或导出。")
         try:
             await self._dataset_store.save(
                 owner,
