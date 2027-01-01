@@ -21,6 +21,7 @@ from app.chat_sources import (
     SourceClarification,
     SourceReadView,
     SourceRetention,
+    chat_read_request,
     has_personal_number,
     mcp_page_coverage,
     source_branch_text,
@@ -41,6 +42,7 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     TurnLedger,
     Unsupported,
 )
+from app.infra.orchestration.agentscope_runtime.toolkit import CONTROL_TOOLS
 from app.infra.orchestration.main_assistant import matter_context
 from app.infra.orchestration.main_assistant.matter_context import (
     MatterContext,
@@ -49,6 +51,7 @@ from app.infra.orchestration.main_assistant.matter_context import (
     denied_keys,
     disclosure_scope,
 )
+from app.infra.orchestration.main_assistant.policy import uses_v2
 from app.ports.conversation_history import MatterSummary, turn_delivery
 from app.ports.response_envelope import ResponseEnvelope, ResponseEnvelopeStatus
 
@@ -58,8 +61,19 @@ _PROTOCOL = re.compile(
     r"|<\|(?:tool_call|tool_calls|function_call|assistant|observation|begin_of_tool)",
     re.I,
 )
-_CALL = re.compile(
+_BASE_CALL = re.compile(
     r"""(?:["'](?:name|function)["']\s*:\s*["']|(?:^|[\s(]))([\w.-]+)(?=["']|\s*\()"""
+)
+_CALL = re.compile(
+    r"""(?:["'](?:name|function)["']\s*[:：]\s*["']|(?:^|[\s(（：、，。；,;:]))"""
+    r"""([\w.-]+)(?=["']|\s*[(（])"""
+    r"|(?<![a-zA-Z0-9_])([a-zA-Z0-9_-]+__[a-zA-Z0-9_-]+)(?![a-zA-Z0-9_])"
+)
+_BARE_CONTROL = re.compile(
+    r"(?<![a-zA-Z0-9_])(?:clarify_branch|catalog__explore|compute_evidence_table|"
+    r"activate_tool_group|reset_tools|" + "|".join(map(re.escape, CONTROL_TOOLS))
+    + r")(?![a-zA-Z0-9_])",
+    re.I,
 )
 _DENIED = frozenset(
     {
@@ -88,23 +102,23 @@ def _names(ledger: TurnLedger, exposed_names: Collection[str]) -> set[str]:
     return names
 
 
+def _unsafe_reason(text: str, names: set[str]) -> str | None:
+    request = chat_read_request.get()
+    pattern = _BASE_CALL if request and not uses_v2(request) else _CALL
+    for value in (text, "".join(text.split())):
+        if has_display_text_credential_marker(value) or has_credential_assignment(value):
+            return "credential"
+        if has_personal_number(value):
+            return "personal_number"
+        if _PROTOCOL.search(value) or (pattern is _CALL and _BARE_CONTROL.search(value)):
+            return "protocol_shell"
+        if any(name in names for match in pattern.finditer(value) for name in match.groups()):
+            return "exposed_tool"
+    return None
+
+
 def _unsafe(text: str, names: set[str]) -> bool:
-    compact = "".join(text.split())
-    return bool(
-        has_display_text_credential_marker(text)
-        or has_credential_assignment(text)
-        or has_personal_number(text)
-        or _PROTOCOL.search(text)
-        or _PROTOCOL.search(compact)
-        or any(name in names for name in _CALL.findall(text))
-        or compact != text
-        and (
-            has_display_text_credential_marker(compact)
-            or has_personal_number(compact)
-            or has_credential_assignment(compact)
-            or any(name in names for name in _CALL.findall(compact))
-        )
-    )
+    return _unsafe_reason(text, names) is not None
 
 
 def safe_progress_text(text: str, ledger: TurnLedger) -> bool:
@@ -131,6 +145,19 @@ def _keys(deps: AgentScopeRuntimeDependencies, data: ReadEvidenceDataset) -> set
             ):
                 result.add(key)
     return result
+
+
+def _dimensions(request: ChatReadRequest, meta: dict[str, Any]) -> dict[str, str]:
+    source = confirmed_scope(meta.get("source_confirmed_scope") or {})
+    summary = confirmed_scope(meta.get("summary_confirmed_scope") or {})
+    if not uses_v2(request):
+        return source or summary
+    if not {"date", "date_from", "date_to"}.intersection(source):
+        source.update({k: summary[k] for k in ("date", "date_from", "date_to") if k in summary})
+    if source.get("date_from") and source["date_from"] == source.get("date_to"):
+        source["date"] = source.pop("date_from")
+        del source["date_to"]
+    return source
 
 
 async def blocked_tasks(
@@ -171,9 +198,7 @@ async def blocked_tasks(
         ):
             blocked.add(task_id)
             continue
-        dimensions = confirmed_scope(data.display_meta.get("source_confirmed_scope") or {})
-        if not dimensions:
-            dimensions = confirmed_scope(data.display_meta.get("summary_confirmed_scope") or {})
+        dimensions = _dimensions(request, data.display_meta)
         grant = await current_grant(
             deps,
             scope,
@@ -361,7 +386,7 @@ def _branches(
             )
         )
     order = {branch: i for i, branch in enumerate(ledger.read_call_order.values())}
-    return sorted(branches, key=lambda branch: order.get(branch.id, len(order)))
+    return sorted(branches, key=lambda b: order.get(b.id, len(order)))
 
 
 def _summary(
@@ -389,9 +414,7 @@ def _summary(
         record = evidence.by_task.get(item.task_id)
         if not grant or not record or not record.dataset.permissions.allow_persist:
             continue
-        dimensions = confirmed_scope(branch.display_meta.get("source_confirmed_scope") or {})
-        if not dimensions:
-            dimensions = confirmed_scope(branch.display_meta.get("summary_confirmed_scope") or {})
+        dimensions = _dimensions(request, branch.display_meta)
         if not dimensions:
             continue
         # Record only a confirmed correction, never a free-text extract of the question.
@@ -423,6 +446,23 @@ def _summary(
     return None
 
 
+def _branch_text(branch: SourceBranch) -> str:
+    if branch.retention == "normal":
+        return source_branch_text(branch)
+    if branch.status != "completed":
+        return "临时查询结果仅供本轮查看。"
+    coverage = branch.coverage
+    count = coverage.returned_count if coverage else None
+    if count is None and isinstance(items := (branch.data or {}).get("items"), list):
+        count = len(items)
+    text = "临时查询已完成" if count is None else f"临时查询本次返回 {count} 条"
+    if coverage and coverage.has_more:
+        text += "，尚有后续记录"
+    elif coverage and coverage.truncated:
+        text += "，结果不完整"
+    return text + "，仅供本人本轮查看。"
+
+
 def _answer(
     deps: AgentScopeRuntimeDependencies,
     scope: ReadToolScope,
@@ -440,7 +480,14 @@ def _answer(
         complete = (
             not partial
             and not clarification
-            and all(b.status == "completed" and not b.error_code for b in branches)
+            and all(
+                b.status == "completed" and not b.error_code
+                and not (b.coverage and (b.coverage.has_more or b.coverage.truncated
+                                        or (b.coverage.page or 1) > 1))
+                and (b.display_meta or {}).get("coverage_4d", {}).get("raw_row_coverage")
+                != "partial_fuzzy"
+                for b in branches
+            )
             and (not request.temporary or any(b.retention == "temporary" for b in branches))
         )
         if not delivered and not clarification:
@@ -452,11 +499,7 @@ def _answer(
             clarification=clarification,
         )
         payload = result.model_dump(mode="json")
-        lines = [
-            source_branch_text(b) if b.retention == "normal" else "临时查询结果仅供本轮查看。"
-            for b in branches
-            if b.status != "not_run"
-        ]
+        lines = [_branch_text(b) for b in branches if b.status != "not_run"]
         if clarification:
             lines.append(clarification.question)
         fallback = "\n".join(lines) or _INCOMPLETE
@@ -512,6 +555,7 @@ async def settle(
     *,
     text: str | None,
     context: MatterContext,
+    run_id: str = "",
     exposed_names: Collection[str],
     clarifications: Sequence[SourceClarification] = (),
     partial: bool = False,
@@ -520,8 +564,8 @@ async def settle(
     names = _names(ledger, exposed_names)
     if isinstance(ledger.terminal, Clarify):
         text = ledger.terminal.question
-    if text and _unsafe(text, names):
-        _LOG.warning("v2_delivery text_withheld reason=unsafe_content")
+    if text and (reason := _unsafe_reason(text, names)):
+        _LOG.warning("v2_delivery text_withheld run_id=%s reason=%s", run_id, reason)
         text = None
         ledger.model_error = "tool_protocol_text"
     blocked = await blocked_tasks(deps, scope, request, ledger, evidence, pre_model=False)

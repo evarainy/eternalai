@@ -181,10 +181,21 @@ class PostgreSQLTraceReviewStore:
             )
 
     async def list_review_notes(self, *, tenant_id: str, run_id: str) -> list[TraceReviewNote]:
+        # The task's intent event links the run before its first lifecycle event or seal.
         async with self._sessions() as db:
             rows = await db.execute(
                 text("""
-                SELECT * FROM trace_review_notes WHERE tenant_id=:tenant AND run_id=:run
+                SELECT * FROM trace_review_notes
+                WHERE tenant_id=:tenant AND run_id IN (:run, (
+                    SELECT min(trace_id) FROM trace_events
+                    WHERE tenant_id=:tenant AND event_type='intent_parsed'
+                      AND attributes->>'decision_engine'='v2' AND attributes->>'run_id'=:run
+                      AND EXISTS (
+                          SELECT 1 FROM trace_run_manifests
+                          WHERE tenant_id=:tenant AND run_id=:run
+                      )
+                    HAVING count(DISTINCT trace_id)=1
+                ))
                 ORDER BY created_at,note_id
             """),
                 {"tenant": tenant_id, "run": run_id},

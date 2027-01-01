@@ -45,6 +45,8 @@ class EvidenceDataset:
     provenance: tuple[SubRequestProvenance, ...] = ()
     measure_kind: Literal["stock", "flow", "unknown"] = "unknown"
     gaps: tuple[str, ...] = ()
+    tables: Mapping[str, tuple[Mapping[str, object], ...]] = field(default_factory=dict, repr=False)
+    summary_fields: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

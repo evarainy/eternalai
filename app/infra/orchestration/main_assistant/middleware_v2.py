@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
+from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -34,14 +36,18 @@ from app.chat_sources import (
     ChatReadRequest,
     SourceBranch,
     SourceClarification,
+    SourceReadView,
     chat_read_request,
     source_retention,
 )
 from app.infra.llm.agentscope_chat import (
+    AgentScopeModelError,
+    ReadGeneration,
     ToolErrorKind,
     TurnLimits,
     halt_tool_use,
     model_call_count,
+    read_generation,
     reserve_tool_execution,
     tool_execution_count,
     tool_halt_reason,
@@ -67,13 +73,14 @@ from app.infra.orchestration.agentscope_runtime.toolkit import (
     EXPORT_OA_PENDING_REPORT,
 )
 from app.infra.orchestration.main_assistant.matter_context import (
+    PRIOR_UNIT,
     LookupIntent,
     detail_authorized,
     lookup_uses_verb,
     resolve_unit,
 )
 from app.infra.orchestration.main_assistant.policy import allow_experiment_read, read_only
-from app.infra.orchestration.main_assistant.settlement import blocked_tasks
+from app.infra.orchestration.main_assistant.settlement import _DENIED, blocked_tasks
 from app.knowledge.capability_selection import canonical_json
 from app.ports.capability_gateway import ExecutionResult
 from app.ports.trace import TraceAttemptExpectation, TraceEvent, TraceLifecyclePhase, trace_attempt
@@ -84,6 +91,14 @@ if TYPE_CHECKING:
     from agentscope.agent import Agent
     from agentscope.state import AgentState
 
+_LOG = logging.getLogger("uvicorn.error.main_assistant")
+_NO_RETRY = _DENIED | {
+    "detail_not_requested", "experiment_restricted", "readonly_experiment_denied",
+    "mcp_authorization_required",
+}
+_TEMPORARY_DONE = (
+    "查询已完成，结果已通过临时视图提供给本人。即使结果为空，也不要重复查询或追问。"
+)
 _EXPORTS = {EXPORT_DATASET_XLSX, EXPORT_OA_PENDING_REPORT}
 _READ_CONTROLS = {
     "reset_tools",
@@ -241,6 +256,16 @@ class _CheckedDispatch:
                 error_code="policy_denied",
                 trace_id=kwargs["request_context"].request_id,
             )
+        # A sibling may have sealed this scope while we waited for a source slot.
+        if code := turn._blocked_code(capability_id, current_tool_call_id.get() or ""):
+            return ExecutionResult(
+                status="denied",
+                error_code="policy_denied",
+                data=SourceReadView(
+                    summary="该查询本轮已受阻，未重复执行。", error_code=code,
+                ).model_dump(mode="json") if capability_id in LOCAL_READS else None,
+                trace_id=kwargs["request_context"].request_id,
+            )
         attempt = trace_attempt.get()
         if attempt is None:
             raise RuntimeError("missing_dispatch_receipt")
@@ -293,6 +318,12 @@ class V2Middleware(MiddlewareBase):
         self.clarifications: list[SourceClarification] = []
         self.computed_from: dict[str, str] = {}
         self._rejected: dict[str, str] = {}
+        self._failures: Counter[str] = Counter()
+        self._sealed: dict[tuple[str, str | None], str] = {}
+        self._departments: dict[str, str] = {}
+        self.control_progress: set[tuple[str, str]] = set()
+        self._progress = 0
+        self._idle_batches = 0
         self._dispatched: set[str] = set()
         self._attempts: dict[str, TraceAttemptExpectation] = {}
         self._logical: dict[tuple[str, str], str] = {}
@@ -496,6 +527,43 @@ class V2Middleware(MiddlewareBase):
             _, attempt = self._attempts.popitem()
             await self._phase(attempt, "rejected")
 
+    def _blocked_code(self, cid: str, call_id: str) -> str | None:
+        return self._sealed.get((cid, None)) or self._sealed.get(
+            (cid, self._departments.get(call_id, ""))
+        )
+
+    def _failed_read(self, call_id: str, code: str) -> None:
+        name = self._names.get(call_id, "")
+        if name not in self.ledger.read_sources or code in {
+            "duplicate_success_call", "duplicate_call",
+        }:
+            return
+        cid = self.ledger.business_tools[name]
+        self._rejected[call_id] = code
+        if self._blocked_code(cid, call_id):
+            return
+        if code == "erp_invalid_dept":
+            self._sealed[cid, self._departments.get(call_id, "")] = code
+        else:
+            self._failures[cid] += 1
+            if code in _NO_RETRY or self._failures[cid] >= 2:
+                self._sealed[cid, None] = code
+        if not any(ex.call_id == call_id for ex in self.ledger.executions):
+            self._reject_read(call_id, code)
+
+    def can_clarify(self, cid: str) -> bool:
+        return (
+            (cid, None) not in self._sealed
+            and not any(
+                ex.capability_id == cid and ex.execution.status == "completed"
+                for ex in self.ledger.executions
+            )
+            and not any(
+                b.capability_id == cid and b.status == "not_run"
+                for b in self.ledger.blocked_read_branches
+            )
+        )
+
     def _reject_read(self, call_id: str, code: str) -> None:
         ledger = self.ledger
         name = self._names.get(call_id, "")
@@ -541,7 +609,7 @@ class V2Middleware(MiddlewareBase):
                 call_id = event.tool_call_id
                 if attempt := self._attempts.pop(call_id, None):
                     await self._phase(attempt, "rejected")
-                    self._reject_read(call_id, self._rejected.get(call_id, "tool_input_rejected"))
+                    self._failed_read(call_id, self._rejected.get(call_id, "tool_input_rejected"))
             yield event
         if self._driving:
             await self._begin_external(agent)
@@ -600,6 +668,7 @@ class V2Middleware(MiddlewareBase):
         ledger = self.ledger
         batch = uuid4().hex
         ledger.response_tools[index] = tuple(call.name for call in calls)
+        seen: set[tuple[str, str]] = set()
         for call in calls:
             if call.id in ledger.call_of:
                 raise ValueError("duplicate_tool_call_id")
@@ -617,20 +686,38 @@ class V2Middleware(MiddlewareBase):
                 if target:
                     self.protect(target.capability_id)
             if tool and tool.kind in {"read", "authorization"}:
+                cid = tool.capability_id
+                if cid.startswith("erp.") and args is not None:
+                    card = self.request.card_context
+                    dept = args.get("dept", card.dept if card else None)
+                    if isinstance(dept, str):
+                        self._departments[call.id] = dept
+                if code := self._blocked_code(cid, call.id):
+                    self._rejected[call.id] = code
+                    call.input = "{}"
+                    continue
                 # Reject a verb mistaken for a name before it creates a private branch.
                 if not self.request.continuation and lookup_uses_verb(tool.capability_id, args):
                     self._rejected[call.id] = "detail_not_requested"
                     call.input = "{}"
                     continue
                 self.protect(tool.capability_id)
-                ledger.admit_branch(call.id)
                 if not detail_authorized(self.request, tool.capability_id, args, self.lookup):
                     self._rejected[call.id] = "detail_not_requested"
-                    if tool.capability_id == "zhyw.search_inmates":
+                    ledger.admit_branch(call.id)
+                    if cid == "zhyw.search_inmates" and self.can_clarify(cid):
                         self._clarify_person(call.id, tool)
                     call.input = "{}"
-                elif args is not None:
-                    call.input = canonical_json(args)
+                else:
+                    if args is not None:
+                        call.input = canonical_json(args)
+                    key = (cid, call.input)
+                    if key in seen:
+                        self._rejected[call.id] = "duplicate_call"
+                        call.input = "{}"
+                        continue
+                    seen.add(key)
+                    ledger.admit_branch(call.id)
                 ledger.selected_sources.setdefault(ledger.read_sources[call.name], None)
             if call.name not in ledger.calls[index].tool_digests:
                 self._rejected[call.id] = "tool_not_exposed"
@@ -651,34 +738,61 @@ class V2Middleware(MiddlewareBase):
                     msg.role == "assistant" and isinstance(block, TextBlock)
                 ):
                     continue
-                if isinstance(block, ToolCallBlock) and (blocked or block.id in self._rejected):
+                if isinstance(block, ToolCallBlock) and (
+                    tasks.get(block.id) in blocked or block.id in self._rejected
+                ):
                     block = block.model_copy(update={"input": "{}"})
                 if isinstance(block, ToolResultBlock):
                     task = tasks.get(block.id)
                     record = self.evidence.by_task.get(task) if task else None
                     if block.state != ToolResultState.SUCCESS:
                         code = self._rejected.get(block.id) or block.metadata.get("error_code")
-                        code = (
-                            code
-                            if isinstance(code, str)
-                            and re.fullmatch(
-                                r"[a-z0-9_]{1,80}",
-                                code,
-                            )
-                            else "tool_input_rejected"
-                        )
-                        output = (
-                            _SINGLE_DAY_GAP if code == "single_day_required"
-                            else f"调用未完成（{code}）。"
-                        )
+                        cid = self.ledger.business_tools.get(self._names.get(block.id, ""), "")
+                        if code == "single_day_required":
+                            output = _SINGLE_DAY_GAP
+                        elif code == "erp_invalid_dept":
+                            output = "分公司无效，本轮不要重试该分公司。请核对可见目录。"
+                        elif code == "u8_captcha_required":
+                            output = "需本人完成验证码验证，本轮不要重试此能力。"
+                        elif self._blocked_code(cid, block.id):
+                            output = "该查询已受阻，本轮不要重试此能力，请继续其他独立查询。"
+                        elif code in {"duplicate_call", "duplicate_success_call"}:
+                            output = "相同条件已有调用，不要重复查询。"
+                        elif code == "partial_scope_required":
+                            output = "表格覆盖不完整，计算范围只能选择本次返回。"
+                        elif code in {"invalid_denominator", "zero_denominator"}:
+                            output = "占比分母缺失、不唯一或为零，无法计算占比。"
+                        else:
+                            output = "调用未完成，请核对参数、字段与范围，继续其他独立查询。"
                         block = block.model_copy(update={"output": output})
+                    elif (
+                        record and block.id not in self.computed_from
+                        and (record.dataset.temporary or not record.dataset.permissions.allow_model)
+                    ):
+                        block = block.model_copy(update={"output": _TEMPORARY_DONE})
                     elif block.id not in self._names or (task and (not record or task in blocked)):
                         block = block.model_copy(update={"output": "结果受限，不得推断明细。"})
                     elif record and block.id not in self.computed_from:
                         data = record.dataset
                         info = {
                             "evidence_id": record.evidence_id,
-                            "coverage_4d": asdict(data.coverage_4d),
+                            "明细覆盖": "完整" if data.coverage_4d.complete_rows else "未证实完整",
+                            "汇总覆盖": (
+                                "完整" if data.coverage_4d.summary_coverage == "complete"
+                                else "未证实完整"
+                            ),
+                            "视图截断": data.coverage_4d.model_view_truncation == "truncated",
+                            "tables": [
+                                {
+                                    "table": name, "行数": len(rows),
+                                    "列": sorted({key for row in rows for key in row}),
+                                    "全量汇总列": sorted(data.summary_fields.get(name, ())),
+                                    "覆盖": (
+                                        "完整" if data.coverage_4d.complete_rows else "未证实完整"
+                                    ),
+                                }
+                                for name, rows in data.tables.items()
+                            ],
                             "gaps": data.gaps,
                         }
                         output = json.dumps(info, ensure_ascii=False)
@@ -714,8 +828,15 @@ class V2Middleware(MiddlewareBase):
             )
             return _final(_FINAL_GAP)
         messages = await self._messages(input_kwargs["messages"])
+        if ledger.response_tools:
+            progress = len(self.control_progress) + len(self.clarifications) + sum(
+                ex.execution.status == "completed" for ex in ledger.executions
+            )
+            self._idle_batches = self._idle_batches + 1 if progress == self._progress else 0
+            self._progress = progress
         self._closing = (
-            used + 1 >= self.limits.max_model_calls
+            self._idle_batches >= 2
+            or used + 1 >= self.limits.max_model_calls
             or state.cur_iter + 1 >= agent.react_config.max_iters
             or tool_execution_count(state) >= self.limits.max_tool_executions
             or self._remaining() <= self._reserve
@@ -732,7 +853,35 @@ class V2Middleware(MiddlewareBase):
             input_kwargs.update(tools=[], tool_choice=None)
         index = len(ledger.calls) + 1
         self._snapshot(index, input_kwargs.get("tools") or [], messages[0].get_text_content() or "")
-        response = await next_handler(**{**input_kwargs, "messages": messages})
+        generation = ledger.generation = ReadGeneration()
+        token = read_generation.set(generation)
+        tools = input_kwargs.get("tools") or []
+        code, exc_type, http_status = "none", "none", 0
+        try:
+            response = await next_handler(**{**input_kwargs, "messages": messages})
+        except AgentScopeModelError as exc:
+            code = exc.code
+            cause: BaseException = exc
+            # Unwrap the guard and SDK errors without logging provider messages.
+            for _ in range(3):
+                inner = cause.__cause__ or cause.__context__
+                if inner is None:
+                    break
+                cause = inner
+                status = getattr(cause, "status_code", None)
+                if isinstance(status, int):
+                    http_status = status
+                    break
+            exc_type = type(cause).__name__
+            raise
+        finally:
+            read_generation.reset(token)
+            _LOG.info(
+                "v2_model run_id=%s call_index=%d tool_count=%d schema_bytes=%d "
+                "finish_reason=%s output_tokens=%s error_code=%s exc_type=%s http_status=%d",
+                self.run_id, index, len(tools), len(canonical_json(tools).encode()),
+                generation.finish_reason, generation.output_tokens, code, exc_type, http_status,
+            )
         if not isinstance(response, ChatResponse):
             raise RuntimeError("unexpected_streaming_response")
         response.content = [b for b in response.content if not isinstance(b, ThinkingBlock)]
@@ -765,11 +914,18 @@ class V2Middleware(MiddlewareBase):
             )
         ):
             return "experiment_restricted"
+        if tool and (code := self._blocked_code(tool.capability_id, call.id)):
+            return code
         if tool and tool.kind == "read" and self.strict_single_day:
             try:
                 args = json.loads(call.input)
             except ValueError:
                 return "invalid_arguments"
+            if isinstance(args, dict) and args.get("unit") == PRIOR_UNIT:
+                if not await resolve_unit(
+                    self.deps, self.scope, self.request, tool.capability_id, args
+                ):
+                    return "policy_denied"
             if not isinstance(args, dict) or not self._day_allowed(tool.capability_id, args):
                 return "single_day_required"
         if tool_execution_count(state) >= self.limits.max_tool_executions:
@@ -801,7 +957,7 @@ class V2Middleware(MiddlewareBase):
         reason = await self._admit(agent.state, call)
         attempt = self._attempts.pop(call.id)
         if reason:
-            self._reject_read(call.id, reason)
+            self._failed_read(call.id, reason)
             await self._phase(attempt, "rejected")
             yield _error(reason)
             return
@@ -836,10 +992,7 @@ class V2Middleware(MiddlewareBase):
             async for item in next_handler(**input_kwargs):
                 if isinstance(item, ToolResponse) and item.state == ToolResultState.ERROR:
                     reused = item.metadata.get("error_code") == "duplicate_success_call"
-                    if not any(ex.call_id == call.id for ex in self.ledger.executions):
-                        self._reject_read(
-                            call.id, item.metadata.get("error_code") or "internal_error"
-                        )
+                    self._failed_read(call.id, item.metadata.get("error_code") or "internal_error")
                 yield item
             if not read:
                 await self._phase(attempt, "returned")

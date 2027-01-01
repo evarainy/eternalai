@@ -560,7 +560,7 @@ def _summary_only(capability_id: str) -> bool:
 
 def _read_evidence(
     capability: CapabilitySpec, projection: dict[str, Any], sink: EvidenceSink,
-    *, temporary: bool, confirmed: dict[str, Any],
+    *, temporary: bool, confirmed: dict[str, Any], strict_provenance: bool = False,
 ) -> ReadEvidenceDataset:
     capability_id = capability.capability_id
     exposure = exposure_for(capability_id)
@@ -569,6 +569,8 @@ def _read_evidence(
     if summary_only:
         sink.gaps.append("来源未提供可验证的明细投影，本轮证据仅含摘要和读取状态。")
     payload = projection.get("data") if capability_id in LOCAL_READS else projection
+    if strict_provenance and capability_id == "zhzx.get_situation" and isinstance(payload, dict):
+        payload = {k: v for k, v in payload.items() if k != "data_level"}
     proof = sink.coverage
     paging = projection.get("coverage") or {}
     if isinstance(paging, dict) and (
@@ -601,6 +603,31 @@ def _read_evidence(
             rows = tuple(item for item in payload["items"] if isinstance(item, dict))
         else:
             rows = next((tuple(items) for _, items in _dataset_paths(payload) if items), ())
+    tables: dict[str, tuple[dict[str, Any], ...]] = {}
+    summary_fields: dict[str, frozenset[str]] = {}
+    if strict_provenance and model_allowed and exposure.allow_facts and isinstance(payload, dict):
+        tables = {path: tuple(items) for path, items in _dataset_paths(payload)}
+        if daily:
+            tables["items"] = rows
+            if proof.summary_coverage == "complete" and tables.get("daily_totals"):
+                # Only these two measures come from the dashboard. Other columns
+                # (including unit_count) still depend on the raw daily rows.
+                summary_fields["daily_totals"] = frozenset({"registered", "in_custody"})
+        elif capability_id in {
+            "tijian.get_stats", "tijian.get_event", "menjin.list_gates", "menjin.get_stats",
+        } and not paging:
+            # These validated responses contain whole statistical tables, not page excerpts.
+            proof = replace(proof, raw_row_coverage="complete", field_return="complete")
+        elif capability_id.startswith("erp.") and "items" in tables and paging:
+            complete = (
+                paging.get("page") == 1 and paging.get("has_more") is False
+                and not paging.get("truncated") and paging.get("total") == len(rows)
+                and paging.get("returned_count") == len(rows)
+            )
+            proof = replace(
+                proof, raw_row_coverage="complete" if complete else "partial_paginated",
+                field_return="complete",
+            )
     meta: dict[str, Any] = {"coverage_4d": asdict(proof)}
     if exposure.allow_card and not temporary and observations:
         meta["field_observations"] = [
@@ -630,7 +657,8 @@ def _read_evidence(
     return ReadEvidenceDataset(
         source=capability_id, version=capability.version,
         scope=sha256(canonical_json([sink.requested, confirmed]).encode()).hexdigest(),
-        rows=rows, coverage_4d=proof, provenance=tuple(sink.provenance),
+        rows=rows, tables=tables, summary_fields=summary_fields,
+        coverage_4d=proof, provenance=tuple(sink.provenance),
         permissions=EvidencePermissions(
             allow_read=True, allow_model=model_allowed,
             allow_compute=model_allowed and exposure.allow_facts and not summary_only,
@@ -1140,6 +1168,11 @@ class ToolExecutor:
             ledger.link_read(call_id, ledger.executions[index])
             if completed:
                 ledger.read_summaries[task_id] = outcome.text
+        if self._strict_provenance and self._binding.capability_id in LOCAL_READS:
+            # The validated view carries the source-specific reason, distinct from gateway status.
+            source_code = (outcome.envelope.data or {}).get("error_code")
+            if source_code:
+                return _chunk(outcome.text, error_code=source_code, task_id=task_id)
         if completed:
             return _chunk(outcome.text, error_code=None, task_id=task_id)
         code = execution.error_code or execution.status
@@ -1395,7 +1428,7 @@ class ToolExecutor:
             for key, value in (sink.confirmed_scope.items() if sink else ())
             if key in {
                 "date", "date_from", "date_to", "year", "month", "unit", "period", "row_level",
-                "page", "page_size",
+                "page", "page_size", "dept",
             } and type(value) in (str, int)
         }
         try:
@@ -1530,7 +1563,21 @@ class ToolExecutor:
                 if workbook is not None:
                     hints.append("本次数据快照不可用，无法据此填表。")
         if self._strict_provenance:
-            if execution.status == "completed" and exposure.allow_model and not temporary:
+            if temporary or not exposure.allow_model:
+                model_data = None
+            elif execution.status == "completed":
+                if capability_id == "zhzx.get_situation" and model_data:
+                    situation = model_data.get("data")
+                    if isinstance(situation, dict):
+                        level = situation.get("data_level", "")
+                        model_data["data"] = {
+                            k: v for k, v in situation.items() if k != "data_level"
+                        }
+                        model_message += {
+                            "none": "。当前没有可用的业务明细。",
+                            "prison": "。全监口径。",
+                            "district": "。监区口径。",
+                        }.get(level, "")
                 if sink and sink.summary_confirmed_scope:
                     model_message = (
                         "仅汇总确认口径 " + canonical_json(sink.summary_confirmed_scope)
@@ -1563,6 +1610,7 @@ class ToolExecutor:
                 facts.pop("actions", None)
                 evidence = _read_evidence(
                     capability, facts, sink, temporary=temporary, confirmed=confirmed,
+                    strict_provenance=self._strict_provenance,
                 )
         if (
             current_request is not None and current_request.continuations is not None
