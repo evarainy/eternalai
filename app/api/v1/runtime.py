@@ -745,27 +745,29 @@ def make_router(
                     # Deliver the checked response, but do not commit pending writes
                     # without a terminal decision on the cancellation race.
                     _HISTORY_LOG.warning("chat_progress stage=terminal status=%s", terminal)
-                    return result
-                if terminal != "finished":
+                    delivery.degraded = True
+                elif terminal != "finished":
                     raise HTTPException(503, {"code": "chat_progress_unavailable"})
-            if delivery.degraded or body.channel != "web" or result.status == "cancelled":
+            if body.channel != "web" or result.status == "cancelled":
                 return result
-            if read_scope is not None and chat_continuations is not None:
+            temporary = _temporary_turn(read_scope, result, sources)
+            if delivery.degraded:
+                # Only a fixed, summary-free boundary may survive loss of terminal proof.
+                if result.status not in {"blocked", "failed"} and not temporary:
+                    return result
+            elif read_scope is not None and chat_continuations is not None:
                 references, settled = _source_paging(sources)
                 await chat_continuations.publish(
                     read_scope.login, session_id, references, settled_sources=settled,
                     started_at=read_scope.started_at.timestamp(),
                 )
-            if result.status not in {"completed", "blocked", "failed"}:
+            if not delivery.degraded and result.status not in {"completed", "blocked", "failed"}:
                 return result
             completed = result.status == "completed"
-            temporary = _temporary_turn(read_scope, result, sources)
+            retain = completed and not temporary and not delivery.degraded
             if read_scope is not None and not await read_scope.active():
                 raise HTTPException(401, {"code": "chat_session_invalid"})
-            if (
-                completed and read_scope is not None and not temporary
-                and not policy.hard_readonly_experiment
-            ):
+            if retain and read_scope is not None and not policy.hard_readonly_experiment:
                 if delivery.submit_memory is not None:
                     delivery.submit_memory()
                 if delivery.pending_writes is not None:
@@ -788,12 +790,14 @@ def make_router(
                         )
                     except UserSkillError as exc:
                         _HISTORY_LOG.info("user_skill.record_failed error=%s", type(exc).__name__)
-            summary = delivery.matter_summary if completed and not temporary else None
-            if not completed or policy.hard_readonly_experiment:
+            summary = delivery.matter_summary if retain else None
+            if delivery.degraded or not completed or policy.hard_readonly_experiment:
                 # The latest assistant row without a summary ends cold restoration.
                 # Retain only fixed text, including for protected experimental turns.
                 stored_message = "只读查询" if policy.hard_readonly_experiment else "会话请求"
-                notice = "本轮未完成。" if not completed else "只读查询已完成。"
+                notice = "本轮未完成。" if not completed else (
+                    "受限内容未保存。" if delivery.degraded else "只读查询已完成。"
+                )
                 stored_result = result.model_copy(update={
                     "message": notice, "fallback_text": notice,
                     "data": None, "trace_summary": None, "ui": UIComponent(component_type="none"),

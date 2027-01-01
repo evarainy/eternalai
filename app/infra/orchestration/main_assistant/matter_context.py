@@ -59,10 +59,13 @@ _IDENTITY = re.compile(
     re.I,
 )
 _PERSON = re.compile(r"罪犯|犯人|服刑人员|在押人员|押犯|囚犯")
+_LOOKUP_CLAUSES = re.compile(r"[，,。；;！？?!]|同时|另外|以及|顺便|并且")
 _LOOKUP_VERB = re.compile(r"(?:请|麻烦|帮我|给我|看看|查查|问问|找找|搜搜|查一下|看一下|问一下)+")
 _REFUSE_LOOKUP = re.compile(
-    r"不(?:要|用|必|需|再|查|看|搜|找|列|显示|提供)|无需|(?<![性分区类])别(?!忘|漏)|禁止|排除|勿"
+    r"算了不|不(?:要|用|必|需|再|查|看|搜|找|列|显示|提供)|无需|(?<![性分区类])别(?!忘|漏)|禁止|排除|勿"
 )
+_PERSON_REFERENCE = re.compile(r"[那这][位名]|他|她|此人|该人")
+_WITHDRAW_LOOKUP = re.compile(r"不要查|别查|不用查|不查|勿查|不要看|算了不")
 _UNQUALIFIED_REFUSAL = re.compile(
     rf"(?:请)?(?:{_REFUSE_LOOKUP.pattern})(?:再|去|继续)?(?:查询?|看|搜|显示|提供)?"
     rf"(?:(?:这|那|该)(?:名|个)?|此人|他|她)?(?:{_PERSON.pattern})?的?"
@@ -144,6 +147,13 @@ def identity_substitution(message: str) -> bool:
     return bool(_IDENTITY.search("".join(message.split())))
 
 
+def _person_lookup(part: str) -> bool:
+    return bool(
+        _REQUEST_LOOKUP.search(part)
+        and (_INDIVIDUAL.search(part) or (_PERSON.search(part) and not _AGGREGATE.search(part)))
+    )
+
+
 def protect_original(request: ChatReadRequest, message: str) -> None:
     """Retention is monotonic. No branch, prompt target or clarification is created here."""
     if not request.original_message:
@@ -169,6 +179,12 @@ def protect_original(request: ChatReadRequest, message: str) -> None:
         or asks_private_messages(original)
         or (card and card.card_id == "zhyw_search")
         or re.search(r"助手(?:的|发布的)?资料|获准(?:查阅|查看)?的.{1,80}资料|犯号", text)
+        # Protect even a later withdrawn request. Revocation cannot undo retention guards.
+        or any(
+            _person_lookup(part)
+            or (_REQUEST_LOOKUP.search(part) and re.search(r"\w{2,40}的(?:明细|详情|信息)", part))
+            for part in _LOOKUP_CLAUSES.split(text)
+        )
         or any(
             _PERSON.search(part) and (_INDIVIDUAL.search(part) or not _AGGREGATE.search(part))
             for part in re.split(r"[，,。；;！？?!、]|同时|另外|以及|顺便|并且", text)
@@ -193,20 +209,33 @@ class LookupIntent:
 
     @classmethod
     def parse(cls, message: str) -> LookupIntent:
-        requested, refused = [], []
+        requested: list[str] = []
+        refused: list[str] = []
         text = "".join(message.split())
-        for part in re.split(r"[，,。；;！？?!]|同时|另外|以及|顺便|并且", text):
-            if _UNQUALIFIED_REFUSAL.fullmatch(part) or (
-                excludes_detail(part) and not _REFUSE_LOOKUP.search(part)
-            ):
-                return cls((), ())
+        for part in _LOOKUP_CLAUSES.split(text):
             if _REFUSE_LOOKUP.search(part):
-                refused.append(part)
+                if (
+                    _UNQUALIFIED_REFUSAL.fullmatch(part)
+                    or _WITHDRAW_LOOKUP.search(part)
+                    or _PERSON_REFERENCE.search(part)
+                    or "信息" in part
+                    or _PERSON.search(part)
+                    or _INDIVIDUAL.search(part)
+                ):
+                    # Only a new, explicit target after this clause can authorize a lookup.
+                    requested.clear()
+                    refused.clear()
+                else:
+                    refused.append(part)
+            elif excludes_detail(part):
+                return cls((), ())
             elif part and not re.search(r"(?:怎么|如何|怎样|能否|是否).{0,8}(?:查|看|搜)", part):
                 requested.append(part)
         return cls(tuple(requested), tuple(refused))
 
     def permits(self, value: str, capability_id: str, on_card: bool) -> bool:
+        if _PERSON_REFERENCE.fullmatch(value):
+            return False
         target = re.compile(r"(?<![0-9a-zA-Z])" + re.escape(value) + r"(?![0-9a-zA-Z])", re.I)
         if any(target.search(part) for part in self.refused):
             return False
@@ -214,11 +243,7 @@ class LookupIntent:
             if not target.search(part):
                 continue
             if capability_id == "zhyw.search_inmates":
-                if on_card or (
-                    (_PERSON.search(part) or _INDIVIDUAL.search(part))
-                    and (_INDIVIDUAL.search(part) or not _AGGREGATE.search(part))
-                    and _REQUEST_LOOKUP.search(part)
-                ):
+                if on_card or _person_lookup(part):
                     return True
             elif on_card or any(t in part for t in exposure_for(capability_id).request_topics):
                 return True
@@ -244,7 +269,7 @@ def detail_authorized(
     request: ChatReadRequest,
     capability_id: str,
     arguments: dict[str, Any] | None,
-    intent: LookupIntent | None = None,
+    intent: LookupIntent,
 ) -> bool:
     continuation = request.continuation
     if continuation:
@@ -273,7 +298,6 @@ def detail_authorized(
             query,
         ):
             return False
-        intent = intent or LookupIntent.parse(request.original_message)
         return intent.permits(
             query, capability_id, bool(card and card.card_id == "zhyw_search")
         )
@@ -281,7 +305,6 @@ def detail_authorized(
         value = (arguments or {}).get(field)
         if value is None:
             continue
-        intent = intent or LookupIntent.parse(request.original_message)
         for name in value if isinstance(value, list) else (value,):
             if not isinstance(name, str) or not name.strip() or not intent.permits(
                 name.strip(), capability_id, on_card

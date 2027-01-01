@@ -109,7 +109,8 @@ def export_requested(message: str) -> bool:
     """Admission for private files only. A data query cannot authorize a job."""
     text = "".join(message.lower().split())
     if re.search(
-        r"(?:不|别|禁止|取消|无需|能否|是否|怎么|怎样|如何|支持|已经|已|上次|正在|等待|哪些|能不能)"
+        r"什么时候|何时|几点|能不能|可不可以|是否支持|"
+        r"(?:不|别|禁止|取消|无需|能否|是否|怎么|怎样|如何|支持|已经|已|上次|正在|等待|哪些)"
         r".{0,12}(?:导出|下载|生成|excel|xlsx)|导出(?:记录|历史|功能|权限|日志|失败|过的|的|状态|进度|任务|结果|情况|详情|问题)"
         r"|(?:导出|下载|生成|excel|xlsx)[^。；;]*"
         r"(?:多久|多长的?时间|多少(?:时间|秒|分钟|小时|天)|"
