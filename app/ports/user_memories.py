@@ -26,6 +26,15 @@ class MemoryCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class MemoryReconciliationAction:
+    action: Literal["add", "update", "supersede", "noop"]
+    category: MemoryCategory
+    content: str | None = None
+    target_id: UUID | None = None
+    explicit: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class UserMemory:
     id: UUID
     category: MemoryCategory
@@ -40,6 +49,23 @@ class UserMemoryStoreError(RuntimeError):
 
 
 class UserMemoryStore(Protocol):
+    async def reserve_request(
+        self, owner: MemoryOwner, session_id: str, client_request_id: str,
+    ) -> int | None: ...
+
+    async def apply_reconciliation(
+        self,
+        owner: MemoryOwner,
+        session_id: str,
+        client_request_id: str,
+        request_seq: int,
+        actions: list[MemoryReconciliationAction],
+        *,
+        snapshot: list[UserMemory] | None = None,
+    ) -> int | None:
+        """Return the number changed, or None to reconcile a superseded model snapshot."""
+        ...
+
     async def list_active(self, owner: MemoryOwner) -> list[UserMemory]: ...
 
     async def update(

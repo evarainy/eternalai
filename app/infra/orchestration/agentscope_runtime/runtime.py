@@ -956,8 +956,10 @@ class AgentScopeRuntime:
         try:
             memory = self._deps.personal_memory
             captured_owner = None
+            request = chat_read_request.get()
             if (
                 memory is not None and scope.channel == "web" and scope.im_source is None
+                and not (request and request.policy and request.policy.experiment_isolate_memory)
                 and document is None and record is None
                 and user_skill_ref_reference.get() is None
                 and (browser is None or not browser.handoff_active)
@@ -966,7 +968,7 @@ class AgentScopeRuntime:
             attachments = chat_attachment_context.get()
             im_broadcast_card, local_im_files, org_enabled = im_capabilities
             deadline = new_turn_deadline(self._limits)
-            ordinary = chat_read_request.get() is not None
+            ordinary = request is not None
             reserve = min(_READ_SETTLEMENT_SECONDS, self._limits.turn_timeout_seconds / 5)
             turn = _Turn(
                 scope=scope,
@@ -993,7 +995,6 @@ class AgentScopeRuntime:
                 browser.ownership.browser_owned = True
                 browser.scope.attempt.task_id = turn.task_id
                 browser.scope.attempt.trace_id = turn.trace_id
-            request = chat_read_request.get()
             if request is not None and request.continuation_reference is not None:
                 try:
                     async with asyncio.timeout_at(turn.deadline):
@@ -1023,12 +1024,14 @@ class AgentScopeRuntime:
                 and (browser is None or not browser.ownership.browser_owned)
             ):
                 # The /runtime/handle body.message is still this original input.
+                submit = partial(
+                    memory.submit, turn.memory_owner, scope.session_id, message,
+                    client_request_id=chat_client_request_id.get(),
+                )
                 if browser is None:
-                    memory.submit(turn.memory_owner, scope.session_id, message)
+                    submit()
                 else:
-                    browser.ownership.after_route_success = partial(
-                        memory.submit, turn.memory_owner, scope.session_id, message
-                    )
+                    browser.ownership.after_route_success = submit
             return result
         finally:
             reset_turn_id(turn_token)

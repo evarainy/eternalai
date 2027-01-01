@@ -763,6 +763,10 @@ class PlatformChatReads:
     async def conversations(
         self, principal: Principal, args: dict[str, Any], _: dict[str, Any]
     ) -> SourceReadView:
+        request = chat_read_request.get()
+        if request and request.policy and request.policy.experiment_isolate_memory:
+            if args.get("conversation_id") != request.session_id:
+                raise _blocked("experiment_memory_isolated", "实验期间仅可读取当前会话。")
         owner = UserSkillOwner(
             tenant_id=principal.org_ctx.tenant_id, ai_user_id=principal.ai_user_id
         )
@@ -826,6 +830,9 @@ class PlatformChatReads:
     async def memories(
         self, principal: Principal, args: dict[str, Any], _: dict[str, Any]
     ) -> SourceReadView:
+        request = chat_read_request.get()
+        if request and request.policy and request.policy.experiment_isolate_memory:
+            raise _blocked("experiment_memory_isolated", "实验期间不可读取个人记忆。")
         rows = await self.memory.list_active(
             MemoryOwner(principal.org_ctx.tenant_id, principal.ai_user_id)
         )
