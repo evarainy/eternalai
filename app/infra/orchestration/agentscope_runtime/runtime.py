@@ -635,6 +635,8 @@ class _Turn:
     # Personal saved flows of an ordinary chat turn; None on restricted turns.
     user_skill: UserSkillTurn | None = None
     memory_owner: MemoryOwner | None = None
+    memory_request_id: str | None = None
+    memory_request_seq: int | None = None
     settlement_deadline: float | None = None
     continuation_capability: CapabilitySpec | None = None
 
@@ -956,8 +958,10 @@ class AgentScopeRuntime:
         try:
             memory = self._deps.personal_memory
             captured_owner = None
+            request = chat_read_request.get()
             if (
                 memory is not None and scope.channel == "web" and scope.im_source is None
+                and not (request and request.policy and request.policy.experiment_isolate_memory)
                 and document is None and record is None
                 and user_skill_ref_reference.get() is None
                 and (browser is None or not browser.handoff_active)
@@ -966,7 +970,7 @@ class AgentScopeRuntime:
             attachments = chat_attachment_context.get()
             im_broadcast_card, local_im_files, org_enabled = im_capabilities
             deadline = new_turn_deadline(self._limits)
-            ordinary = chat_read_request.get() is not None
+            ordinary = request is not None
             reserve = min(_READ_SETTLEMENT_SECONDS, self._limits.turn_timeout_seconds / 5)
             turn = _Turn(
                 scope=scope,
@@ -986,6 +990,7 @@ class AgentScopeRuntime:
                 im_broadcast_intent=im_broadcast_card and is_direct_im_broadcast_intent(message),
                 local_im_files=local_im_files,
                 memory_owner=captured_owner,
+                memory_request_id=chat_client_request_id.get(),
             )
             if browser is not None and record is not None:
                 # The record's task is never this turn's to close: the shell
@@ -993,7 +998,6 @@ class AgentScopeRuntime:
                 browser.ownership.browser_owned = True
                 browser.scope.attempt.task_id = turn.task_id
                 browser.scope.attempt.trace_id = turn.trace_id
-            request = chat_read_request.get()
             if request is not None and request.continuation_reference is not None:
                 try:
                     async with asyncio.timeout_at(turn.deadline):
@@ -1016,6 +1020,7 @@ class AgentScopeRuntime:
                 })
             if (
                 memory is not None and turn.memory_owner is not None
+                and turn.memory_request_seq is not None
                 and not (result.data and "im_broadcast_proposal" in result.data)
                 and result.status == "completed"
                 and (request is None or not request.temporary and await request.active())
@@ -1023,12 +1028,14 @@ class AgentScopeRuntime:
                 and (browser is None or not browser.ownership.browser_owned)
             ):
                 # The /runtime/handle body.message is still this original input.
+                submit = partial(
+                    memory.submit, turn.memory_owner, scope.session_id, message,
+                    client_request_id=turn.memory_request_id, request_seq=turn.memory_request_seq,
+                )
                 if browser is None:
-                    memory.submit(turn.memory_owner, scope.session_id, message)
+                    submit()
                 else:
-                    browser.ownership.after_route_success = partial(
-                        memory.submit, turn.memory_owner, scope.session_id, message
-                    )
+                    browser.ownership.after_route_success = submit
             return result
         finally:
             reset_turn_id(turn_token)
@@ -1072,6 +1079,21 @@ class AgentScopeRuntime:
         rollback = False
         rule = "internal_error"
         try:
+            memory = deps.personal_memory
+            request = chat_read_request.get()
+            remaining = turn.deadline - asyncio.get_running_loop().time()
+            if (
+                memory is not None and turn.memory_owner is not None and turn.memory_request_id
+                and (request is None or not request.temporary) and remaining > 0
+            ):
+                # An owner lock must not consume the turn's full answer budget.
+                try:
+                    async with asyncio.timeout(min(1.0, remaining / 5)):
+                        turn.memory_request_seq = await memory.reserve_request(
+                            turn.memory_owner, scope.session_id, turn.memory_request_id,
+                        )
+                except TimeoutError:
+                    _RUNTIME_LOGGER.warning("memory.skip reason=reservation_timeout")
             outcome = await self._turn_body(turn, state, message, ledger, progress)
             rule, rollback = outcome.rule, outcome.rollback
             request = chat_read_request.get()
@@ -1172,6 +1194,8 @@ class AgentScopeRuntime:
             # A completed source can still supply the reply after a model failure.
             # Discard that turn's context after interrupts and before releasing busy.
             rollback = rollback or ledger.model_error is not None
+            if rollback:
+                turn.memory_request_seq = None
             before_release: Callable[[], None] | None = (
                 partial(rollback_turn_state, state, progress.snapshot)
                 if rollback and progress.snapshot is not None

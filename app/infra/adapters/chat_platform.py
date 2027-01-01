@@ -39,6 +39,7 @@ from app.ports.user_profile import UserProfilePort
 from app.ports.user_skills import UserSkillError, UserSkillOwner
 from app.ports.work_object_dispatch import WorkDispatchError
 from app.system_entry.service import SystemEntryService
+from app.user_memories import sensitive_kind
 from app.user_skills.service import UserSkillService
 
 if TYPE_CHECKING:
@@ -763,6 +764,10 @@ class PlatformChatReads:
     async def conversations(
         self, principal: Principal, args: dict[str, Any], _: dict[str, Any]
     ) -> SourceReadView:
+        request = chat_read_request.get()
+        if request and request.policy and request.policy.experiment_isolate_memory:
+            if args.get("conversation_id") != request.session_id:
+                raise _blocked("experiment_memory_isolated", "实验期间仅可读取当前会话。")
         owner = UserSkillOwner(
             tenant_id=principal.org_ctx.tenant_id, ai_user_id=principal.ai_user_id
         )
@@ -826,11 +831,18 @@ class PlatformChatReads:
     async def memories(
         self, principal: Principal, args: dict[str, Any], _: dict[str, Any]
     ) -> SourceReadView:
+        request = chat_read_request.get()
+        if request and request.policy and request.policy.experiment_isolate_memory:
+            raise _blocked("experiment_memory_isolated", "实验期间不可读取个人记忆。")
         rows = await self.memory.list_active(
             MemoryOwner(principal.org_ctx.tenant_id, principal.ai_user_id)
         )
         category = args.get("category")
-        selected = [item for item in rows if category is None or item.category == category]
+        selected = [
+            row for row in rows
+            if (category is None or row.category == category)
+            and sensitive_kind(row.content) is None
+        ]
         return _listed(
             "本人记忆",
             [
