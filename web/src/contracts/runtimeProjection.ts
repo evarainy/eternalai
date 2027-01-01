@@ -717,9 +717,9 @@ export function shouldShowMultiSourceAnswer(entry: ProjectedResponse): boolean {
 export function safeCopyableAnswerText(entry: ProjectedResponse): string | null {
   if (entry.ephemeralTurn === true) return null;
   if (isTemporaryChatReply(entry)) {
-    if (entry.multiSource === undefined) return null;
-    if (getDirectlyVisibleNormalBranches(entry.multiSource).length === 0) return null;
-    return multiSourceNormalSummaryText(entry.multiSource);
+    return entry.multiSource === undefined
+      ? null
+      : multiSourceNormalSummaryText(entry.multiSource);
   }
   const trimmed = entry.text.trim();
   return trimmed.length > 0 ? entry.text : null;
@@ -752,6 +752,12 @@ export function visibleAssistantText(entry: ProjectedResponse): string | null {
   }
   if (!isDeterministicMultiSourceText(entry.text, entry.multiSource)) {
     return entry.text.trim() ? entry.text : null;
+  }
+  if (!isTemporaryChatReply(entry)) {
+    const lines = entry.multiSource.branches
+      .map((branch) => branch.summary.trim())
+      .filter(Boolean);
+    return lines.length > 0 ? lines.join('\n') : null;
   }
   const normalBranches = getDirectlyVisibleNormalBranches(entry.multiSource);
   const normalIds = new Set(normalBranches.map((branch) => branch.id));

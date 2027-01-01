@@ -771,9 +771,7 @@ function describeCoverage4D(
         }
       : coverage4d.summaryCoverage === 'partial'
         ? { label: '汇总覆盖：部分汇总', tone: 'warn' }
-        : coverage4d.summaryCoverage === 'absent'
-          ? { label: '汇总覆盖：无汇总', tone: 'mute' }
-          : { label: '汇总覆盖：未知', tone: 'mute' };
+        : { label: '汇总覆盖：未知', tone: 'mute' };
 
   const rawRowBadge: { label: string; tone: 'ok' | 'warn' | 'mute' } =
     coverage4d.rawRowCoverage === 'complete'
@@ -790,11 +788,7 @@ function describeCoverage4D(
         ? { label: '原始行覆盖：分页未全', tone: 'warn' }
         : coverage4d.rawRowCoverage === 'partial_fuzzy'
           ? { label: '原始行覆盖：模糊匹配未全', tone: 'warn' }
-          : coverage4d.rawRowCoverage === 'partial_filtered'
-            ? { label: '原始行覆盖：筛选未全', tone: 'warn' }
-            : coverage4d.rawRowCoverage === 'absent'
-              ? { label: '原始行覆盖：无原始行', tone: 'mute' }
-              : { label: '原始行覆盖：未知', tone: 'mute' };
+          : { label: '原始行覆盖：未知', tone: 'mute' };
 
   const fieldBadge: { label: string; tone: 'ok' | 'warn' | 'mute' } =
     coverage4d.fieldReturn === 'complete'
@@ -929,6 +923,12 @@ function renderDisplayMeta(displayMeta: SourceBranchDisplayMetaView): ReactNode 
   );
 }
 
+function formatEmptyRawValue(value: unknown): string | null {
+  if (value === null) return 'null';
+  if (typeof value === 'string') return JSON.stringify(value);
+  return null;
+}
+
 function renderFieldObservationCell(obs: FieldObservationView | undefined): ReactNode {
   if (obs === undefined) return <span className={styles.obsMute}>—</span>;
   if (obs.kind === 'explicit_zero') {
@@ -943,11 +943,15 @@ function renderFieldObservationCell(obs: FieldObservationView | undefined): Reac
     );
   }
   if (obs.kind === 'empty_value') {
+    const rawDetail = formatEmptyRawValue(obs.value);
     return (
       <span className={styles.obsCell}>
         <span className={styles.obsTag} data-obs-kind="empty_value">
           值为空
         </span>
+        {rawDetail !== null ? (
+          <code className={styles.obsRawCode}>{rawDetail}</code>
+        ) : null}
       </span>
     );
   }
@@ -978,7 +982,7 @@ function renderFieldObservationCell(obs: FieldObservationView | undefined): Reac
       </span>
     );
   }
-  // 'present' | 'value': render raw value preserving type distinction (number 0 vs string "0").
+  // 'present': render raw value preserving type distinction (number 0 vs string "0").
   if (typeof obs.value === 'number') {
     return obs.value === 0 ? (
       <span className={styles.obsCell}>
@@ -1018,11 +1022,15 @@ function renderFieldObservationCell(obs: FieldObservationView | undefined): Reac
     );
   }
   if (obs.value === null || obs.value === undefined) {
+    const rawDetail = formatEmptyRawValue(obs.value);
     return (
       <span className={styles.obsCell}>
         <span className={styles.obsTag} data-obs-kind="empty_value">
           值为空
         </span>
+        {rawDetail !== null ? (
+          <code className={styles.obsRawCode}>{rawDetail}</code>
+        ) : null}
       </span>
     );
   }
@@ -3005,6 +3013,7 @@ export function MultiSourceResultCard({
     ? result.branches.filter((branch) => !isSummaryMenjinBranch(branch))
     : result.branches;
   const directlyVisibleNormalBranches = getDirectlyVisibleNormalBranches(result);
+  const exportableMenjinBranches = directlyVisibleNormalBranches.filter(isSummaryMenjinBranch);
   const isMixedTurn =
     isTemporaryMultiSource(result) && directlyVisibleNormalBranches.length > 0;
   const clarificationTargetBranch =
@@ -3012,15 +3021,14 @@ export function MultiSourceResultCard({
       ? result.branches.find((branch) => branch.id === clarification.branchId) ?? null
       : null;
 
-  const renderClarificationCallout = (boundBranch?: SourceBranchView | null): ReactNode => {
+  const renderClarificationCallout = (): ReactNode => {
     if (clarification === undefined) return null;
-    const targetBranch = boundBranch ?? clarificationTargetBranch;
     return (
       <div className={styles.clarificationBox} role="note">
         <div className={styles.clarificationHead}>
           <span className={styles.clarificationTag}>
-            {targetBranch !== null
-              ? `局部补充说明 · 仅针对「${targetBranch.target}」`
+            {clarificationTargetBranch !== null
+              ? `局部补充说明 · 仅针对「${clarificationTargetBranch.target}」`
               : '局部补充说明'}
           </span>
           {directlyVisibleNormalBranches.length > 0 ? (
@@ -3095,8 +3103,6 @@ export function MultiSourceResultCard({
 
         <p className={styles.summary}>{branch.summary}</p>
 
-        {clarification?.branchId === branch.id ? renderClarificationCallout(branch) : null}
-
         {errorDetail !== null && !branch.summary.includes(errorDetail) ? (
           <p className={styles.errorHint}>{errorDetail}</p>
         ) : null}
@@ -3155,7 +3161,7 @@ export function MultiSourceResultCard({
         </div>
       ) : null}
 
-      {!expanded && clarification !== undefined ? renderClarificationCallout() : null}
+      {clarification !== undefined ? renderClarificationCallout() : null}
 
       {result.branches.length === 0 ? (
         clarification === undefined
@@ -3216,6 +3222,7 @@ export function MultiSourceResultCard({
                   <>
                     <MenjinAccessSummaryTable
                       branches={menjinAccessBranches}
+                      exportableBranches={exportableMenjinBranches}
                       readOnly={readOnly}
                     />
                     <details className={styles.rawBranches}>
@@ -3231,7 +3238,6 @@ export function MultiSourceResultCard({
                   </>
                 ) : null}
               </div>
-              {clarification?.branchId === null ? renderClarificationCallout() : null}
             </>
           ) : null}
         </>

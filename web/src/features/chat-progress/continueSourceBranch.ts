@@ -76,6 +76,11 @@ export async function continueSourceBranch({
   if (entry.role !== 'assistant' || entry.multiSource === undefined || !isValidSourceActionRef(reference)) {
     return { status: 'stale', message: '续查引用无效，请重新发起查询。' };
   }
+  const initialTargetBranch = entry.multiSource.branches.find((branch) => branch.id === branchId);
+  const initialAction = initialTargetBranch?.actions.find((action) => action.reference === reference);
+  if (initialTargetBranch === undefined || initialAction === undefined) {
+    return { status: 'stale', message: '续查引用无效或已失效，请重新发起查询。' };
+  }
   const stillCurrent = () => {
     const auth = useAuthStore.getState();
     const dock = useAIDockStore.getState();
@@ -138,6 +143,9 @@ export async function continueSourceBranch({
     const baseMulti =
       currentEntry.multiSource !== undefined ? currentEntry.multiSource : entry.multiSource;
     const previousBranch = baseMulti.branches.find((branch) => branch.id === branchId);
+    if (previousBranch === undefined) {
+      return { status: 'stale', message: '原来源分支已变化，请重新发起查询。' };
+    }
     const merged = mergeContinuationBranch(baseMulti, projected.multiSource, branchId);
     if (merged === null) {
       return { status: 'failed', message: '续查结果未能匹配原来源分支，请重新发起查询。' };

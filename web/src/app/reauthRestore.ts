@@ -265,8 +265,10 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
       : entry.multiSource);
     if (safeMulti === null || safeMulti.completion === 'none') return null;
     const hadTemporary = isTemporaryChatReply(entry);
+    const strippedBranches = safeMulti.branches.length !== entry.multiSource.branches.length;
     const keepAnswer =
       !hadTemporary &&
+      !strippedBranches &&
       shouldShowMultiSourceAnswer(entry) &&
       !isDeterministicMultiSourceText(entry.text, safeMulti);
     const { sheetFillResult: existingSheetFillResult, ...entryWithoutSheet } = entry;
@@ -277,7 +279,7 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
     return {
       ...entryWithoutSheet,
       ...(entry.temporaryTurn === true ? { temporaryTurn: undefined } : {}),
-      text: hadTemporary ? multiSourceSafeSummaryText(safeMulti) : entry.text,
+      text: hadTemporary || strippedBranches ? multiSourceSafeSummaryText(safeMulti) : entry.text,
       hasMultiSourceAnswer: keepAnswer ? true : undefined,
       confirm: hadTemporary ? null : entry.confirm,
       ...(hadTemporary ? { responseId: null, mcpRecoveryPath: undefined } : {}),

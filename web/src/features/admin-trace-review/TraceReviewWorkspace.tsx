@@ -141,7 +141,6 @@ export function TraceReviewWorkspace({
     setBatchError(null);
 
     try {
-      let forbiddenTriggered = false;
       const results = await Promise.allSettled(
         unique.map(async (runId) => {
           try {
@@ -150,13 +149,11 @@ export function TraceReviewWorkspace({
           } catch (error) {
             // 首个 403 立即中止同批其余在途请求并触发拒绝态，不等 Promise.allSettled 全完
             if (
-              !forbiddenTriggered &&
               seq === batchRequestSeqRef.current &&
               !controller.signal.aborted &&
               error instanceof ApiError &&
               error.status === 403
             ) {
-              forbiddenTriggered = true;
               cancelInFlightBatch();
               onForbidden?.(error);
             }
@@ -164,7 +161,7 @@ export function TraceReviewWorkspace({
           }
         }),
       );
-      if (forbiddenTriggered || seq !== batchRequestSeqRef.current || controller.signal.aborted) {
+      if (seq !== batchRequestSeqRef.current || controller.signal.aborted) {
         return;
       }
 

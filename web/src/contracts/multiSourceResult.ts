@@ -44,14 +44,12 @@ export interface SourceCoverageView {
   readonly truncated: boolean;
 }
 
-export type SummaryCoverageKind = 'complete' | 'partial' | 'absent' | 'unknown';
+export type SummaryCoverageKind = 'complete' | 'partial' | 'unknown';
 
 export type RawRowCoverageKind =
   | 'complete'
   | 'partial_paginated'
   | 'partial_fuzzy'
-  | 'partial_filtered'
-  | 'absent'
   | 'unknown';
 
 export type FieldReturnKind = 'complete' | 'partial' | 'unknown';
@@ -67,7 +65,6 @@ export interface SourceBranchCoverage4DView {
 
 export type FieldObservationKind =
   | 'present'
-  | 'value'
   | 'explicit_zero'
   | 'empty_value'
   | 'field_missing_or_invisible'
@@ -157,18 +154,11 @@ const EPHEMERAL_OPEN_SOURCE_DESTINATIONS = new Set<string>([
   'browser_run',
   'mcp_operation',
 ]);
-const SUMMARY_COVERAGES = new Set<SummaryCoverageKind>([
-  'complete',
-  'partial',
-  'absent',
-  'unknown',
-]);
+const SUMMARY_COVERAGES = new Set<SummaryCoverageKind>(['complete', 'partial', 'unknown']);
 const RAW_ROW_COVERAGES = new Set<RawRowCoverageKind>([
   'complete',
   'partial_paginated',
   'partial_fuzzy',
-  'partial_filtered',
-  'absent',
   'unknown',
 ]);
 const FIELD_RETURNS = new Set<FieldReturnKind>(['complete', 'partial', 'unknown']);
@@ -179,13 +169,55 @@ const MODEL_VIEW_TRUNCATIONS = new Set<ModelViewTruncationKind>([
 ]);
 const FIELD_OBSERVATION_KINDS = new Set<FieldObservationKind>([
   'present',
-  'value',
   'explicit_zero',
   'empty_value',
   'field_missing_or_invisible',
   'proven_row_absent',
   'unknown',
 ]);
+// Mirrors backend `app/chat_sources.py` `history_projection` allowlist for temporary/mixed turns.
+const TEMPORARY_HISTORY_CAPABILITIES: Readonly<Record<string, { readonly source: string; readonly title: string }>> = {
+  'menjin.get_stats': { source: 'menjin', title: '智能门禁期间进出统计' },
+  'menjin.get_in_prison': { source: 'menjin', title: '智能门禁当前在内' },
+  'menjin.list_gates': { source: 'menjin', title: '智能门禁门岗' },
+  'zhzx.get_situation': { source: 'zhzx', title: '指挥中心监管态势' },
+  'zhzx.get_duty_roster': { source: 'zhzx', title: '指挥中心月度值班表' },
+  'zhzx.list_duty_logs': { source: 'zhzx', title: '指挥中心值班日志' },
+  'zhzx.list_supervision': { source: 'zhzx', title: '指挥中心督察督导' },
+  'zhzx.list_hazards': { source: 'zhzx', title: '指挥中心问题隐患' },
+  'zhzx.list_reports': { source: 'zhzx', title: '指挥中心协调处置报表' },
+  'zhzx.list_daily_reports': { source: 'zhzx', title: '指挥中心数据日报' },
+  'zhyw.get_summary': { source: 'zhyw', title: '综合业务押犯态势' },
+  'zhyw.list_todos': { source: 'zhyw', title: '综合业务待办' },
+  'tijian.list_events': { source: 'tijian', title: '职工体检活动列表' },
+  'erp.list_depts': { source: 'erp', title: 'ERP 分公司目录' },
+  'oa.list_pending_documents': { source: 'oa', title: 'OA 待阅公文' },
+  'oa.list_pending_workflows': { source: 'oa', title: 'OA 待办事宜' },
+  'oa.list_system_messages': { source: 'oa', title: 'OA 系统消息' },
+  'desk.list_memos': { source: 'desk', title: '我的备忘录' },
+  'work.list_assigned': { source: 'work', title: '工作台到期与待办分类' },
+  'work.list_sent': { source: 'work', title: '我交办的事项' },
+  'work.list_series': { source: 'work', title: '周期事项' },
+  'work.list_completed': { source: 'work', title: '工作台近三十天办结' },
+  'u8.get_budget': { source: 'u8', title: 'U8 预算执行' },
+};
+const HISTORY_TIMESTAMP_PATTERN = /^[0-9T Z:+.-]+$/;
+
+function safeHistoryTimestamp(value: string | null): string | null {
+  if (value === null || !HISTORY_TIMESTAMP_PATTERN.test(value)) return null;
+  return Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+function hasBranchClarificationOrCandidates(branch: SourceBranchView): boolean {
+  if (branch.errorCode === 'needs_binding_scope') return true;
+  if (Array.isArray(branch.actions) && branch.actions.some((action) => action.kind === 'clarify_scope')) {
+    return true;
+  }
+  if (Array.isArray(branch.data?.candidates) && branch.data.candidates.length > 0) {
+    return true;
+  }
+  return false;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -480,10 +512,16 @@ export function parseMultiSourceResult(
     }
   }
   const hasTemporaryBranch = branches.some((branch) => branch.retention === 'temporary');
+  const rawCompletion = value.completion as SourceCompletion;
+  const hasPartialBranch = branches.some((branch) => isPartialBranchCoverage(branch));
+  const completion: SourceCompletion =
+    rawCompletion === 'complete' && (hasPartialBranch || value.clarification != null)
+      ? 'partial'
+      : rawCompletion;
   return {
     kind: 'multi_source_result',
     version: 1,
-    completion: value.completion as SourceCompletion,
+    completion,
     retention:
       value.clarification != null || hasTemporaryBranch
         ? 'temporary'
@@ -507,8 +545,9 @@ export function isTemporaryMultiSource(result: MultiSourceResultView | undefined
 }
 
 /**
- * Single authoritative selector for independently visible normal branches across mixed and
- * ordinary turns. Excludes every temporary branch and any branch bound to a local clarification.
+ * Single authoritative selector for independently deliverable normal branches across mixed and
+ * ordinary turns. Excludes every temporary branch, non-completed/errored branch, branch with
+ * in-branch scope clarification or candidates, and any branch bound to a local clarification.
  */
 export function getDirectlyVisibleNormalBranches(
   result: MultiSourceResultView,
@@ -520,6 +559,9 @@ export function getDirectlyVisibleNormalBranches(
       branch !== null &&
       typeof branch === 'object' &&
       branch.retention === 'normal' &&
+      branch.status === 'completed' &&
+      branch.errorCode === null &&
+      !hasBranchClarificationOrCandidates(branch) &&
       (clarificationBranchId === null || branch.id !== clarificationBranchId),
   );
 }
@@ -529,11 +571,7 @@ export function isPartialBranchCoverage(branch: SourceBranchView): boolean {
     return true;
   }
   const rawRowCoverage = branch.displayMeta?.coverage4d?.rawRowCoverage;
-  if (
-    rawRowCoverage === 'partial_paginated' ||
-    rawRowCoverage === 'partial_fuzzy' ||
-    rawRowCoverage === 'partial_filtered'
-  ) {
+  if (rawRowCoverage === 'partial_paginated' || rawRowCoverage === 'partial_fuzzy') {
     return true;
   }
   const coverage = branch.coverage;
@@ -555,8 +593,19 @@ export function mergeContinuationBranch(
   const index = existing.branches.findIndex((branch) => branch.id === targetBranchId);
   if (index === -1) return null;
   const replacedBranch = existing.branches[index]!;
+  // Retention is monotonic: a previously temporary branch may never be promoted back to normal.
+  const mergedBranchRetention: SourceRetention =
+    replacedBranch.retention === 'temporary' || replacement.retention === 'temporary'
+      ? 'temporary'
+      : 'normal';
   const updatedBranches = existing.branches.map((branch, idx) =>
-    idx === index ? { ...replacement, id: branch.id } : branch,
+    idx === index
+      ? {
+          ...replacement,
+          id: branch.id,
+          retention: mergedBranchRetention,
+        }
+      : branch,
   );
   // A page read uses the original scope, so a pending clarification still needs an answer.
   // Only replacing a previously uncompleted branch (e.g. u8_verify) may lift an incomplete
@@ -581,6 +630,7 @@ export function mergeContinuationBranch(
   const retention: SourceRetention =
     existing.retention === 'temporary' ||
     incoming.retention === 'temporary' ||
+    existing.clarification !== undefined ||
     updatedBranches.some((branch) => branch.retention === 'temporary')
       ? 'temporary'
       : 'normal';
@@ -592,9 +642,50 @@ export function mergeContinuationBranch(
   };
 }
 
+function rebuildTemporarySafeBranch(
+  branch: SourceBranchView,
+  nextIndex: number,
+): SourceBranchView | null {
+  const capability = branch.capabilityId;
+  if (capability === null) return null;
+  const allowed = Object.prototype.hasOwnProperty.call(TEMPORARY_HISTORY_CAPABILITIES, capability)
+    ? TEMPORARY_HISTORY_CAPABILITIES[capability]
+    : undefined;
+  if (allowed === undefined || allowed.source !== branch.source) {
+    return null;
+  }
+  let safeSummary = '来源查询已完成。';
+  if (branch.coverage !== null) {
+    if (branch.coverage.total !== null && branch.coverage.total >= 0) {
+      safeSummary = `来源共 ${branch.coverage.total} 条`;
+    } else if (branch.coverage.returnedCount !== null && branch.coverage.returnedCount >= 0) {
+      safeSummary = `本次返回 ${branch.coverage.returnedCount} 条`;
+    }
+  }
+  return {
+    id: `b${nextIndex + 1}`,
+    target: allowed.title,
+    source: branch.source,
+    capabilityId: capability,
+    capabilityVersion: branch.capabilityVersion,
+    status: 'completed',
+    errorCode: null,
+    summary: safeSummary,
+    scope: {},
+    observedAt: safeHistoryTimestamp(branch.observedAt),
+    readAt: safeHistoryTimestamp(branch.readAt),
+    data: null,
+    coverage: null,
+    actions: [],
+    retention: 'normal',
+  };
+}
+
 /**
- * Strip temporary branches and every continuation reference before writing a reauth restore
- * copy to sessionStorage (or when unsealing a restored copy).
+ * Strip temporary branches, in-branch clarification/candidate branches, and every continuation
+ * reference before writing a reauth restore copy to sessionStorage (or unsealing a restored copy).
+ * For mixed/temporary turns, rebuilds surviving allowlisted normal branches into minimal safe
+ * projections matching backend `app/chat_sources.py` `history_projection`.
  */
 export function sanitizeMultiSourceForPersistence(
   result: MultiSourceResultView,
@@ -606,34 +697,56 @@ export function sanitizeMultiSourceForPersistence(
   ) {
     return null;
   }
-  const normalBranches = getDirectlyVisibleNormalBranches(result).map((branch) => ({
-    ...branch,
-    actions:
-      result.clarification === undefined && Array.isArray(branch.actions)
-        ? (branch.actions as readonly SourceActionView[])
-            .filter(
-              (action) =>
-                action.kind !== 'next_page' &&
-                !(
-                  action.kind === 'open_source' &&
-                  typeof action.destination === 'string' &&
-                  EPHEMERAL_OPEN_SOURCE_DESTINATIONS.has(action.destination)
-                ),
-            )
-            .map((action) => ({
-              kind: action.kind,
-              label: action.label,
-              reference: null,
-              ...(action.destination ? { destination: action.destination } : {}),
-            }))
-        : [],
-  }));
+  const hadTemporary = isTemporaryMultiSource(result);
+  let normalBranches: SourceBranchView[];
+  if (hadTemporary) {
+    normalBranches = [];
+    for (const branch of getDirectlyVisibleNormalBranches(result)) {
+      const rebuilt = rebuildTemporarySafeBranch(branch, normalBranches.length);
+      if (rebuilt !== null) {
+        normalBranches.push(rebuilt);
+      }
+    }
+  } else {
+    normalBranches = result.branches
+      .filter(
+        (branch) =>
+          branch !== null &&
+          typeof branch === 'object' &&
+          branch.retention === 'normal' &&
+          !hasBranchClarificationOrCandidates(branch),
+      )
+      .map((branch) => ({
+        ...branch,
+        actions: Array.isArray(branch.actions)
+          ? (branch.actions as readonly SourceActionView[])
+              .filter(
+                (action) =>
+                  action.kind !== 'next_page' &&
+                  !(
+                    action.kind === 'open_source' &&
+                    typeof action.destination === 'string' &&
+                    EPHEMERAL_OPEN_SOURCE_DESTINATIONS.has(action.destination)
+                  ),
+              )
+              .map((action) => ({
+                kind: action.kind,
+                label: action.label,
+                reference: null,
+                ...(action.destination ? { destination: action.destination } : {}),
+              }))
+          : [],
+      }));
+  }
   if (normalBranches.length === 0) return null;
   const usable = normalBranches.some(
     (branch) => branch.status === 'completed' || branch.status === 'stale',
   );
-  const hadTemporary = isTemporaryMultiSource(result);
-  const complete = result.completion === 'complete' && !hadTemporary;
+  const complete =
+    result.completion === 'complete' &&
+    !hadTemporary &&
+    normalBranches.length === result.branches.length &&
+    normalBranches.every((branch) => branch.status === 'completed' && !isPartialBranchCoverage(branch));
   const safeSheetFillResult =
     !hadTemporary && result.sheetFillResult?.status === 'published'
       ? result.sheetFillResult

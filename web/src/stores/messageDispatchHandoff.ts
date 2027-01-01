@@ -1,4 +1,7 @@
-import type { SourceBranchView } from '../contracts/multiSourceResult';
+import {
+  getDirectlyVisibleNormalBranches,
+  type SourceBranchView,
+} from '../contracts/multiSourceResult';
 import {
   isRecord,
   isTemporaryChatReply,
@@ -120,20 +123,19 @@ export function chatReplyDispatchText(entry: ProjectedResponse): string | null {
     || entry.multiSource.hasConfirmationData
     || entry.multiSource.clarification !== undefined
   ) return null;
-  const menjinBranches = entry.multiSource.branches.filter(
+  const normalBranches = getDirectlyVisibleNormalBranches(entry.multiSource);
+  if (normalBranches.length === 0) return null;
+  const normalMenjinBranches = normalBranches.filter(
     (branch) => branch.capabilityId === 'menjin.search_access',
   );
-  if (
-    menjinBranches.length === 0
-    || entry.multiSource.branches.some(
-      (branch) => branch.capabilityId !== 'menjin.search_access' && branch.retention === 'temporary',
-    )
-  ) return null;
-  const parts = [menjinSummaryText(menjinBranches)];
-  for (const branch of entry.multiSource.branches) {
+  const parts: string[] = [];
+  if (normalMenjinBranches.length > 0) {
+    parts.push(menjinSummaryText(normalMenjinBranches));
+  }
+  for (const branch of normalBranches) {
     if (branch.capabilityId !== 'menjin.search_access' && branch.summary.trim()) {
       parts.push(`${branch.target}：${branch.summary.trim()}`);
     }
   }
-  return parts.join('\n');
+  return parts.length > 0 ? parts.join('\n') : null;
 }
