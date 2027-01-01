@@ -59,6 +59,7 @@ from app.chat_sources import (
     mcp_paging_service,
     source_branch_text,
 )
+from app.config import _DEFAULT_LLM_MODEL
 from app.contracts.sdui.models import UserAction
 from app.credential_markers import (
     has_credential_assignment,
@@ -724,7 +725,11 @@ class AgentScopeRuntime:
         if self._browser_shell is not None:
             raise ValueError("browser_handoff_already_installed")
         # Same startup check as the legacy IntentRouter.install_browser_checks.
-        expected = "glm-4.7" if configured_d_form_model is None else configured_d_form_model.strip()
+        expected = (
+            _DEFAULT_LLM_MODEL
+            if configured_d_form_model is None
+            else configured_d_form_model.strip()
+        )
         if not expected or self._deps.model_name != expected:
             raise ValueError("browser_intent_model_invalid")
         self._browser.install(handoff, submission)

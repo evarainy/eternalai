@@ -26,7 +26,7 @@ def test_disabled_browser_does_not_parse_provider_configuration() -> None:
         {**_environment(), "BROWSER_TRANSPORT": "invalid"}
     )
     assert settings.browser.enabled is False
-    assert settings.llm_model == "glm-4.7"
+    assert settings.llm_model == "qwen3.8-27b"
 
 
 def test_enabled_browser_has_explicit_transport_and_model_pin() -> None:

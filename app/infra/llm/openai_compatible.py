@@ -31,7 +31,7 @@ _SAFE_REQUEST_KEYS = (
     "model", "messages", "temperature", "top_p", "top_k", "max_tokens",
     "response_format", "chat_template_kwargs", "tools", "tool_choice",
 )
-_SAFE_MODEL_LABELS = frozenset({"glm-4.7", "qwen3.6-27b"})
+_SAFE_MODEL_LABELS = frozenset({"glm-4.7", "qwen3.6-27b", "qwen3.8-27b"})
 _SAFE_PROVIDER_ERROR_VALUES = {
     "type": frozenset({"invalid_request_error", "bad_request", "BadRequestError"}),
     "code": frozenset({
