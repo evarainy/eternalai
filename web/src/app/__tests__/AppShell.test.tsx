@@ -367,7 +367,7 @@ describe('AppShell primary navigation', () => {
     const panel = screen.getByRole('region', { name: '管理页面' });
     expect(panel).toHaveAttribute('data-panel', 'admin');
     expect(within(panel).getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual([
-      '/admin/registry', '/admin/tasks', '/admin/bindings',
+      '/admin/registry', '/admin/tasks', '/admin/knowledge', '/admin/bindings',
     ]);
   });
 

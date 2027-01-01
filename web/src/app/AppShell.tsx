@@ -92,6 +92,7 @@ interface AdminNavigationItem {
 const ADMIN_NAVIGATION: readonly AdminNavigationItem[] = [
   { icon: 'tool', label: '功能管理', to: '/admin/registry' },
   { icon: 'file', label: '任务证据', to: '/admin/tasks' },
+  { icon: 'folder', label: '业务知识库', to: '/admin/knowledge' },
   { icon: 'card', label: '绑定管理', to: ADMIN_BINDINGS_PATH },
 ];
 

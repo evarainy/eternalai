@@ -35,6 +35,8 @@ const CHAT_PROGRESS_CANCEL_CODES = new Set([
   'runtime_request_input_invalid',
 ]);
 const DESK_WORK_SUMMARY_503_CODES = new Set(['source_not_configured']);
+const ADMIN_EVIDENCE_CODE_ONLY_422_CODES = new Set(['invalid_evidence_request']);
+const ADMIN_EVIDENCE_CODE_ONLY_503_CODES = new Set(['evidence_unavailable']);
 const D_FORM_COLLECTION_409_CODES = new Set([
   'collection_expired',
   'collection_version_conflict',
@@ -113,6 +115,17 @@ function deskWorkSummaryCodeOnlyError(status: number, value: unknown): string | 
     return null;
   }
   return DESK_WORK_SUMMARY_503_CODES.has(detail.code) ? detail.code : null;
+}
+
+function adminEvidenceCodeOnlyError(status: number, value: unknown): string | null {
+  if (typeof value !== 'object' || value === null || !('detail' in value)) return null;
+  const detail = value.detail;
+  if (typeof detail !== 'object' || detail === null || !('code' in detail) || typeof detail.code !== 'string') {
+    return null;
+  }
+  if (status === 422 && ADMIN_EVIDENCE_CODE_ONLY_422_CODES.has(detail.code)) return detail.code;
+  if (status === 503 && ADMIN_EVIDENCE_CODE_ONLY_503_CODES.has(detail.code)) return detail.code;
+  return null;
 }
 
 function isAdminErrorEnvelope(value: unknown): value is AdminErrorEnvelope {
@@ -212,6 +225,11 @@ export const requestWithResponse = async <T>(
     const workSummaryCode = isDeskWorkSummary ? deskWorkSummaryCodeOnlyError(response.status, errorBody) : null;
     if (workSummaryCode !== null) {
       throw new ApiError(response.status, workSummaryCode, `HTTP ${response.status}: ${response.statusText}`);
+    }
+    const isAdminRoute = url.startsWith('/api/v1/admin/');
+    const adminEvidenceCode = isAdminRoute ? adminEvidenceCodeOnlyError(response.status, errorBody) : null;
+    if (adminEvidenceCode !== null) {
+      throw new ApiError(response.status, adminEvidenceCode, `HTTP ${response.status}: ${response.statusText}`);
     }
     throw new ApiError(response.status, `http_${response.status}`, `HTTP ${response.status}: ${response.statusText}`);
   }

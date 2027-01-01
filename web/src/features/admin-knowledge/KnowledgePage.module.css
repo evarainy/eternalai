@@ -1,0 +1,749 @@
+/*
+ * 业务知识库管理页：沿用工作台「墨、纸、印」视觉体系。
+ * 实色白纸卡片 + 浅灰辅助底 + 细线分隔；蓝色主操作；绿色当前生效；朱红删除/报错。
+ * 尺寸使用 rem 跟随标准/大字号缩放；不引入 backdrop-filter。
+ */
+
+.page {
+  display: grid;
+  width: min(1360px, 100%);
+  gap: 1rem;
+  margin: 0 auto;
+}
+
+.headerActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.subtitle {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.933rem;
+  line-height: 1.55;
+}
+
+.identityNotice {
+  padding: 1rem 1.2rem;
+  color: var(--text-2);
+  font-size: 0.933rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-card);
+}
+
+.errorBox {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.errorCodeLine {
+  display: inline-block;
+  margin-top: 0.15rem;
+  padding: 0.12rem 0.45rem;
+  color: var(--seal);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.8rem;
+  background: rgb(201 58 38 / 8%);
+  border-radius: 5px;
+  word-break: break-all;
+}
+
+/* ── 概览状态条 ── */
+.statsStrip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  overflow: hidden;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-card);
+  box-shadow: var(--card-shadow);
+}
+
+.statItem {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.9rem 1.1rem;
+  border-left: 1px solid var(--line);
+}
+
+.statItem:first-child {
+  border-left: 0;
+}
+
+.statLabel {
+  color: var(--text-2);
+  font-size: 0.83rem;
+  font-weight: 600;
+}
+
+.statValue {
+  color: var(--text);
+  font-family: var(--font-num);
+  font-size: 1.45rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
+.statValue[data-tone='ok'] {
+  color: var(--ok);
+}
+
+.statValue[data-tone='info'] {
+  color: var(--primary);
+}
+
+.statSub {
+  color: var(--text-3);
+  font-size: 0.78rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+/* ── 主体两栏工作区：左版本历史，右版本详情 ── */
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(19rem, 23rem) minmax(0, 1fr);
+  align-items: start;
+  gap: 1rem;
+}
+
+.panelCard {
+  display: grid;
+  overflow: hidden;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-card);
+  box-shadow: var(--card-shadow);
+}
+
+.panelHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.85rem 1.1rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.panelTitleGroup {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.panelTitle {
+  margin: 0;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.countPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.55rem;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  font-weight: 600;
+  background: var(--paper-2);
+  border-radius: 999px;
+}
+
+/* ── 版本列表 ── */
+.versionList {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.versionItem {
+  border-bottom: 1px solid var(--line);
+}
+
+.versionItem:last-child {
+  border-bottom: 0;
+}
+
+.versionButton {
+  display: grid;
+  width: 100%;
+  gap: 0.45rem;
+  padding: 0.9rem 1.05rem;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  transition: background-color 0.14s var(--ease);
+}
+
+.versionButton:hover {
+  background: var(--paper-2);
+}
+
+.versionButton[data-selected='true'] {
+  background: var(--primary-soft);
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+.versionTopRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+}
+
+.versionBadges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.versionId {
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.versionMeta {
+  display: grid;
+  gap: 0.2rem;
+  color: var(--text-2);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.versionMetaRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 0.6rem;
+}
+
+/* ── 状态徽章与代码片 ── */
+.statusBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  height: 1.5rem;
+  padding: 0 0.52rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 999px;
+}
+
+.statusDot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.statusBadge[data-tone='ok'] {
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.statusBadge[data-tone='ok'] .statusDot {
+  background: var(--ok);
+}
+
+.statusBadge[data-tone='info'] {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.statusBadge[data-tone='info'] .statusDot {
+  background: var(--primary);
+}
+
+.statusBadge[data-tone='warn'] {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.statusBadge[data-tone='warn'] .statusDot {
+  background: var(--warn-mark);
+}
+
+.statusBadge[data-tone='hot'] {
+  color: var(--seal);
+  background: var(--seal-soft);
+}
+
+.statusBadge[data-tone='hot'] .statusDot {
+  background: var(--seal);
+}
+
+.statusBadge[data-tone='mute'] {
+  color: var(--text-2);
+  background: var(--paper-3);
+}
+
+.statusBadge[data-tone='mute'] .statusDot {
+  background: var(--text-3);
+}
+
+.codeChip {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0.08rem 0.42rem;
+  color: var(--text-2);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.75rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  word-break: break-all;
+}
+
+/* ── 右侧选中版本详情 ── */
+.detailHeader {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1rem 1.15rem;
+  background: var(--paper-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.detailTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.detailMetaGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.55rem 0.9rem;
+}
+
+.detailMetaCell {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.detailMetaLabel {
+  color: var(--text-3);
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+
+.detailMetaValue {
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.actionRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.kindFilterBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.75rem 1.15rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.kindFilterBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: 1.95rem;
+  padding: 0 0.7rem;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.kindFilterBtn:hover {
+  color: var(--text);
+  border-color: var(--line-3);
+}
+
+.kindFilterBtn[aria-pressed='true'] {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: rgb(36 80 200 / 35%);
+}
+
+.entryList {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1rem 1.15rem;
+}
+
+.entryCard {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.9rem 1rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-ctl);
+}
+
+.entryHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+}
+
+.entryTitleWrap {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.entryTitle {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
+.entryContent {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.88rem;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.entryFoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 1rem;
+  padding-top: 0.5rem;
+  color: var(--text-3);
+  font-size: 0.78rem;
+  border-top: 1px solid var(--line);
+}
+
+.tagGroup {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.tagPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.45rem;
+  color: var(--text-2);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.74rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+/* ── 加载与空态 ── */
+.loadingBox {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 3rem 1.5rem;
+  color: var(--text-3);
+  font-size: 0.9rem;
+}
+
+.emptyBox {
+  display: grid;
+  justify-items: center;
+  gap: 0.55rem;
+  padding: 3rem 1.5rem;
+  text-align: center;
+}
+
+.emptyIconWrap {
+  display: grid;
+  width: 3rem;
+  height: 3rem;
+  color: var(--text-3);
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  place-items: center;
+}
+
+.emptyTitle {
+  margin: 0;
+  color: var(--text);
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.emptyDesc {
+  max-width: 30rem;
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.867rem;
+  line-height: 1.55;
+}
+
+/* ── 草稿编辑抽屉 ── */
+.drawerBody {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.draftToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.75rem 0.9rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+}
+
+.draftBaseSelect {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.draftEntryList {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.draftEntryCard {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.9rem 1rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-ctl);
+}
+
+.draftEntryHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.draftEntryTitle {
+  color: var(--text);
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+
+.draftFieldGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem 0.85rem;
+}
+
+.draftField {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.draftFieldFull {
+  grid-column: 1 / -1;
+}
+
+.draftFieldLabel {
+  color: var(--text-2);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.draftFieldHint {
+  color: var(--text-3);
+  font-size: 0.74rem;
+}
+
+.drawerFooter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+/* ── 差异预览弹窗 ── */
+.diffBody {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.diffControlBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.7rem 0.9rem;
+  background: var(--paper-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+}
+
+.diffSummaryPills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.diffList {
+  display: grid;
+  gap: 0.75rem;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding-right: 0.2rem;
+}
+
+.diffItemCard {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.85rem 0.95rem;
+  background: var(--paper);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-ctl);
+}
+
+.diffItemHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.diffColumns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+.diffColumn {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper-2);
+}
+
+.diffColumn[data-side='before'] {
+  background: rgb(201 58 38 / 5%);
+  border-color: rgb(201 58 38 / 18%);
+}
+
+.diffColumn[data-side='after'] {
+  background: rgb(26 127 69 / 6%);
+  border-color: rgb(26 127 69 / 20%);
+}
+
+.diffColumnLabel {
+  color: var(--text-2);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.diffFieldLine {
+  color: var(--text);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diffFieldKey {
+  color: var(--text-3);
+  font-weight: 600;
+  margin-right: 0.3rem;
+}
+
+:global(html[data-fx='lite']) .statsStrip,
+:global(html[data-fx='lite']) .panelCard {
+  box-shadow: none;
+}
+
+@media (max-width: 1024px) {
+  .statsStrip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .statItem:nth-child(3) {
+    border-left: 0;
+  }
+
+  .statItem:nth-child(n + 3) {
+    border-top: 1px solid var(--line);
+  }
+
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .detailMetaGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .statsStrip,
+  .detailMetaGrid,
+  .draftFieldGrid,
+  .diffColumns {
+    grid-template-columns: 1fr;
+  }
+
+  .statItem {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .statItem:first-child {
+    border-top: 0;
+  }
+}
