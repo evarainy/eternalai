@@ -782,10 +782,11 @@ class AgentScopeRuntime:
         request = chat_read_request.get()
         if request is not None:
             request.original_message = message
-            if uses_v2(request) or request.continuation_reference is not None:
-                protect_original(request, message)
-            elif is_restricted_original(message):
+            use_matter_guard = uses_v2(request) or request.continuation_reference is not None
+            if not use_matter_guard and is_restricted_original(message):
                 request.temporary = request.record_blocked = True
+            elif use_matter_guard or read_only(request):
+                protect_original(request, message)
         source = im_source_context.get()
         if source is not None:
             from app.ports.im_context import IMContextError

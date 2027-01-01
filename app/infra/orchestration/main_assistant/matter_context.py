@@ -75,7 +75,7 @@ _REQUEST_LOOKUP = re.compile(
     r"查|看|搜|找|核实|核对|调取|列出|提供|显示|给我|告诉我|何时|什么时候|在哪|是哪|是多少"
 )
 _INDIVIDUAL = re.compile(
-    r"资料|档案|个人|快查|姓名|编号|犯号|所在监区|所属监区|"
+    r"资料|档案|个人|快查|姓名|罪犯编号|人员编号|犯号|所在监区|所属监区|"
     r"(?:入监|收押|释放)(?:日期|时间|日|是?何时|是?什么时候)|(?:什么时候|何时)(?:入监|收押|释放)"
 )
 _AGGREGATE = re.compile(
@@ -178,7 +178,8 @@ def protect_original(request: ChatReadRequest, message: str) -> None:
         or has_personal_number(text)
         or asks_private_messages(original)
         or (card and card.card_id == "zhyw_search")
-        or re.search(r"助手(?:的|发布的)?资料|获准(?:查阅|查看)?的.{1,80}资料|犯号", text)
+        or re.search(r"助手(?:的|发布的)?资料|获准(?:查阅|查看)?的.{1,80}资料", text)
+        or any(label in text for label in ("犯号", "囚号", "人员号", "人员编号"))
         # Protect even a later withdrawn request. Revocation cannot undo retention guards.
         or any(
             _person_lookup(part)
@@ -186,7 +187,8 @@ def protect_original(request: ChatReadRequest, message: str) -> None:
             for part in _LOOKUP_CLAUSES.split(text)
         )
         or any(
-            _PERSON.search(part) and (_INDIVIDUAL.search(part) or not _AGGREGATE.search(part))
+            _PERSON.search(part)
+            and ("编号" in part or _INDIVIDUAL.search(part) or not _AGGREGATE.search(part))
             for part in re.split(r"[，,。；;！？?!、]|同时|另外|以及|顺便|并且", text)
         )
         or any(
@@ -219,6 +221,7 @@ class LookupIntent:
                     or _WITHDRAW_LOOKUP.search(part)
                     or _PERSON_REFERENCE.search(part)
                     or "信息" in part
+                    or "编号" in part
                     or _PERSON.search(part)
                     or _INDIVIDUAL.search(part)
                 ):
@@ -518,7 +521,6 @@ async def hydrate_and_reauthorize_matter_context(
     request: ChatReadRequest,
     message: str,
 ) -> MatterContext:
-    protect_original(request, message)
     if (
         not session_matches(scope)
         or request.session_id != scope.session_id
