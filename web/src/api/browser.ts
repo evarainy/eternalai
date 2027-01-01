@@ -350,7 +350,7 @@ export async function submitOrdinaryBrowserCapableMessage(
       || (!message.trim() && sourceActionRef === null)) throw new Error('browser_request_invalid');
   const clientCapabilities: Record<string, unknown> = {
     ...(extraClientCapabilities ?? {}),
-    ...(enableChatProgress ? { chat_progress_v1: true } : {}),
+    ...(enableChatProgress ? { chat_progress_v1: true, chat_progress_v2: true } : {}),
   };
   return customInstance<unknown>({
     url: '/api/v1/runtime/handle', method: 'POST', signal,

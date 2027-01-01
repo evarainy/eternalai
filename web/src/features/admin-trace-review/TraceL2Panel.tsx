@@ -7,6 +7,7 @@ import {
   revokeTraceL2,
 } from '../../api/adminTaskEvidence';
 import type { L2DetailRecord, L2RetentionGrant } from '../../api/adminTaskEvidence';
+import { ApiError } from '../../api/mutator';
 import { Icon } from '../../shared/ui/Icon';
 import {
   L2_DETAIL_STATUS_META,
@@ -22,6 +23,7 @@ interface TraceL2PanelProps {
   runId: string;
   defaultReviewer?: string | null;
   suggestedDetailIds?: readonly string[];
+  onForbidden?: (error: ApiError) => void;
 }
 
 interface LoadedL2Detail {
@@ -42,6 +44,7 @@ export function TraceL2Panel({
   runId,
   defaultReviewer,
   suggestedDetailIds = [],
+  onForbidden,
 }: TraceL2PanelProps) {
   const [expanded, setExpanded] = useState(false);
 
@@ -249,6 +252,9 @@ export function TraceL2Panel({
       }
       setLoadedDetail(null);
       setReadError(error);
+      if (error instanceof ApiError && error.status === 403) {
+        onForbidden?.(error);
+      }
     } finally {
       if (seq === readRequestSeqRef.current) {
         readAbortRef.current = null;

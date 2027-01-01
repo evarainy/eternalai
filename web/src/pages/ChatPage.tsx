@@ -39,6 +39,7 @@ import {
   projectTextResponse,
   isRecord,
   isTemporaryChatReply,
+  safeCopyableAnswerText,
   visibleAssistantText,
   type PresentationKind,
   type ProjectedResponse,
@@ -227,7 +228,7 @@ interface ChatSubmission {
   readonly deskContext: DeskChatContext | null;
   /** True when the submitted draft originated from a restricted/temporary prefill. */
   readonly restrictedDraft: boolean;
-  /** Whether this ordinary turn declares `client_capabilities.chat_progress_v1 = true`. */
+  /** Whether this ordinary turn declares `chat_progress_v1` + `chat_progress_v2`. */
   readonly enableChatProgress: boolean;
   /** Whether this ordinary turn allows in-place IM broadcast proposal cards. */
   readonly enableImBroadcastCard: boolean;
@@ -1322,7 +1323,7 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
             channel: 'web', session_id: sessionId, message, client_request_id: submission.requestId,
             client_capabilities: {
               ...broadcastCapabilities,
-              ...(enableChatProgress ? { chat_progress_v1: true } : {}),
+              ...(enableChatProgress ? { chat_progress_v1: true, chat_progress_v2: true } : {}),
             },
             ...(submission.collection === null ? {} : { d_form_collection: submission.collection }),
             ...(submission.deskContext === null ? {} : { desk_context: submission.deskContext }),
@@ -2407,12 +2408,25 @@ export default function ChatPage({ browserSkillId }: ChatPageProps) {
                             && entry.sheetFillResult === undefined
                             && entry.userSkill === undefined
                             && hasText;
+                          const copyText = safeCopyableAnswerText(
+                            turnTempInfo.temporaryEntryIndices.has(index)
+                              ? { ...entry, temporaryTurn: true }
+                              : entry,
+                          );
                           const dispatchText = chatReplyDispatchText(entry);
                           const broadcastText = canDeliver && allowEntryBroadcast ? assistantText : null;
-                          if (!hasText && dispatchText === null) return null;
+                          if (
+                            copyText === null &&
+                            !canSaveSkill &&
+                            !canDeliver &&
+                            broadcastText === null &&
+                            dispatchText === null
+                          ) {
+                            return null;
+                          }
                           return (
                             <div aria-label="回复操作" className={styles.messageActions} role="toolbar">
-                              {hasText ? <CopyAnswerButton text={entry.text} /> : null}
+                              {copyText !== null ? <CopyAnswerButton text={copyText} /> : null}
                               {canSaveSkill ? (
                                 <button
                                   className={styles.actionBtn}

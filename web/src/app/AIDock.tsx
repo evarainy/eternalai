@@ -190,7 +190,8 @@ export function AIDock({ suppressed = false }: AIDockProps) {
             session_id: identity.sessionId,
             client_request_id: identity.requestId,
             message,
-            client_capabilities: sourceRef === undefined ? { chat_progress_v1: true } : {},
+            client_capabilities:
+              sourceRef === undefined ? { chat_progress_v1: true, chat_progress_v2: true } : {},
             ...(sourceRef === undefined ? {} : { source_refs: [sourceRef] }),
             ...(deskContext === undefined ? {} : { desk_context: deskContext }),
           }),

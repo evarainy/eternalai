@@ -280,9 +280,7 @@ function sanitizeAssistantForPersistence(entry: ProjectedResponse): ProjectedRes
       text: hadTemporary ? multiSourceSafeSummaryText(safeMulti) : entry.text,
       hasMultiSourceAnswer: keepAnswer ? true : undefined,
       confirm: hadTemporary ? null : entry.confirm,
-      ...(entry.multiSource.clarification === undefined && entry.temporaryTurn !== true
-        ? {}
-        : { responseId: null, mcpRecoveryPath: undefined }),
+      ...(hadTemporary ? { responseId: null, mcpRecoveryPath: undefined } : {}),
       multiSource: safeMulti,
       ...(safeSheetFillResult === undefined ? {} : { sheetFillResult: safeSheetFillResult }),
     };

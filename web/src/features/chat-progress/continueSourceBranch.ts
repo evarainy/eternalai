@@ -113,7 +113,7 @@ export async function continueSourceBranch({
           client_request_id: requestId,
           message: '',
           source_action_ref: reference,
-          client_capabilities: { chat_progress_v1: true },
+          client_capabilities: { chat_progress_v1: true, chat_progress_v2: true },
         });
     if (!stillCurrent()) {
       return { status: 'stale', message: '会话或登录状态已变化，请重新发起查询。' };

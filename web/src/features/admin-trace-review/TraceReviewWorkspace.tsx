@@ -141,27 +141,31 @@ export function TraceReviewWorkspace({
     setBatchError(null);
 
     try {
+      let forbiddenTriggered = false;
       const results = await Promise.allSettled(
-        unique.map(async (runId) => ({
-          runId,
-          report: await getTraceCompleteness(runId, controller.signal),
-        })),
+        unique.map(async (runId) => {
+          try {
+            const report = await getTraceCompleteness(runId, controller.signal);
+            return { runId, report };
+          } catch (error) {
+            // 首个 403 立即中止同批其余在途请求并触发拒绝态，不等 Promise.allSettled 全完
+            if (
+              !forbiddenTriggered &&
+              seq === batchRequestSeqRef.current &&
+              !controller.signal.aborted &&
+              error instanceof ApiError &&
+              error.status === 403
+            ) {
+              forbiddenTriggered = true;
+              cancelInFlightBatch();
+              onForbidden?.(error);
+            }
+            throw error;
+          }
+        }),
       );
-      if (seq !== batchRequestSeqRef.current || controller.signal.aborted) {
+      if (forbiddenTriggered || seq !== batchRequestSeqRef.current || controller.signal.aborted) {
         return;
-      }
-
-      // 若任一完整性读请求返回 403，立即进入整页拒绝态并丢弃本批全部结果
-      for (const item of results) {
-        if (
-          item.status === 'rejected' &&
-          item.reason instanceof ApiError &&
-          item.reason.status === 403
-        ) {
-          cancelInFlightBatch();
-          onForbidden?.(item.reason);
-          return;
-        }
       }
 
       const failed: string[] = [];
@@ -494,6 +498,7 @@ export function TraceReviewWorkspace({
           />
           <TraceL2Panel
             defaultReviewer={currentUserId}
+            onForbidden={onForbidden}
             runId={activeRunId}
             suggestedDetailIds={suggestedDetailIds}
           />

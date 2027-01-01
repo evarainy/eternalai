@@ -118,6 +118,7 @@ export function chatReplyDispatchText(entry: ProjectedResponse): string | null {
     || entry.ephemeralTurn === true
     || entry.multiSource === undefined
     || entry.multiSource.hasConfirmationData
+    || entry.multiSource.clarification !== undefined
   ) return null;
   const menjinBranches = entry.multiSource.branches.filter(
     (branch) => branch.capabilityId === 'menjin.search_access',

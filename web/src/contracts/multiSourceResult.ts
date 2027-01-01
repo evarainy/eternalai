@@ -44,6 +44,52 @@ export interface SourceCoverageView {
   readonly truncated: boolean;
 }
 
+export type SummaryCoverageKind = 'complete' | 'partial' | 'absent' | 'unknown';
+
+export type RawRowCoverageKind =
+  | 'complete'
+  | 'partial_paginated'
+  | 'partial_fuzzy'
+  | 'partial_filtered'
+  | 'absent'
+  | 'unknown';
+
+export type FieldReturnKind = 'complete' | 'partial' | 'unknown';
+
+export type ModelViewTruncationKind = 'none' | 'truncated' | 'unknown';
+
+export interface SourceBranchCoverage4DView {
+  readonly summaryCoverage: SummaryCoverageKind;
+  readonly rawRowCoverage: RawRowCoverageKind;
+  readonly fieldReturn: FieldReturnKind;
+  readonly modelViewTruncation: ModelViewTruncationKind;
+}
+
+export type FieldObservationKind =
+  | 'present'
+  | 'value'
+  | 'explicit_zero'
+  | 'empty_value'
+  | 'field_missing_or_invisible'
+  | 'proven_row_absent'
+  | 'unknown';
+
+export interface FieldObservationView {
+  readonly kind: FieldObservationKind;
+  readonly value?: unknown;
+}
+
+export interface SourceBranchDisplayMetaView {
+  readonly coverage4d?: SourceBranchCoverage4DView;
+  readonly fieldObservations?: readonly Readonly<Record<string, FieldObservationView>>[];
+  readonly rowAbsence?: string;
+  readonly matchMode?: string;
+  readonly summaryConfirmedScope?: Record<string, unknown>;
+  readonly sourceConfirmedScope?: Record<string, unknown>;
+  readonly parameterDifferences?: readonly string[];
+  readonly gaps?: readonly string[];
+}
+
 export interface SourceBranchView {
   readonly id: string;
   readonly target: string;
@@ -60,6 +106,7 @@ export interface SourceBranchView {
   readonly coverage: SourceCoverageView | null;
   readonly actions: readonly SourceActionView[];
   readonly retention: SourceRetention;
+  readonly displayMeta?: SourceBranchDisplayMetaView;
 }
 
 interface SourceClarificationView {
@@ -109,6 +156,35 @@ const EPHEMERAL_OPEN_SOURCE_DESTINATIONS = new Set<string>([
   'emobile_attachment',
   'browser_run',
   'mcp_operation',
+]);
+const SUMMARY_COVERAGES = new Set<SummaryCoverageKind>([
+  'complete',
+  'partial',
+  'absent',
+  'unknown',
+]);
+const RAW_ROW_COVERAGES = new Set<RawRowCoverageKind>([
+  'complete',
+  'partial_paginated',
+  'partial_fuzzy',
+  'partial_filtered',
+  'absent',
+  'unknown',
+]);
+const FIELD_RETURNS = new Set<FieldReturnKind>(['complete', 'partial', 'unknown']);
+const MODEL_VIEW_TRUNCATIONS = new Set<ModelViewTruncationKind>([
+  'none',
+  'truncated',
+  'unknown',
+]);
+const FIELD_OBSERVATION_KINDS = new Set<FieldObservationKind>([
+  'present',
+  'value',
+  'explicit_zero',
+  'empty_value',
+  'field_missing_or_invisible',
+  'proven_row_absent',
+  'unknown',
 ]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -170,6 +246,127 @@ function parseActions(value: unknown, readOnly: boolean): readonly SourceActionV
   return actions;
 }
 
+function optionalNonEmptyStringArray(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim());
+  return items.length > 0 ? items : undefined;
+}
+
+function parseCoverage4D(value: unknown): SourceBranchCoverage4DView | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const hasKnownKey =
+    typeof value.summary_coverage === 'string' ||
+    typeof value.raw_row_coverage === 'string' ||
+    typeof value.field_return === 'string' ||
+    typeof value.model_view_truncation === 'string';
+  if (!hasKnownKey) return undefined;
+  const summaryCoverage =
+    typeof value.summary_coverage === 'string' &&
+    SUMMARY_COVERAGES.has(value.summary_coverage as SummaryCoverageKind)
+      ? (value.summary_coverage as SummaryCoverageKind)
+      : 'unknown';
+  const rawRowCoverage =
+    typeof value.raw_row_coverage === 'string' &&
+    RAW_ROW_COVERAGES.has(value.raw_row_coverage as RawRowCoverageKind)
+      ? (value.raw_row_coverage as RawRowCoverageKind)
+      : 'unknown';
+  const fieldReturn =
+    typeof value.field_return === 'string' &&
+    FIELD_RETURNS.has(value.field_return as FieldReturnKind)
+      ? (value.field_return as FieldReturnKind)
+      : 'unknown';
+  const modelViewTruncation =
+    typeof value.model_view_truncation === 'string' &&
+    MODEL_VIEW_TRUNCATIONS.has(value.model_view_truncation as ModelViewTruncationKind)
+      ? (value.model_view_truncation as ModelViewTruncationKind)
+      : 'unknown';
+  return {
+    summaryCoverage,
+    rawRowCoverage,
+    fieldReturn,
+    modelViewTruncation,
+  };
+}
+
+function parseFieldObservations(
+  value: unknown,
+): readonly Readonly<Record<string, FieldObservationView>>[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const rows: Readonly<Record<string, FieldObservationView>>[] = [];
+  for (const rawRow of value) {
+    if (!isPlainRecord(rawRow)) continue;
+    const row: Record<string, FieldObservationView> = {};
+    for (const [key, rawObs] of Object.entries(rawRow)) {
+      if (
+        !isPlainRecord(rawObs) ||
+        typeof rawObs.kind !== 'string' ||
+        !FIELD_OBSERVATION_KINDS.has(rawObs.kind as FieldObservationKind)
+      ) {
+        continue;
+      }
+      const kind = rawObs.kind as FieldObservationKind;
+      row[key] = Object.prototype.hasOwnProperty.call(rawObs, 'value')
+        ? { kind, value: rawObs.value }
+        : { kind };
+    }
+    if (Object.keys(row).length > 0) {
+      rows.push(row);
+    }
+  }
+  return rows.length > 0 ? rows : undefined;
+}
+
+function parseDisplayMeta(value: unknown): SourceBranchDisplayMetaView | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  // Never duplicate observed_at / read_at in displayMeta; reuse branch.observedAt / branch.readAt.
+  const coverage4d = parseCoverage4D(value.coverage_4d);
+  const fieldObservations = parseFieldObservations(value.field_observations);
+  const rowAbsence =
+    typeof value.row_absence === 'string' && value.row_absence.trim().length > 0
+      ? value.row_absence.trim()
+      : undefined;
+  const matchMode =
+    typeof value.match_mode === 'string' && value.match_mode.trim().length > 0
+      ? value.match_mode.trim()
+      : undefined;
+  const summaryConfirmedScope =
+    isPlainRecord(value.summary_confirmed_scope) &&
+    Object.keys(value.summary_confirmed_scope).length > 0
+      ? { ...value.summary_confirmed_scope }
+      : undefined;
+  const sourceConfirmedScope =
+    isPlainRecord(value.source_confirmed_scope) &&
+    Object.keys(value.source_confirmed_scope).length > 0
+      ? { ...value.source_confirmed_scope }
+      : undefined;
+  const parameterDifferences = optionalNonEmptyStringArray(value.parameter_differences);
+  const gaps = optionalNonEmptyStringArray(value.gaps);
+  if (
+    coverage4d === undefined &&
+    fieldObservations === undefined &&
+    rowAbsence === undefined &&
+    matchMode === undefined &&
+    summaryConfirmedScope === undefined &&
+    sourceConfirmedScope === undefined &&
+    parameterDifferences === undefined &&
+    gaps === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(coverage4d === undefined ? {} : { coverage4d }),
+    ...(fieldObservations === undefined ? {} : { fieldObservations }),
+    ...(rowAbsence === undefined ? {} : { rowAbsence }),
+    ...(matchMode === undefined ? {} : { matchMode }),
+    ...(summaryConfirmedScope === undefined ? {} : { summaryConfirmedScope }),
+    ...(sourceConfirmedScope === undefined ? {} : { sourceConfirmedScope }),
+    ...(parameterDifferences === undefined ? {} : { parameterDifferences }),
+    ...(gaps === undefined ? {} : { gaps }),
+  };
+}
+
 function parseBranch(value: unknown, readOnly: boolean): SourceBranchView | null {
   if (!isPlainRecord(value)) return null;
   if (
@@ -204,6 +401,8 @@ function parseBranch(value: unknown, readOnly: boolean): SourceBranchView | null
   }
   const scope = isPlainRecord(value.scope) ? value.scope : {};
   const data = isPlainRecord(value.data) ? value.data : null;
+  const displayMeta =
+    readOnly && retentionRaw === 'temporary' ? undefined : parseDisplayMeta(value.display_meta);
   return {
     id: value.id,
     target: value.target,
@@ -220,6 +419,7 @@ function parseBranch(value: unknown, readOnly: boolean): SourceBranchView | null
     coverage: parseCoverage(value.coverage),
     actions: parseActions(value.actions, readOnly),
     retention: retentionRaw as SourceRetention,
+    ...(displayMeta === undefined ? {} : { displayMeta }),
   };
 }
 
@@ -279,11 +479,15 @@ export function parseMultiSourceResult(
       sheetFillResult = parsedSheet;
     }
   }
+  const hasTemporaryBranch = branches.some((branch) => branch.retention === 'temporary');
   return {
     kind: 'multi_source_result',
     version: 1,
     completion: value.completion as SourceCompletion,
-    retention: value.clarification != null ? 'temporary' : value.retention as SourceRetention,
+    retention:
+      value.clarification != null || hasTemporaryBranch
+        ? 'temporary'
+        : (value.retention as SourceRetention),
     branches,
     ...(clarification === undefined ? {} : { clarification }),
     hasConfirmationData:
@@ -302,18 +506,39 @@ export function isTemporaryMultiSource(result: MultiSourceResultView | undefined
   );
 }
 
-function isPartialBranchCoverage(branch: SourceBranchView): boolean {
+/**
+ * Single authoritative selector for independently visible normal branches across mixed and
+ * ordinary turns. Excludes every temporary branch and any branch bound to a local clarification.
+ */
+export function getDirectlyVisibleNormalBranches(
+  result: MultiSourceResultView,
+): readonly SourceBranchView[] {
+  if (!Array.isArray(result.branches)) return [];
+  const clarificationBranchId = result.clarification?.branchId ?? null;
+  return result.branches.filter(
+    (branch) =>
+      branch !== null &&
+      typeof branch === 'object' &&
+      branch.retention === 'normal' &&
+      (clarificationBranchId === null || branch.id !== clarificationBranchId),
+  );
+}
+
+export function isPartialBranchCoverage(branch: SourceBranchView): boolean {
   if (branch.capabilityId === 'menjin.search_access' && branch.data?.partial === true) {
+    return true;
+  }
+  const rawRowCoverage = branch.displayMeta?.coverage4d?.rawRowCoverage;
+  if (
+    rawRowCoverage === 'partial_paginated' ||
+    rawRowCoverage === 'partial_fuzzy' ||
+    rawRowCoverage === 'partial_filtered'
+  ) {
     return true;
   }
   const coverage = branch.coverage;
   if (coverage === null) return false;
-  // Daily totals span the entire query; only raw rows are paginated (matches backend is_partial_coverage).
-  const aggregated =
-    branch.capabilityId === 'zhzx.list_daily_reports' &&
-    Array.isArray(branch.data?.daily_totals) &&
-    branch.data.daily_totals.length > 0;
-  return coverage.truncated || (coverage.hasMore === true && !aggregated);
+  return coverage.truncated || coverage.hasMore === true;
 }
 
 /**
@@ -381,11 +606,10 @@ export function sanitizeMultiSourceForPersistence(
   ) {
     return null;
   }
-  const normalBranches = result.branches
-    .filter((branch) => branch !== null && typeof branch === 'object' && branch.retention === 'normal')
-    .map((branch) => ({
-      ...branch,
-      actions: result.clarification === undefined && Array.isArray(branch.actions)
+  const normalBranches = getDirectlyVisibleNormalBranches(result).map((branch) => ({
+    ...branch,
+    actions:
+      result.clarification === undefined && Array.isArray(branch.actions)
         ? (branch.actions as readonly SourceActionView[])
             .filter(
               (action) =>
@@ -403,7 +627,7 @@ export function sanitizeMultiSourceForPersistence(
               ...(action.destination ? { destination: action.destination } : {}),
             }))
         : [],
-    }));
+  }));
   if (normalBranches.length === 0) return null;
   const usable = normalBranches.some(
     (branch) => branch.status === 'completed' || branch.status === 'stale',
@@ -425,9 +649,19 @@ export function sanitizeMultiSourceForPersistence(
   };
 }
 
+export function multiSourceNormalSummaryText(result: MultiSourceResultView): string | null {
+  const lines = getDirectlyVisibleNormalBranches(result)
+    .map((branch) => branch.summary.trim())
+    .filter(Boolean);
+  return lines.length > 0 ? lines.join('\n') : null;
+}
+
 export function multiSourceSafeSummaryText(result: MultiSourceResultView): string {
-  const lines = result.branches.map((branch) => branch.summary.trim()).filter(Boolean);
-  return lines.length > 0 ? lines.join('\n') : '已返回来源查询结果。';
+  const normalSummary = multiSourceNormalSummaryText(result);
+  if (normalSummary !== null) return normalSummary;
+  return isTemporaryMultiSource(result)
+    ? '本轮含仅临时展示的来源，受限内容未保存。'
+    : '已返回来源查询结果。';
 }
 
 function deterministicBranchLine(branch: SourceBranchView, firstLineOnly: boolean): string {
@@ -451,7 +685,14 @@ function deterministicMultiSourceCandidates(result: MultiSourceResultView): read
     .join('\n')
     .trim();
   const safeSummary = multiSourceSafeSummaryText(result).trim();
-  return [fullFallback, compactFallback, safeSummary].filter((item) => item.length > 0);
+  const allBranchSummary = result.branches
+    .map((branch) => branch.summary.trim())
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+  return [fullFallback, compactFallback, safeSummary, allBranchSummary].filter(
+    (item) => item.length > 0,
+  );
 }
 
 export function isDeterministicMultiSourceText(

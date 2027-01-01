@@ -67,15 +67,6 @@ export function TraceReviewNotesPanel({ runId, onForbidden }: TraceReviewNotesPa
     },
   });
 
-  // 切换 run_id 时立即隔离并重置本地批注草稿与提交反馈，防止将 A 的批注误提交给 B
-  const resetAddMutation = addMutation.reset;
-  useEffect(() => {
-    setDraftNote('');
-    setLocalError(null);
-    setSubmitSuccess(false);
-    resetAddMutation();
-  }, [resetAddMutation, trimmedRunId]);
-
   if (!trimmedRunId) {
     return (
       <div className={styles.emptyInline}>

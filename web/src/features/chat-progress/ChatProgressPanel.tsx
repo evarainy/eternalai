@@ -33,6 +33,8 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 
 function branchStatusLabel(stage: ChatProgressStage, status: string): string {
+  if (stage === 'computing') return '计算核对中';
+  if (stage === 'checking') return '安全核查中';
   if (stage === 'reading' || status === 'running') return '读取中';
   if (status === 'completed' || status === 'success') return '已完成';
   if (status === 'stale') return '历史快照';
@@ -108,7 +110,10 @@ export function ChatProgressPanel({
           <ul aria-label="来源读取进度" className={styles.branches}>
             {progress.branches.map((branch) => {
               const tone =
-                branch.stage === 'reading' || branch.status === 'running'
+                branch.stage === 'reading' ||
+                branch.stage === 'computing' ||
+                branch.stage === 'checking' ||
+                branch.status === 'running'
                   ? 'running'
                   : branch.status === 'completed' || branch.status === 'success'
                     ? 'done'
@@ -132,6 +137,22 @@ export function ChatProgressPanel({
               );
             })}
           </ul>
+        ) : null}
+        {progress.releasedSegments.length > 0 ? (
+          <div aria-label="已校验分段结果" className={styles.segmentList}>
+            {progress.releasedSegments.map((segment) => (
+              <section
+                className={styles.segmentItem}
+                data-segment-id={segment.segmentId}
+                key={segment.segmentId}
+              >
+                {segment.label ? (
+                  <div className={styles.segmentLabel}>{segment.label}</div>
+                ) : null}
+                <AnswerText className={styles.streamText} text={segment.text} />
+              </section>
+            ))}
+          </div>
         ) : null}
         {progress.streamText ? (
           <div className={styles.streamBody} data-streaming="true">

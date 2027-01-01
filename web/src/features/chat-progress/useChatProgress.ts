@@ -15,12 +15,21 @@ export interface LiveProgressBranch {
   readonly at: string;
 }
 
+export interface ReleasedProgressSegment {
+  readonly seq: number;
+  readonly segmentId: string;
+  readonly text: string;
+  readonly label?: string;
+  readonly branchId?: string;
+}
+
 export interface ChatProgressState {
   readonly active: boolean;
   readonly requestId: string | null;
   readonly stage: ChatProgressStage | null;
   readonly accepted: boolean;
   readonly branches: readonly LiveProgressBranch[];
+  readonly releasedSegments: readonly ReleasedProgressSegment[];
   readonly streamText: string;
   readonly cancelling: boolean;
   readonly cancelLocked: boolean;
@@ -31,6 +40,9 @@ export const CHAT_PROGRESS_STAGE_LABELS: Record<ChatProgressStage, string> = {
   accepted: '已受理，正在准备查询…',
   discovering: '正在识别并定位数据源…',
   reading: '正在读取各来源数据…',
+  computing: '正在进行数据核对与计算…',
+  checking: '正在进行安全与口径核查…',
+  segment_released: '已释放通过校验的结果分段…',
   settled: '正在汇总各来源结果…',
   streaming: '正在生成回复…',
   finished: '查询已完成，正在呈现结果…',
@@ -48,6 +60,7 @@ const IDLE_STATE: ChatProgressState = {
   stage: null,
   accepted: false,
   branches: [],
+  releasedSegments: [],
   streamText: '',
   cancelling: false,
   cancelLocked: false,
@@ -161,6 +174,7 @@ export function useChatProgress(
         stage: null,
         accepted: false,
         branches: [],
+        releasedSegments: [],
         streamText: '',
         cancelling: false,
         cancelLocked: false,
@@ -184,6 +198,9 @@ export function useChatProgress(
             event.stage === 'accepted' ||
             event.stage === 'discovering' ||
             event.stage === 'reading' ||
+            event.stage === 'computing' ||
+            event.stage === 'checking' ||
+            event.stage === 'segment_released' ||
             event.stage === 'settled' ||
             event.stage === 'streaming';
           const terminal = event.stage === 'finished' || event.stage === 'cancelled';
@@ -208,12 +225,14 @@ export function useChatProgress(
             }
             hasStreamedChunk = true;
           }
+          const abortedTerminal =
+            event.stage === 'cancelled'
+            || (event.stage === 'finished' && event.status !== 'completed');
           const resetsStream =
             (event.stage === 'streaming' && event.reset === true)
             || event.stage === 'discovering'
             || event.stage === 'reading'
-            || event.stage === 'cancelled'
-            || (event.stage === 'finished' && event.status !== 'completed');
+            || abortedTerminal;
           let buffered = drainBufferedDelta();
           if (resetsStream) {
             hasStreamedChunk = false;
@@ -222,20 +241,50 @@ export function useChatProgress(
           setState((prev) => {
             if (!prev.active || prev.requestId !== requestId) return prev;
             let branches = prev.branches;
-            if (event.branch_id !== undefined) {
+            if (
+              event.branch_id !== undefined &&
+              (event.stage !== 'segment_released' || event.status !== undefined)
+            ) {
               const branchId = event.branch_id;
+              const existingIndex = branches.findIndex((item) => item.id === branchId);
+              const existing = existingIndex === -1 ? undefined : branches[existingIndex];
               const nextEntry: LiveProgressBranch = {
                 id: branchId,
-                source: event.source ?? 'source',
-                stage: event.stage,
+                source: event.source ?? existing?.source ?? 'source',
+                stage: event.stage === 'segment_released' ? (existing?.stage ?? 'settled') : event.stage,
                 status: event.status ?? (event.stage === 'settled' ? 'completed' : 'running'),
                 at: event.at,
               };
-              const existingIndex = branches.findIndex((item) => item.id === branchId);
               branches =
                 existingIndex === -1
                   ? [...branches, nextEntry]
                   : branches.map((item, idx) => (idx === existingIndex ? nextEntry : item));
+            }
+            // Decouple releasedSegments from non-terminal stage transitions: never clear
+            // already-released validated segments when stage moves to reading/computing/checking/settled.
+            let releasedSegments = abortedTerminal ? [] : prev.releasedSegments;
+            if (
+              !abortedTerminal &&
+              event.stage === 'segment_released' &&
+              typeof event.text === 'string' &&
+              event.text.trim().length > 0
+            ) {
+              const segmentId = event.segment_id ?? `seq-${event.seq}`;
+              const nextSegment: ReleasedProgressSegment = {
+                seq: event.seq,
+                segmentId,
+                text: event.text,
+                ...(event.label !== undefined ? { label: event.label } : {}),
+                ...(event.branch_id !== undefined ? { branchId: event.branch_id } : {}),
+              };
+              const existingIdx = releasedSegments.findIndex((item) => item.segmentId === segmentId);
+              if (existingIdx === -1) {
+                releasedSegments = [...releasedSegments, nextSegment];
+              } else if (event.seq > releasedSegments[existingIdx]!.seq) {
+                releasedSegments = releasedSegments.map((item, idx) =>
+                  idx === existingIdx ? nextSegment : item,
+                );
+              }
             }
             let streamText = resetsStream
               ? ''
@@ -250,6 +299,7 @@ export function useChatProgress(
               stage: event.stage,
               accepted: prev.accepted || isAcceptedStage,
               branches,
+              releasedSegments,
               streamText,
               cancelLocked: prev.cancelLocked || terminal,
               cancelling: terminal ? false : prev.cancelling,

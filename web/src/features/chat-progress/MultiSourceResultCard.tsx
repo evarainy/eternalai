@@ -15,12 +15,17 @@ import { imDownloadUrl, imFileUrl } from '../../api/imLinks';
 import { systemEntryErrorMessage, type U8CaptchaAnswer } from '../../api/systemEntry';
 import { isSafeBrowserId } from '../../contracts/browserRunProjection';
 import { parseDeskMemoEntry, ZHYW_METRIC_LABELS, type DeskMemoEntry } from '../../contracts/deskContext';
-import type {
-  MultiSourceResultView,
-  SourceActionView,
-  SourceBranchStatus,
-  SourceBranchView,
-  SourceCoverageView,
+import {
+  getDirectlyVisibleNormalBranches,
+  isTemporaryMultiSource,
+  type FieldObservationView,
+  type MultiSourceResultView,
+  type SourceActionView,
+  type SourceBranchCoverage4DView,
+  type SourceBranchDisplayMetaView,
+  type SourceBranchStatus,
+  type SourceBranchView,
+  type SourceCoverageView,
 } from '../../contracts/multiSourceResult';
 import { isRecord, MCP_CONNECTIONS_ANCHOR, oaLinkNavigation } from '../../contracts/runtimeProjection';
 import { parseShanghaiTimestampMs } from '../../shared/lib/shanghaiTime';
@@ -211,6 +216,8 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   capabilities: '可用能力',
   timezone: '时区',
   date: '日期',
+  date_from: '开始日期',
+  date_to: '结束日期',
   is_today: '是否今日',
   registered_total: '在册人数',
   in_custody_total: '实际在押人数',
@@ -220,6 +227,7 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   duty_leader: '值班长',
   duty_police: '值班警力',
   reserve_police: '备勤警力',
+  police_count: '警力数',
   roster_leaders: '值班领导',
   roster_officers: '值班干警',
   unit_leader_names: '各单位主班领导',
@@ -228,7 +236,10 @@ const ITEM_FIELD_LABELS: Record<string, string> = {
   unit: '单位',
   row_level: '数据层级',
   registered: '在册',
+  actual_custody: '实际在押',
   in_custody: '实际在押',
+  在册: '在册',
+  实际在押: '实际在押',
   unit_count: '单位数',
   period: '时段',
   year: '年份',
@@ -691,6 +702,379 @@ function renderCoverage(coverage: SourceCoverageView): ReactNode {
     parts.push('已到末页');
   }
   return <div className={styles.coverage}>{parts.join(' · ')}</div>;
+}
+
+const ROW_LEVEL_LABELS: Record<string, string> = {
+  prison: '监狱级',
+  district: '监区级',
+};
+
+function scopeGranularityLabel(scope: Record<string, unknown> | undefined): '单日' | '范围' | null {
+  if (scope === undefined) return null;
+  const dateFrom =
+    typeof scope.date_from === 'string' && scope.date_from.trim() ? scope.date_from.trim() : null;
+  const dateTo =
+    typeof scope.date_to === 'string' && scope.date_to.trim() ? scope.date_to.trim() : null;
+  if (dateFrom !== null && dateTo !== null) {
+    return dateFrom === dateTo ? '单日' : '范围';
+  }
+  if (typeof scope.date === 'string' && scope.date.trim()) {
+    return '单日';
+  }
+  return null;
+}
+
+function formatConfirmedScopeParts(scope: Record<string, unknown>): string[] {
+  const parts: string[] = [];
+  const dateFrom =
+    typeof scope.date_from === 'string' && scope.date_from.trim() ? scope.date_from.trim() : null;
+  const dateTo =
+    typeof scope.date_to === 'string' && scope.date_to.trim() ? scope.date_to.trim() : null;
+  if (dateFrom !== null && dateTo !== null) {
+    parts.push(dateFrom === dateTo ? `日期：${dateFrom}（单日）` : `日期范围：${dateFrom} ~ ${dateTo}`);
+  }
+  for (const [key, value] of Object.entries(scope)) {
+    if ((key === 'date_from' || key === 'date_to') && dateFrom !== null && dateTo !== null) {
+      continue;
+    }
+    if (value === null || value === undefined || value === '') continue;
+    const label = ITEM_FIELD_LABELS[key] ?? key;
+    if (typeof value === 'string') {
+      const displayValue = key === 'row_level' ? (ROW_LEVEL_LABELS[value] ?? value) : value;
+      parts.push(`${label}：${displayValue}`);
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      parts.push(`${label}：${formatScalar(key, value)}`);
+    } else if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+      if (value.length > 0) parts.push(`${label}：${value.join('、')}`);
+    }
+  }
+  return parts;
+}
+
+function describeCoverage4D(
+  coverage4d: SourceBranchCoverage4DView,
+  displayMeta: SourceBranchDisplayMetaView,
+): Array<{ key: string; label: string; tone: 'ok' | 'warn' | 'mute' }> {
+  const summaryKind = scopeGranularityLabel(displayMeta.summaryConfirmedScope);
+  const sourceKind = scopeGranularityLabel(displayMeta.sourceConfirmedScope);
+
+  const summaryBadge: { label: string; tone: 'ok' | 'warn' | 'mute' } =
+    coverage4d.summaryCoverage === 'complete'
+      ? {
+          label:
+            summaryKind === '范围'
+              ? '汇总覆盖：独立范围汇总完整'
+              : summaryKind === '单日'
+                ? '汇总覆盖：独立单日汇总完整'
+                : '汇总覆盖：完整',
+          tone: 'ok',
+        }
+      : coverage4d.summaryCoverage === 'partial'
+        ? { label: '汇总覆盖：部分汇总', tone: 'warn' }
+        : coverage4d.summaryCoverage === 'absent'
+          ? { label: '汇总覆盖：无汇总', tone: 'mute' }
+          : { label: '汇总覆盖：未知', tone: 'mute' };
+
+  const rawRowBadge: { label: string; tone: 'ok' | 'warn' | 'mute' } =
+    coverage4d.rawRowCoverage === 'complete'
+      ? {
+          label:
+            sourceKind === '范围'
+              ? '原始行覆盖：范围明细完整'
+              : sourceKind === '单日'
+                ? '原始行覆盖：单日明细完整'
+                : '原始行覆盖：完整',
+          tone: 'ok',
+        }
+      : coverage4d.rawRowCoverage === 'partial_paginated'
+        ? { label: '原始行覆盖：分页未全', tone: 'warn' }
+        : coverage4d.rawRowCoverage === 'partial_fuzzy'
+          ? { label: '原始行覆盖：模糊匹配未全', tone: 'warn' }
+          : coverage4d.rawRowCoverage === 'partial_filtered'
+            ? { label: '原始行覆盖：筛选未全', tone: 'warn' }
+            : coverage4d.rawRowCoverage === 'absent'
+              ? { label: '原始行覆盖：无原始行', tone: 'mute' }
+              : { label: '原始行覆盖：未知', tone: 'mute' };
+
+  const fieldBadge: { label: string; tone: 'ok' | 'warn' | 'mute' } =
+    coverage4d.fieldReturn === 'complete'
+      ? { label: '字段返回：完整', tone: 'ok' }
+      : coverage4d.fieldReturn === 'partial'
+        ? { label: '字段返回：部分返回', tone: 'warn' }
+        : { label: '字段返回：未知', tone: 'mute' };
+
+  const truncationBadge: { label: string; tone: 'ok' | 'warn' | 'mute' } =
+    coverage4d.modelViewTruncation === 'none'
+      ? { label: '模型视图：未截断', tone: 'ok' }
+      : coverage4d.modelViewTruncation === 'truncated'
+        ? { label: '模型视图：已截断', tone: 'warn' }
+        : { label: '模型视图：未知', tone: 'mute' };
+
+  return [
+    { key: 'summary_coverage', ...summaryBadge },
+    { key: 'raw_row_coverage', ...rawRowBadge },
+    { key: 'field_return', ...fieldBadge },
+    { key: 'model_view_truncation', ...truncationBadge },
+  ];
+}
+
+function renderDisplayMeta(displayMeta: SourceBranchDisplayMetaView): ReactNode {
+  const badges: Array<{ key: string; label: string; tone: 'ok' | 'warn' | 'mute' }> = [];
+  if (displayMeta.coverage4d !== undefined) {
+    badges.push(...describeCoverage4D(displayMeta.coverage4d, displayMeta));
+  }
+  if (displayMeta.matchMode !== undefined) {
+    if (displayMeta.matchMode === 'fuzzy') {
+      badges.push({
+        key: 'match_mode',
+        label: '模糊匹配：未确认唯一精确单位',
+        tone: 'warn',
+      });
+    } else if (displayMeta.matchMode === 'exact') {
+      badges.push({
+        key: 'match_mode',
+        label: '精确匹配',
+        tone: 'ok',
+      });
+    } else {
+      badges.push({
+        key: 'match_mode',
+        label: `匹配方式：${displayMeta.matchMode}`,
+        tone: 'mute',
+      });
+    }
+  }
+  if (displayMeta.rowAbsence !== undefined) {
+    if (displayMeta.rowAbsence === 'proven_row_absent') {
+      badges.push({
+        key: 'row_absence',
+        label: '已证缺行：截至读取时点未发现',
+        tone: 'warn',
+      });
+    } else {
+      badges.push({
+        key: 'row_absence',
+        label: `缺行状态：${displayMeta.rowAbsence}`,
+        tone: 'mute',
+      });
+    }
+  }
+
+  const sourceScopeParts =
+    displayMeta.sourceConfirmedScope !== undefined
+      ? formatConfirmedScopeParts(displayMeta.sourceConfirmedScope)
+      : [];
+  const summaryScopeParts =
+    displayMeta.summaryConfirmedScope !== undefined
+      ? formatConfirmedScopeParts(displayMeta.summaryConfirmedScope)
+      : [];
+  const paramDiffs = displayMeta.parameterDifferences ?? [];
+  const gaps = displayMeta.gaps ?? [];
+
+  if (
+    badges.length === 0 &&
+    sourceScopeParts.length === 0 &&
+    summaryScopeParts.length === 0 &&
+    paramDiffs.length === 0 &&
+    gaps.length === 0
+  ) {
+    return null;
+  }
+
+  return (
+    <div className={styles.displayMetaBox}>
+      {badges.length > 0 ? (
+        <ul aria-label="覆盖与核验维度" className={styles.metaBadgeList}>
+          {badges.map((badge) => (
+            <li
+              className={styles.metaBadge}
+              data-tone={badge.tone}
+              key={badge.key}
+            >
+              {badge.label}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {sourceScopeParts.length > 0 ? (
+        <div className={styles.scopeProofLine}>
+          <strong>源端生效口径：</strong>
+          <span>{sourceScopeParts.join(' · ')}</span>
+        </div>
+      ) : null}
+      {summaryScopeParts.length > 0 ? (
+        <div className={styles.scopeProofLine}>
+          <strong>独立汇总口径：</strong>
+          <span>{summaryScopeParts.join(' · ')}</span>
+        </div>
+      ) : null}
+      {paramDiffs.length > 0 ? (
+        <div className={styles.warnNotice}>
+          <strong>参数差异：</strong>
+          <span>
+            请求参数与源端生效口径不一致（
+            {paramDiffs.map((key) => ITEM_FIELD_LABELS[key] ?? key).join('、')}
+            ）
+          </span>
+        </div>
+      ) : null}
+      {gaps.length > 0 ? (
+        <ul aria-label="覆盖缺口与局限" className={styles.gapList}>
+          {gaps.map((gap, idx) => (
+            <li key={`${idx}-${gap}`}>{gap}</li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+function renderFieldObservationCell(obs: FieldObservationView | undefined): ReactNode {
+  if (obs === undefined) return <span className={styles.obsMute}>—</span>;
+  if (obs.kind === 'explicit_zero') {
+    const rawText = typeof obs.value === 'number' ? String(obs.value) : '0';
+    return (
+      <span className={styles.obsCell}>
+        <strong className="wb-num">{rawText}</strong>
+        <span className={styles.obsTag} data-obs-kind="explicit_zero">
+          明确为零
+        </span>
+      </span>
+    );
+  }
+  if (obs.kind === 'empty_value') {
+    return (
+      <span className={styles.obsCell}>
+        <span className={styles.obsTag} data-obs-kind="empty_value">
+          值为空
+        </span>
+      </span>
+    );
+  }
+  if (obs.kind === 'field_missing_or_invisible') {
+    return (
+      <span className={styles.obsCell}>
+        <span className={styles.obsTag} data-obs-kind="field_missing_or_invisible">
+          字段未取得/不可见
+        </span>
+      </span>
+    );
+  }
+  if (obs.kind === 'proven_row_absent') {
+    return (
+      <span className={styles.obsCell}>
+        <span className={styles.obsTag} data-obs-kind="proven_row_absent">
+          已证缺行（截至读取时点未发现）
+        </span>
+      </span>
+    );
+  }
+  if (obs.kind === 'unknown') {
+    return (
+      <span className={styles.obsCell}>
+        <span className={styles.obsTag} data-obs-kind="unknown">
+          未知
+        </span>
+      </span>
+    );
+  }
+  // 'present' | 'value': render raw value preserving type distinction (number 0 vs string "0").
+  if (typeof obs.value === 'number') {
+    return obs.value === 0 ? (
+      <span className={styles.obsCell}>
+        <strong className="wb-num">0</strong>
+        <span className={styles.obsTag} data-obs-kind="explicit_zero">
+          数值 0
+        </span>
+      </span>
+    ) : (
+      <span className={styles.obsCell}>
+        <span className="wb-num">{String(obs.value)}</span>
+      </span>
+    );
+  }
+  if (typeof obs.value === 'string') {
+    if (obs.value.trim() === '0') {
+      return (
+        <span className={styles.obsCell}>
+          <code className={styles.obsRawCode}>{JSON.stringify(obs.value)}</code>
+          <span className={styles.obsTag} data-obs-kind="text_zero">
+            文本原值
+          </span>
+        </span>
+      );
+    }
+    return (
+      <span className={styles.obsCell}>
+        <span>{obs.value}</span>
+      </span>
+    );
+  }
+  if (typeof obs.value === 'boolean') {
+    return (
+      <span className={styles.obsCell}>
+        <span>{obs.value ? '是' : '否'}</span>
+      </span>
+    );
+  }
+  if (obs.value === null || obs.value === undefined) {
+    return (
+      <span className={styles.obsCell}>
+        <span className={styles.obsTag} data-obs-kind="empty_value">
+          值为空
+        </span>
+      </span>
+    );
+  }
+  return (
+    <span className={styles.obsCell}>
+      <span>{JSON.stringify(obs.value)}</span>
+    </span>
+  );
+}
+
+function renderFieldObservationsTable(
+  observations: readonly Readonly<Record<string, FieldObservationView>>[],
+): ReactNode {
+  if (observations.length === 0) return null;
+  const columns: string[] = [];
+  const seen = new Set<string>();
+  for (const row of observations) {
+    for (const key of Object.keys(row)) {
+      if (!seen.has(key)) {
+        seen.add(key);
+        columns.push(key);
+      }
+    }
+  }
+  if (columns.length === 0) return null;
+  return (
+    <div className={styles.dataStack}>
+      <span className={styles.subMeta}>
+        字段原值核验（按批准类型照录，严格区分数值 0 与文本 &quot;0&quot;）
+      </span>
+      <div className={styles.tableWrap}>
+        <table aria-label="字段原值与状态核验" className={`${styles.table} wb-num`}>
+          <thead>
+            <tr>
+              {columns.map((key) => (
+                <th key={key}>{ITEM_FIELD_LABELS[key] ?? key}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {observations.map((row, rowIdx) => (
+              <tr key={rowIdx}>
+                {columns.map((key) => (
+                  <td key={key}>{renderFieldObservationCell(row[key])}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 }
 
 function renderZhywCounts(data: Record<string, unknown>, unit: string): ReactNode {
@@ -2326,7 +2710,12 @@ function renderBranchData(
         {dailyNotice !== null && (dailyTotals.length > 0 || branch.source === 'zhzx') ? (
           <p className={styles.errorHint}>{dailyNotice}</p>
         ) : null}
-        {services.length > 0 ? renderItemList(services) : renderItemList(items)}
+        {branch.displayMeta?.fieldObservations !== undefined &&
+        branch.displayMeta.fieldObservations.length > 0
+          ? renderFieldObservationsTable(branch.displayMeta.fieldObservations)
+          : services.length > 0
+            ? renderItemList(services)
+            : renderItemList(items)}
       </div>
     );
   }
@@ -2615,6 +3004,35 @@ export function MultiSourceResultCard({
   const nonMenjinBranches = showMenjinSummary
     ? result.branches.filter((branch) => !isSummaryMenjinBranch(branch))
     : result.branches;
+  const directlyVisibleNormalBranches = getDirectlyVisibleNormalBranches(result);
+  const isMixedTurn =
+    isTemporaryMultiSource(result) && directlyVisibleNormalBranches.length > 0;
+  const clarificationTargetBranch =
+    clarification?.branchId != null
+      ? result.branches.find((branch) => branch.id === clarification.branchId) ?? null
+      : null;
+
+  const renderClarificationCallout = (boundBranch?: SourceBranchView | null): ReactNode => {
+    if (clarification === undefined) return null;
+    const targetBranch = boundBranch ?? clarificationTargetBranch;
+    return (
+      <div className={styles.clarificationBox} role="note">
+        <div className={styles.clarificationHead}>
+          <span className={styles.clarificationTag}>
+            {targetBranch !== null
+              ? `局部补充说明 · 仅针对「${targetBranch.target}」`
+              : '局部补充说明'}
+          </span>
+          {directlyVisibleNormalBranches.length > 0 ? (
+            <span className={styles.clarificationScopeNote}>
+              不影响已完成的正常来源结果
+            </span>
+          ) : null}
+        </div>
+        <p className={styles.summary}>{clarification.question}</p>
+      </div>
+    );
+  };
 
   const renderBranchSection = (branch: SourceBranchView): ReactNode => {
     const scopeParts = formatScopeParts(branch.scope);
@@ -2630,6 +3048,14 @@ export function MultiSourceResultCard({
           .map((action, idx) => renderAction(branch, action, idx))
           .filter((node): node is Exclude<ReactNode, null | undefined | boolean> => Boolean(node));
     const notice = branchNotices[branch.id];
+    const renderedData = renderBranchData(branch, readOnly, sessionId);
+    const standaloneObservations =
+      renderedData === null &&
+      branch.displayMeta?.fieldObservations !== undefined &&
+      branch.displayMeta.fieldObservations.length > 0 &&
+      !(readOnly && branch.retention === 'temporary')
+        ? renderFieldObservationsTable(branch.displayMeta.fieldObservations)
+        : null;
 
     return (
       <section
@@ -2658,26 +3084,29 @@ export function MultiSourceResultCard({
             ))}
             {observedText !== null ? (
               <span className="wb-num">
-                {branch.status === 'stale' ? `快照时点：${observedText}` : `数据时点：${observedText}`}
+                {branch.status === 'stale' ? `快照时点：${observedText}` : `业务观测时点：${observedText}`}
               </span>
             ) : null}
             {readText !== null ? (
-              <span className="wb-num">读取时间：{readText}</span>
+              <span className="wb-num">读取时点：{readText}</span>
             ) : null}
           </div>
         ) : null}
 
         <p className={styles.summary}>{branch.summary}</p>
 
-        {clarification?.branchId === branch.id ? (
-          <p className={styles.summary}>{clarification.question}</p>
-        ) : null}
+        {clarification?.branchId === branch.id ? renderClarificationCallout(branch) : null}
 
         {errorDetail !== null && !branch.summary.includes(errorDetail) ? (
           <p className={styles.errorHint}>{errorDetail}</p>
         ) : null}
 
-        {renderBranchData(branch, readOnly, sessionId)}
+        {renderedData}
+        {standaloneObservations}
+
+        {branch.displayMeta !== undefined && !(readOnly && branch.retention === 'temporary')
+          ? renderDisplayMeta(branch.displayMeta)
+          : null}
 
         {branch.coverage !== null ? renderCoverage(branch.coverage) : null}
 
@@ -2698,26 +3127,35 @@ export function MultiSourceResultCard({
   const sourceSummaryLabel = sourceNames.length > 0
     ? `${sourceNames.slice(0, 3).join('、')}${sourceNames.length > 3 ? ` 等 ${sourceNames.length} 类` : ''}（${result.branches.length}）`
     : '';
+  const collapsedInlineBranchIds = new Set(
+    !expanded && isMixedTurn ? directlyVisibleNormalBranches.map((branch) => branch.id) : [],
+  );
   const collapsedRecoveryActions = readOnly || expanded
     ? []
     : result.branches
-        .filter((branch) => branch.status === 'blocked')
+        .filter((branch) => branch.status === 'blocked' && !collapsedInlineBranchIds.has(branch.id))
         .flatMap((branch) =>
           branch.actions
             .filter((action) => INLINE_RECOVERY_ACTION_KINDS.has(action.kind))
             .map((action, idx) => renderAction(branch, action, idx)),
         )
         .filter((node): node is Exclude<ReactNode, null | undefined | boolean> => Boolean(node));
-  const collapsedNotices = expanded ? [] : Object.entries(branchNotices);
+  const collapsedNotices = expanded
+    ? []
+    : Object.entries(branchNotices).filter(([branchId]) => !collapsedInlineBranchIds.has(branchId));
 
   return (
     <div
       className={compact ? `${styles.container} ${styles.compact}` : styles.container}
       data-completion={result.completion}
     >
-      {!expanded && clarification !== undefined ? (
-        <p className={styles.summary}>{clarification.question}</p>
+      {!expanded && isMixedTurn ? (
+        <div aria-label="可直接展示的正常来源结果" className={styles.branchList}>
+          {directlyVisibleNormalBranches.map(renderBranchSection)}
+        </div>
       ) : null}
+
+      {!expanded && clarification !== undefined ? renderClarificationCallout() : null}
 
       {result.branches.length === 0 ? (
         clarification === undefined
@@ -2793,9 +3231,7 @@ export function MultiSourceResultCard({
                   </>
                 ) : null}
               </div>
-              {clarification?.branchId === null ? (
-                <p className={styles.summary}>{clarification.question}</p>
-              ) : null}
+              {clarification?.branchId === null ? renderClarificationCallout() : null}
             </>
           ) : null}
         </>

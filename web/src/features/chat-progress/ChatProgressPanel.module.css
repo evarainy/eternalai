@@ -206,6 +206,28 @@
   line-height: 1.65;
 }
 
+.segmentList {
+  display: flex;
+  flex-direction: column;
+  gap: 0.48rem;
+  max-width: 44em;
+}
+
+.segmentItem {
+  padding: 0.52rem 0.72rem;
+  color: var(--text);
+  background: var(--paper-2, #f8f9fc);
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px rgba(15, 123, 123, 0.22);
+}
+
+.segmentLabel {
+  margin-bottom: 0.22rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #0f7b7b;
+}
+
 .streamText {
   margin: 0.15rem 0 0.35rem;
   overflow-wrap: anywhere;
