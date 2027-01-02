@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Collection, Sequence
+from decimal import Decimal
 from typing import Any
 
 from app.chat_sources import (
@@ -71,18 +73,58 @@ _CALL = re.compile(
     r"|(?<![a-zA-Z0-9_])([a-zA-Z0-9_-]+__[a-zA-Z0-9_-]+)(?![a-zA-Z0-9_])"
     r"|[\x60（]\s*([A-Za-z0-9_-]+[._][A-Za-z0-9_.-]+)\s*(?=[\x60）])"
 )
-_CLAIM_CONTEXT = re.compile(
-    r"举例说明|例如|假设|上轮|刚才|前面提到|之前提到|此前对话|历史对话"
+_NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_UNIT = r"人次|人|辆次|辆|万元|亿元|元|%|件|项|条|天|日|家|名额|个"
+_QUANTITY = re.compile(rf"({_NUMBER})\s*({_UNIT})")
+_FULL_DATE = re.compile(
+    r"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)|"
+    r"(?:\d{4}年)?\d{1,2}月\d{1,2}"
+    rf"(?:日|(?!\d|[.,]\d|\s*(?:{_UNIT}))))"
 )
-_BUSINESS_CLAIM = re.compile(
-    r"(?:来源[*_]*\s*[:：]|(?:数据|结果)来自)\s*[*_]*(?:综合业务|指挥中心|门禁|体检|ERP|U8|OA|zhyw|zhzx)"
-    r"|(?:根据|来自|已查询).{0,12}(?:系统|指挥中心|综合业务|门禁|体检|ERP|U8|OA)"
-    r".{0,12}(?:结果|数据|显示|快照)"
-    r"|(?:在册|实际在押|在押|备勤|值班警力|寄押|待释|已释|产值|预算|执行率|报名人数|"
-    r"剩余名额|进出人次|待办|超期)[^，。；\n]{0,12}\d[\d,.]*[*_]*\s*"
-    r"(?:人次|人|辆次|万元|元|[%％]|件|项|条|名额)",
-    re.I,
+_ORDINAL = re.compile(
+    r"(?m)^[ \t]*(?:#+[ \t]*[一二三四五六七八九十\d]+|\d+)[ \t]*(?:[、)]|\.(?!\d))"
 )
+_CELL = re.compile(rf"(?<=\|)[ \t]*({_NUMBER})[ \t]*(?=\|)")
+_SOURCE_CLAIM = re.compile(
+    r"(?:数据|结果)来自|来源[*_]*[:：]"
+    r"|来自[^，,。；\n]{0,12}(?:系统|日报|快照|数据|结果|记录)"
+    r"|(?:根据|经查|已查(?:询)?)(?:当前|今日|今天|昨日|昨天|最新)?"
+    r"[^，。；\n]{0,12}(?:系统|日报|快照|数据|记录)"
+)
+_LIMIT_OR_QUESTION = re.compile(r"无法查询|不支持|未取得|请先|请提供|请问|需要您")
+
+
+def ungrounded_numbers(text: str, *, user_text: str = "") -> tuple[str, ...]:
+    """Called only before any business branch. Dates never authorize their component numbers."""
+    def clean(value: str) -> str:
+        normalized = unicodedata.normalize("NFKC", value).replace("*", "").replace("_", "")
+        return _ORDINAL.sub("", _FULL_DATE.sub(" ", normalized))
+
+    def number(value: str) -> Decimal:
+        return Decimal(value.replace(",", ""))
+
+    user = clean(user_text)
+    quantities = {(number(m[1]), m[2]) for m in _QUANTITY.finditer(user)}
+    bare = {number(m[0]) for m in re.finditer(_NUMBER, _QUANTITY.sub(" ", user))}
+    answer = clean(text)
+    unknown = [
+        str(value) for m in _QUANTITY.finditer(answer)
+        if (value := number(m[1])) not in bare and (value, m[2]) not in quantities
+    ]
+    unknown.extend(
+        str(value) for m in _CELL.finditer(answer) if (value := number(m[1])) not in bare
+    )
+    return tuple(dict.fromkeys(unknown))
+
+
+def ungrounded_claim(text: str, *, user_text: str = "") -> bool:
+    return bool(ungrounded_numbers(text, user_text=user_text)) or any(
+        _SOURCE_CLAIM.search(sentence)
+        for sentence in re.split(r"[，,。！？；!?;\n]", text)
+        if not _LIMIT_OR_QUESTION.search(sentence)
+    )
+
+
 _SAFE_ERRORS = frozenset({
     "erp_invalid_dept", "erp_invalid_query", "u8_captcha_required",
     "u8_fiscal_year_unavailable", "u8_budget_no_scheme", "tijian_not_found",
@@ -359,7 +401,12 @@ def _branch(
         coverage=view.coverage if allowed else None,
         actions=view.actions
         if allowed
-        else [action for action in view.actions if action.kind == "u8_verify"],
+        else [
+            action if action.kind == "u8_verify"
+            else SourceAction(kind="clarify_scope", label="选择查询范围")
+            for action in view.actions if action.kind == "u8_verify"
+            or (action.kind == "clarify_scope" and error == "needs_binding_scope")
+        ],
         retention=retention,
         display_meta=(
             dataset.display_meta if allowed and dataset and retention == "normal" else None
@@ -412,7 +459,10 @@ def _branches(
     seen: set[tuple[str | None, str, str, str | None, str | None]] = set()
     result = []
     for branch in sorted(branches, key=lambda b: order.get(b.id, len(order))):
-        if branch.status in {"blocked", "failed", "timeout"}:
+        if (
+            branch.status in {"blocked", "failed", "timeout"}
+            and branch.error_code != "batch_overflow"
+        ):
             suffix = None
             if branch.error_code not in _DENIED and branch.error_code not in {
                 "duplicate_call", "duplicate_success_call",
@@ -437,6 +487,7 @@ def _summary(
     if request.temporary or not delivery:
         return None
     reads = {item.branch_id: item for item in ledger.executions}
+    candidate = None
     for branch in reversed(branches):
         item = reads.get(branch.id)
         if (
@@ -469,7 +520,12 @@ def _summary(
             }
             if changed:
                 correction = json.dumps(changed, ensure_ascii=False)
-        return MatterSummary(
+        if candidate and (
+            candidate.capability_id != item.capability_id
+            or candidate.source_confirmed_scope != dimensions
+        ):
+            return None
+        candidate = MatterSummary(
             capability_id=item.capability_id,
             source_confirmed_scope=dimensions,
             observed_at=branch.observed_at,
@@ -480,7 +536,9 @@ def _summary(
                 context.snapshot.version_id if context and context.snapshot else ""
             ),
         )
-    return None
+        if not uses_v2(request):
+            break
+    return candidate
 
 
 def _branch_text(branch: SourceBranch) -> str:
@@ -615,10 +673,8 @@ async def settle(
     if (
         text and not ledger.executions and not branches
         and not isinstance(ledger.terminal, (Clarify, Unsupported))
-        and any(
-            _BUSINESS_CLAIM.search(sentence) and not _CLAIM_CONTEXT.search(sentence)
-            for sentence in re.split(r"[。！？\n]+", text) if sentence.strip()
-        )
+        and not clarifications
+        and ungrounded_claim(text, user_text=request.original_message)
     ):
         _LOG.warning("v2_delivery text_withheld run_id=%s reason=ungrounded_claim", run_id)
         text = None

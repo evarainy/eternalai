@@ -49,6 +49,7 @@ from app.ports.policy_guard import PolicyGuardPort
 from app.ports.request_context import RequestOrgContext
 from app.ports.response_projection_contract import canonical_schema_digest
 from app.ports.user_skills import UserSkillOwner
+from app.semantics.capability_cards import card_for
 from app.semantics.clock_time import DATE_PATTERN, parse_days
 from app.semantics.contracts import excludes_detail, is_explicit_detail_authorized
 from app.semantics.registry import exposure_for
@@ -359,6 +360,41 @@ def confirmed_scope(values: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def merge_confirmed_scope(
+    previous: MatterSummary, target: str, properties: dict[str, Any], arguments: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Only transfer source-confirmed dimensions expressible by the target."""
+    family = card_for(target).scope_family
+    if not family or family != card_for(previous.capability_id).scope_family:
+        return None
+    original = previous.source_confirmed_scope
+    if family == "erp" and ("dept" not in original or "dept" not in properties):
+        return None
+    inherited = dict(original)
+    if family == "erp" and target != previous.capability_id:
+        inherited = {"dept": original["dept"]}
+    time_keys = {"date", "date_from", "date_to", "effective_month", "as_of_date"}
+    changed = time_keys.intersection(arguments)
+    if changed == {"date_from"} or changed == {"date_to"}:
+        start = arguments.get("date_from", inherited.get("date_from") or inherited.get("date"))
+        end = arguments.get("date_to", inherited.get("date_to") or inherited.get("date"))
+        if not start or not end or str(start) > str(end):
+            return None
+        for key in ("date", "effective_month", "as_of_date"):
+            inherited.pop(key, None)
+        inherited["date_from"] = start
+        inherited["date_to"] = end
+    elif changed:
+        inherited = {k: v for k, v in inherited.items() if k not in time_keys}
+    elif inherited.get("date_from") and inherited["date_from"] == inherited.get("date_to"):
+        if "date" in properties:
+            inherited["date"] = inherited.pop("date_from")
+            del inherited["date_to"]
+    if inherited.keys() - properties.keys():
+        return None
+    return {**inherited, **arguments}
+
+
 async def current_grant(
     deps: AgentScopeRuntimeDependencies,
     scope: ReadToolScope,
@@ -623,7 +659,8 @@ async def hydrate_and_reauthorize_matter_context(
             "上轮已核实事项 " + json.dumps(
                 {"capability_id": summary.capability_id, **dimensions}, ensure_ascii=False,
             )
-            + '。延续时对同一工具传 scope_mode="previous"，只填本轮更正的维度，'
+            + ('。延续时对同族兼容工具' if v2 else '。延续时对同一工具')
+            + '传 scope_mode="previous"，只填本轮更正的维度，'
             '其余沿用上轮范围。全新查询传 scope_mode="new"。禁止推测对象名，须实时重查。\n'
         )
     today = request.started_at.astimezone(ZoneInfo("Asia/Shanghai")).date()

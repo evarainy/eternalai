@@ -363,6 +363,7 @@ services/decision/*
 !app/infra/orchestration/main_assistant/matter_context.py
 !app/infra/orchestration/main_assistant/middleware_v2.py
 !app/infra/orchestration/main_assistant/policy.py
+!app/infra/orchestration/main_assistant/receipts.py
 !app/infra/orchestration/main_assistant/settlement.py
 !app/infra/orchestration/main_assistant/toolkit_v2.py
 !app/infra/orchestration/overview_evaluation.py
@@ -499,6 +500,7 @@ services/decision/*
 !app/runtime/response_projection.py
 !app/runtime/runtime.py
 !app/semantics/__init__.py
+!app/semantics/capability_cards.py
 !app/semantics/clock_time.py
 !app/semantics/contracts.py
 !app/semantics/coverage.py

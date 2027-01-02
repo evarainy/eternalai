@@ -127,6 +127,7 @@ from app.ports.trace import TraceL2StorePort, TracePort, TraceReviewStorePort, t
 from app.ports.user_skills import RecordCall, RecordExclusion
 from app.runtime.document_qa import DocumentQAService
 from app.runtime.response_projection import project_response_data
+from app.semantics.capability_cards import card_for
 from app.semantics.packs import zhyw
 from app.semantics.registry import DEFAULT_REGISTRY, exposure_for
 from app.sheet_workbench.snapshots import extract, hint
@@ -592,7 +593,9 @@ def _read_evidence(
         proof = replace(proof, raw_row_coverage="partial_paginated")
     rows: tuple[dict[str, Any], ...] = ()
     observations: tuple[dict[str, FieldObservation], ...] = ()
-    daily = capability_id == "zhzx.list_daily_reports"
+    card = card_for(capability_id)
+    spec = card.coverage
+    daily = spec.strategy == "daily_reports"
     if isinstance(payload, dict):
         if daily:
             fields = effective_output_schema(capability)["properties"]["data"]["properties"][
@@ -610,7 +613,10 @@ def _read_evidence(
                         fields.keys() <= item.keys() for item in items
                     ) else "partial",
                 )
-            rows = tuple(_daily_compute_row(item) for item in items)
+            rows = (
+                tuple(items) if strict_provenance
+                else tuple(_daily_compute_row(item) for item in items)
+            )
         elif isinstance(payload.get("items"), list):
             rows = tuple(item for item in payload["items"] if isinstance(item, dict))
         else:
@@ -619,41 +625,35 @@ def _read_evidence(
     summary_fields: dict[str, frozenset[str]] = {}
     if strict_provenance and model_allowed and exposure.allow_facts and isinstance(payload, dict):
         tables = {path: tuple(items) for path, items in _dataset_paths(payload)}
-        if daily:
-            tables["items"] = rows
-            if proof.summary_coverage == "complete" and tables.get("daily_totals"):
-                # Only these two measures come from the dashboard. Other columns
-                # (including unit_count) still depend on the raw daily rows.
-                summary_fields["daily_totals"] = frozenset({"registered", "in_custody"})
-        elif capability_id in {
-            "tijian.get_stats", "tijian.get_event", "menjin.list_gates", "menjin.get_stats",
-        } and not paging:
-            # These validated responses contain whole statistical tables, not page excerpts.
+        for preview in spec.preview_tables:
+            tables.pop(preview, None)
+        if spec.primary_table:
+            rows = tables.get(spec.primary_table, ())
+        if proof.summary_coverage == "complete":
+            summary_fields = {
+                key: fields for key, fields in spec.summary_fields.items() if tables.get(key)
+            }
+        if spec.strategy == "whole_statistics" and not paging and tables:
+            # These authorized, schema-validated statistics have no paging contract.
             proof = replace(proof, raw_row_coverage="complete", field_return="complete")
-        elif capability_id == "work.list_assigned":
-            # The separate OA preview is never a whole table, even for a complete work list.
-            tables.pop("oa_recent", None)
-            rows = tables.get("handling", ())
+        elif spec.strategy in {"paged_items", "partition_counts"} and paging:
+            partition = spec.strategy == "partition_counts"
             total = paging.get("total")
-            if (
-                paging.get("has_more") is False and paging.get("truncated") is False
-                and total is not None and total == paging.get("returned_count")
-                and "handling" in tables and all("count" in row for row in rows)
-                and sum(row["count"] for row in rows) == total
-            ):
-                proof = replace(
-                    proof, raw_row_coverage="complete", field_return="complete",
-                    summary_coverage="complete",
-                )
-        elif capability_id.startswith("erp.") and "items" in tables and paging:
             complete = (
-                paging.get("page") == 1 and paging.get("has_more") is False
-                and not paging.get("truncated") and paging.get("total") == len(rows)
-                and paging.get("returned_count") == len(rows)
+                spec.primary_table in tables and isinstance(total, int)
+                and (paging.get("page") == 1 or partition and paging.get("page") is None)
+                and paging.get("has_more") is False and paging.get("truncated") is False
+                and total == paging.get("returned_count")
+                and (
+                    all(isinstance(row.get("count"), int) for row in rows)
+                    and sum(row["count"] for row in rows) == total
+                    if partition else total == len(rows)
+                )
             )
             proof = replace(
                 proof, raw_row_coverage="complete" if complete else "partial_paginated",
-                field_return="complete",
+                field_return="complete" if complete or not partition else proof.field_return,
+                summary_coverage="complete" if complete and partition else proof.summary_coverage,
             )
     meta: dict[str, Any] = {"coverage_4d": asdict(proof)}
     if exposure.allow_card and not temporary and observations:
@@ -685,6 +685,8 @@ def _read_evidence(
         source=capability_id, version=capability.version,
         scope=sha256(canonical_json([sink.requested, confirmed]).encode()).hexdigest(),
         rows=rows, tables=tables, summary_fields=summary_fields,
+        table_roles=card.table_roles if strict_provenance else {},
+        primary_table=spec.primary_table if strict_provenance else None,
         coverage_4d=proof, provenance=tuple(sink.provenance),
         permissions=EvidencePermissions(
             allow_read=True, allow_model=model_allowed,
@@ -1597,8 +1599,6 @@ class ToolExecutor:
                     for key in ("observed_at", "read_at"):
                         if isinstance(model_data.get(key), str):
                             model_data[key] = shanghai_timestamp(model_data[key])
-                if capability_id == "work.list_assigned":
-                    model_message += "。办理和到期统计范围仅限工作台待办，oa_recent 仅为近期预览。"
                 if capability_id == "zhzx.get_situation" and model_data:
                     situation = model_data.get("data")
                     if isinstance(situation, dict):
