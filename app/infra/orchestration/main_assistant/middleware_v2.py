@@ -88,7 +88,7 @@ from app.infra.orchestration.main_assistant.receipts import render_receipt
 from app.infra.orchestration.main_assistant.settlement import (
     _DENIED,
     blocked_tasks,
-    ungrounded_numbers,
+    ungrounded_claim,
 )
 from app.knowledge.capability_selection import canonical_json
 from app.ports.capability_gateway import ExecutionResult
@@ -767,8 +767,6 @@ class V2Middleware(MiddlewareBase):
                 encoded = canonical_json(identity) if identity is not None else call.input
                 key = (tool.capability_id, hashlib.sha256(encoded.encode()).hexdigest())
                 self._read_keys[call.id] = key
-                if self._rejected.get(call.id) == "batch_overflow":
-                    self._overflow_pending.setdefault(key, call.id)
 
         # Protect all siblings before awaiting, and trace original input before rewriting it.
         for call in calls:
@@ -815,6 +813,16 @@ class V2Middleware(MiddlewareBase):
                 seen.add(key)
                 ledger.admit_branch(call.id)
             ledger.selected_sources.setdefault(ledger.read_sources[call.name], None)
+        if len(calls) > COMPOUND_READ_MAX_BATCH:
+            admitted = {
+                self._read_keys.get(call.id) for call in calls[:COMPOUND_READ_MAX_BATCH]
+                if call.id in ledger.read_call_order
+            }
+            for call in calls[COMPOUND_READ_MAX_BATCH:]:
+                if self._rejected.get(call.id) == "batch_overflow":
+                    overflow_key = self._read_keys.get(call.id)
+                    if overflow_key is not None and overflow_key not in admitted:
+                        self._overflow_pending.setdefault(overflow_key, call.id)
         rejected = Counter(self._rejected[call.id] for call in calls if call.id in self._rejected)
         if rejected:
             _LOG.warning(
@@ -824,7 +832,14 @@ class V2Middleware(MiddlewareBase):
             )
 
     def settle_overflow(self) -> None:
-        for call_id in self._overflow_pending.values():
+        done = {
+            self._read_keys.get(ex.call_id) for ex in self.ledger.executions
+            if ex.execution.status == "completed" and not ex.execution.error_code
+            and not (ex.envelope.data or {}).get("error_code")
+        }
+        for key, call_id in self._overflow_pending.items():
+            if key in done:
+                continue
             self.ledger.admit_branch(call_id)
             self._reject_read(call_id, "batch_overflow")
         self._overflow_pending.clear()
@@ -1047,7 +1062,7 @@ class V2Middleware(MiddlewareBase):
             and max(model_call_count(state), len(ledger.calls)) < self.limits.max_model_calls
             and tool_execution_count(state) < self.limits.max_tool_executions
             and self._remaining() > self._reserve and not tool_halt_reason(state)
-            and ungrounded_numbers(
+            and ungrounded_claim(
                 "".join(b.text for b in response.content if isinstance(b, TextBlock)),
                 user_text=self.request.original_message,
             )
@@ -1057,11 +1072,10 @@ class V2Middleware(MiddlewareBase):
             _LOG.warning("v2_model run_id=%s correction=ungrounded_claim", self.run_id)
             messages.append(UserMsg(
                 name="user",
-                content="当前回答包含本轮尚未核实的数值。请先使用可见的业务查询工具获取证据。"
-                "无法核实时，应明确说明缺少的数据，不得提供推测数值。",
+                content="当前回答包含本轮尚未核实的数值或数据来源。"
+                "请先使用可见的业务查询工具获取证据。无法核实时，"
+                "应明确说明缺少的数据，不得推测数值或来源。",
             ))
-            bound = _STREAM_TEXT_EMITTER.get()
-            assert bound is None or bound[0] is not input_kwargs.get("current_model")
             response = await self._call_once(input_kwargs, messages, next_handler)
         return response
 
@@ -1202,10 +1216,7 @@ class V2Middleware(MiddlewareBase):
                 and not ex.execution.error_code and not (ex.envelope.data or {}).get("error_code")
                 for ex in self.ledger.executions
             )):
-                key = self._read_keys[call.id]
-                pending = self._overflow_pending.get(key)
-                if pending and self.ledger.call_of[pending] < self.ledger.call_of[call.id]:
-                    self._overflow_pending.pop(key)
+                self._overflow_pending.pop(self._read_keys[call.id], None)
             if not read:
                 await self._phase(attempt, "returned")
             elif attempt.attempt_id not in self._dispatched:

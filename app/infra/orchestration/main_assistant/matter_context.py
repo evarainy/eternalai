@@ -374,9 +374,15 @@ def merge_confirmed_scope(
     if family == "erp" and target != previous.capability_id:
         inherited = {"dept": original["dept"]}
     time_keys = {"date", "date_from", "date_to", "effective_month", "as_of_date"}
-    if time_keys.intersection(arguments):
-        if ("date_from" in arguments) != ("date_to" in arguments):
+    changed = time_keys.intersection(arguments)
+    if changed == {"date_from"} or changed == {"date_to"}:
+        start = arguments.get("date_from", inherited.get("date_from"))
+        end = arguments.get("date_to", inherited.get("date_to"))
+        if not start or not end or str(start) > str(end):
             return None
+        for key in ("date", "effective_month", "as_of_date"):
+            inherited.pop(key, None)
+    elif changed:
         inherited = {k: v for k, v in inherited.items() if k not in time_keys}
     elif inherited.get("date_from") and inherited["date_from"] == inherited.get("date_to"):
         if "date" in properties:

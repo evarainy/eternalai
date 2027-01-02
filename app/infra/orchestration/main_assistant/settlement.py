@@ -73,21 +73,27 @@ _CALL = re.compile(
     r"|(?<![a-zA-Z0-9_])([a-zA-Z0-9_-]+__[a-zA-Z0-9_-]+)(?![a-zA-Z0-9_])"
     r"|[\x60（]\s*([A-Za-z0-9_-]+[._][A-Za-z0-9_.-]+)\s*(?=[\x60）])"
 )
-_FULL_DATE = re.compile(r"(?<!\d)\d{4}(?:[-/.]\d{1,2}[-/.]\d{1,2}|年\d{1,2}月\d{1,2}日?)(?!\d)")
 _NUMBER = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_UNIT = r"人次|人|辆次|辆|万元|亿元|元|%|件|项|条|天|日|家|名额|个"
+_QUANTITY = re.compile(rf"({_NUMBER})\s*({_UNIT})")
+_FULL_DATE = re.compile(
+    r"(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?!\d)|"
+    r"(?:\d{4}年)?\d{1,2}月\d{1,2}"
+    rf"(?:日|(?!\d|[.,]\d|\s*(?:{_UNIT}))))"
+)
 _ORDINAL = re.compile(
     r"(?m)^[ \t]*(?:#+[ \t]*[一二三四五六七八九十\d]+|\d+)[ \t]*(?:[、)]|\.(?!\d))"
 )
-_QUANTITY = re.compile(
-    rf"({_NUMBER})\s*(?=人次|人|辆次|辆|万元|亿元|元|%|件|项|条|天|日|家|名额|个)"
+_CELL = re.compile(rf"(?<=\|)[ \t]*({_NUMBER})[ \t]*(?=\|)")
+_SOURCE_CLAIM = re.compile(
+    r"(?:数据|结果)来自|来源[*_]*[:：]"
+    r"|(?:根据|经查|已查(?:询)?)(?:当前|今日|今天|昨日|昨天|最新)?"
+    r"[^，。；\n]{0,12}(?:系统|日报|快照|数据|记录)"
 )
-_CELL = re.compile(rf"(?<=\|)[ \t]*({_NUMBER})[ \t]*%?[ \t]*(?=\|)")
+_LIMIT_OR_QUESTION = re.compile(r"无法查询|不支持|未取得|请先|请提供|请问|需要您|暂不支持")
 
 
-def ungrounded_numbers(
-    text: str, *, user_text: str = "", calendar_values: Collection[str] = (),
-    visible_values: Collection[str] = (),
-) -> tuple[str, ...]:
+def ungrounded_numbers(text: str, *, user_text: str = "") -> tuple[str, ...]:
     """Called only before any business branch. Dates never authorize their component numbers."""
     def clean(value: str) -> str:
         normalized = unicodedata.normalize("NFKC", value).replace("*", "").replace("_", "")
@@ -96,15 +102,27 @@ def ungrounded_numbers(
     def number(value: str) -> Decimal:
         return Decimal(value.replace(",", ""))
 
-    known = {
-        number(match.group()) for source in (user_text, *calendar_values, *visible_values)
-        for match in re.finditer(_NUMBER, clean(source))
-    }
+    user = clean(user_text)
+    quantities = {(number(m[1]), m[2]) for m in _QUANTITY.finditer(user)}
+    bare = {number(m[0]) for m in re.finditer(_NUMBER, _QUANTITY.sub(" ", user))}
+    known = bare | {value for value, _ in quantities}
     answer = clean(text)
-    return tuple(dict.fromkeys(
-        str(number(match[1])) for pattern in (_QUANTITY, _CELL)
-        for match in pattern.finditer(answer) if number(match[1]) not in known
-    ))
+    unknown = [
+        str(value) for m in _QUANTITY.finditer(answer)
+        if (value := number(m[1])) not in bare and (value, m[2]) not in quantities
+    ]
+    unknown.extend(
+        str(value) for m in _CELL.finditer(answer) if (value := number(m[1])) not in known
+    )
+    return tuple(dict.fromkeys(unknown))
+
+
+def ungrounded_claim(text: str, *, user_text: str = "") -> bool:
+    return bool(ungrounded_numbers(text, user_text=user_text)) or any(
+        _SOURCE_CLAIM.search(sentence)
+        for sentence in re.split(r"[。！？；!?;\n]", text)
+        if not _LIMIT_OR_QUESTION.search(sentence)
+    )
 
 
 _SAFE_ERRORS = frozenset({
@@ -656,7 +674,7 @@ async def settle(
         text and not ledger.executions and not branches
         and not isinstance(ledger.terminal, (Clarify, Unsupported))
         and not clarifications
-        and ungrounded_numbers(text, user_text=request.original_message)
+        and ungrounded_claim(text, user_text=request.original_message)
     ):
         _LOG.warning("v2_delivery text_withheld run_id=%s reason=ungrounded_claim", run_id)
         text = None

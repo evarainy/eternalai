@@ -160,11 +160,12 @@ def run_table_compute(
     table = table or dataset.primary_table
     roles = dataset.table_roles.get(table or "", _LEGACY)
     predicates = _predicates(filters)
-    fields = set(group_by)
+    predicate_fields: set[str] = set()
     for key, _, other, _ in predicates:
-        fields.add(key)
+        predicate_fields.add(key)
         if other is not None:
-            fields.add(other)
+            predicate_fields.add(other)
+    fields = set(group_by)
     if (
         operation in ("rank", "delta", "pct_change")
         or operation == "aggregate" and aggregate != "count"
@@ -176,7 +177,7 @@ def run_table_compute(
     measures = dataset.summary_fields.get(table, frozenset()) if table else frozenset()
     summary_only = (
         operation == "aggregate" and field in measures
-        and fields <= measures | {"date"}
+        and fields | predicate_fields <= measures | {"date"}
     )
     gaps = [] if summary_only else list(dataset.gaps)
     if not summary_only and not proof.complete_rows:
@@ -194,10 +195,12 @@ def run_table_compute(
         return _number(row[field], allow_decimal_string=decimal_field)
 
     groups: dict[tuple[tuple[type[object], object], ...], list[Row]] = defaultdict(list)
+    missing = fields | predicate_fields
     for row in selected:
         check_time()
-        if not fields <= row.keys():
-            raise ValueError("unknown_field")
+        missing.difference_update(row.keys())
+        if not predicate_fields <= row.keys():
+            continue
         matched = True
         for key, op, other, constant in predicates:
             left, right = row[key], row[other] if other is not None else constant
@@ -216,7 +219,11 @@ def run_table_compute(
                     matched &= _COMPARE[op](a_num, b_num)
         if not matched:
             continue
+        if not fields <= row.keys():
+            raise ValueError("unknown_field")
         groups[tuple(_typed(row[k]) for k in group_by)].append(row)
+    if selected and missing:
+        raise ValueError("unknown_field")
     output: list[Row] = []
     for rows in groups.values():
         check_time()
