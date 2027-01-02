@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from agentscope.message import TextBlock, ToolResultState
 from agentscope.permission import PermissionBehavior, PermissionDecision
@@ -25,6 +26,7 @@ from agentscope.tool import (
 
 from app.chat_sources import (
     COMPOSITE_READ_SOURCES,
+    LOCAL_READS,
     ZHYW_METRIC_LABELS,
     ChatReadRequest,
     SourceAction,
@@ -51,7 +53,6 @@ from app.infra.orchestration.agentscope_runtime.catalog import (
     ToolCatalog,
     ToolKind,
     VisibleCatalog,
-    discovery_summary,
 )
 from app.infra.orchestration.agentscope_runtime.im_broadcast_tool import (
     IMBroadcastTurnContext,
@@ -87,8 +88,12 @@ from app.ports.capability_registry import (
     CAPABILITY_NAME_MAX_LENGTH,
     CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH,
 )
-from app.ports.conversation_history import turn_delivery
 from app.ports.runtime import chat_client_request_id
+from app.semantics.capability_cards import (
+    card_for,
+    render_description,
+    render_parameter_descriptions,
+)
 from app.semantics.contracts import is_explicit_detail_authorized
 from app.semantics.registry import exposure_for
 
@@ -104,33 +109,11 @@ _RESERVED = CONTROL_TOOLS | {
 _ALLOW = PermissionDecision(behavior=PermissionBehavior.ALLOW, message="approved read")
 
 
-_GROUP_FACTS = {
-    "zhzx_query": "指挥中心：全监及各监区指定单日态势、多日走势、日报与备勤。",
-    "zhyw_query": "综合业务：本人授权范围当前快照，无历史及分监区统计。",
-    "erp_query": "生产管理：多分公司范围见 erp.list_depts，缺省仅一家。",
-    "menjin_query": "门禁：今日或本月通行人次与当前在内人数是不同口径。",
-    "tijian_query": "体检：按活动区分报名、机构与部门统计。",
-}
-_TOOL_FACTS = {
-    "erp.get_task_progress": "分公司月周任务进度与完成率，不含逐条产线达标明细。",
-    "erp.list_line_progress": "逐产线达标明细，可按 line_name 筛选。",
-    "erp.get_output_total": "区间产值合计及同期对比，可限定产线。",
-    "zhzx.get_situation": "全监及各单位单日官方汇总，registered_total 为在册，"
-    "in_custody_total 为实际在押，units 为各单位。仅有前一日对比，多日基准查数据日报。",
-    "zhzx.list_daily_reports": "单日明细或区间日报、班次与备勤，历史走势与异常分析用区间，"
-    "daily_totals 为逐日汇总，"
-    "与分页明细 items 分开统计。",
-    "menjin.get_stats": "仅支持 today（今日）和 month（本月），无自定义区间。",
-    "tijian.get_stats": "部门报名表 departments 的 count 占同活动 totals.registrations 的比例。",
-    "zhyw.get_summary": "本人范围当前快照，无历史或分监区统计。单指标须传 metric_key，"
-    "不查未请求的其他指标。" + "；".join(f"{k}={v}" for k, v in ZHYW_METRIC_LABELS.items()),
-}
-_ERP_SCOPE = "省略 dept 仅默认一家分公司，多分公司查询先查 erp.list_depts 可见目录。"
+_LOG = logging.getLogger("uvicorn.error.main_assistant")
 
 
-def _group_description(group: str, tools: list[CatalogTool]) -> str:
-    base = re.sub(r"_\d+$", "", group)
-    return _GROUP_FACTS.get(base, "") + "、".join(t.description.partition("：")[0] for t in tools)
+def _group_description(tools: list[CatalogTool]) -> str:
+    return "、".join(t.description.partition("：")[0] for t in tools)
 
 
 def build_catalog_v2(visible: VisibleCatalog, *, readonly: bool) -> ToolCatalog:
@@ -171,43 +154,29 @@ def build_catalog_v2(visible: VisibleCatalog, *, readonly: bool) -> ToolCatalog:
                 max_chars=CAPABILITY_SHORT_DESCRIPTION_MAX_LENGTH,
             )
             schema = project_tool_input_schema(spec.input_schema)
-            facts = _TOOL_FACTS.get(cid, "")
-            properties = schema["properties"]
-            if cid.startswith("erp.") and "dept" in properties:
-                properties["dept"]["description"] = _ERP_SCOPE
-                facts += _ERP_SCOPE
-            if cid == "zhyw.get_summary" and "metric_key" in properties:
-                properties["metric_key"]["description"] = "单指标必填，" + "；".join(
-                    f"{k}={v}" for k, v in ZHYW_METRIC_LABELS.items()
-                    if k in {"sf_bysf", "sf_bywsf", "sf_30"}
-                )
-            if cid == "zhzx.get_situation" and "date" in properties:
-                properties["date"]["description"] = "单日汇总日期，省略为今天。"
-            if cid == "zhzx.list_daily_reports":
-                for key in ("date_from", "date_to"):
-                    if key in properties:
-                        properties[key]["description"] = "区间起止日期成对填写，单日可用 date。"
-            if cid == "menjin.get_stats" and "period" in properties:
-                properties["period"]["description"] = facts
-            if facts:
+            if kind == "read":
+                card = card_for(cid)
+                properties = schema["properties"]
+                render_parameter_descriptions(card, properties)
+                if card.scope_family:
+                    properties["scope_mode"] = {
+                        "type": "string", "enum": ["previous", "new"],
+                        "description": "延续已核实范围传 previous，仅填更正项；新查询传 new。",
+                    }
+                if cid in LOCAL_READS and source_retention(cid) == "temporary":
+                    for key in ("page", "page_size"):
+                        if key not in spec.input_schema.get("required", ()):
+                            properties.pop(key, None)
                 schema = project_tool_input_schema(schema)
         except ToolDefinitionRejected as rejected:
             excluded[rejected.reason] += 1
             continue
-        description = spec.short_description
-        if cid in {
-            "erp.get_duty", "erp.get_staff_counts", "zhyw.search_inmates", "menjin.get_in_prison",
-            "zhzx.get_situation", "u8.get_budget", "work.list_assigned",
-        }:
-            description = discovery_summary(spec) or description
-        if facts:
-            description = description.rstrip("。") + "。" + facts
         groups[group].append(
             CatalogTool(
                 name=name,
                 capability_id=cid,
                 group=group,
-                description=f"{spec.name}：{description}",
+                description=f"{spec.name}：{spec.short_description}",
                 input_schema=schema,
                 schema_digest=hashlib.sha256(canonical_json(schema).encode()).hexdigest(),
                 binding=CandidateBinding(
@@ -223,7 +192,8 @@ def build_catalog_v2(visible: VisibleCatalog, *, readonly: bool) -> ToolCatalog:
         )
     tools: list[CatalogTool] = []
     listing: list[CatalogGroup] = []
-    for base, entries in groups.items():
+    for base, entries in sorted(groups.items()):
+        entries.sort(key=lambda x: x.capability_id)
         for index in range(0, len(entries), G_MAX):
             group = base if not index else f"{base}_{index // G_MAX + 1}"
             chunk = [replace(item, group=group) for item in entries[index : index + G_MAX]]
@@ -231,7 +201,7 @@ def build_catalog_v2(visible: VisibleCatalog, *, readonly: bool) -> ToolCatalog:
             listing.append(
                 CatalogGroup(
                     group,
-                    _group_description(group, chunk),
+                    _group_description(chunk),
                     None,
                     tuple(item.name for item in chunk),
                 )
@@ -260,7 +230,20 @@ _COMPUTE_SCHEMA = {
         "table": {"type": "string", "minLength": 1},
         "denominator_table": {"type": "string", "minLength": 1},
         "denominator_field": {"type": "string", "minLength": 1},
-        "filters": {"type": "object"},
+        "filters": {"oneOf": [
+            {"type": "object"},
+            {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["field", "op"],
+                "properties": {
+                    "field": {"type": "string"},
+                    "op": {"enum": ["eq", "ne", "lt", "lte", "gt", "gte"]},
+                    "value": {"type": ["string", "number", "boolean", "null"]},
+                    "other_field": {"type": "string"},
+                },
+                "oneOf": [{"required": ["value"]}, {"required": ["other_field"]}],
+            }},
+        ]},
         "group_by": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
         "aggregate": {"enum": ["sum", "count", "avg", "min", "max", "distinct_count"]},
         "scope": {"enum": ["完整", "本次返回"]},
@@ -274,6 +257,8 @@ _COMPUTE_SCHEMA = {
 class TurnToolkitV2:
     toolkit: Toolkit
     middleware: V2Middleware
+    catalog_mode: Literal["flat", "grouped"]
+    tool_tokens: int
 
 
 class _ResetGroups(ResetTools):
@@ -364,10 +349,26 @@ def _authorization(
     )
 
 
-def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[ToolBase]:
+def _internal_tools(
+    catalog: ToolCatalog, middleware: V2Middleware, actions: list[ToolGroup],
+) -> list[ToolBase]:
     ledger, evidence = middleware.ledger, middleware.evidence
 
     async def explore(group: str | None = None) -> ToolChunk:
+        if group is None and actions:
+            middleware.control_progress.add(("catalog__explore", ""))
+            return _result(canonical_json({"groups": {
+                **{g.name: g.description for g in catalog.groups},
+                **{g.name: g.description for g in actions},
+            }}))
+        for action in actions:
+            if group == action.name:
+                middleware.control_progress.add(("catalog__explore", group))
+                entries = [
+                    {"name": item.name, "description": item.description} for item in action.tools
+                ]
+                middleware.exposed_names.update(item.name for item in action.tools)
+                return _result(canonical_json({"tools": entries}))
         if (group is None and len(catalog.tools) > G_MAX) or (
             group is not None and not any(t.group == group for t in catalog.tools)
         ):
@@ -426,6 +427,7 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
         call_id = current_tool_call_id.get()
         if not task or not call_id or task in await middleware.blocked():
             return _result("本轮没有可用的对应证据。", "evidence_unavailable")
+        middleware.computed_from[call_id] = task
         dataset = evidence.by_task[task].dataset
         tenant, user, session, turn = evidence.owner
         try:
@@ -447,20 +449,19 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
                     options["scope"]
                 ]
             result = run_table_compute(record, **options)
-        except (
-            PermissionError,
-            ValueError,
-            KeyError,
-            TypeError,
-            TimeoutError,
-            ArithmeticError,
-        ) as exc:
-            reason = str(exc) if isinstance(exc, (ValueError, TimeoutError)) else ""
-            code = reason if re.fullmatch(r"[a-z_]{1,64}", reason) else "compute_rejected"
-            return _result("计算未完成，请核对字段、口径与覆盖范围。", code)
+        except (PermissionError, ValueError, TimeoutError) as exc:
+            code = str(exc)
+            if not re.fullmatch(r"[a-z_]{1,64}", code):
+                raise
+            return _result("计算未完成。", code)
         text = json.dumps(
             {
                 "evidence_id": evidence_id,
+                "operation": options["operation"],
+                "table": options.get("table", dataset.primary_table),
+                "field": options.get("field", "value"), "group_by": options.get("group_by", ()),
+                "filters": options.get("filters", {}), "compute_scope": result.compute_scope,
+                "gaps": result.gaps,
                 "计算范围": "完整" if result.compute_scope == "complete" else "仅按本次返回",
                 "result_rows": result.result_rows,
                 "说明": "分母为零，变化率未知。" if "zero_denominator" in result.gaps else "",
@@ -469,7 +470,6 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
         )
         if len(text.encode()) > MAX_TOOL_RESULT_BYTES:
             return _result("计算结果过大，请缩小范围或先聚合。", "compute_output_too_large")
-        middleware.computed_from[call_id] = task
         digest = hashlib.sha256(canonical_json((evidence_id, options)).encode()).hexdigest()
         middleware.control_progress.add(("compute_evidence_table", digest))
         return _result(text)
@@ -508,7 +508,8 @@ def _internal_tools(catalog: ToolCatalog, middleware: V2Middleware) -> list[Tool
         FunctionTool(
             compute,
             name="compute_evidence_table",
-            description="table 选本轮证据表，filters 按字段等值筛选。部分页需指定范围为本次返回。"
+            description="table 选本轮证据表，filters 用等值字典或比较条件数组，"
+            "数组内全部满足，空值不命中。部分页需指定范围为本次返回。"
             "排名或筛选可传同证据单行分母表 denominator_table 和数值列 denominator_field，"
             "返回 field 占比百分数 share_pct。差值与变化率要求两行统计时点及口径对齐。",
             input_schema=_COMPUTE_SCHEMA,
@@ -564,7 +565,7 @@ async def build_turn_toolkit_v2(
             if selected:
                 kept.append(replace(
                     group, tool_names=tuple(t.name for t in selected),
-                    description=_group_description(group.name, selected),
+                    description=_group_description(selected),
                 ))
         catalog = replace(catalog, tools=visible, groups=tuple(kept))
     ledger.business_tools = {t.name: t.capability_id for t in catalog.tools}
@@ -576,24 +577,13 @@ async def build_turn_toolkit_v2(
     ledger.catalog_attributes = catalog.trace_attributes()
     ledger.parallel_reads = True
     by_name = {t.name: t for t in catalog.tools}
-    delivery = turn_delivery.get()
-    previous = delivery.hydrated_summary if delivery else None
+    visible_ids = {t.capability_id for t in catalog.tools if t.kind == "read"}
+    labels: dict[str, str] = {key: label for key, label in ZHYW_METRIC_LABELS.items()}
     for tool in catalog.tools:
-        if previous and tool.kind == "read" and tool.capability_id == previous.capability_id:
-            schema = project_tool_input_schema({
-                "type": "object",
-                "properties": {
-                    **tool.input_schema["properties"],
-                    "scope_mode": {
-                        "type": "string", "enum": ["previous", "new"],
-                        "description": "延续上轮范围传 previous，仅填更正项；全新查询传 new。",
-                    },
-                },
-            })
-            by_name[tool.name] = replace(
-                tool, input_schema=schema,
-                schema_digest=hashlib.sha256(canonical_json(schema).encode()).hexdigest(),
-            )
+        if tool.kind == "read":
+            by_name[tool.name] = replace(tool, description=render_description(
+                card_for(tool.capability_id), tool.description, visible_ids, labels,
+            ))
         if tool.kind in {"read", "authorization"}:
             source = COMPOSITE_READ_SOURCES.get(
                 tool.capability_id,
@@ -618,41 +608,30 @@ async def build_turn_toolkit_v2(
         strict_single_day,
         run_id,
     )
-    groups: list[ToolGroup] = []
+    registered: dict[str, ToolBase] = {}
     for group in catalog.groups:
-        members: list[ToolBase] = []
         for name in group.tool_names:
             tool = by_name[name]
             if tool.kind == "read":
-                members.append(
-                    FunctionTool(
-                        middleware.reader(tool),
-                        name=name,
-                        description=tool.description,
-                        input_schema=tool.input_schema,
-                        is_concurrency_safe=True,
-                        is_read_only=True,
-                        is_state_injected=True,
-                        permission=_ALLOW,
-                    )
+                registered[name] = FunctionTool(
+                    middleware.reader(tool),
+                    name=name,
+                    description=tool.description,
+                    input_schema=tool.input_schema,
+                    is_concurrency_safe=True,
+                    is_read_only=True,
+                    is_state_injected=True,
+                    permission=_ALLOW,
                 )
             elif tool.kind == "authorization":
-                members.append(_authorization(tool, ledger, authorization_recheck))
+                registered[name] = _authorization(tool, ledger, authorization_recheck)
             elif tool.kind in {"write", "browser"}:
                 cls = ProposeWrite if tool.kind == "write" else BrowserTool
-                members.append(cls(name, tool.description, tool.input_schema))
+                registered[name] = cls(name, tool.description, tool.input_schema)
             else:
                 raise PermissionError("unsupported_tool_kind")
-        groups.append(
-            ToolGroup(
-                name=group.name,
-                description=group.description,
-                instructions=group.instructions,
-                tools=members,
-            )
-        )
-    controls = _internal_tools(catalog, middleware)
-    controls.extend([AskUser(ledger), ReportUnsupported(ledger)])
+    actions: list[ToolGroup] = []
+    exports: list[ToolBase] = []
     client_request_id = chat_client_request_id.get()
     if (
         not readonly
@@ -663,9 +642,9 @@ async def build_turn_toolkit_v2(
         and deps.report_jobs
         and export_requested(request.original_message)
     ):
-        controls.append(ExportOAPendingReport(ledger, scope, deps.report_jobs, client_request_id))
+        exports.append(ExportOAPendingReport(ledger, scope, deps.report_jobs, client_request_id))
         if deps.dataset_export:
-            controls.append(
+            exports.append(
                 ExportDatasetReport(
                     ledger,
                     scope,
@@ -676,18 +655,69 @@ async def build_turn_toolkit_v2(
                     authorize_export=middleware.authorize_export,
                 )
             )
+        actions.append(ToolGroup(
+            name="report_export", description="导出本人私密表格", tools=exports,
+        ))
     if not readonly and im_broadcast is not None and not request.temporary:
+        broadcast: list[ToolBase] = []
         if im_broadcast.org_audience is not None:
-            controls.extend(
+            broadcast.extend(
                 [
                     ListOrgStructure(ledger, scope, im_broadcast, _conflict),
                     ResolveOrgRecipients(ledger, scope, im_broadcast, _conflict),
                 ]
             )
-        controls.append(ProposeIMBroadcast(ledger, scope, im_broadcast, _conflict))
-    toolkit = Toolkit(tools=controls, tool_groups=groups, meta_tool_response_template=M1_TEMPLATE)
-    reset = _ResetGroups(toolkit, model, middleware)
-    toolkit.builtin_meta_tool = RegisteredTool(tool=reset)
-    if groups and await toolkit.get_tool("reset_tools") is not reset:
-        raise RuntimeError("reset_tools_binding_invalid")
-    return TurnToolkitV2(toolkit, middleware)
+        broadcast.append(ProposeIMBroadcast(ledger, scope, im_broadcast, _conflict))
+        actions.append(ToolGroup(
+            name="im_broadcast", description="收件人查询与群发确认", tools=broadcast,
+        ))
+
+    async def build(flat: bool) -> TurnToolkitV2:
+        basic: list[ToolBase] = [AskUser(ledger), ReportUnsupported(ledger)]
+        grouped = [t for t in by_name.values() if not flat or t.kind != "read"]
+        names = {item.name for item in grouped}
+        groups = list(actions)
+        listing = []
+        for group in catalog.groups:
+            members = [by_name[n] for n in group.tool_names if n in names]
+            if not members:
+                continue
+            description = _group_description(members)
+            listing.append(replace(
+                group, description=description, tool_names=tuple(t.name for t in members),
+            ))
+            groups.append(ToolGroup(
+                name=group.name, description=description, instructions=group.instructions,
+                tools=[registered[t.name] for t in members],
+            ))
+        internal = _internal_tools(
+            replace(catalog, tools=tuple(grouped), groups=tuple(listing)), middleware, actions,
+        )
+        basic.extend(t for t in internal if groups or t.name != "catalog__explore")
+        if flat:
+            basic.extend(
+                registered[item.name]
+                for item in sorted(by_name.values(), key=lambda t: t.capability_id)
+                if item.kind == "read"
+            )
+        kit = Toolkit(tools=basic, tool_groups=groups, meta_tool_response_template=M1_TEMPLATE)
+        if groups:
+            reset = _ResetGroups(kit, model, middleware)
+            kit.builtin_meta_tool = RegisteredTool(tool=reset)
+            if await kit.get_tool("reset_tools") is not reset:
+                raise RuntimeError("reset_tools_binding_invalid")
+        schemas = await kit.get_tool_schemas()
+        tokens = await model.count_tokens([], schemas)
+        _LOG.info(
+            "v2_catalog catalog_mode=%s tool_count=%d schema_bytes=%d tool_tokens=%d",
+            "flat" if flat else "grouped", len(schemas),
+            len(json.dumps(schemas, ensure_ascii=False).encode()), tokens,
+        )
+        return TurnToolkitV2(kit, middleware, "flat" if flat else "grouped", tokens)
+
+    candidate = await build(True)
+    if candidate.tool_tokens > limits.max_tool_tokens:
+        candidate = await build(False)
+        if candidate.tool_tokens > limits.max_tool_tokens:
+            raise ValueError("tool_catalog_budget_exceeded")
+    return candidate

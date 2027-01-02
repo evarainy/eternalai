@@ -9,7 +9,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -28,6 +28,7 @@ from agentscope.message import (
 )
 from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse, FinishedReason
+from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.tool import ToolChunk, ToolResponse
 
 from app.chat_sources import (
@@ -41,6 +42,8 @@ from app.chat_sources import (
     source_retention,
 )
 from app.infra.llm.agentscope_chat import (
+    _STREAM_TEXT_EMITTER,
+    COMPOUND_READ_MAX_BATCH,
     AgentScopeModelError,
     ReadGeneration,
     ToolErrorKind,
@@ -53,6 +56,7 @@ from app.infra.llm.agentscope_chat import (
     tool_halt_reason,
 )
 from app.infra.orchestration.agentscope_read_tools import (
+    MAX_TOOL_RESULT_BYTES,
     AgentScopeRuntimeDependencies,
     ReadToolScope,
     ToolExecutor,
@@ -65,7 +69,6 @@ from app.infra.orchestration.agentscope_runtime.ledger import (
     BindingCard,
     CallSnapshot,
     Clarify,
-    LedgerExecution,
     TurnLedger,
     current_tool_call_id,
 )
@@ -78,13 +81,20 @@ from app.infra.orchestration.main_assistant.matter_context import (
     current_grant,
     detail_authorized,
     lookup_uses_verb,
+    merge_confirmed_scope,
 )
 from app.infra.orchestration.main_assistant.policy import allow_experiment_read, read_only
-from app.infra.orchestration.main_assistant.settlement import _DENIED, blocked_tasks
+from app.infra.orchestration.main_assistant.receipts import render_receipt
+from app.infra.orchestration.main_assistant.settlement import (
+    _DENIED,
+    blocked_tasks,
+    ungrounded_numbers,
+)
 from app.knowledge.capability_selection import canonical_json
 from app.ports.capability_gateway import ExecutionResult
 from app.ports.conversation_history import turn_delivery
 from app.ports.trace import TraceAttemptExpectation, TraceEvent, TraceLifecyclePhase, trace_attempt
+from app.semantics.capability_cards import card_for
 from app.semantics.registry import exposure_for
 from app.version_binding import prompt_version_binding
 
@@ -96,6 +106,11 @@ _LOG = logging.getLogger("uvicorn.error.main_assistant")
 _NO_RETRY = _DENIED | {
     "detail_not_requested", "experiment_restricted", "readonly_experiment_denied",
     "mcp_authorization_required",
+}
+_STRUCTURAL = {
+    "batch_overflow", "tool_not_exposed", "exclusive_call_required", "scope_mode_required",
+    "no_previous_matter", "duplicate_call", "duplicate_success_call", "pagination_not_exposed",
+    "tool_input_rejected",
 }
 _TEMPORARY_DONE = (
     "查询已完成，结果已通过临时视图提供给本人。即使结果为空，也不要重复查询或追问。"
@@ -250,11 +265,19 @@ class _CheckedDispatch:
     async def execute_capability(self, **kwargs: Any) -> ExecutionResult:
         turn = self.turn
         capability_id = kwargs["capability"].capability_id
+        call_id = current_tool_call_id.get() or ""
         if (
             not await turn.active(self.state)
             or not turn.read_allowed(capability_id)
             or not detail_authorized(turn.request, capability_id, kwargs["arguments"], turn.lookup)
             or not turn._day_allowed(capability_id, kwargs["arguments"])
+            or (
+                call_id in turn._inherited
+                and await current_grant(
+                    turn.deps, turn.scope, turn.request, capability_id, kwargs["arguments"],
+                    fingerprint=turn.tools[turn._names[call_id]].binding.fingerprint,
+                ) is None
+            )
         ):
             return ExecutionResult(
                 status="denied",
@@ -327,9 +350,9 @@ class V2Middleware(MiddlewareBase):
         self._sealed: dict[tuple[str, str | None], str] = {}
         self._departments: dict[str, str] = {}
         self._inherited: set[str] = set()
-        self._first_pages: dict[str, str] = {}
-        self._first_page_sizes: dict[str, int | None] = {}
-        self._page_locks: dict[str, asyncio.Lock] = {}
+        self._overflow_pending: dict[tuple[str, str], str] = {}
+        self._read_keys: dict[str, tuple[str, str]] = {}
+        self._corrected = False
         self.control_progress: set[tuple[str, str]] = set()
         self._progress = 0
         self._idle_batches = 0
@@ -421,53 +444,47 @@ class V2Middleware(MiddlewareBase):
             halt_tool_use(state, "turn_timeout")
         return not self._closing and tool_halt_reason(state) is None
 
-    async def _resolve_scope(self, tool: CatalogTool, args: dict[str, Any], call_id: str) -> bool:
-        mode = args.pop("scope_mode")
+    async def _resolve_scope(
+        self, tool: CatalogTool, args: dict[str, Any], call_id: str,
+    ) -> str | None:
+        properties = tool.input_schema["properties"]
+        if "scope_mode" not in properties or self.request.continuation:
+            return None
+        mode = args.pop("scope_mode", None)
+        if mode == "new":
+            return None
         delivery = turn_delivery.get()
         previous = delivery.hydrated_summary if delivery else None
         cid = tool.capability_id
-        if (
-            not previous or previous.capability_id != cid or tool.kind != "read"
-            or "scope_mode" not in tool.input_schema["properties"]
-            or mode not in ("previous", "new")
-        ):
-            return False
-        if mode == "new":
-            return True
-        dimensions = previous.source_confirmed_scope
-        if (
-            not await self.request.active()
-            or await current_grant(self.deps, self.scope, self.request, cid, dimensions)
-            != previous.binding_version
-        ):
+        if mode is None:
+            if (
+                previous
+                and merge_confirmed_scope(previous, cid, properties, {}) is not None
+                and not {"date", "date_from", "date_to", "effective_month", "as_of_date",
+                         "unit", "dept", "line_name", "target_id"}.intersection(args)
+            ):
+                return "scope_mode_required"
+            return None
+        if mode != "previous" or not previous:
+            return "no_previous_matter"
+        merged = merge_confirmed_scope(previous, cid, properties, args)
+        if merged is None:
+            return "no_previous_matter"
+        if not await self.request.active():
+            raise ChatReadCancelled("chat_session_invalid")
+        grant = await current_grant(
+            self.deps, self.scope, self.request,
+            previous.capability_id, previous.source_confirmed_scope,
+        )
+        if not grant or grant != previous.binding_version:
             _LOG.warning(
                 "matter_resolution run_id=%s result=binding_changed_or_denied", self.run_id,
             )
-            return False
-        # Treat a single day and an interval as alternative representations of one dimension.
-        dates = {"date", "date_from", "date_to"}
-        inherited = (dimensions.keys() & tool.input_schema["properties"].keys()) - args.keys()
-        if "date" in args or "effective_month" in args:
-            inherited -= dates
-        elif "date_from" in args or "date_to" in args:
-            inherited.discard("date")
-            if (
-                "date_from" in args and "date_to" in inherited
-                and str(args["date_from"]) > str(dimensions["date_to"])
-            ):
-                inherited.remove("date_to")
-            if (
-                "date_to" in args and "date_from" in inherited
-                and str(args["date_to"]) < str(dimensions["date_from"])
-            ):
-                inherited.remove("date_from")
-        args.update({key: dimensions[key] for key in inherited})
+            return "policy_denied"
+        args.update(merged)
         self._inherited.add(call_id)
-        _LOG.info(
-            "matter_resolution run_id=%s scope_mode=previous inherited_date=%s inherited_unit=%s",
-            self.run_id, bool(inherited & dates), "unit" in inherited,
-        )
-        return True
+        _LOG.info("matter_resolution run_id=%s scope_mode=previous", self.run_id)
+        return None
 
     def reader(self, tool: CatalogTool) -> Callable[..., Awaitable[ToolChunk]]:
         async def read(_agent_state: AgentState, **arguments: Any) -> ToolChunk:
@@ -500,20 +517,6 @@ class V2Middleware(MiddlewareBase):
             return chunk
 
         return read
-
-    def is_read_response(
-        self,
-        calls: list[ToolCallBlock],
-        exposed: frozenset[str],
-    ) -> bool:
-        return bool(calls) and all(
-            call.name in exposed
-            and (
-                call.name in self.ledger.read_sources
-                or call.name in {"clarify_branch", "catalog__explore", "compute_evidence_table"}
-            )
-            for call in calls
-        )
 
     def classify_tool_error(
         self,
@@ -579,9 +582,7 @@ class V2Middleware(MiddlewareBase):
 
     def _failed_read(self, call_id: str, code: str) -> None:
         name = self._names.get(call_id, "")
-        if name not in self.ledger.read_sources or code in {
-            "duplicate_success_call", "duplicate_call",
-        }:
+        if name not in self.ledger.read_sources or code in _STRUCTURAL:
             return
         cid = self.ledger.business_tools[name]
         self._rejected[call_id] = code
@@ -636,6 +637,17 @@ class V2Middleware(MiddlewareBase):
             )
         )
 
+    async def on_check_permission(
+        self,
+        agent: Agent,
+        input_kwargs: dict[str, Any],
+        next_handler: Callable[..., Awaitable[PermissionDecision]],
+    ) -> PermissionDecision:
+        call = input_kwargs["tool_call"]
+        if input_kwargs["tool"].is_external_tool and call.id in self._rejected:
+            return PermissionDecision(behavior=PermissionBehavior.DENY, message="本项未获准执行。")
+        return await next_handler(**input_kwargs)
+
     async def on_reply(
         self,
         agent: Agent,
@@ -647,7 +659,9 @@ class V2Middleware(MiddlewareBase):
         if self._driving and self._external:
             await self._end_external()
         async for event in next_handler(**input_kwargs):
-            if isinstance(event, ToolResultEndEvent) and event.state == ToolResultState.ERROR:
+            if isinstance(event, ToolResultEndEvent) and event.state in {
+                ToolResultState.ERROR, ToolResultState.DENIED,
+            }:
                 # AgentScope validates before on_acting. Account for those refusals too.
                 call_id = event.tool_call_id
                 if attempt := self._attempts.pop(call_id, None):
@@ -713,171 +727,241 @@ class V2Middleware(MiddlewareBase):
         ledger.response_tools[index] = tuple(call.name for call in calls)
         seen: set[tuple[str, str]] = set()
         pending: list[tuple[ToolCallBlock, CatalogTool, dict[str, Any] | None]] = []
-        for call in calls:
+        for pos, call in enumerate(calls, 1):
             if call.id in ledger.call_of:
-                raise ValueError("duplicate_tool_call_id")
+                call.id = f"dup_{uuid4().hex[:12]}"
+                self._rejected[call.id] = "duplicate_call"
             ledger.call_of[call.id] = index
             self._names[call.id] = call.name
             tool = self.tools.get(call.name)
             try:
-                args = json.loads(call.input)
+                raw = json.loads(call.input)
             except ValueError:
-                args = None
-            if not isinstance(args, dict):
-                args = None
+                raw = None
+            args = raw if isinstance(raw, dict) else None
             if call.name == "clarify_branch" and args:
                 target = self.read_tool(args.get("capability_id", ""))
                 if target:
                     self.protect(target.capability_id)
-            if tool and tool.kind in {"read", "authorization"}:
-                # Reject a verb mistaken for a name before it creates a private branch.
-                if not self.request.continuation and lookup_uses_verb(tool.capability_id, args):
-                    self._rejected[call.id] = "detail_not_requested"
-                    call.input = "{}"
-                    continue
-                self.protect(tool.capability_id)
-                pending.append((call, tool, args))
-            if call.name not in ledger.calls[index].tool_digests:
-                self._rejected[call.id] = "tool_not_exposed"
-        # Protection for all siblings must be in force before any blocking operation.
-        for call, tool, args in pending:
-            cid = tool.capability_id
-            if call.id in self._rejected:
-                call.input = "{}"
+            if pos > COMPOUND_READ_MAX_BATCH:
+                self._rejected.setdefault(call.id, "batch_overflow")
+            elif call.name not in ledger.calls[index].tool_digests:
+                self._rejected.setdefault(call.id, "tool_not_exposed")
+            elif len(calls) > 1 and not (
+                tool and tool.kind == "read"
+                or call.name in {"clarify_branch", "compute_evidence_table", "catalog__explore"}
+            ):
+                self._rejected.setdefault(call.id, "exclusive_call_required")
+            if not tool or tool.kind not in {"read", "authorization"}:
                 continue
-            if args is not None and "scope_mode" in args:
-                if not await self._resolve_scope(tool, args, call.id):
-                    self._rejected[call.id] = "policy_denied"
+            if not self.request.continuation and lookup_uses_verb(tool.capability_id, args):
+                self._rejected.setdefault(call.id, "detail_not_requested")
+                continue
+            self.protect(tool.capability_id)
+            pending.append((call, tool, args))
+            if tool.kind == "read":
+                # Compare logical requests before adding server-only scope or card defaults.
+                identity = dict(args) if args is not None else None
+                if identity is not None and identity.get("scope_mode") == "new":
+                    del identity["scope_mode"]
+                encoded = canonical_json(identity) if identity is not None else call.input
+                key = (tool.capability_id, hashlib.sha256(encoded.encode()).hexdigest())
+                self._read_keys[call.id] = key
+                if self._rejected.get(call.id) == "batch_overflow":
+                    self._overflow_pending.setdefault(key, call.id)
+
+        # Protect all siblings before awaiting, and trace original input before rewriting it.
+        for call in calls:
+            await self._propose(call, batch)
+        for call, tool, args in pending:
+            if call.id in self._rejected:
+                continue
+            cid = tool.capability_id
+            if args is None:
+                # SDK argument repair happens later and must not bypass scope or page admission.
+                self._rejected[call.id] = "tool_input_rejected"
+                continue
+            if (
+                not self.request.continuation and cid in LOCAL_READS
+                and source_retention(cid) == "temporary"
+                and ({"page", "page_size"} & args.keys()) - tool.input_schema["properties"].keys()
+            ):
+                self._rejected[call.id] = "pagination_not_exposed"
+                continue
+            if reason := await self._resolve_scope(tool, args, call.id):
+                self._rejected[call.id] = reason
+                if reason not in _STRUCTURAL:
                     ledger.admit_branch(call.id)
-                    call.input = "{}"
-                    continue
-            if cid.startswith("erp.") and args is not None:
+                continue
+            if card_for(cid).scope_family == "erp":
                 card = self.request.card_context
                 dept = args.get("dept", card.dept if card else None)
                 if isinstance(dept, str):
                     self._departments[call.id] = dept
             if code := self._blocked_code(cid, call.id):
                 self._rejected[call.id] = code
-                call.input = "{}"
                 continue
             if not detail_authorized(self.request, cid, args, self.lookup):
                 self._rejected[call.id] = "detail_not_requested"
                 ledger.admit_branch(call.id)
                 if cid == "zhyw.search_inmates" and self.can_clarify(cid):
                     self._clarify_person(call.id, tool)
-                call.input = "{}"
             else:
-                if args is not None:
-                    call.input = canonical_json(args)
-                    card_page = (
-                        self.request.card_context.model_dump().get("page")
-                        if self.request.card_context is not None
-                        and self.ledger.supplement is None
-                        and cid in self.request.card_capabilities
-                        and "page" in tool.input_schema["properties"]
-                        else None
-                    )
-                    effective_page = (
-                        args.get("page") if args.get("page") is not None
-                        else (card_page if card_page is not None else 1)
-                    )
-                    if source_retention(cid) == "temporary" and effective_page == 1:
-                        filters = {k: v for k, v in args.items() if k not in {"page", "page_size"}}
-                        self._first_pages[call.id] = hashlib.sha256(
-                            canonical_json([cid, filters]).encode()
-                        ).hexdigest()
-                        self._first_page_sizes[call.id] = args.get("page_size")
+                call.input = canonical_json(args)
                 key = (cid, call.input)
                 if key in seen:
                     self._rejected[call.id] = "duplicate_call"
-                    call.input = "{}"
                     continue
                 seen.add(key)
                 ledger.admit_branch(call.id)
             ledger.selected_sources.setdefault(ledger.read_sources[call.name], None)
-        for call in calls:
-            await self._propose(call, batch)
+        rejected = Counter(self._rejected[call.id] for call in calls if call.id in self._rejected)
+        if rejected:
+            _LOG.warning(
+                "v2_batch proposed=%d admitted=%d rejected=%d overflow=%d error_code=%s",
+                len(calls), len(calls) - rejected.total(), rejected.total(),
+                rejected["batch_overflow"], ",".join(sorted(rejected)),
+            )
+
+    def settle_overflow(self) -> None:
+        for call_id in self._overflow_pending.values():
+            self.ledger.admit_branch(call_id)
+            self._reject_read(call_id, "batch_overflow")
+        self._overflow_pending.clear()
+
+    def _ordered(self, msg: Msg) -> Msg:
+        """Permute only result slots belonging to the same native model request."""
+        content = list(msg.content)
+        positions: dict[int, list[int]] = {}
+        order: dict[str, int] = {}
+        for i, block in enumerate(content):
+            if isinstance(block, ToolCallBlock):
+                order[block.id] = i
+            if isinstance(block, ToolResultBlock) and block.id in order:
+                batch = self.ledger.call_of.get(block.id)
+                if batch is not None:
+                    positions.setdefault(batch, []).append(i)
+        for slots in positions.values():
+            results = [content[i] for i in slots if isinstance(content[i], ToolResultBlock)]
+            for i, result in zip(slots, sorted(results, key=lambda b: order[b.id]), strict=True):
+                content[i] = result
+        return msg.model_copy(update={"content": content})
 
     async def _messages(self, messages: list[Msg]) -> list[Msg]:
-        """Apply one gate to all siblings and to previous results, including derived values."""
-        blocked = await self.blocked()
+        """Recheck every projected task, including the parents of derived results."""
+        ordered = [self._ordered(msg) for msg in messages]
         tasks = {item.call_id: item.task_id for item in self.ledger.executions}
         tasks.update(self.computed_from)
+        blocked = await self.blocked()
         result: list[Msg] = []
-        for msg in messages:
-            content = []
+        for msg in ordered:
+            content: list[Any] = []
             for block in msg.content:
                 if isinstance(block, ThinkingBlock) or (
                     msg.role == "assistant" and isinstance(block, TextBlock)
                 ):
                     continue
-                if isinstance(block, ToolCallBlock) and (
-                    tasks.get(block.id) in blocked or block.id in self._rejected
-                    or block.id in self._inherited
-                ):
-                    block = block.model_copy(update={"input": "{}"})
-                if isinstance(block, ToolResultBlock):
-                    task = tasks.get(block.id)
-                    record = self.evidence.by_task.get(task) if task else None
-                    if block.state != ToolResultState.SUCCESS:
-                        code = self._rejected.get(block.id) or block.metadata.get("error_code")
-                        cid = self.ledger.business_tools.get(self._names.get(block.id, ""), "")
-                        if code in _READ_GAPS:
-                            output = _READ_GAPS[code]
-                        elif code == "erp_invalid_dept":
-                            output = "分公司无效，本轮不要重试该分公司。请核对可见目录。"
-                        elif code == "u8_captcha_required":
-                            output = "需本人完成验证码验证，本轮不要重试此能力。"
-                        elif self._blocked_code(cid, block.id):
-                            output = "该查询已受阻，本轮不要重试此能力，请继续其他独立查询。"
-                        elif code in {"duplicate_call", "duplicate_success_call"}:
-                            output = "相同条件已有调用，不要重复查询。"
-                        elif code == "partial_scope_required":
-                            output = "表格覆盖不完整，计算范围只能选择本次返回。"
-                        elif code in {"invalid_denominator", "zero_denominator"}:
-                            output = "占比分母缺失、不唯一或为零，无法计算占比。"
-                        else:
-                            output = "调用未完成，请核对参数、字段与范围，继续其他独立查询。"
-                        block = block.model_copy(update={"output": output})
-                    elif (
-                        record and block.id not in self.computed_from
-                        and (record.dataset.temporary or not record.dataset.permissions.allow_model)
+                if not isinstance(block, (ToolCallBlock, ToolResultBlock)):
+                    content.append(block)
+                    continue
+                task = tasks.get(block.id)
+                record = self.evidence.by_task.get(task) if task else None
+                tool = self.tools.get(self._names.get(block.id, ""))
+                cid = tool.capability_id if tool else ""
+                private = bool(
+                    cid and (
+                        source_retention(cid) == "temporary" or not exposure_for(cid).allow_model
+                    )
+                    or record and (
+                        record.dataset.temporary or not record.dataset.permissions.allow_model
+                    )
+                )
+                restricted = bool(task and (not record or task in blocked))
+                if isinstance(block, ToolCallBlock):
+                    if (
+                        private or restricted
+                        or block.id in self._rejected or block.id in self._inherited
                     ):
-                        block = block.model_copy(update={"output": _TEMPORARY_DONE})
-                    elif block.id not in self._names or (task and (not record or task in blocked)):
-                        block = block.model_copy(update={"output": "结果受限，不得推断明细。"})
-                    elif record and block.id not in self.computed_from:
-                        data = record.dataset
-                        info = {
-                            "evidence_id": record.evidence_id,
-                            "明细覆盖": "完整" if data.coverage_4d.complete_rows else "未证实完整",
-                            "汇总覆盖": (
-                                "完整" if data.coverage_4d.summary_coverage == "complete"
-                                else "未证实完整"
-                            ),
-                            "视图截断": data.coverage_4d.model_view_truncation == "truncated",
-                            "tables": [
-                                {
-                                    "table": name, "行数": len(rows),
-                                    "列": sorted({key for row in rows for key in row}),
-                                    "全量汇总列": sorted(data.summary_fields.get(name, ())),
-                                    "覆盖": (
-                                        "完整" if data.coverage_4d.complete_rows else "未证实完整"
-                                    ),
-                                }
-                                for name, rows in data.tables.items()
-                            ],
-                            "gaps": data.gaps,
+                        block = block.model_copy(update={"input": "{}"})
+                elif block.state != ToolResultState.SUCCESS:
+                    code = self._rejected.get(block.id) or block.metadata.get("error_code")
+                    if not code:
+                        code = (
+                            "blocked" if self._blocked_code(cid, block.id)
+                            else "tool_input_rejected"
+                        )
+                    if private and code not in _STRUCTURAL:
+                        code = "blocked"
+                    details: dict[str, object] = {}
+                    if not private and not restricted and record and block.id in self.computed_from:
+                        details = {
+                            "tables": sorted(record.dataset.tables),
+                            "fields": {
+                                name: sorted({key for row in rows for key in row})
+                                for name, rows in record.dataset.tables.items()
+                            },
+                            "numeric_fields": {
+                                name: sorted(roles.numeric_fields.intersection(
+                                    key for row in record.dataset.tables[name] for key in row
+                                ))
+                                for name, roles in record.dataset.table_roles.items()
+                                if name in record.dataset.tables
+                            },
                         }
+                    output = render_receipt(code, **details)
+                    if len(output.encode()) > MAX_TOOL_RESULT_BYTES:
+                        output = render_receipt(code)
+                    block = block.model_copy(update={"output": output})
+                elif private:
+                    block = block.model_copy(update={"output": _TEMPORARY_DONE})
+                elif restricted or block.id not in self._names:
+                    block = block.model_copy(update={"output": "结果受限，不得推断明细。"})
+                elif record and block.id not in self.computed_from:
+                    data = record.dataset
+                    proof = data.coverage_4d
+                    info: dict[str, Any] = {
+                        "能力": self.ledger.read_labels.get(cid, "查询"),
+                        "evidence_id": record.evidence_id,
+                        "明细覆盖": "完整" if proof.complete_rows else "未证实完整",
+                        "汇总字段": (
+                            "已取得" if proof.summary_coverage == "complete" else "未证实完整"
+                        ),
+                        "视图截断": proof.model_view_truncation == "truncated",
+                        "tables": [
+                            {
+                                "table": name, "行数": len(rows),
+                                "列": sorted({key for row in rows for key in row}),
+                                "全量汇总列": sorted(data.summary_fields.get(name, ())),
+                            }
+                            for name, rows in data.tables.items()
+                        ],
+                        "gaps": data.gaps,
+                    }
+                    if data.provenance:
+                        info["参数"] = {
+                            key: value for key, value in data.provenance[0].parameters.sent.items()
+                            if key in {"date", "date_from", "date_to", "effective_month",
+                                       "as_of_date", "row_level", "target_tier", "only_unmet"}
+                        }
+                    if cid == "zhzx.get_situation":
+                        payload = getattr(data, "projection", {}).get("data") or {}
+                        info["数据时点"] = (
+                            "当日读取时点" if payload.get("is_today") else payload.get("date")
+                        )
+                        info["报送完整性"] = "尚未由来源证明"
+                    body = block.output if isinstance(block.output, str) else "".join(
+                        item.text for item in block.output if isinstance(item, TextBlock)
+                    )
+                    header = json.dumps(info, ensure_ascii=False)
+                    output = header + "\n" + body
+                    if len(output.encode()) > MAX_TOOL_RESULT_BYTES:
+                        info["视图截断"] = True
                         output = json.dumps(info, ensure_ascii=False)
-                        blocks = (
-                            block.output
-                            if isinstance(block.output, list)
-                            else [TextBlock(text=block.output)]
-                        )
-                        block = block.model_copy(
-                            update={"output": [TextBlock(text=output), *blocks]}
-                        )
+                        if len(output.encode()) > MAX_TOOL_RESULT_BYTES:
+                            output = json.dumps({
+                                "evidence_id": record.evidence_id, "视图截断": True,
+                            })
+                    block = block.model_copy(update={"output": output})
                 content.append(block)
             if content:
                 result.append(msg.model_copy(update={"content": content}))
@@ -934,6 +1018,61 @@ class V2Middleware(MiddlewareBase):
                 )
             )
             input_kwargs.update(tools=[], tool_choice=None)
+        bound = _STREAM_TEXT_EMITTER.get()
+        if bound is not None and bound[0] is input_kwargs.get("current_model"):
+            token = _STREAM_TEXT_EMITTER.set(None)
+            try:
+                return await self._generate(agent, input_kwargs, next_handler, messages)
+            finally:
+                _STREAM_TEXT_EMITTER.reset(token)
+        return await self._generate(agent, input_kwargs, next_handler, messages)
+
+    async def _generate(
+        self,
+        agent: Agent,
+        input_kwargs: dict[str, Any],
+        next_handler: Callable[..., Awaitable[ChatResponse | AsyncGenerator[ChatResponse, None]]],
+        messages: list[Msg],
+    ) -> ChatResponse:
+        state, ledger = agent.state, self.ledger
+        response = await self._call_once(input_kwargs, messages, next_handler)
+        if (
+            not self._closing and not self._corrected and not ledger.executions
+            and not ledger.blocked_read_branches and not ledger.failures
+            and not self._overflow_pending and not self.clarifications
+            and ledger.terminal is None and not self.request.invalidated
+            and not any(isinstance(b, ToolCallBlock) for b in response.content)
+            and response.finished_reason != FinishedReason.INTERRUPTED
+            and input_kwargs.get("tools")
+            and max(model_call_count(state), len(ledger.calls)) < self.limits.max_model_calls
+            and tool_execution_count(state) < self.limits.max_tool_executions
+            and self._remaining() > self._reserve and not tool_halt_reason(state)
+            and ungrounded_numbers(
+                "".join(b.text for b in response.content if isinstance(b, TextBlock)),
+                user_text=self.request.original_message,
+            )
+        ):
+            await self._session(state)
+            self._corrected = True
+            _LOG.warning("v2_model run_id=%s correction=ungrounded_claim", self.run_id)
+            messages.append(UserMsg(
+                name="user",
+                content="当前回答包含本轮尚未核实的数值。请先使用可见的业务查询工具获取证据。"
+                "无法核实时，应明确说明缺少的数据，不得提供推测数值。",
+            ))
+            bound = _STREAM_TEXT_EMITTER.get()
+            assert bound is None or bound[0] is not input_kwargs.get("current_model")
+            response = await self._call_once(input_kwargs, messages, next_handler)
+        return response
+
+    async def _call_once(
+        self,
+        input_kwargs: dict[str, Any],
+        messages: list[Msg],
+        next_handler: Callable[..., Awaitable[ChatResponse | AsyncGenerator[ChatResponse, None]]],
+    ) -> ChatResponse:
+        ledger = self.ledger
+        started = asyncio.get_running_loop().time()
         index = len(ledger.calls) + 1
         self._snapshot(index, input_kwargs.get("tools") or [], messages[0].get_text_content() or "")
         generation = ReadGeneration()
@@ -964,8 +1103,12 @@ class V2Middleware(MiddlewareBase):
             log = _LOG.warning if code != "none" else _LOG.info
             log(
                 "v2_model run_id=%s call_index=%d tool_count=%d schema_bytes=%d "
+                "elapsed_ms=%d input_tokens=%s cached_tokens=%s "
                 "finish_reason=%s output_tokens=%s error_code=%s exc_type=%s http_status=%d",
                 self.run_id, index, len(tools), len(canonical_json(tools).encode()),
+                round((asyncio.get_running_loop().time() - started) * 1000),
+                generation.input_tokens if generation.input_tokens is not None else "unknown",
+                generation.cached_tokens if generation.cached_tokens is not None else "unknown",
                 generation.finish_reason, generation.output_tokens, code, exc_type, http_status,
             )
         response.content = [b for b in response.content if not isinstance(b, ThinkingBlock)]
@@ -1033,37 +1176,6 @@ class V2Middleware(MiddlewareBase):
         input_kwargs: dict[str, Any],
         next_handler: Callable[..., AsyncGenerator[Any, None]],
     ) -> AsyncGenerator[Any, None]:
-        # Concurrent siblings must see the first successful page before deciding to reuse.
-        page = self._first_pages.get(input_kwargs["tool_call"].id)
-        async with self._page_locks.setdefault(page, asyncio.Lock()) if page else nullcontext():
-            async for item in self._act(agent, input_kwargs, next_handler, page):
-                yield item
-
-    def _page_covers(self, item: LedgerExecution, call_id: str) -> bool:
-        if (
-            isinstance(data := item.envelope.data, dict)
-            and isinstance(cov := data.get("coverage"), dict)
-            and cov.get("page") not in (None, 1)
-        ):
-            return False
-        prev_size = self._first_page_sizes.get(item.call_id)
-        req_size = self._first_page_sizes.get(call_id)
-        if prev_size == req_size:
-            return True
-        if (
-            (record := self.evidence.by_task.get(item.task_id))
-            and record.dataset.coverage_4d.complete_rows
-        ):
-            return True
-        return isinstance(prev_size, int) and isinstance(req_size, int) and req_size <= prev_size
-
-    async def _act(
-        self,
-        agent: Agent,
-        input_kwargs: dict[str, Any],
-        next_handler: Callable[..., AsyncGenerator[Any, None]],
-        page: str | None,
-    ) -> AsyncGenerator[Any, None]:
         call: ToolCallBlock = input_kwargs["tool_call"]
         reason = await self._admit(agent.state, call)
         attempt = self._attempts.pop(call.id)
@@ -1072,34 +1184,6 @@ class V2Middleware(MiddlewareBase):
             await self._phase(attempt, "rejected")
             yield _error(reason)
             return
-        if call.name in self.ledger.read_sources:
-            digest = hashlib.sha256(call.input.encode()).hexdigest()
-            previous = next(
-                (
-                    item
-                    for item in self.ledger.executions
-                    if item.capability_id == self.ledger.business_tools[call.name]
-                    and item.execution.status == "completed"
-                    and not item.execution.error_code
-                    and not (item.envelope.data or {}).get("error_code")
-                    and (
-                        item.args_digest == digest
-                        or (
-                            page is not None and self._first_pages.get(item.call_id) == page
-                            and self._page_covers(item, call.id)
-                        )
-                    )
-                ),
-                None,
-            )
-            if previous is not None:
-                # Refer to the gated original in context, never copy its result.
-                await self._phase(attempt, "reused")
-                yield ToolResponse(
-                    content=[TextBlock(text="相同条件已查询，请使用先前获准的结果。")],
-                    state=ToolResultState.SUCCESS,
-                )
-                return
         token = current_tool_call_id.set(call.id)
         trace_token = trace_attempt.set(attempt)
         read = call.name in self.tools and self.tools[call.name].kind == "read"
@@ -1113,6 +1197,15 @@ class V2Middleware(MiddlewareBase):
                     reused = item.metadata.get("error_code") == "duplicate_success_call"
                     self._failed_read(call.id, item.metadata.get("error_code") or "internal_error")
                 yield item
+            if read and (reused or any(
+                ex.call_id == call.id and ex.execution.status == "completed"
+                and not ex.execution.error_code and not (ex.envelope.data or {}).get("error_code")
+                for ex in self.ledger.executions
+            )):
+                key = self._read_keys[call.id]
+                pending = self._overflow_pending.get(key)
+                if pending and self.ledger.call_of[pending] < self.ledger.call_of[call.id]:
+                    self._overflow_pending.pop(key)
             if not read:
                 await self._phase(attempt, "returned")
             elif attempt.attempt_id not in self._dispatched:

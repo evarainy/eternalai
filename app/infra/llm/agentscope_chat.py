@@ -160,6 +160,14 @@ class ReadGeneration:
     finish_reason: str | None = None
     output_tokens: int | None = None
     repeated: int = 0
+    input_tokens: int | None = None
+    cached_tokens: int | None = None
+
+    def observe_usage(self, usage: Any) -> None:
+        self.input_tokens = usage.prompt_tokens
+        details = getattr(usage, "prompt_tokens_details", None)
+        self.cached_tokens = getattr(details, "cached_tokens", None)
+
 
 
 read_generation: ContextVar[ReadGeneration | None] = ContextVar("read_generation", default=None)
@@ -283,12 +291,14 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
                     response_id = chunk_id
                 if chunk.usage:
                     u = chunk.usage
+                    if (generation := read_generation.get()) is not None:
+                        generation.observe_usage(u)
                     details = getattr(u, "prompt_tokens_details", None)
                     usage = ChatUsage(
                         input_tokens=u.prompt_tokens,
                         output_tokens=u.completion_tokens,
                         time=(datetime.now() - start_datetime).total_seconds(),
-                        cache_input_tokens=getattr(details, "cached_tokens", 0) if details else 0,
+                        cache_input_tokens=getattr(details, "cached_tokens", None) or 0,
                     )
                 if not chunk.choices:
                     continue
@@ -411,6 +421,8 @@ class CheckedOpenAIChatModel(OpenAIChatModel):
         if expected is not None and response.model != expected:
             raise AgentScopeModelError("model_not_available")
         generation = read_generation.get()
+        if generation is not None and response.usage:
+            generation.observe_usage(response.usage)
         if generation is not None and response.choices:
             # The non-streaming SDK parser discards the provider finish reason.
             reason = response.choices[0].finish_reason
@@ -499,6 +511,7 @@ def create_bounded_agent(
     classify_tool_error: ToolErrorClassifier | None = None,
     compound_read_active: Callable[[], bool] | None = None,
     is_read_response: Callable[[list[ToolCallBlock], frozenset[str]], bool] | None = None,
+    shape_policy: Literal["legacy", "per_call"] = "legacy",
 ) -> Agent:
     """Create an agent with the fixed retry, compression and iteration bounds.
 
@@ -515,6 +528,7 @@ def create_bounded_agent(
             BoundedModelGuard(
                 limits, classify_tool_error=classify_tool_error,
                 compound_read_active=compound_read_active, is_read_response=is_read_response,
+                shape_policy=shape_policy,
             ),
         ],
         state=state,
@@ -709,11 +723,13 @@ class BoundedModelGuard(MiddlewareBase):
         classify_tool_error: ToolErrorClassifier | None = None,
         compound_read_active: Callable[[], bool] | None = None,
         is_read_response: Callable[[list[ToolCallBlock], frozenset[str]], bool] | None = None,
+        shape_policy: Literal["legacy", "per_call"] = "legacy",
     ) -> None:
         self._limits = limits
         self._classify = classify_tool_error
         self._compound_read_active = compound_read_active
         self._is_read_response = is_read_response
+        self._shape_policy = shape_policy
 
     async def on_reply(
         self,
@@ -800,17 +816,18 @@ class BoundedModelGuard(MiddlewareBase):
             if monotonic() - started >= limits.model_call_timeout_seconds:
                 _reject("timeout", call_index, started)
         calls = [block for block in response.content if isinstance(block, ToolCallBlock)]
-        exposed = frozenset(name for tool in tools if (name := _tool_name(tool)) is not None)
-        read_response = self._is_read_response is not None and self._is_read_response(
-            calls, exposed
-        )
-        if not read_response and (
-            (extended and calls) or (self._is_read_response is not None and len(calls) > 1)
-        ):
-            _reject("tool_call_budget_exceeded", call_index, started)
-        cap = COMPOUND_READ_MAX_BATCH if read_response else limits.max_tool_calls_per_response
-        if len(calls) > cap:
-            _reject("tool_call_budget_exceeded", call_index, started)
+        if self._shape_policy == "legacy":
+            exposed = frozenset(name for tool in tools if (name := _tool_name(tool)) is not None)
+            read_response = self._is_read_response is not None and self._is_read_response(
+                calls, exposed
+            )
+            if not read_response and (
+                (extended and calls) or (self._is_read_response is not None and len(calls) > 1)
+            ):
+                _reject("tool_call_budget_exceeded", call_index, started)
+            cap = COMPOUND_READ_MAX_BATCH if read_response else limits.max_tool_calls_per_response
+            if len(calls) > cap:
+                _reject("tool_call_budget_exceeded", call_index, started)
         # Both completion paths return full blocks here. The formatter replays
         # input verbatim, even when the SDK repaired it locally for execution.
         for call in calls:
@@ -884,7 +901,7 @@ def _reject(
     error_class: str = "none",
 ) -> NoReturn:
     # error_class is a code-owned class name, never the provider message.
-    _MODEL_LOGGER.info(
+    _MODEL_LOGGER.warning(
         "agentscope_model_call result=rejected error=%s error_class=%s call_index=%s "
         "elapsed_ms=%s turn=%s",
         code, error_class, call_index, round((monotonic() - started) * 1000),
@@ -898,13 +915,16 @@ def _log_model_call(call_index: int, started: float, response: ChatResponse) -> 
     content = response.content or []
     tool_calls = sum(1 for block in content if isinstance(block, ToolCallBlock))
     usage = response.usage
+    generation = read_generation.get()
     _MODEL_LOGGER.info(
         "agentscope_model_call result=ok call_index=%s elapsed_ms=%s finished=%s "
-        "tool_calls=%s blocks=%s input_tokens=%s output_tokens=%s turn=%s",
+        "tool_calls=%s blocks=%s input_tokens=%s output_tokens=%s cached_tokens=%s turn=%s",
         call_index, round((monotonic() - started) * 1000), str(response.finished_reason),
         tool_calls, len(content),
         usage.input_tokens if usage is not None else "unknown",
         usage.output_tokens if usage is not None else "unknown",
+        generation.cached_tokens
+        if generation and generation.cached_tokens is not None else "unknown",
         current_turn_id(),
     )
 

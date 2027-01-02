@@ -34,6 +34,15 @@ class EvidencePermissions:
 
 
 @dataclass(frozen=True, slots=True)
+class TableRoles:
+    numeric_fields: frozenset[str] = frozenset()
+    uom_fields: tuple[str, ...] = ()
+    caliber_fields: tuple[str, ...] = ()
+    entity_fields: tuple[str, ...] = ()
+    time_field: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceDataset:
     source: str
     scope: str
@@ -47,6 +56,8 @@ class EvidenceDataset:
     gaps: tuple[str, ...] = ()
     tables: Mapping[str, tuple[Mapping[str, object], ...]] = field(default_factory=dict, repr=False)
     summary_fields: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    table_roles: Mapping[str, TableRoles] = field(default_factory=dict)
+    primary_table: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
