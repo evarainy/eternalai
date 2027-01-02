@@ -376,12 +376,14 @@ def merge_confirmed_scope(
     time_keys = {"date", "date_from", "date_to", "effective_month", "as_of_date"}
     changed = time_keys.intersection(arguments)
     if changed == {"date_from"} or changed == {"date_to"}:
-        start = arguments.get("date_from", inherited.get("date_from"))
-        end = arguments.get("date_to", inherited.get("date_to"))
+        start = arguments.get("date_from", inherited.get("date_from") or inherited.get("date"))
+        end = arguments.get("date_to", inherited.get("date_to") or inherited.get("date"))
         if not start or not end or str(start) > str(end):
             return None
         for key in ("date", "effective_month", "as_of_date"):
             inherited.pop(key, None)
+        inherited["date_from"] = start
+        inherited["date_to"] = end
     elif changed:
         inherited = {k: v for k, v in inherited.items() if k not in time_keys}
     elif inherited.get("date_from") and inherited["date_from"] == inherited.get("date_to"):

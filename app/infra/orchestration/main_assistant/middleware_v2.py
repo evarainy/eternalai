@@ -352,6 +352,7 @@ class V2Middleware(MiddlewareBase):
         self._inherited: set[str] = set()
         self._overflow_pending: dict[tuple[str, str], str] = {}
         self._read_keys: dict[str, tuple[str, str]] = {}
+        self._resolved_keys: dict[str, tuple[str, str]] = {}
         self._corrected = False
         self.control_progress: set[tuple[str, str]] = set()
         self._progress = 0
@@ -767,6 +768,22 @@ class V2Middleware(MiddlewareBase):
                 encoded = canonical_json(identity) if identity is not None else call.input
                 key = (tool.capability_id, hashlib.sha256(encoded.encode()).hexdigest())
                 self._read_keys[call.id] = key
+                if (
+                    self._rejected.get(call.id) == "batch_overflow"
+                    and identity is not None and identity.get("scope_mode") == "previous"
+                ):
+                    delivery = turn_delivery.get()
+                    previous = delivery.hydrated_summary if delivery else None
+                    if previous:
+                        del identity["scope_mode"]
+                        merged = merge_confirmed_scope(
+                            previous, tool.capability_id, tool.input_schema["properties"], identity,
+                        )
+                        if merged is not None:
+                            self._resolved_keys[call.id] = (
+                                tool.capability_id,
+                                hashlib.sha256(canonical_json(merged).encode()).hexdigest(),
+                            )
 
         # Protect all siblings before awaiting, and trace original input before rewriting it.
         for call in calls:
@@ -806,6 +823,9 @@ class V2Middleware(MiddlewareBase):
                     self._clarify_person(call.id, tool)
             else:
                 call.input = canonical_json(args)
+                self._resolved_keys[call.id] = (
+                    cid, hashlib.sha256(call.input.encode()).hexdigest(),
+                )
                 key = (cid, call.input)
                 if key in seen:
                     self._rejected[call.id] = "duplicate_call"
@@ -814,14 +834,18 @@ class V2Middleware(MiddlewareBase):
                 ledger.admit_branch(call.id)
             ledger.selected_sources.setdefault(ledger.read_sources[call.name], None)
         if len(calls) > COMPOUND_READ_MAX_BATCH:
-            admitted = {
-                self._read_keys.get(call.id) for call in calls[:COMPOUND_READ_MAX_BATCH]
+            admitted_keys = self._done_read_keys()
+            admitted_keys.update(
+                keys[call.id] for call in calls[:COMPOUND_READ_MAX_BATCH]
                 if call.id in ledger.read_call_order
-            }
+                for keys in (self._read_keys, self._resolved_keys) if call.id in keys
+            )
             for call in calls[COMPOUND_READ_MAX_BATCH:]:
                 if self._rejected.get(call.id) == "batch_overflow":
                     overflow_key = self._read_keys.get(call.id)
-                    if overflow_key is not None and overflow_key not in admitted:
+                    if overflow_key is None or overflow_key in admitted_keys:
+                        continue
+                    if self._resolved_keys.get(call.id, overflow_key) not in admitted_keys:
                         self._overflow_pending.setdefault(overflow_key, call.id)
         rejected = Counter(self._rejected[call.id] for call in calls if call.id in self._rejected)
         if rejected:
@@ -831,14 +855,23 @@ class V2Middleware(MiddlewareBase):
                 rejected["batch_overflow"], ",".join(sorted(rejected)),
             )
 
+    def _done_read_keys(self) -> set[tuple[str, str]]:
+        done_keys: set[tuple[str, str]] = set()
+        for ex in self.ledger.executions:
+            if (
+                ex.execution.status == "completed" and not ex.execution.error_code
+                and not (ex.envelope.data or {}).get("error_code")
+            ):
+                done_keys.add((ex.capability_id, ex.args_digest))
+                for keys in (self._read_keys, self._resolved_keys):
+                    if ex.call_id in keys:
+                        done_keys.add(keys[ex.call_id])
+        return done_keys
+
     def settle_overflow(self) -> None:
-        done = {
-            self._read_keys.get(ex.call_id) for ex in self.ledger.executions
-            if ex.execution.status == "completed" and not ex.execution.error_code
-            and not (ex.envelope.data or {}).get("error_code")
-        }
+        done_keys = self._done_read_keys()
         for key, call_id in self._overflow_pending.items():
-            if key in done:
+            if key in done_keys or self._resolved_keys.get(call_id, key) in done_keys:
                 continue
             self.ledger.admit_branch(call_id)
             self._reject_read(call_id, "batch_overflow")

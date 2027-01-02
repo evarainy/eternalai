@@ -195,10 +195,12 @@ def run_table_compute(
         return _number(row[field], allow_decimal_string=decimal_field)
 
     groups: dict[tuple[tuple[type[object], object], ...], list[Row]] = defaultdict(list)
-    missing = fields | predicate_fields
+    missing_pred = set(predicate_fields)
+    missing_target = set(fields)
     for row in selected:
         check_time()
-        missing.difference_update(row.keys())
+        missing_pred.difference_update(row.keys())
+        missing_target.difference_update(row.keys())
         if not predicate_fields <= row.keys():
             continue
         matched = True
@@ -222,8 +224,15 @@ def run_table_compute(
         if not fields <= row.keys():
             raise ValueError("unknown_field")
         groups[tuple(_typed(row[k]) for k in group_by)].append(row)
-    if selected and missing:
+    if selected and missing_pred:
         raise ValueError("unknown_field")
+    if selected and not groups:
+        declared = (
+            roles.numeric_fields | set(roles.entity_fields) | set(roles.caliber_fields)
+            | set(roles.uom_fields) | ({roles.time_field} if roles.time_field else set())
+        )
+        if missing_target - declared:
+            raise ValueError("unknown_field")
     output: list[Row] = []
     for rows in groups.values():
         check_time()

@@ -87,10 +87,11 @@ _ORDINAL = re.compile(
 _CELL = re.compile(rf"(?<=\|)[ \t]*({_NUMBER})[ \t]*(?=\|)")
 _SOURCE_CLAIM = re.compile(
     r"(?:数据|结果)来自|来源[*_]*[:：]"
+    r"|来自[^，,。；\n]{0,12}(?:系统|日报|快照|数据|结果|记录)"
     r"|(?:根据|经查|已查(?:询)?)(?:当前|今日|今天|昨日|昨天|最新)?"
     r"[^，。；\n]{0,12}(?:系统|日报|快照|数据|记录)"
 )
-_LIMIT_OR_QUESTION = re.compile(r"无法查询|不支持|未取得|请先|请提供|请问|需要您|暂不支持")
+_LIMIT_OR_QUESTION = re.compile(r"无法查询|不支持|未取得|请先|请提供|请问|需要您")
 
 
 def ungrounded_numbers(text: str, *, user_text: str = "") -> tuple[str, ...]:
@@ -105,14 +106,13 @@ def ungrounded_numbers(text: str, *, user_text: str = "") -> tuple[str, ...]:
     user = clean(user_text)
     quantities = {(number(m[1]), m[2]) for m in _QUANTITY.finditer(user)}
     bare = {number(m[0]) for m in re.finditer(_NUMBER, _QUANTITY.sub(" ", user))}
-    known = bare | {value for value, _ in quantities}
     answer = clean(text)
     unknown = [
         str(value) for m in _QUANTITY.finditer(answer)
         if (value := number(m[1])) not in bare and (value, m[2]) not in quantities
     ]
     unknown.extend(
-        str(value) for m in _CELL.finditer(answer) if (value := number(m[1])) not in known
+        str(value) for m in _CELL.finditer(answer) if (value := number(m[1])) not in bare
     )
     return tuple(dict.fromkeys(unknown))
 
@@ -120,7 +120,7 @@ def ungrounded_numbers(text: str, *, user_text: str = "") -> tuple[str, ...]:
 def ungrounded_claim(text: str, *, user_text: str = "") -> bool:
     return bool(ungrounded_numbers(text, user_text=user_text)) or any(
         _SOURCE_CLAIM.search(sentence)
-        for sentence in re.split(r"[。！？；!?;\n]", text)
+        for sentence in re.split(r"[，,。！？；!?;\n]", text)
         if not _LIMIT_OR_QUESTION.search(sentence)
     )
 
